@@ -40,6 +40,10 @@ PROMPT_JSON = "prompt.json"
 # the session ends with no predictions, so a full submission still stands, and a floor
 # is never banked in the place of prompts that were not answered.
 NO_REPLY_TXT = "no_reply.txt"
+# Written when the tuning budget, or the provider's own spend limit, stopped a pass. The
+# session ends at the next cell, and it is scored only on a submit that was complete
+# before the stop, since a floor or the carried code would call the model again.
+TUNING_BUDGET_TXT = "tuning_budget.txt"
 # Not a file: the key a prompt experiment keeps its answers under, in holdout order.
 ANSWERS_JSON = "answers.json"
 # The image path's twin of PROMPT_JSON: the recipe (or own-model line) that produced
@@ -219,6 +223,8 @@ def prompt_session_preamble() -> str:
         "random.seed(42); np.random.seed(42)\n"
         "from iterate.core.prompting import Prompt\n"
         "from iterate.core.prompt_runtime import make_ask, AskStats, UNPARSEABLE, NO_REPLY, NoReplyError\n"
+        "from iterate.core.prompt_runtime import TuningBudgetSpent, ProviderSpendLimit, "
+        "PassTooBig, TUNING_RUN_ENV as _TUNING_RUN_ENV\n"
         "from iterate.core.scoring import score as _score\n"
         f"with open({META_JSON!r}) as _f:\n"
         "    _meta = json.load(_f)\n"
@@ -239,7 +245,8 @@ def prompt_session_preamble() -> str:
         "_ask = make_ask(columns=_columns, labels=_labels, numeric_range=_numeric, "
         "backend=_meta['target_backend'], model=_meta['target_model'], "
         "base_url=_meta.get('target_base_url'), cache_path=_meta.get('cache_path'), "
-        "max_workers=int(_meta.get('max_workers') or 8), scoped=True)\n"
+        "max_workers=int(_meta.get('max_workers') or 8), scoped=True, "
+        "run=os.environ.get(_TUNING_RUN_ENV))\n"
         "BASELINE_PROMPT = Prompt(**_meta['baseline_prompt'])\n"
         # Three sessions across two live runs died a cell each to NameError on
         # BASEL_PROMPT / BASELINES_PROMPT. The name is long and a 12B fumbles it; a
@@ -250,6 +257,25 @@ def prompt_session_preamble() -> str:
         "    stats = AskStats()\n"
         "    try:\n"
         "        out = _ask(prompt, frame, stats=stats, strict=strict)\n"
+        # Ahead of NoReplyError, which it is: the pass was stopped for money, not left
+        # unanswered, and a cell that goes on would only be refused again. A sample too
+        # big for what is left made no call and stopped nothing: a smaller one, or the
+        # submit, may still be paid for, so the session goes on.
+        "    except TuningBudgetSpent as _spent:\n"
+        "        if isinstance(_spent, PassTooBig) and not strict:\n"
+        "            _fit = (f'sample at most about {_spent.fits:,} records, or submit now' "
+        "if _spent.fits else 'no sample fits what is left, so submit now or call the "
+        "finish tool')\n"
+        "            raise PassTooBig(f'{_spent}; {_fit}', _spent.fits) from None\n"
+        f"        with open({TUNING_BUDGET_TXT!r}, 'w') as _f:\n"
+        "            _f.write(str(_spent))\n"
+        "        if isinstance(_spent, ProviderSpendLimit):\n"
+        "            _next = 'the provider takes no more calls from this account'\n"
+        "        elif isinstance(_spent, PassTooBig):\n"
+        "            _next = 'the tuning budget cannot pay for a submit of the holdout'\n"
+        "        else:\n"
+        "            _next = 'no more calls to the model can be made this session'\n"
+        "        raise type(_spent)(f'{_spent}; {_next}, so call the finish tool now') from None\n"
         "    except NoReplyError as _missed:\n"
         f"        with open({NO_REPLY_TXT!r}, 'w') as _f:\n"
         "            _f.write(str(_missed))\n"
@@ -292,12 +318,19 @@ def prompt_session_preamble() -> str:
         # cell overwriting predictions.csv while prompt.json still sits there.
         "    import hashlib as _hl\n"
         "    _digest = _hl.sha256(chr(10).join(str(a) for a in answers).encode()).hexdigest()\n"
-        # The tokens the model under test spent per record, kept for the serving price.
-        # Cached answers cost no tokens, so only the records that were really asked count.
-        "    _n = _stats.calls - _stats.no_reply\n"
-        "    _tokens = {'tokens_in_per_record': _stats.prompt_tokens / _n if _n else None,\n"
-        "               'tokens_out_per_record': _stats.completion_tokens / _n if _n else None,\n"
-        "               'records_measured': _n}\n"
+        # Per record, the one call whose reply became its answer, fresh or cached with its
+        # tokens: what serving the prompt costs, so retries stay out. The paid sums,
+        # retries in and cached answers out, are the pass's tuning spend; the retried sums
+        # are what asking these records again pays beyond the served tokens.
+        "    _n = _stats.served_records\n"
+        "    _tokens = {'tokens_in_per_record': _stats.served_prompt_tokens / _n if _n else None,\n"
+        "               'tokens_out_per_record': _stats.served_completion_tokens / _n if _n else None,\n"
+        "               'records_measured': _n,\n"
+        "               'records_unmetered': _stats.unmetered,\n"
+        "               'tokens_paid_in': _stats.prompt_tokens,\n"
+        "               'tokens_paid_out': _stats.completion_tokens,\n"
+        "               'tokens_retried_in': _stats.retried_prompt_tokens,\n"
+        "               'tokens_retried_out': _stats.retried_completion_tokens}\n"
         "    _missed = list(_stats.no_reply_rows)\n"
         f"    with open({PROMPT_JSON!r}, 'w') as _f:\n"
         "        json.dump({**prompt.as_dict(), 'answers_sha256': _digest, **_tokens, "

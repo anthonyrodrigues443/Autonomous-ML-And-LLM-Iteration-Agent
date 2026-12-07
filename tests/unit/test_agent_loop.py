@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import pytest
 
 from iterate.core.agent_loop import _winning_code, run_supervised
@@ -10,6 +12,9 @@ from iterate.core.memory import InMemoryMemory
 from iterate.core.supervisor import SupervisorDecision
 from iterate.core.terminator import MaxIterations
 from iterate.schemas.experiment import Candidate, Experiment, ExperimentResult, Metrics
+
+if TYPE_CHECKING:
+    from iterate.core.orchestrator import RunResult
 
 pytestmark = pytest.mark.unit
 
@@ -707,6 +712,21 @@ def test_an_inspection_reaches_the_next_decision() -> None:
     assert sup.seen_inspection[0] == ""  # nothing asked for yet
     assert "rows 1000" in sup.seen_inspection[1]
     assert coder.inspections == 1
+
+
+def test_an_inspection_is_logged_as_unscored_never_free(caplog: pytest.LogCaptureFixture) -> None:
+    """On a paid target its calls spend the tuning budget."""
+    sup = _InspectingSupervisor(
+        [
+            SupervisorDecision(False, "a", "try a", want_inspect=True),
+            SupervisorDecision(False, "b", "try b"),
+        ]
+    )
+
+    with caplog.at_level("INFO", logger="iterate.core.agent_loop"):
+        _loop_shared(sup, _InspectingCoder(_result(0.60)), MaxIterations(2))
+
+    assert "agent loop: inspected the data -> 1 facts (unscored)" in caplog.text
 
 
 def test_an_inspection_costs_neither_an_iteration_nor_patience() -> None:
@@ -1412,3 +1432,368 @@ def test_the_loop_records_the_common_records_comparison_on_the_experiment() -> N
         data_summary="d",
     )
     assert result.history[0].candidate.changes[COMPARED_ON_COMMON] == [0.6123, 0.5]
+
+
+# ─── a baseline the tuning spend stopped (v0.7 Day 7) ────────────────────
+
+
+class _UnscoredBaseline(_FakeTarget):
+    def __init__(self, error: str) -> None:
+        self._error = error
+
+    def baseline(self) -> ExperimentResult:
+        return ExperimentResult(experiment_id="baseline", error=self._error)
+
+
+def _baseline_only(target: object, tuning_stop: object) -> RunResult:
+    class _Untouched:
+        def __getattr__(self, name: str) -> object:
+            raise AssertionError(f"nothing runs after a failed baseline, got {name}")
+
+    return run_supervised(
+        target=target,  # type: ignore[arg-type]
+        dataset=object(),  # type: ignore[arg-type]
+        supervisor=_Untouched(),  # type: ignore[arg-type]
+        make_coder=_Untouched,  # type: ignore[arg-type]
+        terminator=MaxIterations(3),
+        memory=InMemoryMemory(),
+        data_summary="d",
+        tuning_stop=tuning_stop,  # type: ignore[arg-type]
+    )
+
+
+@pytest.mark.parametrize("reason", ["tuning_budget", "provider_spend_limit"])
+def test_a_baseline_the_spend_stopped_says_what_stopped_it(reason: str) -> None:
+    target = _UnscoredBaseline("not scored: the tuning budget of $0.01 cannot pay for this pass")
+
+    result = _baseline_only(target, lambda: reason)
+
+    assert result.stopped_because == reason
+    assert result.history == []
+
+
+def test_a_baseline_that_failed_for_another_reason_still_reads_baseline_failed() -> None:
+    target = _UnscoredBaseline("every record came back unusable")
+
+    assert _baseline_only(target, lambda: None).stopped_because == "baseline_failed"
+    assert _baseline_only(target, None).stopped_because == "baseline_failed"
+
+
+def test_the_spend_is_not_read_when_the_baseline_scored() -> None:
+    """At the baseline the ledger is read only to name a failure; the terminator reads it
+    from then on."""
+
+    def never() -> str | None:
+        raise AssertionError("read at a baseline that scored")
+
+    sup = _FakeSupervisor([SupervisorDecision(False, "a", "try a")])
+    it = iter([_FakeCoder(_result(0.60))])
+    result = run_supervised(
+        target=_FakeTarget(),  # type: ignore[arg-type]
+        dataset=object(),  # type: ignore[arg-type]
+        supervisor=sup,  # type: ignore[arg-type]
+        make_coder=lambda: next(it),  # type: ignore[arg-type,return-value]
+        terminator=MaxIterations(1),
+        memory=InMemoryMemory(),
+        data_summary="d",
+        tuning_stop=never,
+    )
+    assert result.stopped_because == "max_iterations"
+
+
+def test_a_budget_the_baseline_left_short_of_one_experiment_starts_no_session() -> None:
+    """The terminator first weighs the spend after an experiment; the check after a scored
+    baseline ends the run before the Researcher, the Supervisor or a session is asked."""
+
+    class _Untouched:
+        def __getattr__(self, name: str) -> object:
+            raise AssertionError(f"no session starts on a spent budget, got {name}")
+
+    memory = InMemoryMemory()
+    result = run_supervised(
+        target=_FakeTarget(),  # type: ignore[arg-type]
+        dataset=object(),  # type: ignore[arg-type]
+        supervisor=_Untouched(),  # type: ignore[arg-type]
+        make_coder=_Untouched,  # type: ignore[arg-type]
+        researcher=_Untouched(),  # type: ignore[arg-type]
+        terminator=MaxIterations(3),
+        memory=memory,
+        data_summary="d",
+        tuning_stop=lambda: None,
+        tuning_check=lambda: "tuning_budget",
+    )
+
+    assert result.stopped_because == "tuning_budget"
+    assert (result.history, result.best) == ([], None)
+    assert result.baseline.succeeded
+    assert result.run_id is not None
+    assert memory._runs[result.run_id]["stopped_because"] == "tuning_budget"
+
+
+def test_a_budget_with_room_after_the_baseline_runs_the_loop_and_is_weighed_once() -> None:
+    weighed: list[int] = []
+
+    def check() -> str | None:
+        weighed.append(1)
+        return None
+
+    sup = _FakeSupervisor([SupervisorDecision(False, "a", "try a")])
+    it = iter([_FakeCoder(_result(0.60))])
+    result = run_supervised(
+        target=_FakeTarget(),  # type: ignore[arg-type]
+        dataset=object(),  # type: ignore[arg-type]
+        supervisor=sup,  # type: ignore[arg-type]
+        make_coder=lambda: next(it),  # type: ignore[arg-type,return-value]
+        terminator=MaxIterations(1),
+        memory=InMemoryMemory(),
+        data_summary="d",
+        tuning_check=check,
+    )
+
+    assert result.stopped_because == "max_iterations"
+    assert len(result.history) == 1
+    assert weighed == [1]
+
+
+def test_a_failed_baseline_is_never_weighed_for_the_next_experiment() -> None:
+    """Only a stop the run holds names a failed baseline: a prediction would blame the
+    budget for an outage."""
+
+    def never() -> str | None:
+        raise AssertionError("weighed after a failed baseline")
+
+    target = _UnscoredBaseline("the provider did not answer 10 of 10 records")
+    result = run_supervised(
+        target=target,  # type: ignore[arg-type]
+        dataset=object(),  # type: ignore[arg-type]
+        supervisor=object(),  # type: ignore[arg-type]
+        make_coder=object,  # type: ignore[arg-type]
+        terminator=MaxIterations(3),
+        memory=InMemoryMemory(),
+        data_summary="d",
+        tuning_stop=lambda: None,
+        tuning_check=never,
+    )
+
+    assert result.stopped_because == "baseline_failed"
+
+
+class _Spend:
+    """A tuning budget as the loop sees it: each session spends ``per``, and the budget
+    stops the run when what is left cannot pay for another."""
+
+    def __init__(self, budget: float, per: float, *, code: str = "tuning_budget") -> None:
+        self.budget, self.per, self.spent, self.code = budget, per, 0.0, code
+        self.checks = 0
+
+    def stop(self) -> str | None:
+        self.checks += 1
+        return self.code if self.spent + self.per > self.budget else None
+
+    def raise_to(self, budget: float) -> tuple[bool, str]:
+        if budget <= self.budget:
+            return False, f"the tuning budget is ${self.budget:g} and can only go up"
+        self.budget = budget
+        return True, f"tuning budget is now ${budget:g}"
+
+    def top_up(self) -> object:
+        from iterate.core.agent_loop import TuningTopUp
+
+        return TuningTopUp(raise_to=self.raise_to, ask=lambda: "the tuning budget is spent")
+
+
+def _typing_at_the_tuning_ask(*answers: str | tuple[str, ...]):
+    """A controller whose user answers each time the run asks for more money: the
+    first ask gets the first answer, and so on; once they run out, the user types stop,
+    so no test can wait for ever."""
+    from iterate.core.interactive import RunController
+
+    said: list[str] = []
+    ctrl = RunController()
+    left = list(answers)
+
+    def reply(text: str) -> None:
+        said.append(text)
+        if text.startswith("the tuning budget is spent"):
+            answer = left.pop(0) if left else "stop"
+            for line in (answer,) if isinstance(answer, str) else answer:
+                ctrl.submit_line(line)
+
+    ctrl.bind_reply(reply)
+    return ctrl, said
+
+
+def _spending_loop(
+    spend: _Spend,
+    scores: list[float],
+    terminator: object,
+    *,
+    controller: object = None,
+    check_after_baseline: bool = False,
+) -> RunResult:
+    from iterate.core.terminator import TuningBudget
+
+    coders = iter(
+        [_FakeCoder(_result(s), predictions_sha256=f"d{i}") for i, s in enumerate(scores)]
+    )
+
+    def make_coder() -> _FakeCoder:
+        spend.spent += spend.per
+        return next(coders)
+
+    decisions = [SupervisorDecision(False, f"t{i}", f"try {i}") for i in range(len(scores))]
+    return run_supervised(
+        target=_FakeTarget(),  # type: ignore[arg-type]
+        dataset=object(),  # type: ignore[arg-type]
+        supervisor=_FakeSupervisor(decisions),  # type: ignore[arg-type]
+        make_coder=make_coder,  # type: ignore[arg-type]
+        terminator=terminator if terminator is not None else TuningBudget(spend.stop),  # type: ignore[arg-type]
+        memory=InMemoryMemory(),
+        data_summary="d",
+        controller=controller,  # type: ignore[arg-type]
+        tuning_check=spend.stop if check_after_baseline else None,
+        tuning_top_up=spend.top_up(),  # type: ignore[arg-type]
+    )
+
+
+def _spend_and_cap(spend: _Spend, most: int) -> object:
+    from iterate.core.terminator import Composite, TuningBudget
+
+    return Composite(TuningBudget(spend.stop), MaxIterations(most))
+
+
+def test_an_interactive_run_out_of_tuning_budget_goes_on_from_where_it_is_once_raised() -> None:
+    spend = _Spend(budget=1.0, per=1.0)
+    ctrl, said = _typing_at_the_tuning_ask("tuning $3")
+
+    result = _spending_loop(spend, [0.60, 0.70, 0.65], _spend_and_cap(spend, 5), controller=ctrl)
+
+    assert [e.iteration for e in result.history] == [1, 2, 3]
+    assert result.best is not None
+    assert result.best.iteration == 2
+    # Asked once when $1 ran out and once when $3 did, and stopped at the second.
+    assert said.count("the tuning budget is spent") == 2
+    assert result.stopped_because == "stopped-by-user"
+    assert spend.budget == 3.0
+    assert "tuning budget is now $3" in said
+
+
+def test_a_scripted_run_out_of_tuning_budget_stops_with_its_best_and_never_asks() -> None:
+    spend = _Spend(budget=1.0, per=1.0)
+
+    result = _spending_loop(spend, [0.60, 0.70], _spend_and_cap(spend, 5))
+
+    assert result.stopped_because == "tuning_budget"
+    assert [e.iteration for e in result.history] == [1]
+    assert result.best is not None
+    assert result.best.iteration == 1
+
+
+def test_a_run_whose_input_closed_stops_on_the_tuning_budget_instead_of_waiting() -> None:
+    from iterate.core.interactive import RunController
+
+    spend = _Spend(budget=1.0, per=1.0)
+    ctrl = RunController()
+    ctrl.close_input()
+
+    result = _spending_loop(spend, [0.60, 0.70], _spend_and_cap(spend, 5), controller=ctrl)
+
+    assert result.stopped_because == "tuning_budget"
+    assert len(result.history) == 1
+
+
+def test_stop_typed_at_the_tuning_ask_ends_the_run_as_the_users() -> None:
+    spend = _Spend(budget=1.0, per=1.0)
+    ctrl, _ = _typing_at_the_tuning_ask("stop")
+
+    result = _spending_loop(spend, [0.60, 0.70], _spend_and_cap(spend, 5), controller=ctrl)
+
+    assert result.stopped_because == "stopped-by-user"
+    assert len(result.history) == 1
+    assert spend.budget == 1.0
+
+
+def test_a_lower_tuning_budget_is_refused_and_the_run_still_waits() -> None:
+    spend = _Spend(budget=1.0, per=1.0)
+    ctrl, said = _typing_at_the_tuning_ask(("tuning $0.50", "tuning budget $2"))
+
+    result = _spending_loop(spend, [0.60, 0.70], _spend_and_cap(spend, 2), controller=ctrl)
+
+    assert "the tuning budget is $1 and can only go up" in said
+    assert spend.budget == 2.0
+    assert len(result.history) == 2
+    # The cap and the budget end it on the same check: no second ask, the budget's label.
+    assert said.count("the tuning budget is spent") == 1
+    assert result.stopped_because == "tuning_budget"
+
+
+def test_no_ask_when_another_terminator_ends_the_run_on_the_same_check() -> None:
+    spend = _Spend(budget=1.0, per=1.0)
+    ctrl, said = _typing_at_the_tuning_ask("tuning $3")
+
+    result = _spending_loop(spend, [0.60, 0.70], _spend_and_cap(spend, 1), controller=ctrl)
+
+    assert result.stopped_because == "tuning_budget"
+    assert "the tuning budget is spent" not in said
+    assert spend.budget == 1.0
+
+
+def test_a_provider_spend_limit_is_never_waited_on() -> None:
+    spend = _Spend(budget=1.0, per=1.0, code="provider_spend_limit")
+    ctrl, said = _typing_at_the_tuning_ask("tuning $3")
+
+    result = _spending_loop(spend, [0.60, 0.70], _spend_and_cap(spend, 5), controller=ctrl)
+
+    assert result.stopped_because == "provider_spend_limit"
+    assert "the tuning budget is spent" not in said
+
+
+def test_a_budget_the_baseline_left_short_is_raised_and_the_first_session_starts() -> None:
+    spend = _Spend(budget=1.0, per=1.0)
+    spend.spent = 0.5  # the baseline
+    ctrl, said = _typing_at_the_tuning_ask("tuning $2")
+
+    result = _spending_loop(
+        spend, [0.60], _spend_and_cap(spend, 1), controller=ctrl, check_after_baseline=True
+    )
+
+    assert spend.budget == 2.0
+    assert [e.iteration for e in result.history] == [1]
+    assert said.count("the tuning budget is spent") == 1
+    assert result.stopped_because == "tuning_budget"
+
+
+def test_a_budget_the_baseline_left_short_in_a_scripted_run_starts_no_session() -> None:
+    spend = _Spend(budget=1.0, per=1.0)
+    spend.spent = 0.5
+
+    result = _spending_loop(spend, [0.60], _spend_and_cap(spend, 1), check_after_baseline=True)
+
+    assert result.stopped_because == "tuning_budget"
+    assert result.history == []
+
+
+def test_a_tuning_line_typed_while_the_run_runs_raises_it_at_once() -> None:
+    from iterate.core.agent_loop import TuningTopUp, _make_interpreter
+    from iterate.core.interactive import RunController
+
+    spend = _Spend(budget=1.0, per=1.0)
+    top_up = TuningTopUp(raise_to=spend.raise_to, ask=lambda: "")
+    said: list[str] = []
+    ctrl = RunController(reply=said.append)
+    interpret = _make_interpreter(
+        controller=ctrl,
+        supervisor=object(),  # type: ignore[arg-type]
+        experiments=[],
+        baseline=_result(0.5),
+        data_summary="d",
+        tuning=top_up,
+    )
+
+    interpret(["tuning $4", "Tuning budget is $5.50.", "budget $80"], False)
+
+    assert spend.budget == 5.5
+    assert top_up.moves == 2
+    assert said[:2] == ["tuning budget is now $4", "tuning budget is now $5.5"]
+    # A serving budget line is never the tuning budget.
+    assert said[2] != "tuning budget is now $80"

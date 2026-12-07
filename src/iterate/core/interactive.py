@@ -82,6 +82,9 @@ class RunController:
         # incrementally, so nothing already earned is lost). When absent (tests,
         # or no front end bound yet), stop degrades to the graceful wind-down.
         self.on_stop_now: Callable[[], None] | None = None
+        # Set by a front end that handed back the snapshot on a hard quit, where the
+        # loop's thread may still be inside a cell.
+        self.quit_now = False
         # Bound by the loop on an IMAGE run only: reads a typed ask before the clip
         # below shortens it, and returns (the mark to store in front of the note, one
         # line for the user). A clipped layer stack still parses, as a smaller
@@ -279,10 +282,17 @@ class RunController:
         self._input_closed = True
         self._poke.set()
 
-    def wait_until(self, done: Callable[[], bool], *, ask: str) -> float:
+    def wait_until(
+        self,
+        done: Callable[[], bool],
+        *,
+        ask: str,
+        status: str = "waiting for a serving budget",
+    ) -> float:
         """Hold the loop between experiments until ``done()`` holds or the user stops,
         for the one thing the run cannot go on without (a serving budget that lets
-        something through). What was typed before is routed first, and ``ask`` is said
+        something through, or a tuning budget that pays for another experiment). What
+        was typed before is routed first, and ``ask`` is said
         only when that did not settle it. Lines typed meanwhile are routed as they land,
         and the seconds spent here count as paused, so no deadline burns while the run
         waits on a person. Returns those seconds."""
@@ -290,7 +300,7 @@ class RunController:
         self._drain(live_session=False)
         if done() or self.abort_requested or self._input_closed:
             return 0.0
-        prior_status, self.status = self.status, "waiting for a serving budget"
+        prior_status, self.status = self.status, status
         started = time.monotonic()
         try:
             self.reply(ask)

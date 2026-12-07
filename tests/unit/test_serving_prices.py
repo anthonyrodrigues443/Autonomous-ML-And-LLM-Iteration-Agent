@@ -17,13 +17,14 @@ def test_the_snapshot_ships_and_is_dated() -> None:
 
     assert date.fromisoformat(table.snapshot_date) <= date.today()
     assert table.hosts
-    assert table.api_models
+    # A model's price is read live from its provider's page, never shipped.
+    assert table.api_models == []
 
 
 def test_every_row_says_where_it_came_from_and_when() -> None:
     table = prices.shipped()
 
-    for row in [*table.hosts, *table.api_models]:
+    for row in table.hosts:
         assert row.source.startswith("https://"), row.name
         assert date.fromisoformat(row.read_on) <= date.fromisoformat(table.snapshot_date)
 
@@ -58,33 +59,21 @@ def test_the_backbone_table_matches_the_vision_runner() -> None:
     assert widths == serving.FEATURES
 
 
-def test_api_rows_are_the_models_a_prompt_run_can_name() -> None:
+def test_no_model_is_priced_from_the_shipped_file() -> None:
     table = prices.shipped()
 
-    assert table.api("openai", "gpt-4o-mini") is not None
-    assert table.api("OpenAI", "GPT-4o-mini") is not None
-    # Enterprise only now, with no public price.
-    assert table.api("groq", "llama-3.3-70b-versatile") is None
-    assert table.api("groq", "openai/gpt-oss-20b") is not None
-    assert {row.cloud for row in table.api_models} == {
-        "openai",
-        "together",
-        "deepseek",
-        "groq",
-        "anthropic",
-    }
+    assert table.api("openai", "gpt-4o-mini") is None
+    assert table.api("anthropic", "claude-haiku-4-5") is None
 
 
-def test_claude_is_priced_under_every_name_the_api_takes() -> None:
-    """The lookup is by the name typed, and Haiku 4.5 answers to two."""
-    table = prices.shipped()
-    alias = table.api("anthropic", "claude-haiku-4-5")
-    dated = table.api("anthropic", "claude-haiku-4-5-20251001")
+def test_a_live_row_is_found_under_the_name_typed_in_any_case() -> None:
+    from tests.unit.price_fixtures import live_price_row
 
-    assert alias is not None
-    assert dated is not None
-    assert (alias.usd_per_1m_in, alias.usd_per_1m_out) == (1.0, 5.0)
-    assert (dated.usd_per_1m_in, dated.usd_per_1m_out) == (1.0, 5.0)
+    row = live_price_row("openai", "gpt-4o-mini")
+    table = prices.shipped().model_copy(update={"api_models": [row]})
+
+    assert table.api("OpenAI", "GPT-4o-mini") is row
+    assert table.api("openai", "gpt-4.1") is None
 
 
 def test_a_shipped_price_is_dated_by_the_day_its_own_rows_were_read() -> None:
@@ -97,10 +86,19 @@ def test_a_shipped_price_is_dated_by_the_day_its_own_rows_were_read() -> None:
         table.provenance()
         == "aws shipped 2026-09-25, azure shipped 2026-09-25, gcp shipped 2026-09-25"
     )
+
+
+
+def test_a_prompts_serving_price_says_it_was_read_live() -> None:
+    from tests.unit.price_fixtures import live_price_row
+
+    table = prices.shipped().model_copy(
+        update={"api_models": [live_price_row("openai", "gpt-4o-mini")]}
+    )
     measured = '{"system": "s", "user_template": "{t}", "tokens_in_per_record": 600.0}'
     facts = serving.facts_from_prompt(measured, provider="openai", model="gpt-4o-mini")
-    assert serving.profile(facts, 1000, table).prices_as_of == "openai shipped 2026-09-25"
-    assert table.api("anthropic", "claude-haiku-4-5").read_on == table.snapshot_date  # type: ignore[union-attr]
+
+    assert serving.profile(facts, 1000, table).prices_as_of == "openai read live 2026-09-30"
 
 
 @pytest.mark.parametrize(

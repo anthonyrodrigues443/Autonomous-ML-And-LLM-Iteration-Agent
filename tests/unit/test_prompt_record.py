@@ -239,7 +239,7 @@ def test_the_serving_profile_sits_above_the_versions() -> None:
         "by_cloud": [],
         "usd_per_1k_requests": None,
         "prices_as_of": "2026-09-25",
-        "unpriced_because": "no public price for m on groq",
+        "unpriced_because": "no live price for m on groq",
         "basis": [],
     }
     text = prompt_record.build(
@@ -256,6 +256,61 @@ def test_the_serving_profile_sits_above_the_versions() -> None:
 
     assert document["serving"] == serving
     assert list(document).index("serving") < list(document).index("versions")
+
+
+_TUNING = {
+    "spent_usd": 0.412,
+    "budget_usd": 5.0,
+    "calls": 812,
+    "tokens_in": 190_400,
+    "tokens_out": 12_992,
+    "prices_read_on": "2026-09-30",
+    "counts": "calls to the model under test only",
+    "by_model": [
+        {
+            "scope": "anthropic|api.anthropic.com",
+            "model": "claude-haiku-4-5",
+            "calls": 812,
+            "tokens_in": 190_400,
+            "tokens_out": 12_992,
+            "spent_usd": 0.412,
+        }
+    ],
+}
+
+
+def test_the_tuning_spend_sits_after_serving_and_above_the_versions() -> None:
+    text = prompt_record.build(
+        task="t",
+        metric="accuracy",
+        direction="maximize",
+        model_under_test="claude-haiku-4-5",
+        baseline_prompt=BASELINE,
+        baseline_score=0.5,
+        history=[],
+        serving={"requests_per_hour": 1000},
+        tuning=_TUNING,
+    )
+    document = yaml.safe_load(text)
+
+    assert document["tuning"] == _TUNING
+    keys = list(document)
+    assert keys.index("serving") < keys.index("tuning") < keys.index("versions")
+
+
+def test_a_record_written_with_no_tuning_spend_has_no_tuning_block(tmp_path: Path) -> None:
+    path = prompt_record.write(
+        tmp_path,
+        task="t",
+        metric="accuracy",
+        direction="maximize",
+        model_under_test="m",
+        baseline_prompt=BASELINE,
+        baseline_score=0.5,
+        history=[],
+    )
+
+    assert "tuning" not in yaml.safe_load(path.read_text(encoding="utf-8"))
 
 
 def test_a_version_over_the_serving_budget_is_never_marked_best() -> None:
@@ -288,6 +343,7 @@ def test_the_wall_stamp_on_the_experiment_is_what_the_record_reads() -> None:
     from functools import partial
 
     from iterate.core import serving
+    from tests.unit.price_fixtures import live_price_row
 
     def measured(system: str, score: float, tokens_in: float) -> Experiment:
         experiment = _experiment(description=system, score=score, system=system)
@@ -305,7 +361,9 @@ def test_the_wall_stamp_on_the_experiment_is_what_the_record_reads() -> None:
 
     wall = serving.Wall(
         requests_per_hour=1000,
-        prices=serving.load_prices(),
+        prices=serving.load_prices().model_copy(
+            update={"api_models": [live_price_row("openai", "gpt-4o-mini")]}
+        ),
         budget=50.0,
         facts_of=partial(
             serving.experiment_facts, family="prompt", provider="openai", model="gpt-4o-mini"

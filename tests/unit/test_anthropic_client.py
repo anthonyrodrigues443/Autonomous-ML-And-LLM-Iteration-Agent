@@ -262,6 +262,19 @@ def test_a_reply_cut_off_at_the_cap_is_no_answer(
     assert (answer.tool_calls, answer.content) == ([], None)
 
 
+@pytest.mark.parametrize(("geo", "rate"), [("us", 1.1), ("global", 1.0), (None, 1.0)])
+def test_a_reply_served_in_the_us_only_is_counted_at_its_premium(
+    monkeypatch: pytest.MonkeyPatch, geo: str | None, rate: float
+) -> None:
+    """A workspace can keep inference in the US without the request asking for it; the
+    reply says where it ran, and US-only costs more on every token."""
+    reply = _reply(_tool_use("ironic"))
+    reply.usage = anthropic.types.Usage(input_tokens=500, output_tokens=20, inference_geo=geo)
+    client, _ = _client(monkeypatch, "claude-sonnet-5", reply)
+    usage = client.chat(_ASK, tools=[_TOOL], max_tokens=64).usage
+    assert (usage.prompt_tokens, usage.completion_tokens, usage.rate) == (500, 20, rate)
+
+
 # ─── retries ──────────────────────────────────────────────────────────────────
 
 

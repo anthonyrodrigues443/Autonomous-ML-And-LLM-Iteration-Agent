@@ -142,7 +142,12 @@ def test_the_metric_decides_the_task_not_the_column(ratings: Any, monkeypatch: A
     monkeypatch.setattr("iterate.llm.factory.build_client", lambda *a, **k: Scripted())
 
     numeric = PromptTarget(
-        ratings, metric="rmse", task="rate it", target_backend="ollama", target_model="s"
+        ratings,
+        metric="rmse",
+        task="rate it",
+        target_backend="ollama",
+        target_model="s",
+        run=None,
     )
     assert numeric.labels is None  # a number, so no enum
     assert numeric.baseline().succeeded
@@ -195,7 +200,12 @@ def test_the_session_asks_and_scores_the_way_the_host_does(
     monkeypatch.setattr("iterate.llm.factory.build_client", lambda *a, **k: Scripted())
 
     target = PromptTarget(
-        ratings, metric="pearson", task="rate it", target_backend="ollama", target_model="s"
+        ratings,
+        metric="pearson",
+        task="rate it",
+        target_backend="ollama",
+        target_model="s",
+        run=None,
     )
     job = target.build_code_job(Candidate(description="x", changes={"code": "pass"}, rationale="r"))
     for name, blob in job.inputs.items():
@@ -237,7 +247,12 @@ def test_two_numeric_passes_are_compared_on_the_records_both_got_an_answer_for(
     from iterate.schemas.experiment import ExperimentResult, Metrics
 
     target = PromptTarget(
-        ratings, metric="rmse", task="rate it", target_backend="ollama", target_model="s"
+        ratings,
+        metric="rmse",
+        task="rate it",
+        target_backend="ollama",
+        target_model="s",
+        run=None,
     )
     scored = Metrics(values={"rmse": 1.0}, primary="rmse", direction="minimize")
     truth = [str(t) for t in ratings.test_target]

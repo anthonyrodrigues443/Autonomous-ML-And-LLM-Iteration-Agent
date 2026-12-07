@@ -12,8 +12,15 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from openai import APIConnectionError, APITimeoutError, InternalServerError, NotFoundError
+from openai import (
+    APIConnectionError,
+    APITimeoutError,
+    InternalServerError,
+    NotFoundError,
+    RateLimitError,
+)
 
+from iterate.llm import openai_compatible
 from iterate.llm.openai_compatible import OpenAICompatibleClient
 from iterate.schemas.llm import Message, ToolCall, ToolSpec
 
@@ -42,10 +49,14 @@ def _completion(
 
 
 def _tool_call(name: str, arguments: str, *, kind: str = "function") -> Any:
-    return SimpleNamespace(id="c1", type=kind, function=SimpleNamespace(name=name, arguments=arguments))
+    return SimpleNamespace(
+        id="c1", type=kind, function=SimpleNamespace(name=name, arguments=arguments)
+    )
 
 
-def _patch_create(monkeypatch: pytest.MonkeyPatch, client: OpenAICompatibleClient, completion: Any) -> dict[str, Any]:
+def _patch_create(
+    monkeypatch: pytest.MonkeyPatch, client: OpenAICompatibleClient, completion: Any
+) -> dict[str, Any]:
     """Replace the SDK call with a stub; return a dict that captures its kwargs."""
     captured: dict[str, Any] = {}
 
@@ -75,7 +86,11 @@ def test_chat_translates_messages_tools_and_params(monkeypatch: pytest.MonkeyPat
     assert captured["messages"][0] == {"role": "user", "content": "hi"}
     assert captured["tools"][0] == {
         "type": "function",
-        "function": {"name": "add", "description": "Add two ints.", "parameters": {"type": "object"}},
+        "function": {
+            "name": "add",
+            "description": "Add two ints.",
+            "parameters": {"type": "object"},
+        },
     }
     assert captured["temperature"] == 0.0
     assert captured["max_tokens"] == 64
@@ -97,7 +112,13 @@ def test_chat_serializes_outgoing_tool_calls_to_json(monkeypatch: pytest.MonkeyP
     captured = _patch_create(monkeypatch, client, _completion(content="ok"))
 
     client.chat(
-        [Message(role="assistant", content=None, tool_calls=[ToolCall(id="c1", name="add", arguments={"a": 2})])]
+        [
+            Message(
+                role="assistant",
+                content=None,
+                tool_calls=[ToolCall(id="c1", name="add", arguments={"a": 2})],
+            )
+        ]
     )
 
     sent = captured["messages"][0]["tool_calls"][0]
@@ -118,13 +139,19 @@ def test_chat_parses_plain_text_and_usage(monkeypatch: pytest.MonkeyPatch) -> No
     assert resp.content == "ok"
     assert resp.model == "test-model"
     assert resp.finish_reason == "stop"
-    assert (resp.usage.prompt_tokens, resp.usage.completion_tokens, resp.usage.total_tokens) == (5, 1, 6)
+    assert (resp.usage.prompt_tokens, resp.usage.completion_tokens, resp.usage.total_tokens) == (
+        5,
+        1,
+        6,
+    )
     assert not resp.has_tool_calls
 
 
 def test_chat_parses_tool_calls_into_dicts(monkeypatch: pytest.MonkeyPatch) -> None:
     client = _client()
-    completion = _completion(content=None, tool_calls=[_tool_call("add", '{"a": 2, "b": 2}')], finish="tool_calls")
+    completion = _completion(
+        content=None, tool_calls=[_tool_call("add", '{"a": 2, "b": 2}')], finish="tool_calls"
+    )
     _patch_create(monkeypatch, client, completion)
 
     resp = client.chat([Message(role="user", content="add 2 and 2")])
@@ -136,7 +163,9 @@ def test_chat_parses_tool_calls_into_dicts(monkeypatch: pytest.MonkeyPatch) -> N
 
 def test_chat_ignores_non_function_tool_calls(monkeypatch: pytest.MonkeyPatch) -> None:
     client = _client()
-    _patch_create(monkeypatch, client, _completion(tool_calls=[_tool_call("thing", "{}", kind="custom")]))
+    _patch_create(
+        monkeypatch, client, _completion(tool_calls=[_tool_call("thing", "{}", kind="custom")])
+    )
 
     resp = client.chat([Message(role="user", content="x")])
 
@@ -173,6 +202,143 @@ def test_chat_defaults_usage_to_zero_when_absent(monkeypatch: pytest.MonkeyPatch
     resp = client.chat([Message(role="user", content="hi")])
 
     assert resp.usage.total_tokens == 0
+
+
+@pytest.mark.parametrize(
+    ("tier", "rate"),
+    [("priority", 2.0), ("fast", 2.0), ("default", 1.0), ("flex", 1.0), (None, 1.0)],
+)
+def test_a_reply_served_on_the_fast_tier_is_counted_at_its_premium(
+    monkeypatch: pytest.MonkeyPatch, tier: str | None, rate: float
+) -> None:
+    """A project can default to Fast without the request asking for it; the reply says
+    which tier served it."""
+    from openai._models import construct_type
+    from openai.types.chat import ChatCompletion
+
+    completion = construct_type(
+        type_=ChatCompletion,
+        value={
+            "id": "c",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "gpt-4o-mini",
+            "service_tier": tier,
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "ok"},
+                }
+            ],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6},
+        },
+    )
+    client = _client()
+    _patch_create(monkeypatch, client, completion)
+
+    usage = client.chat([Message(role="user", content="hi")]).usage
+
+    assert (usage.prompt_tokens, usage.rate) == (5, rate)
+
+
+def test_a_fast_tier_reply_with_no_usage_still_says_its_rate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The spend counts a reply with no usage at its worst case, at the tier it was
+    billed on."""
+    from openai._models import construct_type
+    from openai.types.chat import ChatCompletion
+
+    completion = construct_type(
+        type_=ChatCompletion,
+        value={
+            "id": "c",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "gpt-4o-mini",
+            "service_tier": "priority",
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "ok"},
+                }
+            ],
+        },
+    )
+    client = _client()
+    _patch_create(monkeypatch, client, completion)
+
+    usage = client.chat([Message(role="user", content="hi")]).usage
+
+    assert (usage.prompt_tokens, usage.completion_tokens, usage.rate) == (0, 0, 2.0)
+
+
+def _rate_limited(type_: str, code: str | None) -> RateLimitError:
+    import httpx
+
+    response = httpx.Response(
+        429, request=httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
+    )
+    error = {"message": "no", "type": type_, "code": code}
+    return RateLimitError(f"Error code: 429 - {error}", response=response, body=error)
+
+
+@pytest.mark.parametrize(
+    ("type_", "code"),
+    [
+        ("requests", "organization_spend_limit_exceeded"),
+        ("requests", "project_spend_limit_exceeded"),
+        ("requests", "credit_balance_exhausted"),
+        ("insufficient_quota", "insufficient_quota"),
+        ("insufficient_quota", None),
+    ],
+)
+def test_a_spend_limit_is_not_waited_out(
+    monkeypatch: pytest.MonkeyPatch, type_: str, code: str | None
+) -> None:
+    import tenacity
+
+    monkeypatch.setattr(OpenAICompatibleClient._create.retry, "wait", tenacity.wait_none())  # type: ignore[attr-defined]
+    client = _client()
+    calls: list[dict[str, Any]] = []
+
+    def capped(**kwargs: Any) -> Any:
+        calls.append(kwargs)
+        raise _rate_limited(type_, code)
+
+    monkeypatch.setattr(client._client.chat.completions, "create", capped)
+
+    with pytest.raises(RateLimitError):
+        client.chat([Message(role="user", content="hi")])
+
+    assert len(calls) == 1
+
+
+def test_a_busy_provider_is_still_tried_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    import tenacity
+
+    monkeypatch.setattr(OpenAICompatibleClient._create.retry, "wait", tenacity.wait_none())  # type: ignore[attr-defined]
+    client = _client()
+    calls: list[dict[str, Any]] = []
+
+    def busy(**kwargs: Any) -> Any:
+        calls.append(kwargs)
+        raise _rate_limited("requests", "rate_limit_exceeded")
+
+    monkeypatch.setattr(client._client.chat.completions, "create", busy)
+
+    with pytest.raises(RateLimitError):
+        client.chat([Message(role="user", content="hi")])
+
+    assert len(calls) == 3
+
+
+def test_every_openai_spend_code_stops_a_prompt_pass_too() -> None:
+    from iterate.core import prompt_runtime
+
+    assert openai_compatible._SPEND_LIMIT_CODES <= prompt_runtime._SPEND_LIMIT_CODES
 
 
 # ─── live smoke: real backend, skips when unavailable ──────────────

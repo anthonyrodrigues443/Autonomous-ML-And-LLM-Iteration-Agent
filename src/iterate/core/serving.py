@@ -21,7 +21,7 @@ import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from iterate.core import codegen
+from iterate.core import codegen, tuning
 from iterate.schemas.serving import (
     CpuReference,
     Host,
@@ -296,7 +296,7 @@ def facts_from_prompt(
     prompt_chars: int = 0,
     why_estimated: str = "every holdout answer came from the cache",
 ) -> ServingFacts:
-    """A prompt winner, by the model under test and the tokens it spent per record.
+    """A prompt winner, by the model under test and the tokens it served per record.
     ``why_estimated`` says why there are no measured tokens to price, when there are
     none."""
     record: dict[str, Any] = {}
@@ -333,6 +333,8 @@ def facts_from_prompt(
                 ],
             )
         # A backend that sends no usage leaves zeros, and zero tokens is not a price.
+        why_estimated = "the backend reported no token usage"
+    elif int(record.get("records_unmetered") or 0):
         why_estimated = "the backend reported no token usage"
     guess_in = max(1.0, prompt_chars / 4)
     added = ""
@@ -398,7 +400,7 @@ def experiment_facts(
     prompt_chars: int = 0,
 ) -> ServingFacts:
     """A finished experiment, by what it actually did: the recipe an image session
-    submitted, the estimator classes a table session used, the tokens a prompt spent per
+    submitted, the estimator classes a table session used, the tokens a prompt served per
     record. The same reading prices the winner at the end of the run."""
     changes = experiment.candidate.changes
     if family == "vision":
@@ -664,17 +666,17 @@ def _api_profile(facts: ServingFacts, rate: int, prices: Prices) -> ServingProfi
     row = prices.api(facts.provider or "", facts.model or "")
     if row is None:
         return _unpriced(
-            facts, rate, prices, f"no public price for {facts.model} on {facts.provider}"
+            facts, rate, prices, f"no live price for {facts.model} on {facts.provider}"
         )
     tokens_in, tokens_out = facts.tokens_in or 0.0, facts.tokens_out or 0.0
     price_in, price_out = row.usd_per_1m_in or 0.0, row.usd_per_1m_out or 0.0
-    per_request = (tokens_in * price_in + tokens_out * price_out) / 1e6
+    per_request = tuning.per_call_usd(tokens_in, tokens_out, price_in, price_out)
     month = per_request * rate * HOURS_PER_MONTH
     return ServingProfile(
         requests_per_hour=rate,
         chosen=HostCost(host=row, usd_per_month=month),
         usd_per_1k_requests=per_request * 1000,
-        prices_as_of=f"{row.cloud} shipped {row.read_on}",
+        prices_as_of=f"{row.cloud} read live {row.read_on}",
         basis=[*facts.basis, "rate limits are not modelled"],
     )
 

@@ -35,6 +35,8 @@ PUBLIC_ADDRESS = "https://api.anthropic.com"
 
 _BACKOFF = wait_exponential(min=1, max=10)
 _LONGEST_WAIT = 60.0
+# What Anthropic bills a reply served in the US only, on every kind of token.
+_US_ONLY_RATE = 1.1
 
 
 def _worth_retrying(exc: BaseException) -> bool:
@@ -204,6 +206,8 @@ class AnthropicClient:
             for name in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
         )
         completion_tokens = int(getattr(usage, "output_tokens", 0) or 0)
+        # Where the workspace keeps inference in the US, the reply says so.
+        us_only = getattr(usage, "inference_geo", None) == "us"
         return ChatResponse(
             content=text or None,
             tool_calls=calls,
@@ -211,6 +215,7 @@ class AnthropicClient:
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
                 total_tokens=prompt_tokens + completion_tokens,
+                rate=_US_ONLY_RATE if us_only else 1.0,
             ),
             model=str(getattr(message, "model", None) or self._model),
             finish_reason=str(stop) if stop is not None else None,

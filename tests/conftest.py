@@ -43,6 +43,15 @@ class _EveryModel(list[str]):
 
 
 @pytest.fixture(autouse=True)
+def _no_price_page_is_fetched(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A prompt run reads its model's price from the provider's page. No test may reach
+    one; the parsers are tested on pages passed to them."""
+    from tests.unit.price_fixtures import live_price_row
+
+    monkeypatch.setattr("iterate.core.api_prices.read", live_price_row)
+
+
+@pytest.fixture(autouse=True)
 def _no_wait_before_a_record_is_asked_again(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("iterate.core.prompt_runtime._SECOND_ASK_WAIT", 0.0)
 

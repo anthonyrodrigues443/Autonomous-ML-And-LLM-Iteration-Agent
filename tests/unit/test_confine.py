@@ -29,6 +29,7 @@ from iterate.adapters.compute.kernel import (
     is_secret,
 )
 from iterate.config import Settings
+from iterate.core.prompt_runtime import TUNING_RUN_ENV
 
 pytestmark = pytest.mark.unit
 
@@ -365,6 +366,50 @@ def test_a_key_nobody_listed_does_not_reach_a_cell(monkeypatch: pytest.MonkeyPat
     monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "secret")
     names = ("MISTRAL_API_KEY", "ANTHROPIC_AUTH_TOKEN")
     assert _env_of(LocalKernel(), names) == dict.fromkeys(names)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "ITERATE_TARGET_API_KEY",
+        "OPENAI_API_KEY",
+        "MY_SERVICE_TOKEN",
+        "ANTHROPIC_BASE_URL",
+        "db_pwd",
+    ],
+)
+def test_a_name_that_reads_as_a_secret_cannot_ride_in_with_the_run(name: str) -> None:
+    """The target's key has its own door, `target_key`, and nothing else is a secret a
+    cell may hold."""
+    with pytest.raises(ValueError, match=f"{name} reads as a secret"):
+        LocalKernel(env={TUNING_RUN_ENV: "run-token", name: "value"})
+
+
+def test_the_run_token_reaches_the_kernel_and_survives_a_restart(tmp_path: Path) -> None:
+    """The kernel counts its calls into the run the host opened. A name handed in never
+    moves the kernel out of its own folders."""
+    assert not is_secret(TUNING_RUN_ENV)
+    kernel = LocalKernel(
+        env={TUNING_RUN_ENV: "run-token", "TMPDIR": str(tmp_path), "IPYTHONDIR": str(tmp_path)}
+    )
+    read = (
+        "import json, os\n"
+        f"print(json.dumps([os.environ.get({TUNING_RUN_ENV!r}), "
+        "os.environ['TMPDIR'], os.environ['IPYTHONDIR']]))"
+    )
+    kernel.start({})
+    try:
+        before = kernel.run_cell(read, timeout=60)
+        kernel.restart()
+        after = kernel.run_cell(read, timeout=60)
+    finally:
+        kernel.close()
+    assert before.ok, before.error
+    assert after.ok, after.error
+    for result in (before, after):
+        token, scratch, ipython = json.loads(result.stdout.strip().splitlines()[-1])
+        assert token == "run-token"
+        assert str(tmp_path) not in (scratch, ipython)
 
 
 def test_a_cell_that_prints_its_key_shows_it_hidden() -> None:

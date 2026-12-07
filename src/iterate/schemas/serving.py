@@ -160,7 +160,8 @@ class Prices(BaseModel):
 
     snapshot_date: str
     hosts: list[Host]
-    api_models: list[Host]
+    # Never shipped: the one row a prompt run read live from its provider's page.
+    api_models: list[Host] = Field(default_factory=list)
     cpu_reference: CpuReference
     # Per cloud, whether `hosts` came from a refreshed list or the shipped file. Empty
     # means everything is shipped, which is what the file itself says.

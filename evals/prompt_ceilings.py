@@ -228,6 +228,8 @@ def sweep(
             target_backend=target_backend,
             target_model=target_model,
             cache_path=cache_path,
+            # A sweep is not a run: nothing it asks is counted or capped.
+            run=None,
             starting_prompt=prompt,
         )
         try:

@@ -16,7 +16,7 @@ import json
 import logging
 import math
 import re
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from functools import partial
 from time import perf_counter
@@ -68,7 +68,35 @@ _NO_BUDGET_LINE = re.compile(
     r"^\s*(?:no|drop|lift|remove|clear)\s+(?:the\s+)?(?:serving\s+)?budget\s*[.!]?\s*$",
     re.IGNORECASE,
 )
+# What a typed line has to look like to raise the tuning budget: "tuning $10",
+# "tuning budget 10", "tuning budget is $12.50". Never "budget $N", which moves the wall.
+_TUNING_LINE = re.compile(
+    r"^\s*tuning(?:\s+budget)?\s*(?:is|=|:|to|of)?\s*\$?\s*"
+    r"((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*(?:usd|dollars)?\s*[.!]?\s*$",
+    re.IGNORECASE,
+)
 _ASK_SHOWN = 5
+
+
+@dataclass
+class TuningTopUp:
+    """How an interactive prompt run raises its tuning budget. ``raise_to`` applies a
+    typed budget in dollars and returns whether it moved and the reply; ``ask`` is what
+    the run says when it waits for one."""
+
+    raise_to: Callable[[float], tuple[bool, str]]
+    ask: Callable[[], str]
+    moves: int = 0
+
+    def read(self, text: str) -> str | None:
+        """The reply to a typed tuning line, or None for any other line."""
+        found = _TUNING_LINE.match(text)
+        if found is None:
+            return None
+        moved, reply = self.raise_to(float(found.group(1).replace(",", "")))
+        if moved:
+            self.moves += 1
+        return reply
 
 
 def _now() -> datetime:
@@ -147,6 +175,15 @@ def run_supervised(
     # the finished work is priced from what it did; one over the budget is stamped with
     # its price and can never become the best, whatever it scored.
     wall: Wall | None = None,
+    # The stop the spend ledger holds on a prompt run: a baseline the tuning budget or the
+    # provider's spend limit stopped says so, rather than that it failed.
+    tuning_stop: Callable[[], str | None] | None = None,
+    # The spend ledger's stop reason, read once after a scored baseline: a stop it holds,
+    # or a budget the baseline left short of one experiment.
+    tuning_check: Callable[[], str | None] | None = None,
+    # An interactive run waits on a typed "tuning $N" when the tuning budget runs out,
+    # and goes on from where it is; a scripted one stops with its best so far.
+    tuning_top_up: TuningTopUp | None = None,
 ) -> RunResult:
     """Run the Supervisor + Coder loop until the terminator (or supervisor) stops.
 
@@ -166,9 +203,8 @@ def run_supervised(
     baseline = run_in_process(target)  # spec default = the bar to beat
     if not baseline.succeeded or baseline.metrics is None:
         log.warning("agent loop: baseline failed (%s); aborting", baseline.error)
-        return RunResult(
-            baseline=baseline, history=[], best=None, stopped_because="baseline_failed"
-        )
+        stopped_because = (tuning_stop() if tuning_stop else None) or "baseline_failed"
+        return RunResult(baseline=baseline, history=[], best=None, stopped_because=stopped_because)
 
     run_id = memory.start_run(target.name, baseline)
     vision = _vision_refs(baseline, target) if family == "vision" else None
@@ -197,6 +233,7 @@ def run_supervised(
             baseline=baseline,
             data_summary=data_summary,
             wall=wall,
+            tuning=tuning_top_up,
         )
 
         def _snapshot() -> RunResult:
@@ -219,6 +256,22 @@ def run_supervised(
                 return vl.ask_note(text, current_run, vl.recipe_of(best))
 
             controller.note_reader = _read_ask
+
+    # The terminator first weighs the spend after an experiment: a budget the baseline
+    # left short of one ends the run here, before any session is started, unless the
+    # user at the terminal raises it.
+    if tuning_check is not None and (spend_stop := tuning_check()) is not None:
+        try:
+            raised = _more_tuning(spend_stop, controller, tuning_top_up)
+        except KeyboardInterrupt:
+            raised, spend_stop = False, "interrupted"
+        if not raised:
+            if controller is not None and controller.abort_requested:
+                spend_stop = "stopped-by-user"
+            memory.finish_run(run_id, spend_stop)
+            return RunResult(
+                baseline=baseline, history=[], best=None, stopped_because=spend_stop, run_id=run_id
+            )
 
     try:
         while True:
@@ -280,7 +333,7 @@ def run_supervised(
                     if observed:
                         last_inspection = observed
                         log.info(
-                            "agent loop: inspected the data -> %d facts (free, unscored)",
+                            "agent loop: inspected the data -> %d facts (unscored)",
                             len(observed.splitlines()),
                         )
                 if last_inspection:
@@ -475,6 +528,14 @@ def run_supervised(
                 stopped_because = "stopped-by-user"
                 break
             reason = terminator.update_and_check(state)
+            # Only a run the tuning budget alone stops asks for more: one that patience
+            # or the iteration cap ends here too would stop after the answer anyway.
+            alone = not any(r and r != reason for r in getattr(terminator, "last_reasons", ()))
+            if reason is not None and alone and _more_tuning(reason, controller, tuning_top_up):
+                reason = None
+            if controller is not None and controller.abort_requested:
+                stopped_because = "stopped-by-user"
+                break
             if reason is not None:
                 stopped_because = reason
                 break
@@ -506,6 +567,7 @@ def _make_interpreter(
     baseline: ExperimentResult,
     data_summary: str,
     wall: Wall | None = None,
+    tuning: TuningTopUp | None = None,
 ) -> Callable[[list[str], bool], None]:
     """The plain-English message interpreter the controller calls at boundaries.
 
@@ -519,6 +581,9 @@ def _make_interpreter(
 
     def interpret(batch: list[str], live_session: bool) -> None:
         for text in batch:
+            if tuning is not None and (raised := tuning.read(text)) is not None:
+                controller.reply(raised)
+                continue
             if wall is not None and (moved := _move_the_wall(text, wall)) is not None:
                 # Only the user moves the wall, and this is how: the new budget holds
                 # from the next brief on, and nothing already recorded is re-judged.
@@ -682,6 +747,26 @@ def _decide_within_the_wall(
         if controller.rules:
             extra["standing_rules"] = controller.rules
         rounds = 0
+
+
+def _more_tuning(
+    reason: str, controller: RunController | None, top_up: TuningTopUp | None
+) -> bool:
+    """Whether the user raised the tuning budget the run just ran out of, so it goes on
+    from where it is. Only an interactive run asks; it waits, clocks suspended, for a
+    typed "tuning $N" or a stop. A provider's spend limit is never waited on."""
+    from iterate.core.prompt_runtime import TuningBudgetSpent
+
+    if reason != TuningBudgetSpent.code or top_up is None:
+        return False
+    if controller is None or not controller.input_open:
+        log.info("agent loop: the tuning budget ran out and no one is at the terminal; stopping")
+        return False
+    before = top_up.moves
+    controller.wait_until(
+        lambda: top_up.moves != before, ask=top_up.ask(), status="waiting for a tuning budget"
+    )
+    return not controller.abort_requested and top_up.moves != before
 
 
 def _wall_moved(wall: Wall, since: int) -> Callable[[], bool]:
