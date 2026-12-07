@@ -442,7 +442,10 @@ def test_describe_names_every_cloud_and_the_timm_table() -> None:
     # Each dated by the day it was read, not by the newest row of the table.
     assert "2026-09-25)" in lines[0]
     assert lines[3].endswith("shipped 2026-09-26")
-    assert "shipped read 2026-09-25 to 2026-09-30" in lines[4]
+    assert lines[4] == (
+        "api models: none stored; a prompt run reads its model's price live from the "
+        "provider's own page (anthropic, openai, groq, together, deepseek) when it starts"
+    )
 
 
 # ─── the Pricer with live lists ──────────────────────────────────────────
