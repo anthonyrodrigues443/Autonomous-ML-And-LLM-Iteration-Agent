@@ -962,3 +962,26 @@ def test_the_host_keeps_its_own_cap_when_the_row_was_never_written(tmp_path: Pat
     host.check(0.001)
 
     assert host.cap() == 0.01
+
+
+def test_a_raise_the_db_would_not_take_is_undone_with_its_stop(tmp_path: Path) -> None:
+    """A kernel reads the cap from the db, so a raise the db refused must not stand in the
+    host either."""
+    path = tmp_path / "answers.db"
+    run = _token()
+    host = _open(path, cap=0.008, budget=0.01, run=run)
+    for _ in range(8):
+        host.record(SCOPE, MODEL, 1000, 0)
+    with pytest.raises(TuningBudgetSpent):
+        host.check(0.001)
+    writer = _held(path, host)
+    try:
+        failed = host.raise_budget(0.03)
+    finally:
+        writer.rollback()
+        writer.close()
+
+    assert failed is not None
+    assert (host.budget(), host.cap()) == (0.01, pytest.approx(0.008))
+    assert host.stopped() is not None
+    assert host.stopped()[0] == TuningBudgetSpent.code  # type: ignore[index]

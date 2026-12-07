@@ -343,7 +343,8 @@ def render(est: TuningEstimate, budget: float | None) -> list[str]:
     if budget is None:
         return lines
     stops = (
-        "the loop stops with its best so far when what is left cannot pay for another experiment"
+        "when what is left cannot pay for another experiment, a run on a terminal waits for "
+        '"tuning $N" and one with no one to ask stops with its best so far'
     )
     if est.rescore_reserve > 0:
         lines.append(

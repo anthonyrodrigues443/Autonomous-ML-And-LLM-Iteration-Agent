@@ -64,6 +64,9 @@ class RunController:
         self._input_closed = False  # set by every typed line and stop; a wait re-checks
         self._lock = threading.Lock()
         self._abort = False
+        # True while the loop waits between experiments for a budget: no cell is in
+        # flight, so a typed stop winds the run down instead of quitting at once.
+        self._waiting = False
         self._session_notes: list[str] = []  # for the LIVE coding session
         self._brief_notes: list[str] = []  # for the next supervisor planning turn
         self._rules: list[str] = []  # standing, every future planning turn
@@ -131,12 +134,20 @@ class RunController:
                 self.reply("stop was already requested — the run is winding down")
                 return
             self._running.set()
+            if self._waiting:
+                self.reply(f"the run is {self.status}: type what it asked for, or stop")
+                return
             self.reply("resuming")
         elif word == "stop":
             with self._lock:
                 self._abort = True
             self._running.set()  # a paused loop must wake to see the abort
-            if self.on_stop_now is not None:
+            if self._waiting:
+                # Nothing is running, so the run ends the way a finished one does,
+                # its record written, with no re-score sent.
+                self.quit_now = True
+                self.reply("stopping — the run ends with its best so far")
+            elif self.on_stop_now is not None:
                 self.reply("stopped — quitting now; everything already saved is kept")
                 with contextlib.suppress(Exception):
                     self.on_stop_now()
@@ -302,6 +313,7 @@ class RunController:
             return 0.0
         prior_status, self.status = self.status, status
         started = time.monotonic()
+        self._waiting = True
         try:
             self.reply(ask)
             while not (done() or self.abort_requested or self._input_closed):
@@ -309,6 +321,7 @@ class RunController:
                 self._poke.clear()
                 self._drain(live_session=False)
         finally:
+            self._waiting = False
             waited = time.monotonic() - started
             self.paused_seconds_total += waited
             self.status = prior_status

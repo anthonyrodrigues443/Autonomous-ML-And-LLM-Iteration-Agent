@@ -51,6 +51,7 @@ if TYPE_CHECKING:
     from iterate.adapters.data.linking import Inventory, LinkedFrames, LinkError
     from iterate.adapters.data.workspace import Sides
     from iterate.core.agent_loop import TuningTopUp
+    from iterate.core.api_prices import NoLivePrice
     from iterate.core.interactive import RunController
     from iterate.core.linker import Linker
     from iterate.core.memory import Memory
@@ -1297,6 +1298,12 @@ def run(
     wall_model = under_test_model
     wall_prompt_chars = _prompt_chars(task, prompt_file)
     live_price, no_live_price = _live_price(under_test, under_test_model, task=task)
+    if serving_budget is not None and no_live_price is not None and under_test is not None:
+        raise typer.BadParameter(
+            f"no live price for {under_test_model} on {under_test.name}: {no_live_price}. "
+            "--serving-budget cannot price a prompt run without one. "
+            + _no_price_remedy(no_live_price, "--serving-budget")
+        )
     wall = _build_wall(
         family=wall_family,
         budget=serving_budget,
@@ -2918,23 +2925,40 @@ def _dim(line: str) -> None:
 
 def _live_price(
     under_test: Provider | None, model: str, *, task: str | None
-) -> tuple[Host | None, str | None]:
+) -> tuple[Host | None, NoLivePrice | None]:
     """The model under test's price, read now from its provider's own page, or why it
-    could not be: on a prompt run with API fees only."""
+    could not be: on a prompt run with API fees only. The pages price the provider's
+    public host; a regional one bills more, so it has no live price."""
     from iterate.core import api_prices
     from iterate.llm import factory
 
     if task is None or under_test is None or factory.has_no_api_fees(under_test):
         return None, None
+    public = factory.resolve_base_url(under_test.name, None)
+    if public and under_test.base_url and not factory.same_place(under_test.base_url, public):
+        return None, api_prices.NoLivePrice(
+            f"its page prices {factory.shown(public)}, not {factory.shown(under_test.base_url)}, "
+            "which can bill more"
+        )
     try:
         row = api_prices.read(under_test.name, model)
     except api_prices.NoLivePrice as exc:
-        return None, str(exc)
+        return None, exc
     _dim(
         f"price of {model} on {under_test.name}: {_per_million(row.usd_per_1m_in)} in and "
         f"{_per_million(row.usd_per_1m_out)} out per million tokens, read live from {row.source}"
     )
     return row, None
+
+
+def _no_price_remedy(why: NoLivePrice | None, flag: str) -> str:
+    """What to do about a missing live price: a page that did not answer fails every
+    model of its provider, so only waiting or dropping the flag helps."""
+    from iterate.core.api_prices import PageUnreadable
+
+    if isinstance(why, PageUnreadable):
+        return f"Run again when the page answers, or drop {flag}"
+    return f"Drop {flag}, or pick a model its provider's page lists"
 
 
 def _per_million(usd: float | None) -> str:
@@ -2967,7 +2991,7 @@ def _tuning_estimate(
     budget: float | None,
     max_iterations: int,
     patience: int,
-    no_live_price: str | None = None,
+    no_live_price: NoLivePrice | None = None,
 ) -> _TuningPlan:
     """What a prompt run is likely to spend on the model under test, printed before a
     paid API run starts, and every refusal --tuning-budget can earn. Above the archive:
@@ -2995,7 +3019,7 @@ def _tuning_estimate(
         where = f"{model} on {provider}"
         if own:
             where += f" at {factory.shown(under_test.base_url)}"
-        why = no_live_price or f"{provider} has no price page iterate reads"
+        why = str(no_live_price) if no_live_price else f"{provider} has no price page iterate reads"
         if budget is not None:
             raise typer.BadParameter(
                 f"no live price for {where}: {why}. --tuning-budget cannot count dollars "
@@ -3005,7 +3029,7 @@ def _tuning_estimate(
                     if own
                     else ""
                 )
-                + "Drop --tuning-budget, or pick a model its provider's page lists"
+                + _no_price_remedy(no_live_price, "--tuning-budget")
             )
         _dim(f"no live price for {where} ({why}): the tuning spend cannot be estimated")
         return _TuningPlan(provider, model, budget=None, free=False)
@@ -3140,8 +3164,17 @@ def _tuning_top_up(ledger: SpendLedger | None) -> TuningTopUp | None:
     from iterate.core.agent_loop import TuningTopUp
     from iterate.core.tuning import budget_text, small_money
 
-    if ledger is None or ledger.budget() is None:
+    if ledger is None:
         return None
+    if ledger.budget() is None:
+
+        def nothing_to_raise(_: float) -> tuple[bool, str]:
+            return False, (
+                "this run has no tuning budget to raise: it was started without "
+                "--tuning-budget, or its model has no API fees"
+            )
+
+        return TuningTopUp(raise_to=nothing_to_raise, ask=lambda: "")
     counted = ledger
 
     def raise_to(budget: float) -> tuple[bool, str]:
@@ -3151,10 +3184,14 @@ def _tuning_top_up(ledger: SpendLedger | None) -> TuningTopUp | None:
                 f"the tuning budget is {budget_text(current)} and can only go up while the run "
                 f'runs; type a higher one, e.g. "tuning {budget_text(current * 2)}"'
             )
-        counted.raise_budget(budget)
+        if (failed := counted.raise_budget(budget)) is not None:
+            return False, (
+                f"the raise was not saved (the answer cache {failed}); the tuning budget is "
+                f"still {budget_text(current)}. Type it again"
+            )
         return True, (
             f"tuning budget is now {budget_text(budget)} ({small_money(counted.spent())} spent "
-            "so far); it holds from the next call on"
+            "so far); it holds from the session's next cell on"
         )
 
     def ask() -> str:
@@ -3169,7 +3206,7 @@ def _tuning_top_up(ledger: SpendLedger | None) -> TuningTopUp | None:
             "run with its best so far; the clocks are suspended while this waits."
         )
 
-    return TuningTopUp(raise_to=raise_to, ask=ask)
+    return TuningTopUp(raise_to=raise_to, ask=ask, short=counted.stop_reason)
 
 
 def _count(n: int) -> str:
@@ -3803,7 +3840,13 @@ def _render_summary(
             "held back was never tried.[/dim]"
         )
     elif not _spend_stopped_the_baseline(result, tuning):
-        console.print("[dim]no candidate beat the baseline.[/dim]")
+        if not result.history and result.stopped_because in (
+            "tuning_budget",
+            "provider_spend_limit",
+        ):
+            console.print("[dim]no candidate was tried: the spend stopped the run after the baseline.[/dim]")
+        else:
+            console.print("[dim]no candidate beat the baseline.[/dim]")
     if wall is not None and wall.refused:
         # What the wall turned away, by how far each got, priced at the budget of the
         # moment, so a run that found nothing says why and one that did says what it

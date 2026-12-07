@@ -82,10 +82,12 @@ _ASK_SHOWN = 5
 class TuningTopUp:
     """How an interactive prompt run raises its tuning budget. ``raise_to`` applies a
     typed budget in dollars and returns whether it moved and the reply; ``ask`` is what
-    the run says when it waits for one."""
+    the run says when it waits for one; ``short`` weighs the spend again after a raise,
+    the ledger's stop reason."""
 
     raise_to: Callable[[float], tuple[bool, str]]
     ask: Callable[[], str]
+    short: Callable[[], str | None] | None = None
     moves: int = 0
 
     def read(self, text: str) -> str | None:
@@ -762,11 +764,26 @@ def _more_tuning(
     if controller is None or not controller.input_open:
         log.info("agent loop: the tuning budget ran out and no one is at the terminal; stopping")
         return False
-    before = top_up.moves
-    controller.wait_until(
-        lambda: top_up.moves != before, ask=top_up.ask(), status="waiting for a tuning budget"
-    )
-    return not controller.abort_requested and top_up.moves != before
+    while True:
+        before = top_up.moves
+        controller.wait_until(
+            partial(_raised, top_up, before),
+            ask=top_up.ask(),
+            status="waiting for a tuning budget",
+        )
+        if controller.abort_requested or top_up.moves == before:
+            return False
+        # A raise that still cannot pay for another experiment asks again, with the
+        # new shortfall, rather than start a session that cannot submit.
+        still = top_up.short() if top_up.short is not None else None
+        if still is None:
+            return True
+        if still != TuningBudgetSpent.code:
+            return False
+
+
+def _raised(top_up: TuningTopUp, since: int) -> bool:
+    return top_up.moves != since
 
 
 def _wall_moved(wall: Wall, since: int) -> Callable[[], bool]:

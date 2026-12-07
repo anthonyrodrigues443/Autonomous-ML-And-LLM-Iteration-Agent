@@ -530,6 +530,7 @@ def _stub_run_supervised(
         captured["terminator"] = terminator
         captured["tuning_stop"] = tuning_stop
         captured["tuning_check"] = kwargs.get("tuning_check")
+        captured["tuning_top_up"] = kwargs.get("tuning_top_up")
         coder = make_coder()
         captured["coder"] = coder
         captured["kernel"] = coder._kernel
@@ -4049,7 +4050,9 @@ def test_a_loop_the_tuning_budget_stopped_still_kept_its_best() -> None:
         "starting prompt; answers already cached cost it nothing."
     ) in said
     assert "Raise --tuning-budget to go further" not in said
-    assert "no candidate beat the baseline." in said
+    # Stopped right after the baseline: nothing was tried, so nothing failed to beat it.
+    assert "no candidate was tried: the spend stopped the run after the baseline." in said
+    assert "no candidate beat the baseline." not in said
 
 
 def test_a_loop_the_tuning_budget_stopped_says_the_stop_in_its_own_words() -> None:
@@ -4559,8 +4562,12 @@ def test_a_typed_tuning_budget_only_goes_up_and_keeps_the_rescores_share(
 
     moved, said = top_up.raise_to(2.0)
     assert moved
-    assert said == "tuning budget is now $2 ($0.00 spent so far); it holds from the next call on"
+    assert said == (
+        "tuning budget is now $2 ($0.00 spent so far); it holds from the session's next cell on"
+    )
     assert ledger.cap() == pytest.approx(1.9)
+    assert top_up.short is not None
+    assert top_up.short() is None
 
 
 def test_the_tuning_ask_says_why_the_run_stopped_and_how_to_go_on(tmp_path: Path) -> None:
@@ -4576,6 +4583,110 @@ def test_the_tuning_ask_says_why_the_run_stopped_and_how_to_go_on(tmp_path: Path
     )
 
 
-def test_a_run_with_no_tuning_budget_has_none_to_raise(tmp_path: Path) -> None:
+def test_a_run_with_no_tuning_budget_says_there_is_none_to_raise(tmp_path: Path) -> None:
+    """Read as a tuning line, never sent to the Supervisor as a steer."""
     assert cli_module._tuning_top_up(None) is None
-    assert cli_module._tuning_top_up(_budgeted_ledger(tmp_path, budget=None, cap=None)) is None
+    top_up = cli_module._tuning_top_up(_budgeted_ledger(tmp_path, budget=None, cap=None))
+    assert top_up is not None
+
+    assert top_up.read("tuning $5") == (
+        "this run has no tuning budget to raise: it was started without --tuning-budget, or "
+        "its model has no API fees"
+    )
+    assert top_up.moves == 0
+
+
+def test_a_raise_the_db_would_not_take_is_said_and_not_counted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ledger = _budgeted_ledger(tmp_path, budget=1.0, cap=0.9)
+    top_up = cli_module._tuning_top_up(ledger)
+    assert top_up is not None
+    monkeypatch.setattr(ledger._cache, "write", lambda *a, **kw: "is locked")
+
+    said = top_up.read("tuning $2")
+
+    assert said == (
+        "the raise was not saved (the answer cache is locked); the tuning budget is still $1. "
+        "Type it again"
+    )
+    assert top_up.moves == 0
+    assert (ledger.budget(), ledger.cap()) == (1.0, 0.9)
+
+
+def test_the_cli_hands_the_loop_a_tuning_top_up_that_moves_the_runs_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from iterate.core.agent_loop import TuningTopUp
+
+    result, built = _prompt_run(tmp_path, monkeypatch, [*_QWEN, "--tuning-budget", "5"], env=_GROQ_KEY)
+    assert result.exit_code == 0, result.output
+    top_up = built["loop"]["tuning_top_up"]
+    assert isinstance(top_up, TuningTopUp)
+    run = built["loop"]["target"]._run
+    before = _row(tmp_path, run)
+
+    assert top_up.read("tuning $9") is not None
+
+    after = _row(tmp_path, run)
+    assert (before["budget_usd"], after["budget_usd"]) == (5.0, 9.0)
+    assert after["cap_usd"] == pytest.approx(before["cap_usd"] + 4.0)
+
+
+def test_an_ollama_run_hands_the_loop_a_top_up_with_nothing_to_raise(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result, built = _prompt_run(tmp_path, monkeypatch, [])
+    assert result.exit_code == 0, result.output
+    top_up = built["loop"]["tuning_top_up"]
+
+    assert top_up is not None
+    assert top_up.read("tuning $5").startswith("this run has no tuning budget to raise")
+
+
+def test_a_serving_budget_is_refused_on_a_paid_prompt_run_with_no_live_price(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unpriced is never refused by the wall, so with no live price the wall would hold
+    nothing; the run is refused as --tuning-budget is."""
+    result, _ = _prompt_run(
+        tmp_path, monkeypatch, [*_LLAMA, "--serving-budget", "50"], env=_GROQ_KEY
+    )
+    assert (
+        "no live price for llama-3.3-70b on groq: the test pages do not list llama-3.3-70b on "
+        "groq. --serving-budget cannot price a prompt run without one. Drop --serving-budget, "
+        "or pick a model its provider's page lists"
+    ) in _refused(result, tmp_path)
+
+
+def test_a_price_page_that_did_not_answer_says_to_run_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from iterate.core import api_prices
+
+    def down(provider: str, model: str, **_: Any) -> Any:
+        raise api_prices.PageUnreadable("console.groq.com did not answer (ConnectError)")
+
+    monkeypatch.setattr(api_prices, "read", down)
+    result, _ = _prompt_run(tmp_path, monkeypatch, [*_QWEN, "--tuning-budget", "5"], env=_GROQ_KEY)
+    assert (
+        "no live price for qwen/qwen3.8-27b on groq: console.groq.com did not answer "
+        "(ConnectError). --tuning-budget cannot count dollars without one. Run again when the "
+        "page answers, or drop --tuning-budget"
+    ) in _refused(result, tmp_path)
+
+
+def test_a_regional_host_has_no_live_price() -> None:
+    """The page prices the public host; a regional one bills more."""
+    from iterate.llm import factory
+
+    eu = factory.Provider("openai", base_url="https://eu.api.openai.com/v1", api_key="k")
+    row, why = cli_module._live_price(eu, "gpt-4o-mini", task="t")
+
+    assert row is None
+    assert str(why) == (
+        "its page prices https://api.openai.com/v1, not https://eu.api.openai.com/v1, which "
+        "can bill more"
+    )
+    public = factory.Provider("openai", base_url="https://api.openai.com/v1", api_key="k")
+    assert cli_module._live_price(public, "gpt-4o-mini", task="t")[0] is not None

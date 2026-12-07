@@ -1614,7 +1614,8 @@ def _typing_at_the_tuning_ask(*answers: str | tuple[str, ...]):
 
     def reply(text: str) -> None:
         said.append(text)
-        if text.startswith("the tuning budget is spent"):
+        # An ask, or a refused raise, which keeps the run waiting without asking again.
+        if text.startswith("the tuning budget is spent") or "can only go up" in text:
             answer = left.pop(0) if left else "stop"
             for line in (answer,) if isinstance(answer, str) else answer:
                 ctrl.submit_line(line)
@@ -1715,7 +1716,7 @@ def test_stop_typed_at_the_tuning_ask_ends_the_run_as_the_users() -> None:
 
 def test_a_lower_tuning_budget_is_refused_and_the_run_still_waits() -> None:
     spend = _Spend(budget=1.0, per=1.0)
-    ctrl, said = _typing_at_the_tuning_ask(("tuning $0.50", "tuning budget $2"))
+    ctrl, said = _typing_at_the_tuning_ask("tuning $0.50", "tuning budget $2")
 
     result = _spending_loop(spend, [0.60, 0.70], _spend_and_cap(spend, 2), controller=ctrl)
 
@@ -1797,3 +1798,85 @@ def test_a_tuning_line_typed_while_the_run_runs_raises_it_at_once() -> None:
     assert said[:2] == ["tuning budget is now $4", "tuning budget is now $5.5"]
     # A serving budget line is never the tuning budget.
     assert said[2] != "tuning budget is now $80"
+
+
+def test_a_raise_that_still_cannot_pay_for_an_experiment_asks_again_before_a_session() -> None:
+    """The ledger weighs the spend again after a raise; one still short starts nothing."""
+    from iterate.core.agent_loop import TuningTopUp
+
+    spend = _Spend(budget=1.0, per=1.0)
+    started: list[int] = []
+    ctrl, said = _typing_at_the_tuning_ask("tuning $1.50", "tuning $3")
+    top_up = TuningTopUp(
+        raise_to=spend.raise_to, ask=lambda: "the tuning budget is spent", short=spend.stop
+    )
+    coders = iter([_FakeCoder(_result(0.60), "d0"), _FakeCoder(_result(0.70), "d1")])
+
+    def make_coder() -> _FakeCoder:
+        started.append(said.count("the tuning budget is spent"))
+        spend.spent += spend.per
+        return next(coders)
+
+    result = run_supervised(
+        target=_FakeTarget(),  # type: ignore[arg-type]
+        dataset=object(),  # type: ignore[arg-type]
+        supervisor=_FakeSupervisor(  # type: ignore[arg-type]
+            [SupervisorDecision(False, "a", "try a"), SupervisorDecision(False, "b", "try b")]
+        ),
+        make_coder=make_coder,  # type: ignore[arg-type]
+        terminator=_spend_and_cap(spend, 2),  # type: ignore[arg-type]
+        memory=InMemoryMemory(),
+        data_summary="d",
+        controller=ctrl,
+        tuning_top_up=top_up,
+    )
+
+    # $1.50 is still short of one more experiment at $1, so the run asked again before
+    # the second session, and started it only once $3 was typed.
+    assert said.count("the tuning budget is spent") == 2
+    assert started == [0, 2]
+    assert spend.budget == 3.0
+    assert len(result.history) == 2
+
+
+def test_a_refused_lower_budget_alone_keeps_the_run_waiting() -> None:
+    spend = _Spend(budget=1.0, per=1.0)
+    started: list[int] = []
+    ctrl, said = _typing_at_the_tuning_ask("tuning $0.50", "tuning $2")
+    coders = iter([_FakeCoder(_result(0.60), "d0"), _FakeCoder(_result(0.70), "d1")])
+    # The refusal is answered, not a second ask: one ask in all.
+
+    def make_coder() -> _FakeCoder:
+        started.append(said.count("the tuning budget is spent"))
+        spend.spent += spend.per
+        return next(coders)
+
+    run_supervised(
+        target=_FakeTarget(),  # type: ignore[arg-type]
+        dataset=object(),  # type: ignore[arg-type]
+        supervisor=_FakeSupervisor(  # type: ignore[arg-type]
+            [SupervisorDecision(False, "a", "try a"), SupervisorDecision(False, "b", "try b")]
+        ),
+        make_coder=make_coder,  # type: ignore[arg-type]
+        terminator=_spend_and_cap(spend, 2),  # type: ignore[arg-type]
+        memory=InMemoryMemory(),
+        data_summary="d",
+        controller=ctrl,
+        tuning_top_up=spend.top_up(),  # type: ignore[arg-type]
+    )
+
+    assert "the tuning budget is $1 and can only go up" in said
+    # The refused line did not end the wait: no session started until $2 was typed.
+    assert said.count("the tuning budget is spent") == 1
+    assert started == [0, 1]
+    assert spend.budget == 2.0
+
+
+def test_a_refused_raise_is_not_counted_as_a_move() -> None:
+    from iterate.core.agent_loop import TuningTopUp
+
+    top_up = TuningTopUp(raise_to=lambda b: (False, "no"), ask=lambda: "")
+
+    assert top_up.read("tuning $5") == "no"
+    assert top_up.moves == 0
+    assert top_up.read("budget $5") is None

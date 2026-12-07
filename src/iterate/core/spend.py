@@ -510,9 +510,10 @@ class SpendLedger:
         )
         return budget_text(budget), clause
 
-    def set_cap(self, cap: float | None) -> None:
+    def set_cap(self, cap: float | None) -> str | None:
         """A new cap for the rest of the run. A stop for the tuning budget was measured
-        against the old cap and is lifted; a provider's stop stays."""
+        against the old cap and is lifted; a provider's stop stays. Returns why the db
+        did not take it, or None."""
         self._cap = cap
         with _TALLIES_LOCK:
             if self._tally.stop is not None and self._tally.stop[0] == TuningBudgetSpent.code:
@@ -529,16 +530,27 @@ class SpendLedger:
                 log.warning(
                     "the tuning budget's new cap was not saved: the answer cache %s", failed
                 )
+                return failed
+        return None
 
-    def raise_budget(self, budget: float) -> None:
+    def raise_budget(self, budget: float) -> str | None:
         """A higher budget for the rest of the run, typed while it runs. The share held
         for the winner's re-score stays held, so the loop's cap rises by the difference;
-        a stop for the tuning budget is lifted, a provider's stays."""
+        a stop for the tuning budget is lifted, a provider's stays. A raise the db does
+        not take is undone, since a kernel reads the cap from the db: returns why."""
         held = (
             self._budget - self._cap if self._budget is not None and self._cap is not None else 0.0
         )
+        before = self._budget, self._cap
+        with _TALLIES_LOCK:
+            stop = self._tally.stop
         self._budget = budget
-        self.set_cap(budget - held)
+        failed = self.set_cap(budget - held)
+        if failed is not None:
+            self._budget, self._cap = before
+            with _TALLIES_LOCK:
+                self._tally.stop = stop
+        return failed
 
     def set_pass_size(self, calls: int) -> None:
         """The calls one more experiment of the loop is weighed at in stop_reason()."""

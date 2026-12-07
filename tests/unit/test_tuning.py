@@ -429,8 +429,9 @@ def test_a_budget_says_what_is_held_for_the_rescore() -> None:
     lines = tuning.render(_printed(), 5.0)
 
     assert lines[-1] == (
-        "  --tuning-budget $5: about $0.17 of it is held for the winner's re-score; the loop "
-        "stops with its best so far when what is left cannot pay for another experiment"
+        "  --tuning-budget $5: about $0.17 of it is held for the winner's re-score; when what "
+        'is left cannot pay for another experiment, a run on a terminal waits for "tuning $N" '
+        "and one with no one to ask stops with its best so far"
     )
     assert len(lines) == 6
 
@@ -479,8 +480,8 @@ def test_no_rescore_is_printed_when_the_loop_scores_the_full_holdout() -> None:
 
     assert not any("re-score" in line for line in lines)
     assert lines[-1] == (
-        "  --tuning-budget $5: the loop stops with its best so far when what is left "
-        "cannot pay for another experiment"
+        "  --tuning-budget $5: when what is left cannot pay for another experiment, a run on a "
+        'terminal waits for "tuning $N" and one with no one to ask stops with its best so far'
     )
 
 

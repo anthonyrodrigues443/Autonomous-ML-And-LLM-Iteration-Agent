@@ -88,7 +88,8 @@ GROQ = """# Supported Models
 | MODEL ID | SPEED (T/SEC) | PRICE PER 1M TOKENS | CONTEXT WINDOW (TOKENS) |
 | --- | --- | --- | --- |
 | [![OpenAI](https://x.test/o.svg)GPT OSS 20B](/docs/model/openai/gpt-oss-20b)openai/gpt-oss-20b | 1000 | $0.17 input$0.36 output | 131,072 |
-| [![Meta](https://x.test/m.svg)Llama 3.3 70B](/docs/model/llama-3.3-70b-versatile)llama-3.3-70b-versatile | 280 | ContactSales | 131,072 |
+| [![Meta](https://x.test/m.svg)Llama 3.3 70B](/docs/model/llama-3.3-70b-versatile)Enterprisellama-3.3-70b-versatile | 280 | ContactSales | 131,072 |
+| [![Acme](https://x.test/a.svg)Acme 7B](/docs/model/acme/acme-7b)Enterpriseacme/acme-7b | 300 | $0.05 input$0.08 output | 131,072 |
 
 ## [Preview Models](#preview-models)
 
@@ -189,6 +190,10 @@ def test_a_groq_model_sold_by_contract_has_no_price() -> None:
         _parse("groq", GROQ, "llama-3.3-70b-versatile")
 
 
+def test_a_groq_model_with_a_badge_before_its_id_is_still_found() -> None:
+    assert _parse("groq", GROQ, "acme/acme-7b") == (0.05, 0.08)
+
+
 def test_a_model_groq_does_not_list_has_no_price() -> None:
     with pytest.raises(NoLivePrice, match="does not list openai/gpt-oss-120b"):
         _parse("groq", GROQ, "openai/gpt-oss-120b")
@@ -258,20 +263,43 @@ def test_the_page_is_asked_for_with_no_key() -> None:
 
 
 def test_a_page_that_is_not_there_says_so() -> None:
-    with pytest.raises(NoLivePrice, match=r"overview\.md answered HTTP 404"):
+    """No page for the model is no price for it; it is not a page that is down."""
+    with pytest.raises(NoLivePrice, match=r"overview\.md is not there \(HTTP 404\)") as gone:
         read_live(
             "anthropic",
             "claude-nope-9",
             client=_client(lambda _: httpx.Response(404, text="Not found"), []),
         )
+    assert not isinstance(gone.value, api_prices.PageUnreadable)
 
 
 def test_a_page_that_does_not_answer_says_which_host() -> None:
     def refuse(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("no route", request=request)
 
-    with pytest.raises(NoLivePrice, match=r"developers\.openai\.com did not answer \(ConnectError\)"):
+    with pytest.raises(
+        api_prices.PageUnreadable, match=r"developers\.openai\.com did not answer \(ConnectError\)"
+    ):
         read_live("openai", "gpt-4o-mini", client=_client(refuse, []))
+
+
+def test_a_page_that_answers_with_an_error_is_unreadable() -> None:
+    with pytest.raises(api_prices.PageUnreadable, match="answered HTTP 503"):
+        read_live(
+            "groq",
+            "qwen/qwen3.8-27b",
+            client=_client(lambda _: httpx.Response(503, text="busy"), []),
+        )
+
+
+def test_a_claude_name_no_page_could_have_is_refused_before_any_fetch() -> None:
+    seen: list[httpx.Request] = []
+
+    with pytest.raises(NoLivePrice, match="not a Claude model name a page could be found by"):
+        read_live(
+            "anthropic", "claude-../../x", client=_client(lambda _: httpx.Response(200), seen)
+        )
+    assert seen == []
 
 
 @pytest.mark.parametrize("provider", ["openai-compatible", "vllm", "ollama"])
@@ -303,7 +331,6 @@ def test_a_free_model_is_never_priced_and_a_paid_one_prints_where_its_price_came
         "price of qwen/qwen3.8-27b on groq: $0.8 in and $4 out per million tokens, read live "
         "from https://console.groq.com/docs/models.md"
     ) in said
-    assert cli_module._live_price(paid, "llama-3.3-70b", task="t") == (
-        None,
-        "the test pages do not list llama-3.3-70b on groq",
-    )
+    row, why = cli_module._live_price(paid, "llama-3.3-70b", task="t")
+    assert row is None
+    assert str(why) == "the test pages do not list llama-3.3-70b on groq"

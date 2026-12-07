@@ -40,6 +40,11 @@ class NoLivePrice(ValueError):  # noqa: N818
     """Why the model's price could not be read live, in words for the user."""
 
 
+class PageUnreadable(NoLivePrice):
+    """The page did not answer, or answered with an error: every model of the provider
+    has no price until it answers."""
+
+
 def read(provider: str, model: str, *, client: httpx.Client | None = None) -> Host:
     """The model's per-token price as its provider's page lists it today. Raises
     NoLivePrice with the reason when the page cannot be read or does not list it."""
@@ -62,24 +67,33 @@ def read(provider: str, model: str, *, client: httpx.Client | None = None) -> Ho
 def page_for(provider: str, model: str) -> str:
     """The page a provider's price is read from; Anthropic has one page per model."""
     if provider == "anthropic":
-        return PAGES[provider].format(slug=_DATED.sub("", model.removeprefix("claude-")))
+        slug = _DATED.sub("", model.removeprefix("claude-"))
+        if not re.fullmatch(r"[a-z0-9][a-z0-9.-]*", slug):
+            raise NoLivePrice(f"{model} is not a Claude model name a page could be found by")
+        return PAGES[provider].format(slug=slug)
     return PAGES[provider]
 
 
 def _fetch(url: str, client: httpx.Client | None) -> str:
-    own = client or httpx.Client(
-        timeout=TIMEOUT, follow_redirects=True, headers={"User-Agent": USER_AGENT}
-    )
     try:
-        response = own.get(url)
-    except httpx.HTTPError as exc:
-        raise NoLivePrice(f"{urlsplit(url).netloc} did not answer ({type(exc).__name__})") from exc
-    finally:
-        if client is None:
-            own.close()
+        own = client or httpx.Client(
+            timeout=TIMEOUT, follow_redirects=True, headers={"User-Agent": USER_AGENT}
+        )
+        try:
+            response = own.get(url)
+            text = response.text
+        finally:
+            if client is None:
+                own.close()
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError, OSError) as exc:
+        raise PageUnreadable(
+            f"{urlsplit(url).netloc} did not answer ({type(exc).__name__})"
+        ) from exc
+    if response.status_code == 404:
+        raise NoLivePrice(f"{url} is not there (HTTP 404)")
     if response.status_code != 200:
-        raise NoLivePrice(f"{url} answered HTTP {response.status_code}")
-    return response.text
+        raise PageUnreadable(f"{url} answered HTTP {response.status_code}")
+    return text
 
 
 def _cells(line: str) -> list[str]:
@@ -180,8 +194,10 @@ def _groq(text: str, model: str, url: str) -> tuple[float, float]:
         for row in table[1:]:
             if len(row) <= max(name, price):
                 continue
-            # The cell is a link to the model's page, then its ID.
-            found = re.search(r"\)([^()\s]+)\s*$", row[name])
+            # The cell links to the model's page by its ID; a badge can follow the ID.
+            found = re.search(r"\(/docs/model/([^)\s]+)\)", row[name]) or re.search(
+                r"\)([^()\s]+)\s*$", row[name]
+            )
             if (found.group(1) if found else row[name]).lower() != model.lower():
                 continue
             priced = re.search(r"\$\s*([0-9.,]+)\s*input\s*\$\s*([0-9.,]+)\s*output", row[price])
@@ -240,4 +256,4 @@ _PARSERS: dict[str, Callable[[str, str, str], tuple[float, float]]] = {
     "deepseek": _deepseek,
 }
 
-__all__ = ["PAGES", "NoLivePrice", "page_for", "read"]
+__all__ = ["PAGES", "NoLivePrice", "PageUnreadable", "page_for", "read"]
