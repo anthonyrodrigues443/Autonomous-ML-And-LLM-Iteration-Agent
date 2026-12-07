@@ -827,6 +827,7 @@ def test_a_run_that_is_refused_leaves_no_run_folder_behind(
     _write_tiny_csv(data)
     dot = tmp_path / "dot"
     monkeypatch.delenv("E2B_API_KEY", raising=False)
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("ITERATE_RUNS_DIR", str(dot / "runs"))
     get_settings.cache_clear()
     try:
