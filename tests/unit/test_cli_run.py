@@ -1455,11 +1455,12 @@ def test_the_exported_target_key_is_the_model_under_tests_alone(
 def test_a_key_the_provider_refuses_stops_the_run_before_anything_is_written(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import httpx
     from openai import AuthenticationError
 
     def refuses(provider: Any, timeout: float, model: str | None) -> None:
-        response = type("R", (), {"request": None, "status_code": 401, "headers": {}})()
-        raise AuthenticationError("bad key", response=response, body=None)
+        request = httpx.Request("GET", "https://api.groq.com/openai/v1/models")
+        raise AuthenticationError("bad key", response=httpx.Response(401, request=request), body=None)
 
     monkeypatch.setattr("iterate.llm.factory._list_models", refuses)
     result, _ = _prompt_run(

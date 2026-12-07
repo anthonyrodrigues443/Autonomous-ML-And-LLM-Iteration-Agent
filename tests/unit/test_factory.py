@@ -186,16 +186,18 @@ def test_a_name_iterate_does_not_know_is_refused_with_the_names_it_does() -> Non
 
 
 def test_a_refused_key_is_a_reason_and_a_provider_out_of_reach_is_not() -> None:
+    import httpx
     from openai import APIConnectionError, AuthenticationError
 
     found = _provider("groq", settings=_settings(groq_api_key="gsk-wrong"))
-    response = SimpleNamespace(request=None, status_code=401, headers={})
+    request = httpx.Request("GET", "https://api.groq.com/openai/v1/models")
+    response = httpx.Response(401, request=request)
 
     def refuses(provider: factory.Provider, timeout: float, model: str | None) -> None:
-        raise AuthenticationError("bad key", response=response, body=None)  # type: ignore[arg-type]
+        raise AuthenticationError("bad key", response=response, body=None)
 
     def unreachable(provider: factory.Provider, timeout: float, model: str | None) -> None:
-        raise APIConnectionError(request=None)  # type: ignore[arg-type]
+        raise APIConnectionError(request=request)
 
     why = factory.refused_key(found, lister=refuses)
     assert why == (
