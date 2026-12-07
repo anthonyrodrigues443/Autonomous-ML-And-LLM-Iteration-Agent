@@ -28,7 +28,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
-import click
 import typer
 from rich.console import Console
 from rich.logging import RichHandler
@@ -791,6 +790,7 @@ def _install_saved_packages(*, install: bool | None, compute: str | None) -> Non
 
 @app.command()
 def run(
+    ctx: typer.Context,
     data: Path | None = typer.Option(
         None,
         "--data",
@@ -1452,8 +1452,7 @@ def run(
         # A crash, an interrupt or an early exit unwinds through the command's context;
         # os._exit and an unhandled signal do not, and only the run's own kernels hold
         # the token that reads an open row.
-        if (context := click.get_current_context(silent=True)) is not None:
-            context.call_on_close(ledger.close)
+        ctx.call_on_close(ledger.close)
     elif prepared is not None:
         model_target = _image_target(prepared, metric=metric, average=average)
     else:
