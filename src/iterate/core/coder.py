@@ -404,10 +404,14 @@ class CodingAgent:
             probs = self._kernel.read_output(codegen.PROBABILITIES_CSV)
             # A probability metric with no probabilities is as empty-handed as no
             # predictions at all, so it takes the floor path too.
-            unusable = _validate_predictions(preds, dataset.n_test) is not None or (
-                requires_proba(self._metric)
-                and _validate_probabilities(probs, dataset.n_test) is not None
-            )
+            unusable = self._unusable(preds, probs, dataset.n_test)
+            # Only a submit that finished before the stop is scored: the floor and the
+            # carried code would call the model again, and what a cell wrote after the
+            # stop did not come from it.
+            if (spent := self._budget_spent()) is not None and not self._submitted_whole(
+                preds, unusable=unusable
+            ):
+                return _not_scored(experiment_id, spent, cells)
             missed = self._kernel.read_output(codegen.NO_REPLY_TXT) if unusable else None
             if unusable and missed is None:
                 self._bank_floor(
@@ -418,20 +422,16 @@ class CodingAgent:
                 )
                 preds = self._kernel.read_output(codegen.PREDICTIONS_CSV)
                 probs = self._kernel.read_output(codegen.PROBABILITIES_CSV)
-                # The carried code asks the provider too.
+                # The carried code asks the provider too, and the budget can stop it.
                 missed = self._kernel.read_output(codegen.NO_REPLY_TXT)
+                if (spent := self._budget_spent()) is not None and not self._submitted_whole(
+                    preds, unusable=self._unusable(preds, probs, dataset.n_test)
+                ):
+                    return _not_scored(experiment_id, spent, cells)
             if missed is not None:
                 # The prompts were not answered in full, and a floor banked in their
                 # place would be credited to the brief.
-                return CodingResult(
-                    result=ExperimentResult(
-                        experiment_id=experiment_id,
-                        error=f"not scored: {missed.decode(errors='replace')}",
-                        logs=_tail("\n".join(c.stdout for c in cells if c.stdout)) or None,
-                    ),
-                    cells=cells,
-                    predictions_sha256=None,
-                )
+                return _not_scored(experiment_id, missed, cells)
             result = codegen.score_predictions(
                 dataset,
                 preds,
@@ -488,6 +488,30 @@ class CodingAgent:
                 self._controller.live_cells = None
             self._kernel.close()
 
+    def _unusable(self, preds: bytes | None, probs: bytes | None, n_test: int) -> bool:
+        return _validate_predictions(preds, n_test) is not None or (
+            requires_proba(self._metric) and _validate_probabilities(probs, n_test) is not None
+        )
+
+    def _budget_spent(self) -> bytes | None:
+        """Why the session's calls to the model under test were stopped for money, or
+        None. Only a prompt session calls a model it pays for."""
+        if self._family != "prompt":
+            return None
+        return self._kernel.read_output(codegen.TUNING_BUDGET_TXT)
+
+    def _submitted_whole(self, preds: bytes | None, *, unusable: bool) -> bool:
+        """Whether the predictions on disk are the ones a finished `submit()` wrote: its
+        prompt.json holds their fingerprint. The floor's prompt.json holds none."""
+        if unusable:
+            return False
+        submitted = self._kernel.read_output(codegen.PROMPT_JSON)
+        try:
+            recorded = json.loads(submitted or b"{}").get("answers_sha256")
+        except (ValueError, TypeError, AttributeError):
+            return False
+        return bool(recorded) and not codegen.submission_was_swapped(submitted, preds)
+
     def _keep(self, recipe_json: bytes, experiment_id: str) -> None:
         """The network recipe.json names, copied out before `close()` deletes the kernel's
         folder, and only when its digest is the recorded one."""
@@ -518,7 +542,7 @@ class CodingAgent:
         experiment_id: str = "inspect",
         max_cells: int = 6,
     ) -> str:
-        """A free look at the data: run cells that PRINT, return what they printed.
+        """An unscored look at the data: run cells that PRINT, return what they printed.
 
         Not an experiment: no predictions, no floor, no score, no `Experiment`.
         The findings travel the Researcher's seam, as text folded into the next
@@ -622,6 +646,11 @@ class CodingAgent:
                     )
                 self._controller.status = f"session {experiment_id}: model writing the next cell"
             if work >= self._deadline_seconds:
+                break
+            if self._budget_spent() is not None:
+                log.info(
+                    "coder[%s]: the tuning spend stopped a pass; ending the session", experiment_id
+                )
                 break
             if time.monotonic() - session_start >= self._wall_ceiling_seconds:
                 log.info(
@@ -1395,6 +1424,18 @@ def _tail(text: str, limit: int = _OBSERVATION_TAIL) -> str:
     if len(text) <= limit:
         return text
     return "...(truncated)\n" + text[-limit:]
+
+
+def _not_scored(experiment_id: str, why: bytes, cells: list[Cell]) -> CodingResult:
+    return CodingResult(
+        result=ExperimentResult(
+            experiment_id=experiment_id,
+            error=f"not scored: {why.decode(errors='replace')}",
+            logs=_tail("\n".join(c.stdout for c in cells if c.stdout)) or None,
+        ),
+        cells=cells,
+        predictions_sha256=None,
+    )
 
 
 __all__ = [

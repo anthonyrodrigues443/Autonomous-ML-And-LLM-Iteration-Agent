@@ -458,30 +458,53 @@ def _stub_run_supervised(
     invoke_hook: bool = False,
     stopped_because: str = "max_iterations",
     refusals: tuple[tuple[str, float, str], ...] = (),
+    on_target: Any = None,
+    winner_prompt: dict[str, Any] | None = None,
+    answer: str | None = None,
+    answer_usage: tuple[int, int] = (1000, 10),
+    on_loop: Any = None,
 ) -> dict[str, Any]:
     """Stub the code path's heavy bits; capture which client each agent received.
 
     With ``invoke_hook``, the fake loop calls ``on_experiment`` once with a finished
     cells-experiment and returns an EMPTY history — so any notebook on disk can only
     have come from the incremental hook, never the end-of-run writer. ``refusals`` are
-    recorded on the wall the CLI handed the loop, as the Supervisor would."""
-    captured: dict[str, Any] = {}
+    recorded on the wall the CLI handed the loop, as the Supervisor would. ``on_target``
+    is called with the target the loop was handed, as a pass of the loop would use it.
+    ``winner_prompt`` makes the loop end with a winner whose prompt.json is the starting
+    prompt with these fields beside it, so the run re-scores it. ``answer`` is what the
+    model under test answers every record with, billed at ``answer_usage`` tokens in and
+    out; with none, a call to it fails the test. ``on_loop`` is called with the loop's
+    keyword arguments and its result as the loop returns. What the local kernel was built
+    with is kept, never started."""
+    from iterate.schemas.llm import ChatResponse, ToolCall, Usage
+
+    captured: dict[str, Any] = {"target_calls": 0}
 
     class _FakeClient:
-        def __init__(self, think: bool) -> None:
+        def __init__(self, think: bool, answers: bool = False) -> None:
             self.think = think
+            self.answers = answers
 
         @property
         def model(self) -> str:
             return "fake"
 
         def chat(self, *a: Any, **kw: Any) -> Any:
-            raise AssertionError("LLM client should not be invoked in this test")
+            if not self.answers or answer is None:
+                raise AssertionError("LLM client should not be invoked in this test")
+            captured["target_calls"] += 1
+            return ChatResponse(
+                model="fake",
+                tool_calls=[ToolCall(id="1", name="answer", arguments={"value": answer})],
+                usage=Usage(prompt_tokens=answer_usage[0], completion_tokens=answer_usage[1]),
+            )
 
     def _fake_build_client(name: str, **kw: Any) -> _FakeClient:
-        # The first client a run builds is the harness's.
+        # The first client a run builds is the harness's; the model under test's come after.
+        answers = "harness" in captured and not kw.get("think")
         captured.setdefault("harness", {"backend": name, **kw})
-        return _FakeClient(think=kw.get("think", False))
+        return _FakeClient(think=kw.get("think", False), answers=answers)
 
     def _fake_run_supervised(
         *,
@@ -495,6 +518,7 @@ def _stub_run_supervised(
         summarizer: Any = None,
         on_experiment: Any = None,
         controller: Any = None,
+        tuning_stop: Any = None,
         # **kwargs so adding a loop parameter does not break every CLI test; the
         # ones these tests assert on are named explicitly above.
         **kwargs: Any,
@@ -502,6 +526,11 @@ def _stub_run_supervised(
         from iterate.core.orchestrator import RunResult
         from iterate.schemas.experiment import Candidate, Experiment
 
+        captured["target"] = target
+        captured["terminator"] = terminator
+        captured["tuning_stop"] = tuning_stop
+        captured["tuning_check"] = kwargs.get("tuning_check")
+        captured["tuning_top_up"] = kwargs.get("tuning_top_up")
         coder = make_coder()
         captured["coder"] = coder
         captured["kernel"] = coder._kernel
@@ -547,20 +576,56 @@ def _stub_run_supervised(
                 ),
             )
             on_experiment(experiment=exp, baseline=baseline, is_best=True, run_id="t")
-        return RunResult(
+        if on_target is not None:
+            on_target(target)
+        best = None
+        if winner_prompt is not None:
+            from iterate.core import codegen
+
+            best = Experiment(
+                candidate=Candidate(
+                    description="the winner", changes={"system": "s"}, rationale="r"
+                ),
+                target="prompt",
+                hypothesis="h",
+                status="completed",
+                iteration=1,
+                result=ExperimentResult(
+                    experiment_id="w",
+                    metrics=Metrics(
+                        values={"f1": 0.9}, primary="f1", direction="maximize", n_samples=2
+                    ),
+                    artifacts={
+                        codegen.PROMPT_JSON: json.dumps(
+                            {**target.baseline_prompt.as_dict(), **winner_prompt}
+                        )
+                    },
+                ),
+            )
+        result = RunResult(
             baseline=baseline,
             history=[],
-            best=None,
+            best=best,
             stopped_because=stopped_because,
             run_id="t",
         )
+        if on_loop is not None:
+            on_loop({"controller": controller, "target": target, **kwargs}, result)
+        return result
 
     # run() imports these lazily — patch at the source modules.
+    import iterate.adapters.compute.kernel as kernel_module
     import iterate.core.agent_loop as loop_module
     import iterate.llm.factory as factory_module
 
+    class _KeptKernel(kernel_module.LocalKernel):
+        def __init__(self, **kwargs: Any) -> None:
+            captured["kernel_kwargs"] = kwargs
+            super().__init__(**kwargs)
+
     monkeypatch.setattr(factory_module, "build_client", _fake_build_client)
     monkeypatch.setattr(loop_module, "run_supervised", _fake_run_supervised)
+    monkeypatch.setattr(kernel_module, "LocalKernel", _KeptKernel)
     return captured
 
 
@@ -762,6 +827,7 @@ def test_a_run_that_is_refused_leaves_no_run_folder_behind(
     _write_tiny_csv(data)
     dot = tmp_path / "dot"
     monkeypatch.delenv("E2B_API_KEY", raising=False)
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("ITERATE_RUNS_DIR", str(dot / "runs"))
     get_settings.cache_clear()
     try:
@@ -1094,10 +1160,13 @@ def _prompt_run(
     *,
     env: dict[str, str] | None = None,
     saved: dict[str, Any] | None = None,
+    task: str | None = "say whether the comment is toxic",
+    **stub: Any,
 ) -> tuple[Any, dict[str, Any]]:
     """A prompt run with no provider key in the environment but the ones given, in a
     folder of its own. Returns the CLI result and what the prompt target was built
-    with; the run is stubbed, so nothing is called."""
+    with; the run is stubbed, so nothing is called. ``task`` None makes it a table run;
+    ``stub`` goes to the stubbed loop."""
     from iterate import userconfig
     from iterate.config import get_settings
 
@@ -1135,7 +1204,7 @@ def _prompt_run(
         return real(dataset, **kwargs)
 
     monkeypatch.setattr(cli_module, "_build_prompt_target", spy)
-    captured = _stub_run_supervised(monkeypatch)
+    captured = _stub_run_supervised(monkeypatch, **stub)
     get_settings.cache_clear()
     try:
         result = runner.invoke(
@@ -1143,7 +1212,7 @@ def _prompt_run(
             [
                 "run",
                 *["--data", "eval.csv", "--target", "label", "--metric", "f1"],
-                *["--task", "say whether the comment is toxic"],
+                *(["--task", task] if task is not None else []),
                 *["--no-research", "--plain", "--fresh", "--memory", str(tmp_path / "m.db")],
                 *extra,
             ],
@@ -1152,6 +1221,7 @@ def _prompt_run(
         get_settings.cache_clear()
     built["kernel"] = captured.get("kernel")
     built["harness"] = captured.get("harness")
+    built["loop"] = captured
     return result, built
 
 
@@ -1385,11 +1455,12 @@ def test_the_exported_target_key_is_the_model_under_tests_alone(
 def test_a_key_the_provider_refuses_stops_the_run_before_anything_is_written(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import httpx
     from openai import AuthenticationError
 
     def refuses(provider: Any, timeout: float, model: str | None) -> None:
-        response = type("R", (), {"request": None, "status_code": 401, "headers": {}})()
-        raise AuthenticationError("bad key", response=response, body=None)
+        request = httpx.Request("GET", "https://api.groq.com/openai/v1/models")
+        raise AuthenticationError("bad key", response=httpx.Response(401, request=request), body=None)
 
     monkeypatch.setattr("iterate.llm.factory._list_models", refuses)
     result, _ = _prompt_run(
@@ -2043,7 +2114,7 @@ def test_a_claude_model_a_prompt_run_cannot_ask_is_refused_up_front(
     )
     text = _refused(result, tmp_path)
     assert f"{model} {said}" in text
-    assert "Pick claude-haiku-4-5, claude-sonnet-5 or claude-opus-5" in text
+    assert "Pick claude-haiku-4-5, claude-haiku-5-5, claude-sonnet-5 or claude-opus-5" in text
 
 
 def test_a_claude_model_the_key_is_not_served_is_refused_up_front(
@@ -2704,12 +2775,17 @@ def test_the_size_of_the_starting_prompt_is_read_for_the_estimate(tmp_path: Path
 
 
 def _baseline_price(family: str, rate: int, **facts_kw: Any) -> tuple[float, str]:
-    """What the shipped table says the family's baseline costs, so the tests own no
-    dollar figure the next snapshot refresh would move."""
+    """What the run's table says the family's baseline costs, a prompt's model at the
+    rate the test pages list, so the tests own no dollar figure a price change moves."""
     from iterate.core import serving
+    from tests.unit.price_fixtures import live_price_row
 
     facts = serving.baseline_facts(family, **facts_kw)
-    chosen = serving.profile(facts, rate, serving.load_prices()).chosen
+    prices = serving.load_prices()
+    if family == "prompt":
+        row = live_price_row(facts_kw["provider"], facts_kw["model"])
+        prices = prices.model_copy(update={"api_models": [row]})
+    chosen = serving.profile(facts, rate, prices).chosen
     assert chosen is not None
     return chosen.usd_per_month, chosen.host.label
 
@@ -3160,3 +3236,1461 @@ def test_the_summary_shows_the_common_records_comparison_it_banked_on(
     text = " ".join(_plain(captured.get()).split())
     assert "(0.6875 vs 0.6250 on common records)" in text
     assert "the loop weighed it against the best so far on the records both got answers for" in text
+
+
+# ─── the tuning spend, shown and capped (v0.7 Day 7) ──────────────────────
+
+_QWEN = ["--target-backend", "groq", "--target-model", "qwen/qwen3.8-27b"]
+_LLAMA = ["--target-backend", "groq", "--target-model", "llama-3.3-70b"]
+_GROQ_KEY = {"GROQ_API_KEY": "gsk-test"}
+
+
+def _said(result: Any) -> str:
+    return " ".join(_plain(result.output).split())
+
+
+def _row(tmp_path: Path, run: str) -> dict[str, Any]:
+    import sqlite3
+
+    conn = sqlite3.connect(tmp_path / ".iterate" / "prompt-answers.db")
+    conn.row_factory = sqlite3.Row
+    found = conn.execute("SELECT * FROM tuning_runs WHERE run = ?", (run,)).fetchone()
+    assert found is not None
+    return dict(found)
+
+
+def _spend(calls: int, *, prompt_tokens: int = 1000, completion_tokens: int = 10) -> Any:
+    """A loop that paid for ``calls`` replies, counted the way a pass counts them."""
+
+    def spend(target: Any) -> None:
+        from iterate.core.prompt_runtime import AnswerCache
+        from iterate.core.spend import SpendLedger
+        from iterate.llm import factory
+
+        ledger = SpendLedger.attach(AnswerCache(target._cache_path), target._run)
+        assert ledger is not None
+        scope = factory.cache_scope(target._target_backend, target._target_base_url)
+        for _ in range(calls):
+            ledger.record(scope, target._target_model, prompt_tokens, completion_tokens)
+
+    return spend
+
+
+@pytest.mark.parametrize("budget", ["0", "-1", "nan", "inf"])
+def test_a_tuning_budget_that_is_not_dollars_above_zero_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, budget: str
+) -> None:
+    result, _ = _prompt_run(
+        tmp_path, monkeypatch, [*_QWEN, "--tuning-budget", budget], env=_GROQ_KEY
+    )
+    assert f"--tuning-budget is dollars above zero, got {budget}" in _refused(result, tmp_path)
+
+
+def test_a_tuning_budget_on_a_run_with_no_task_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result, _ = _prompt_run(tmp_path, monkeypatch, ["--tuning-budget", "5"], task=None)
+    assert (
+        "--tuning-budget counts calls to the model under test, which only a prompt run (--task) has"
+    ) in _refused(result, tmp_path)
+
+
+def test_a_prompt_run_on_the_spec_lane_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It would spend a paid pass on an empty prompt for every estimator it picked."""
+    result, _ = _prompt_run(tmp_path, monkeypatch, [*_QWEN, "--spec"], env=_GROQ_KEY)
+    assert (
+        "--spec picks a table estimator from a fixed list, and a prompt run writes and "
+        "scores prompts. Drop --spec"
+    ) in _refused(result, tmp_path)
+
+
+def test_a_paid_model_with_no_price_is_refused_under_a_tuning_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result, _ = _prompt_run(tmp_path, monkeypatch, [*_LLAMA, "--tuning-budget", "5"], env=_GROQ_KEY)
+    assert (
+        "no live price for llama-3.3-70b on groq: the test pages do not list llama-3.3-70b on "
+        "groq. --tuning-budget cannot count dollars without one. Drop --tuning-budget, or pick "
+        "a model its provider's page lists"
+    ) in _refused(result, tmp_path)
+
+
+def test_a_budget_under_the_baseline_and_the_rescore_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result, _ = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        [*_QWEN, "--loop-holdout", "2", "--tuning-budget", "0.00001"],
+        env=_GROQ_KEY,
+    )
+    said = _refused(result, tmp_path)
+    assert (
+        "the baseline pass, one typical experiment, room for the calls in flight and the "
+        "winner's re-score come to about $"
+    ) in said
+    assert said.endswith("above your --tuning-budget of $0.00001. Raise it")
+    # The estimate it was refused on was printed first.
+    assert "tuning spend estimate, calls to groq qwen/qwen3.8-27b only" in said
+
+
+@pytest.mark.parametrize(
+    ("backend", "model", "env"),
+    [
+        ("groq", "openai/gpt-oss-20b", _GROQ_KEY),
+        ("groq", "openai/gpt-oss-120b", _GROQ_KEY),
+        ("openai", "gpt-5-mini", {"OPENAI_API_KEY": "sk-test"}),
+        # Named before the key is looked at, since no key makes it callable.
+        ("groq", "openai/gpt-oss-20b", {}),
+    ],
+)
+def test_a_model_that_reasons_past_the_answer_cap_is_refused_as_the_model_under_test(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    backend: str,
+    model: str,
+    env: dict[str, str],
+) -> None:
+    result, _ = _prompt_run(
+        tmp_path, monkeypatch, ["--target-backend", backend, "--target-model", model], env=env
+    )
+    said = _refused(result, tmp_path)
+    assert f"{backend} {model} reasons before it answers" in said
+    assert "Day 8 makes" in said
+
+
+def test_the_estimate_prints_before_a_priced_paid_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result, _ = _prompt_run(tmp_path, monkeypatch, [*_QWEN, "--loop-holdout", "2"], env=_GROQ_KEY)
+    assert result.exit_code == 0, result.output
+    said = _said(result)
+    assert (
+        "tuning spend estimate, calls to groq qwen/qwen3.8-27b only (price read live 2026-09-30):"
+        in said
+    )
+    assert "baseline: 2 calls, $" in said
+    assert "(0 of 2 already cached)" in said
+    assert "the winner's re-score: 4 calls, $" in said
+    assert "only --tuning-budget bounds it" in said
+    assert "--tuning-budget $" not in said
+    # Printed above the archive, before the run folder is made.
+    assert said.index("tuning spend estimate") < said.index("scoring candidates on 2 of 6")
+
+
+def test_the_estimate_says_what_a_budget_holds_for_the_rescore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result, _ = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        [*_QWEN, "--loop-holdout", "2", "--tuning-budget", "5"],
+        env=_GROQ_KEY,
+    )
+    assert result.exit_code == 0, result.output
+    assert "--tuning-budget $5: about $" in _said(result)
+    assert "of it is held for the winner's re-score" in _said(result)
+
+
+def test_no_estimate_prints_for_a_model_on_ollama(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result, _ = _prompt_run(tmp_path, monkeypatch, ["--target-model", "gemma4:12b"])
+    assert result.exit_code == 0, result.output
+    assert "tuning spend estimate" not in _said(result)
+    assert "nothing to count" not in _said(result)
+
+
+def test_ollama_under_a_tuning_budget_says_there_is_nothing_to_count_and_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result, built = _prompt_run(
+        tmp_path, monkeypatch, ["--target-model", "gemma4:12b", "--tuning-budget", "5"]
+    )
+    assert result.exit_code == 0, result.output
+    said = _said(result)
+    assert (
+        "--tuning-budget: gemma4:12b on ollama has no API fees here, so there is nothing to count"
+    ) in said
+    assert "tuning spend estimate" not in said
+    row = _row(tmp_path, built["run"])
+    assert (row["cap_usd"], row["usd_per_1m_in"], row["usd_per_1m_out"]) == (None, None, None)
+    assert row["budget_usd"] is None
+    # No estimate to size an experiment by: the loop weighs one pass over its slice.
+    loop = built["loop"]
+    assert loop["tuning_stop"].__self__._pass_calls == loop["dataset"].n_test == 6
+
+
+def test_a_paid_model_with_no_price_says_so_and_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result, _ = _prompt_run(tmp_path, monkeypatch, _LLAMA, env=_GROQ_KEY)
+    assert result.exit_code == 0, result.output
+    said = _said(result)
+    assert (
+        "no live price for llama-3.3-70b on groq (the test pages do not list llama-3.3-70b on "
+        "groq): the tuning spend cannot be estimated"
+    ) in said
+    assert "tuning spend estimate" not in said
+
+
+def test_one_run_token_reaches_the_target_the_kernel_the_terminator_and_the_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from iterate.core.prompt_runtime import TUNING_RUN_ENV
+    from iterate.core.terminator import TuningBudget
+
+    result, built = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        [*_QWEN, "--loop-holdout", "2", "--tuning-budget", "5"],
+        env=_GROQ_KEY,
+    )
+    assert result.exit_code == 0, result.output
+    loop = built["loop"]
+    token = built["run"]
+    assert re.fullmatch(r"[0-9a-f]{32}", token)
+    assert loop["target"]._run == token
+    assert loop["kernel_kwargs"]["env"] == {TUNING_RUN_ENV: token}
+    assert loop["tuning_stop"].__self__.run == token
+    stops = [t for t in loop["terminator"]._terminators if isinstance(t, TuningBudget)]
+    assert len(stops) == 1
+    assert stops[0]._stop_reason.__self__.run == token
+
+    row = _row(tmp_path, token)
+    assert (row["provider"], row["model"]) == ("groq", "qwen/qwen3.8-27b")
+    assert (row["usd_per_1m_in"], row["usd_per_1m_out"], row["prices_read_on"]) == (
+        0.8,
+        4.0,
+        "2026-09-30",
+    )
+    # The loop's cap is the budget less what is held for the re-score: with no winner
+    # there is no re-score to raise it for.
+    assert 4.9 < row["cap_usd"] < 5.0
+    assert row["reserve_usd"] > 0
+    assert row["call_usd"] > 0
+    assert row["closed_at"] is not None
+
+
+def test_the_loops_cap_holds_back_the_rescores_share(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: dict[str, Any] = {}
+
+    def cap(target: Any) -> None:
+        seen.update(_row(tmp_path, target._run))
+
+    result, _ = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        [*_QWEN, "--loop-holdout", "2", "--tuning-budget", "5"],
+        env=_GROQ_KEY,
+        on_target=cap,
+    )
+    assert result.exit_code == 0, result.output
+    assert 4.9 < seen["cap_usd"] < 5.0
+    assert seen["budget_usd"] == pytest.approx(5.0)
+    assert seen["closed_at"] is None
+
+
+def test_a_refusal_inside_the_loop_names_the_budget_the_user_typed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The kernel reads the run's row: it names the $5 typed, not the loop's share of it,
+    and says what of the $5 is held for the winner's re-score."""
+    from iterate.core.prompt_runtime import AnswerCache, TuningBudgetSpent
+    from iterate.core.spend import SpendLedger
+
+    refused: list[str] = []
+
+    def too_big(target: Any) -> None:
+        kernel = SpendLedger.attach(AnswerCache(target._cache_path), target._run)
+        assert kernel is not None
+        with pytest.raises(TuningBudgetSpent) as raised:
+            kernel.admit(10_000_000)
+        refused.append(str(raised.value))
+
+    result, _ = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        [*_QWEN, "--loop-holdout", "2", "--tuning-budget", "5"],
+        env=_GROQ_KEY,
+        on_target=too_big,
+    )
+    assert result.exit_code == 0, result.output
+    assert len(refused) == 1
+    assert refused[0].startswith("the tuning budget of $5 cannot pay for this pass: 10,000,000 ")
+    assert re.search(
+        r"; \$4\.\d+ is left, and \$0\.\d+ more is held for the winner's re-score$", refused[0]
+    )
+
+
+def test_the_loop_weighs_a_typical_experiment_not_one_pass_over_the_slice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What is left pays for fifty passes over the 2-record slice and a fifth of a
+    typical experiment's samples and submit: the loop stops."""
+    from iterate.core import tuning
+
+    result, built = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        [*_QWEN, "--loop-holdout", "2", "--tuning-budget", "5"],
+        env=_GROQ_KEY,
+    )
+    assert result.exit_code == 0, result.output
+    ledger = built["loop"]["tuning_stop"].__self__
+    typical = tuning.SAMPLE_CALLS[1] + round(tuning.SUBMIT_CALLS_PER_RECORD[0] * 2)
+    assert ledger._pass_calls == typical
+
+    each = ledger.average_call_usd()
+    ledger.set_cap(ledger.spent() + ledger.reserve() + 100 * each)
+
+    assert ledger.stop_reason() == "tuning_budget"
+    assert f"cannot pay for another experiment of about {typical} calls" in ledger.stopped()[1]
+
+
+def test_a_capped_run_whose_spend_cannot_be_counted_stops_before_the_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Below the archive: the db every prompt run opens could not take the run's row."""
+    from iterate.core import prompt_runtime, spend
+
+    def cannot(*args: Any, **kwargs: Any) -> Any:
+        raise prompt_runtime.TuningBudgetSpent(
+            "the tuning budget cannot be counted: the answer cache at x cannot be opened"
+        )
+
+    monkeypatch.setattr(spend.SpendLedger, "open", cannot)
+    result, built = _prompt_run(
+        tmp_path, monkeypatch, [*_QWEN, "--tuning-budget", "5"], env=_GROQ_KEY
+    )
+    assert result.exit_code == 1
+    assert "the tuning budget cannot be counted: the answer cache at x cannot be opened" in _said(
+        result
+    )
+    assert "target" not in built["loop"]
+
+
+def test_a_table_run_hands_its_kernel_no_run_and_its_loop_no_spend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from iterate.core.terminator import TuningBudget
+
+    result, built = _prompt_run(tmp_path, monkeypatch, [], task=None)
+    assert result.exit_code == 0, result.output
+    loop = built["loop"]
+    assert loop["kernel_kwargs"]["env"] is None
+    assert loop["tuning_stop"] is None
+    assert not any(isinstance(t, TuningBudget) for t in loop["terminator"]._terminators)
+    assert not (tmp_path / ".iterate" / "prompt-answers.db").exists()
+
+
+def _prompts_yaml(tmp_path: Path) -> dict[str, Any]:
+    import yaml
+
+    return dict(yaml.safe_load((tmp_path / ".iterate" / "runs" / "t" / "prompts.yaml").read_text()))
+
+
+def test_a_run_the_tuning_budget_stopped_says_so_and_what_it_spent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result, _ = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        [*_QWEN, "--tuning-budget", "5"],
+        env=_GROQ_KEY,
+        stopped_because="tuning_budget",
+        on_target=_spend(3),
+    )
+    assert result.exit_code == 0, result.output
+    said = _said(result)
+    # 3 replies of 1,000 tokens in at $0.80 a million and 10 out at $4.
+    assert "stopped: tuning_budget" in said
+    assert (
+        "the tuning budget of $5 cannot pay for another experiment ($0.00252 spent); the run "
+        "kept its best so far. A new run with a higher --tuning-budget starts again from your "
+        "starting prompt"
+    ) in said
+    assert "is spent" not in said
+    assert (
+        "tuning spend: $0.00252 of $5 on groq qwen/qwen3.8-27b, 3 calls, 3k tokens in and 30 "
+        "out, calls to the model under test only"
+    ) in said
+
+    tuning = _prompts_yaml(tmp_path)["tuning"]
+    assert tuning == {
+        "spent_usd": 0.00252,
+        "budget_usd": 5.0,
+        "calls": 3,
+        "tokens_in": 3000,
+        "tokens_out": 30,
+        "prices_read_on": "2026-09-30",
+        "counts": "calls to the model under test only",
+        "by_model": [
+            {
+                "scope": "groq|api.groq.com/openai/v1",
+                "model": "qwen/qwen3.8-27b",
+                "calls": 3,
+                "tokens_in": 3000,
+                "tokens_out": 30,
+                "spent_usd": 0.00252,
+            }
+        ],
+    }
+
+
+def test_a_run_the_providers_spend_limit_stopped_says_what_the_provider_said(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    why = "the provider says this account's spend limit is reached (HTTP 400: blocked_api_access)"
+
+    def stopped(target: Any) -> None:
+        from iterate.core.prompt_runtime import AnswerCache
+        from iterate.core.spend import SpendLedger
+
+        _spend(1)(target)
+        ledger = SpendLedger.attach(AnswerCache(target._cache_path), target._run)
+        assert ledger is not None
+        ledger.stop("provider_spend_limit", why)
+
+    result, _ = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        _QWEN,
+        env=_GROQ_KEY,
+        stopped_because="provider_spend_limit",
+        on_target=stopped,
+    )
+    assert result.exit_code == 0, result.output
+    said = _said(result)
+    assert "stopped: provider_spend_limit" in said
+    assert f"the provider stopped the calls: {why}. The run kept its best so far." in said
+    assert "tuning spend: $0.00084 on groq qwen/qwen3.8-27b, 1 call, 1k tokens in" in said
+
+
+def test_a_run_on_ollama_counts_its_calls_and_no_dollars(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result, _ = _prompt_run(
+        tmp_path, monkeypatch, ["--target-model", "gemma4:12b"], on_target=_spend(2)
+    )
+    assert result.exit_code == 0, result.output
+    assert (
+        "tuning spend: no API fees on ollama gemma4:12b, 2 calls, 2k tokens in and 20 out, "
+        "calls to the model under test only"
+    ) in _said(result)
+    tuning = _prompts_yaml(tmp_path)["tuning"]
+    assert (tuning["spent_usd"], tuning["budget_usd"], tuning["unpriced"]) == (
+        None,
+        None,
+        "no API fees",
+    )
+    assert tuning["by_model"][0]["spent_usd"] is None
+
+
+def test_a_run_on_a_model_with_no_price_counts_its_calls_and_says_why_no_dollars(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result, _ = _prompt_run(tmp_path, monkeypatch, _LLAMA, env=_GROQ_KEY, on_target=_spend(1))
+    assert result.exit_code == 0, result.output
+    assert "tuning spend: no live price on groq llama-3.3-70b, 1 call," in _said(result)
+    assert _prompts_yaml(tmp_path)["tuning"]["unpriced"] == (
+        "no live price for llama-3.3-70b on groq"
+    )
+
+
+def test_a_run_that_paid_for_no_call_prints_no_spend_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result, _ = _prompt_run(tmp_path, monkeypatch, _QWEN, env=_GROQ_KEY)
+    assert result.exit_code == 0, result.output
+    assert "tuning spend:" not in _said(result)
+    tuning = _prompts_yaml(tmp_path)["tuning"]
+    assert (tuning["calls"], tuning["spent_usd"], tuning["by_model"]) == (0, 0.0, [])
+
+
+@pytest.mark.parametrize(
+    ("n", "shown"),
+    [
+        (0, "0"),
+        (950, "950"),
+        (1_000, "1k"),
+        (1_500, "1.5k"),
+        (12_345, "12k"),
+        (999_950, "1M"),
+        (2_612_345, "2.6M"),
+        (61_000_000, "61M"),
+        (3_000_000_000, "3B"),
+    ],
+)
+def test_a_token_count_reads_at_a_glance(n: int, shown: str) -> None:
+    assert cli_module._count(n) == shown
+
+
+def _estimate_inputs(tmp_path: Path) -> dict[str, Any]:
+    from iterate.adapters.data.tabular import load_csv
+    from iterate.core import serving
+    from iterate.llm import factory
+    from tests.unit.price_fixtures import live_price_row
+
+    lines = ["text,label"] + [
+        f"comment {i},{'toxic' if i % 3 == 0 else 'clean'}" for i in range(200)
+    ]
+    (tmp_path / "eval.csv").write_text("\n".join(lines), encoding="utf-8")
+    return {
+        "dataset": load_csv(tmp_path / "eval.csv", target="label"),
+        "under_test": factory.Provider(
+            "groq", base_url="https://api.groq.com/openai/v1", api_key="gsk-test"
+        ),
+        "backend": "groq",
+        "model": "qwen/qwen3.8-27b",
+        "prices": serving.load_prices().model_copy(
+            update={"api_models": [live_price_row("groq", "qwen/qwen3.8-27b")]}
+        ),
+        "task": "say whether the comment is toxic",
+        "prompt_file": None,
+        "metric": "f1",
+        "loop_holdout": 10,
+        "cache_path": tmp_path / "answers.db",
+        "max_iterations": 10,
+        "patience": 3,
+    }
+
+
+def _admit_the_baseline(inputs: dict[str, Any], plan: Any) -> list[str]:
+    """The baseline pass the run sends, through the ledger the run opens, answered at a
+    few tokens a call: pass admission refusing it raises."""
+    import uuid
+
+    from iterate.core import prompt_runtime
+    from iterate.core.prompting import baseline_prompt
+    from iterate.llm import factory
+    from iterate.schemas.llm import ChatResponse, ToolCall, Usage
+    from iterate.targets.prompt import label_set
+
+    dataset, est = inputs["dataset"], plan.estimate
+    labels = label_set(dataset)
+    ledger = cli_module._open_tuning_ledger(
+        inputs["cache_path"], uuid.uuid4().hex, plan, loop_calls=est.baseline_calls
+    )
+
+    class _Answers:
+        model = inputs["model"]
+
+        def chat(self, *a: Any, **kw: Any) -> ChatResponse:
+            return ChatResponse(
+                model=inputs["model"],
+                tool_calls=[ToolCall(id="1", name="answer", arguments={"value": "toxic"})],
+                usage=Usage(prompt_tokens=10, completion_tokens=1),
+            )
+
+    return prompt_runtime.ask(
+        baseline_prompt(inputs["task"], labels),
+        dataset.test_features.head(est.baseline_calls).to_dict(orient="records"),
+        client_factory=_Answers,
+        columns=list(dataset.features),
+        labels=labels,
+        cache=prompt_runtime.AnswerCache(inputs["cache_path"]),
+        cache_scope=factory.cache_scope(inputs["backend"], inputs["under_test"].base_url),
+        model=inputs["model"],
+        ledger=ledger,
+    )
+
+
+def test_a_budget_the_run_starts_on_pays_for_its_baseline_and_one_experiment(
+    tmp_path: Path,
+) -> None:
+    """The refusal before the run asks for the fixed part and one typical experiment by
+    pass admission's own test, so a run never pays for a baseline it cannot try to beat:
+    a hair under is refused above the archive, a budget the baseline alone fits is
+    refused too, and a hair over starts and its baseline is admitted."""
+    import dataclasses
+
+    import typer
+
+    from iterate.core.prompt_runtime import PassTooBig
+
+    inputs = _estimate_inputs(tmp_path)
+    est = cli_module._tuning_estimate(**inputs, budget=None).estimate
+    assert est is not None
+    assert est.fixed == pytest.approx(
+        est.rescore_reserve + est.workers * est.call[1] + est.baseline_uncached * est.call_typ
+    )
+    assert est.needed == pytest.approx(est.fixed + est.experiment_calls[1] * est.call_typ)
+
+    with pytest.raises(typer.BadParameter):
+        cli_module._tuning_estimate(**inputs, budget=est.needed * (1 - 1e-6))
+    # The baseline alone fits, and no experiment after it would.
+    assert est.baseline_fits(est.fixed * (1 + 1e-9))
+    with pytest.raises(typer.BadParameter) as short:
+        cli_module._tuning_estimate(**inputs, budget=est.fixed * (1 + 1e-9))
+    assert "one typical experiment" in str(short.value)
+    assert not (tmp_path / "answers.db").exists()
+
+    # Admission at the baseline still applies the ledger's own test.
+    under = cli_module._tuning_estimate(**inputs, budget=None)
+    with pytest.raises(PassTooBig):
+        _admit_the_baseline(inputs, dataclasses.replace(under, budget=est.fixed * (1 - 1e-6)))
+
+    fits = cli_module._tuning_estimate(**inputs, budget=est.needed * (1 + 1e-9))
+    assert fits.estimate == est
+    assert len(_admit_the_baseline(inputs, fits)) == est.baseline_calls
+
+
+def test_the_whole_holdout_in_the_loop_is_offered_only_where_its_baseline_is_admitted(
+    tmp_path: Path,
+) -> None:
+    """The re-score's share is dearer per record than the baseline's, so here the whole
+    holdout in the loop needs less up front than a slice, though its experiments submit
+    over more records. The advice is priced as --loop-holdout 0 prices it, so a budget it
+    is offered at starts a run whose baseline is admitted."""
+    import typer
+
+    from iterate.core import tuning
+
+    inputs = _estimate_inputs(tmp_path)
+    est = cli_module._tuning_estimate(**inputs, budget=None).estimate
+    whole = cli_module._tuning_estimate(**{**inputs, "loop_holdout": 0}, budget=None).estimate
+    assert est is not None
+    assert whole is not None
+    assert whole.rescore_reserve == 0
+    assert whole.needed < est.needed
+
+    offered = (whole.needed + est.needed) / 2
+    with pytest.raises(typer.BadParameter) as helps:
+        cli_module._tuning_estimate(**inputs, budget=offered)
+    assert (
+        "Raise it, or pass --loop-holdout 0: every candidate is then scored on all 40 holdout "
+        f"records, about {tuning.small_money(whole.needed)} for the baseline, one experiment "
+        "and room for the calls in flight, and there is no re-score to hold"
+    ) in str(helps.value)
+
+    # A hair under what the whole holdout needs, it is not offered.
+    with pytest.raises(typer.BadParameter) as does_not:
+        cli_module._tuning_estimate(**inputs, budget=whole.needed * (1 - 1e-6))
+    assert str(does_not.value).endswith("Raise it")
+    assert not (tmp_path / "answers.db").exists()
+
+    taken = cli_module._tuning_estimate(**{**inputs, "loop_holdout": 0}, budget=offered)
+    assert len(_admit_the_baseline(inputs, taken)) == 40
+
+
+def test_a_budget_under_a_baseline_with_no_rescore_says_the_baseline_alone(
+    tmp_path: Path,
+) -> None:
+    import typer
+
+    inputs = {**_estimate_inputs(tmp_path), "loop_holdout": 0}
+    with pytest.raises(typer.BadParameter) as refused:
+        cli_module._tuning_estimate(**inputs, budget=0.000001)
+    assert str(refused.value).startswith(
+        "the baseline pass, one typical experiment and room for the calls in flight come to about $"
+    )
+    assert str(refused.value).endswith("Raise it")
+
+
+def test_answers_already_cached_are_left_out_of_the_baseline(tmp_path: Path) -> None:
+    from iterate.core.prompt_runtime import AnswerCache
+    from iterate.core.prompting import baseline_prompt
+    from iterate.targets.prompt import answer_keys, label_set
+
+    inputs = _estimate_inputs(tmp_path)
+    dataset = inputs["dataset"]
+    prompt = baseline_prompt(inputs["task"], label_set(dataset))
+    columns = list(dataset.features)
+    first = [
+        prompt.rendered_for(r, columns)
+        for r in dataset.test_features.head(4).to_dict(orient="records")
+    ]
+    cache = AnswerCache(inputs["cache_path"])
+    for key in answer_keys(
+        prompt,
+        first,
+        backend="groq",
+        model="qwen/qwen3.8-27b",
+        base_url="https://api.groq.com/openai/v1",
+    ):
+        cache.put(key, "toxic")
+
+    est = cli_module._tuning_estimate(**inputs, budget=None).estimate
+    assert est is not None
+    assert (est.baseline_calls, est.baseline_cached) == (10, 4)
+
+
+def test_a_premium_tier_is_named_where_a_reply_can_be_billed_above_the_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert cli_module._premium_caveat("anthropic", "claude-opus-5") is not None
+    assert cli_module._premium_caveat("anthropic", "claude-haiku-5-5") is not None
+    assert cli_module._premium_caveat("anthropic", "claude-haiku-4-5") is None
+    assert cli_module._premium_caveat("groq", "qwen/qwen3.8-27b") is None
+    result, _ = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        ["--target-backend", "openai", "--target-model", "gpt-4o-mini"],
+        env={"OPENAI_API_KEY": "sk-test"},
+    )
+    assert result.exit_code == 0, result.output
+    assert (
+        "up to x2 where the OpenAI project's service tier is Fast; the spend counts each reply "
+        "at the rate it was billed"
+    ) in _said(result)
+
+
+def test_a_budget_a_hair_under_what_the_run_needs_writes_nothing_and_one_over_scores_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: dict[str, Any] = {}
+    real = cli_module._tuning_estimate
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        plan = real(*args, **kwargs)
+        seen["estimate"] = plan.estimate
+        return plan
+
+    monkeypatch.setattr(cli_module, "_tuning_estimate", spy)
+    flags = [*_QWEN, "--loop-holdout", "2"]
+    result, _ = _prompt_run(tmp_path, monkeypatch, flags, env=_GROQ_KEY)
+    assert result.exit_code == 0, result.output
+    fixed = seen["estimate"].needed
+
+    result, _ = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        [*flags, "--tuning-budget", repr(fixed * (1 - 1e-6))],
+        env=_GROQ_KEY,
+    )
+    assert (
+        "the baseline pass, one typical experiment, room for the calls in flight and the "
+        "winner's re-score come to about $"
+    ) in _refused(result, tmp_path)
+
+    scored: list[Any] = []
+    result, built = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        [*flags, "--tuning-budget", repr(fixed * (1 + 1e-9))],
+        env=_GROQ_KEY,
+        answer="toxic",
+        answer_usage=(10, 1),
+        on_target=lambda target: scored.append(target.baseline()),
+    )
+    assert result.exit_code == 0, result.output
+    assert scored[0].metrics is not None, scored[0].error
+    assert built["loop"]["target_calls"] == 2
+
+
+def _spend_result(stopped_because: str, *, scored: bool) -> Any:
+    from iterate.core.orchestrator import RunResult
+
+    metrics = (
+        Metrics(values={"f1": 0.7}, primary="f1", direction="maximize", n_samples=2)
+        if scored
+        else None
+    )
+    return RunResult(
+        baseline=ExperimentResult(
+            experiment_id="b", metrics=metrics, error=None if scored else "not scored: x"
+        ),
+        history=[],
+        best=None,
+        stopped_because=stopped_because,
+        run_id="t" if scored else None,
+    )
+
+
+def _spend_said(result: Any, stop: tuple[str, str] | None, usd: float = 0.0) -> str:
+    plan = cli_module._TuningPlan("groq", "qwen/qwen3.8-27b", budget=0.02, free=False)
+    totals = {
+        "requests": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "usd": usd,
+        "by_model": [],
+    }
+    spend = cli_module._TuningSpend(plan=plan, totals=totals, stop=stop, budget=0.02)
+    with cli_module.console.capture() as captured:
+        cli_module._render_summary(result, "f1", tuning=spend)
+    return " ".join(_plain(captured.get()).split())
+
+
+def test_a_baseline_the_tuning_budget_refused_is_said_as_such() -> None:
+    """Nothing was scored: no best was kept and no candidate had a baseline to beat."""
+    said = _spend_said(
+        _spend_result("tuning_budget", scored=False),
+        ("tuning_budget", "the tuning budget of $0.02 cannot pay for this pass"),
+    )
+
+    assert (
+        "the tuning budget of $0.02 cannot pay for the baseline pass ($0.00 spent). Run again "
+        "with a higher --tuning-budget."
+    ) in said
+    assert "kept its best so far" not in said
+    assert "no candidate beat the baseline" not in said
+
+
+def test_a_baseline_the_provider_stopped_keeps_no_best() -> None:
+    why = "the provider says this account's spend limit is reached (HTTP 402)"
+    said = _spend_said(
+        _spend_result("provider_spend_limit", scored=False), ("provider_spend_limit", why)
+    )
+
+    assert f"the provider stopped the calls: {why}." in said
+    assert "kept its best so far" not in said
+    assert "no candidate beat the baseline" not in said
+
+
+def test_a_loop_the_tuning_budget_stopped_still_kept_its_best() -> None:
+    said = _spend_said(_spend_result("tuning_budget", scored=True), None, usd=0.0123)
+
+    assert (
+        "the tuning budget of $0.02 cannot pay for another experiment ($0.0123 spent); the run "
+        "kept its best so far. A new run with a higher --tuning-budget starts again from your "
+        "starting prompt; answers already cached cost it nothing."
+    ) in said
+    assert "Raise --tuning-budget to go further" not in said
+    # Stopped right after the baseline: nothing was tried, so nothing failed to beat it.
+    assert "no candidate was tried: the spend stopped the run after the baseline." in said
+    assert "no candidate beat the baseline." not in said
+
+
+def test_a_loop_the_tuning_budget_stopped_says_the_stop_in_its_own_words() -> None:
+    """A call refused mid-session is not an experiment the budget could not start."""
+    why = "the tuning budget of $0.02 cannot pay for another call: $0.0199 spent so far"
+    said = _spend_said(_spend_result("tuning_budget", scored=True), ("tuning_budget", why))
+
+    assert f"{why}; the run kept its best so far." in said
+    assert "cannot pay for another experiment" not in said
+
+
+def test_the_summary_names_the_budget_the_run_ended_with() -> None:
+    """A budget raised while the run ran is the one the summary names."""
+    plan = cli_module._TuningPlan("groq", "qwen/qwen3.8-27b", budget=0.02, free=False)
+    totals = {
+        "requests": 3,
+        "prompt_tokens": 3000,
+        "completion_tokens": 30,
+        "usd": 0.031,
+        "by_model": [],
+    }
+    spend = cli_module._TuningSpend(plan=plan, totals=totals, stop=None, budget=0.05)
+    with cli_module.console.capture() as captured:
+        cli_module._render_summary(_spend_result("patience", scored=True), "f1", tuning=spend)
+    said = " ".join(_plain(captured.get()).split())
+
+    assert "tuning spend: $0.031 of $0.05 on groq qwen/qwen3.8-27b" in said
+    assert cli_module._tuning_block(spend)["budget_usd"] == 0.05
+
+
+def test_a_baseline_that_failed_for_another_reason_closes_as_before() -> None:
+    said = _spend_said(_spend_result("baseline_failed", scored=False), None)
+
+    assert "cannot pay" not in said
+    assert "no candidate beat the baseline." in said
+
+
+def test_the_loop_reads_the_stored_stop_at_its_baseline_and_weighs_an_experiment_after_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A baseline that failed for any reason but money reads baseline_failed: only a stop
+    the run holds names it. Once the baseline scored, the stop reason weighs the next
+    experiment before any session; the terminator weighs the rest."""
+    from iterate.core.spend import SpendLedger
+    from iterate.core.terminator import TuningBudget
+
+    result, built = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        [*_QWEN, "--loop-holdout", "2", "--tuning-budget", "5"],
+        env=_GROQ_KEY,
+    )
+    assert result.exit_code == 0, result.output
+    loop = built["loop"]
+    stored, check = loop["tuning_stop"], loop["tuning_check"]
+    assert stored.__func__ is SpendLedger.stopped_code
+    assert check.__func__ is SpendLedger.stop_reason
+    assert stored.__self__ is check.__self__
+    stops = [t for t in loop["terminator"]._terminators if isinstance(t, TuningBudget)]
+    assert stops[0]._stop_reason.__func__ is SpendLedger.stop_reason
+
+
+# ─── a server you run, and a gateway ─────────────────────────────────────
+
+
+def _served(backend: str, url: str, key: str | None) -> dict[str, Any]:
+    from iterate.userconfig import SavedProvider
+
+    return {
+        "allowed": [backend],
+        "providers": {backend: SavedProvider(backend, api_key=key, base_url=url)},
+    }
+
+
+@pytest.mark.parametrize(
+    ("backend", "url", "key"),
+    [
+        ("openai-compatible", "https://openrouter.ai/api/v1", "sk-or-test"),
+        ("openai-compatible", "https://my-box.example.com/v1", None),
+        ("vllm", "http://gpu-box.lan:8000/v1", None),
+    ],
+)
+def test_a_server_off_this_machine_and_its_network_is_refused_under_a_tuning_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str, url: str, key: str | None
+) -> None:
+    """It may be a gateway that bills: a cap typed for it is never dropped as free."""
+    result, _ = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        ["--target-backend", backend, "--target-model", "m-x", "--tuning-budget", "5"],
+        saved=_served(backend, url, key),
+    )
+    said = _refused(result, tmp_path)
+    assert (
+        f"no live price for m-x on {backend} at {url}: {backend} has no price page iterate "
+        "reads. --tuning-budget cannot count dollars without one. A server you run has no API "
+        "fees only on this machine or a private network. Drop --tuning-budget"
+    ) in said
+    assert "no API fees here" not in said
+
+
+def test_a_gateway_with_no_tuning_budget_counts_its_calls_with_no_public_price(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    url = "https://openrouter.ai/api/v1"
+    result, _ = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        ["--target-backend", "openai-compatible", "--target-model", "m-x"],
+        saved=_served("openai-compatible", url, "sk-or-test"),
+        on_target=_spend(1),
+    )
+    assert result.exit_code == 0, result.output
+    said = _said(result)
+    assert (
+        f"no live price for m-x on openai-compatible at {url} (openai-compatible has no price "
+        "page iterate reads): the tuning spend cannot be estimated"
+    ) in said
+    assert "tuning spend: no live price on openai-compatible m-x, 1 call," in said
+    assert _prompts_yaml(tmp_path)["tuning"]["unpriced"] == (
+        "no live price for m-x on openai-compatible"
+    )
+
+
+@pytest.mark.parametrize(
+    ("backend", "url", "key"),
+    [
+        ("vllm", "http://localhost:8000/v1", "local-secret"),
+        ("vllm", "http://192.168.1.20:8000/v1", None),
+        ("openai-compatible", "http://[::1]:8000/v1", "local-secret"),
+    ],
+)
+def test_a_server_on_this_machine_or_its_network_has_nothing_to_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str, url: str, key: str | None
+) -> None:
+    result, built = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        ["--target-backend", backend, "--target-model", "m-x", "--tuning-budget", "5"],
+        saved=_served(backend, url, key),
+        on_target=_spend(1),
+    )
+    assert result.exit_code == 0, result.output
+    said = _said(result)
+    assert f"--tuning-budget: m-x on {backend} has no API fees here, so there is nothing" in said
+    assert f"tuning spend: no API fees on {backend} m-x, 1 call," in said
+    assert _row(tmp_path, built["run"])["cap_usd"] is None
+
+
+# ─── the run's row is closed however the run ends ────────────────────────
+
+
+@pytest.mark.parametrize("raised", [RuntimeError("boom"), KeyboardInterrupt()])
+def test_the_runs_spend_is_closed_when_the_loop_dies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raised: BaseException
+) -> None:
+    def dies(target: Any) -> None:
+        raise raised
+
+    result, built = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        [*_QWEN, "--loop-holdout", "2", "--tuning-budget", "5"],
+        env=_GROQ_KEY,
+        on_target=dies,
+    )
+    assert result.exit_code != 0
+    assert _row(tmp_path, built["run"])["closed_at"] is not None
+
+
+def test_the_runs_spend_is_closed_when_the_rescore_is_interrupted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def interrupted(*args: Any, **kwargs: Any) -> Any:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli_module, "_rescore_winner_on_full_holdout", interrupted)
+    result, built = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        [*_QWEN, "--loop-holdout", "2", "--tuning-budget", "5"],
+        env=_GROQ_KEY,
+    )
+    assert result.exit_code != 0
+    assert _row(tmp_path, built["run"])["closed_at"] is not None
+
+
+def test_a_bad_until_is_refused_before_anything_is_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Refused with the other flags, so it moves no memory and opens no spend."""
+    result, _ = _prompt_run(
+        tmp_path, monkeypatch, [*_QWEN, "--tuning-budget", "5", "--until", "soon"], env=_GROQ_KEY
+    )
+    assert "invalid duration" in _refused(result, tmp_path)
+
+
+# ─── a stop typed by hand ────────────────────────────────────────────────
+
+
+def _on_a_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A run on a terminal, in plain mode: a controller, and no signal handlers set."""
+    import signal
+
+    monkeypatch.setattr(cli_module, "_stdin_owns_tty", lambda: True)
+    monkeypatch.setattr(signal, "signal", lambda *args, **kwargs: None)
+
+
+def test_a_hard_quit_stops_the_money_first_and_runs_no_rescore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The TUI hands back its snapshot while the loop's thread may still be inside a cell:
+    the run's spend is stopped for that kernel too, and nothing is re-scored beside it."""
+    from iterate.core.prompt_runtime import AnswerCache, TuningBudgetSpent
+    from iterate.core.spend import SpendLedger
+
+    _on_a_terminal(monkeypatch)
+    kernels: list[Any] = []
+
+    def kernel(target: Any) -> None:
+        kernels.append(SpendLedger.attach(AnswerCache(target._cache_path), target._run))
+
+    def hard_quit(loop: dict[str, Any], result: Any) -> None:
+        loop["controller"].quit_now = True
+
+    result, built = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        [*_QWEN, "--loop-holdout", "2", "--tuning-budget", "5"],
+        env=_GROQ_KEY,
+        on_target=kernel,
+        on_loop=hard_quit,
+        winner_prompt={"tokens_in_per_record": 1000, "tokens_out_per_record": 10},
+        answer="toxic",
+    )
+    assert result.exit_code == 0, result.output
+    said = _said(result)
+    assert "final re-score skipped: the run was stopped by hand; keeping the loop score" in said
+    assert "re-scoring the winning prompt" not in said
+    assert built["loop"]["target_calls"] == 0
+    row = _row(tmp_path, built["run"])
+    assert (row["stopped_code"], row["stopped_why"]) == (
+        "stopped_by_user",
+        "the run was stopped by hand",
+    )
+    # The loop's own cap was never lifted for a re-score.
+    assert row["cap_usd"] < 5.0
+    with pytest.raises(TuningBudgetSpent, match="the run was stopped by hand"):
+        kernels[0].check()
+
+
+def test_a_typed_stop_stops_the_money_shows_the_spend_and_closes_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    class _Exited(SystemExit):
+        pass
+
+    seen: dict[str, Any] = {}
+
+    def exit_now(code: int) -> None:
+        import sqlite3
+
+        conn = sqlite3.connect(tmp_path / ".iterate" / "prompt-answers.db")
+        seen["row"] = conn.execute("SELECT stopped_code, closed_at FROM tuning_runs").fetchone()
+        conn.close()
+        raise _Exited(code)
+
+    def typed_stop(loop: dict[str, Any], result: Any) -> None:
+        loop["controller"].snapshot = lambda: result
+        loop["controller"].on_stop_now()
+
+    _on_a_terminal(monkeypatch)
+    monkeypatch.setattr(os, "_exit", exit_now)
+    result, _ = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        [*_QWEN, "--tuning-budget", "5"],
+        env=_GROQ_KEY,
+        on_target=_spend(3),
+        on_loop=typed_stop,
+    )
+    said = _said(result)
+    assert "row" in seen, result.output
+    assert "stopped — everything already saved is under .iterate/" in said
+    assert (
+        "tuning spend: $0.00252 of $5 on groq qwen/qwen3.8-27b, 3 calls, 3k tokens in and 30 "
+        "out, calls to the model under test only"
+    ) in said
+    stopped_code, closed_at = seen["row"]
+    assert stopped_code == "stopped_by_user"
+    assert closed_at is not None
+
+
+# ─── the winner's re-score, through the run ──────────────────────────────
+
+
+def test_the_run_skips_a_rescore_what_is_left_of_the_budget_cannot_cover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result, built = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        [*_QWEN, "--loop-holdout", "2", "--tuning-budget", "5"],
+        env=_GROQ_KEY,
+        # $4.80 of the $5 spent.
+        on_target=_spend(1, prompt_tokens=6_000_000, completion_tokens=0),
+        winner_prompt={"tokens_in_per_record": 1_000_000, "tokens_out_per_record": 0},
+        answer="toxic",
+    )
+    assert result.exit_code == 0, result.output
+    said = _said(result)
+    # Six holdout records at a million tokens in each, $0.80 a million.
+    assert "final re-score skipped: it would cost about $4.80 and $0.1" in said
+    assert "re-scoring the winning prompt" not in said
+    assert built["loop"]["target_calls"] == 0
+
+
+def test_the_run_rescores_its_winner_into_the_same_spend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result, built = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        [*_QWEN, "--loop-holdout", "2", "--tuning-budget", "5"],
+        env=_GROQ_KEY,
+        winner_prompt={"tokens_in_per_record": 1000, "tokens_out_per_record": 10},
+        answer="toxic",
+    )
+    assert result.exit_code == 0, result.output
+    said = _said(result)
+    assert "re-scoring the winning prompt on all 6 holdout records" in said
+    assert "skipped" not in said
+    assert "not scored" not in said
+    assert built["loop"]["target_calls"] == 6
+    assert "tuning spend: $0.00504 of $5 on groq qwen/qwen3.8-27b, 6 calls," in said
+    assert _row(tmp_path, built["run"])["cap_usd"] == pytest.approx(5.0)
+    record = _prompts_yaml(tmp_path)
+    assert record["tuning"]["calls"] == 6
+    assert record["full_holdout_records"] == 6
+
+
+def _loop_stopped_by_the_budget(spent: Any = None) -> Any:
+    """A loop whose spend the tuning budget stopped, after ``spent`` (3 calls by default)."""
+
+    def loop_stopped(target: Any) -> None:
+        from iterate.core.prompt_runtime import AnswerCache
+        from iterate.core.spend import SpendLedger
+
+        (spent or _spend(3))(target)
+        ledger = SpendLedger.attach(AnswerCache(target._cache_path), target._run)
+        assert ledger is not None
+        ledger.stop("tuning_budget", "the tuning budget of $5 cannot pay for another experiment")
+
+    return loop_stopped
+
+
+def test_a_provider_stop_first_met_in_the_rescore_is_said(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The spend is read after the re-score: a loop the tuning budget stopped, then a
+    provider stop in the re-score, says both."""
+    from iterate.core.prompt_runtime import AnswerCache, ProviderSpendLimit
+    from iterate.core.spend import SpendLedger
+    from iterate.targets.prompt import PromptTarget
+
+    why = "the provider says this account's spend limit is reached (HTTP 429: insufficient_quota)"
+    lifted: list[Any] = []
+
+    def refused(self: Any) -> Any:
+        ledger = SpendLedger.attach(AnswerCache(self._cache_path), self._run)
+        assert ledger is not None
+        lifted.append(ledger.stopped())
+        ledger.stop(ProviderSpendLimit.code, why)
+        raise ProviderSpendLimit(why)
+
+    monkeypatch.setattr(PromptTarget, "baseline", refused)
+    result, _ = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        [*_QWEN, "--loop-holdout", "2", "--tuning-budget", "5"],
+        env=_GROQ_KEY,
+        stopped_because="tuning_budget",
+        on_target=_loop_stopped_by_the_budget(),
+        winner_prompt={"tokens_in_per_record": 1000, "tokens_out_per_record": 10},
+    )
+    assert result.exit_code == 0, result.output
+    # The re-score was sent under the whole budget, its loop's stop lifted.
+    assert lifted == [None]
+    said = _said(result)
+    assert "the tuning budget of $5 cannot pay for another experiment ($0.00252 spent)" in said
+    assert f"the provider stopped the calls: {why}. The run kept its best so far." in said
+
+
+def test_a_run_with_no_winner_to_rescore_keeps_the_stop_that_ended_its_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result, built = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        [*_QWEN, "--loop-holdout", "2", "--tuning-budget", "5"],
+        env=_GROQ_KEY,
+        stopped_because="tuning_budget",
+        on_target=_loop_stopped_by_the_budget(),
+    )
+    assert result.exit_code == 0, result.output
+    row = _row(tmp_path, built["run"])
+    assert (row["stopped_code"], row["stopped_why"]) == (
+        "tuning_budget",
+        "the tuning budget of $5 cannot pay for another experiment",
+    )
+    assert 4.9 < row["cap_usd"] < 5.0
+    assert row["closed_at"] is not None
+
+
+def test_a_run_whose_rescore_is_skipped_keeps_the_stop_that_ended_its_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result, built = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        [*_QWEN, "--loop-holdout", "2", "--tuning-budget", "5"],
+        env=_GROQ_KEY,
+        stopped_because="tuning_budget",
+        # $4.80 of the $5 spent.
+        on_target=_loop_stopped_by_the_budget(
+            _spend(1, prompt_tokens=6_000_000, completion_tokens=0)
+        ),
+        winner_prompt={"tokens_in_per_record": 1_000_000, "tokens_out_per_record": 0},
+        answer="toxic",
+    )
+    assert result.exit_code == 0, result.output
+    assert "final re-score skipped: it would cost about $4.80" in _said(result)
+    assert built["loop"]["target_calls"] == 0
+    row = _row(tmp_path, built["run"])
+    assert row["stopped_code"] == "tuning_budget"
+    assert 4.9 < row["cap_usd"] < 5.0
+    assert row["closed_at"] is not None
+
+
+def test_a_provider_stop_in_the_rescore_alone_is_said(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from iterate.core.prompt_runtime import AnswerCache, ProviderSpendLimit
+    from iterate.core.spend import SpendLedger
+    from iterate.targets.prompt import PromptTarget
+
+    why = "the provider says this account's spend limit is reached (HTTP 402: x)"
+
+    def refused(self: Any) -> Any:
+        ledger = SpendLedger.attach(AnswerCache(self._cache_path), self._run)
+        assert ledger is not None
+        ledger.stop(ProviderSpendLimit.code, why)
+        raise ProviderSpendLimit(why)
+
+    monkeypatch.setattr(PromptTarget, "baseline", refused)
+    result, _ = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        [*_QWEN, "--loop-holdout", "2", "--tuning-budget", "5"],
+        env=_GROQ_KEY,
+        winner_prompt={"tokens_in_per_record": 1000, "tokens_out_per_record": 10},
+    )
+    assert result.exit_code == 0, result.output
+    said = _said(result)
+    assert "stopped: max_iterations" in said
+    assert "final re-score failed (ProviderSpendLimit); keeping the loop score" in said
+    assert f"the provider stopped the calls: {why}. The run kept its best so far." in said
+
+
+def _budgeted_ledger(tmp_path: Path, *, budget: float | None, cap: float | None) -> Any:
+    import uuid
+
+    from iterate.core.prompt_runtime import AnswerCache
+    from iterate.core.spend import SpendLedger
+
+    return SpendLedger.open(
+        AnswerCache(tmp_path / "answers.db"),
+        uuid.uuid4().hex,
+        provider="groq",
+        model="qwen/qwen3.8-27b",
+        usd_per_1m_in=0.8,
+        usd_per_1m_out=4.0,
+        prices_read_on="2026-09-30",
+        budget_usd=budget,
+        cap_usd=cap,
+        reserve_usd=0.0,
+        call_usd=0.001,
+    )
+
+
+def test_a_typed_tuning_budget_only_goes_up_and_keeps_the_rescores_share(
+    tmp_path: Path,
+) -> None:
+    ledger = _budgeted_ledger(tmp_path, budget=1.0, cap=0.9)
+    top_up = cli_module._tuning_top_up(ledger)
+    assert top_up is not None
+
+    moved, said = top_up.raise_to(0.5)
+    assert not moved
+    assert said == (
+        "the tuning budget is $1 and can only go up while the run runs; type a higher one, e.g. "
+        '"tuning $2"'
+    )
+    assert ledger.budget() == 1.0
+
+    moved, said = top_up.raise_to(2.0)
+    assert moved
+    assert said == (
+        "tuning budget is now $2 ($0.00 spent so far); it holds from the session's next cell on"
+    )
+    assert ledger.cap() == pytest.approx(1.9)
+    assert top_up.short is not None
+    assert top_up.short() is None
+
+
+def test_the_tuning_ask_says_why_the_run_stopped_and_how_to_go_on(tmp_path: Path) -> None:
+    ledger = _budgeted_ledger(tmp_path, budget=1.0, cap=1.0)
+    top_up = cli_module._tuning_top_up(ledger)
+    assert top_up is not None
+    ledger.stop("tuning_budget", "the tuning budget of $1 cannot pay for another call")
+
+    assert top_up.ask() == (
+        'the tuning budget of $1 cannot pay for another call. Type "tuning $N" to raise it '
+        'and go on from here, or "stop" to end the run with its best so far; the clocks are '
+        "suspended while this waits."
+    )
+
+
+def test_a_run_with_no_tuning_budget_says_there_is_none_to_raise(tmp_path: Path) -> None:
+    """Read as a tuning line, never sent to the Supervisor as a steer."""
+    assert cli_module._tuning_top_up(None) is None
+    top_up = cli_module._tuning_top_up(_budgeted_ledger(tmp_path, budget=None, cap=None))
+    assert top_up is not None
+
+    assert top_up.read("tuning $5") == (
+        "this run has no tuning budget to raise: it was started without --tuning-budget, or "
+        "its model has no API fees"
+    )
+    assert top_up.moves == 0
+
+
+def test_a_raise_the_db_would_not_take_is_said_and_not_counted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ledger = _budgeted_ledger(tmp_path, budget=1.0, cap=0.9)
+    top_up = cli_module._tuning_top_up(ledger)
+    assert top_up is not None
+    monkeypatch.setattr(ledger._cache, "write", lambda *a, **kw: "is locked")
+
+    said = top_up.read("tuning $2")
+
+    assert said == (
+        "the raise was not saved (the answer cache is locked); the tuning budget is still $1. "
+        "Type it again"
+    )
+    assert top_up.moves == 0
+    assert (ledger.budget(), ledger.cap()) == (1.0, 0.9)
+
+
+def test_the_cli_hands_the_loop_a_tuning_top_up_that_moves_the_runs_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from iterate.core.agent_loop import TuningTopUp
+
+    result, built = _prompt_run(
+        tmp_path, monkeypatch, [*_QWEN, "--tuning-budget", "5"], env=_GROQ_KEY
+    )
+    assert result.exit_code == 0, result.output
+    top_up = built["loop"]["tuning_top_up"]
+    assert isinstance(top_up, TuningTopUp)
+    run = built["loop"]["target"]._run
+    before = _row(tmp_path, run)
+
+    assert top_up.read("tuning $9") is not None
+
+    after = _row(tmp_path, run)
+    assert (before["budget_usd"], after["budget_usd"]) == (5.0, 9.0)
+    assert after["cap_usd"] == pytest.approx(before["cap_usd"] + 4.0)
+
+
+def test_an_ollama_run_hands_the_loop_a_top_up_with_nothing_to_raise(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result, built = _prompt_run(tmp_path, monkeypatch, [])
+    assert result.exit_code == 0, result.output
+    top_up = built["loop"]["tuning_top_up"]
+
+    assert top_up is not None
+    assert top_up.read("tuning $5").startswith("this run has no tuning budget to raise")
+
+
+def test_a_serving_budget_is_refused_on_a_paid_prompt_run_with_no_live_price(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unpriced is never refused by the wall, so with no live price the wall would hold
+    nothing; the run is refused as --tuning-budget is."""
+    result, _ = _prompt_run(
+        tmp_path, monkeypatch, [*_LLAMA, "--serving-budget", "50"], env=_GROQ_KEY
+    )
+    assert (
+        "no live price for llama-3.3-70b on groq: the test pages do not list llama-3.3-70b on "
+        "groq. --serving-budget cannot price a prompt run without one. Drop --serving-budget, "
+        "or pick a model its provider's page lists"
+    ) in _refused(result, tmp_path)
+
+
+def test_a_price_page_that_did_not_answer_says_to_run_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from iterate.core import api_prices
+
+    def down(provider: str, model: str, **_: Any) -> Any:
+        raise api_prices.PageUnreadable("console.groq.com did not answer (ConnectError)")
+
+    monkeypatch.setattr(api_prices, "read", down)
+    result, _ = _prompt_run(tmp_path, monkeypatch, [*_QWEN, "--tuning-budget", "5"], env=_GROQ_KEY)
+    assert (
+        "no live price for qwen/qwen3.8-27b on groq: console.groq.com did not answer "
+        "(ConnectError). --tuning-budget cannot count dollars without one. Run again when the "
+        "page answers, or drop --tuning-budget"
+    ) in _refused(result, tmp_path)
+
+
+def test_a_regional_host_has_no_live_price() -> None:
+    """The page prices the public host; a regional one bills more."""
+    from iterate.llm import factory
+
+    eu = factory.Provider("openai", base_url="https://eu.api.openai.com/v1", api_key="k")
+    row, why = cli_module._live_price(eu, "gpt-4o-mini", task="t")
+
+    assert row is None
+    assert str(why) == (
+        "its page prices https://api.openai.com/v1, not https://eu.api.openai.com/v1, which "
+        "can bill more"
+    )
+    public = factory.Provider("openai", base_url="https://api.openai.com/v1", api_key="k")
+    assert cli_module._live_price(public, "gpt-4o-mini", task="t")[0] is not None

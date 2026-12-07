@@ -57,6 +57,8 @@ class Usage(BaseModel):
     prompt_tokens: int = 0
     completion_tokens: int = 0
     total_tokens: int = 0
+    # What the provider bills these tokens at, against its standard price row.
+    rate: float = 1.0
 
 
 class ChatResponse(BaseModel):

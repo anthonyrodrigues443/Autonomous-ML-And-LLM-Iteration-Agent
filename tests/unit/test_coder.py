@@ -20,12 +20,23 @@ from iterate.adapters.compute.kernel import Blocked, CellResult, LocalKernel
 from iterate.adapters.data.tabular import load_csv
 from iterate.core import codegen
 from iterate.core.coder import CodingAgent
+from iterate.core.prompt_runtime import TUNING_RUN_ENV
 from iterate.prompts import PROMPTS
 from iterate.schemas.llm import ChatResponse, Message, ToolCall
+from tests.unit.prompt_fixtures import (
+    InProcessKernel,
+    TargetUnderTest,
+    comments,
+    keep_import_hooks,
+    meta_json,
+    open_ledger,
+    truth_of,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from iterate.core.spend import SpendLedger
     from iterate.schemas.llm import ToolSpec
 
 
@@ -145,7 +156,8 @@ class _FakeKernel:
         return ""
 
     def read_output(self, name: str) -> bytes | None:
-        return self._predictions
+        # A scripted session spends no tuning budget.
+        return None if name == codegen.TUNING_BUDGET_TXT else self._predictions
 
     def blocked(self, error: str | None) -> Blocked | None:
         return None
@@ -1886,3 +1898,263 @@ def test_a_cell_that_would_not_stop_still_counts_towards_ending_the_session(
         dataset=ds, brief="b", experiment_id="stuck6"
     )
     assert len(fake.calls) == 6
+
+
+# ─── a prompt session and the tuning budget (v0.7 Day 7) ──────────────────────
+
+
+def _budget_session(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cells: tuple[str, ...],
+    *,
+    cap: float | None = None,
+    counted: bool = True,
+    starting_code: str | None = None,
+    max_cells: int = 8,
+    fail: Exception | None = None,
+    stopped: str | None = None,
+    call_usd: float = 1.0,
+) -> tuple[Any, TargetUnderTest, SpendLedger, InProcessKernel]:
+    """A prompt session run in this process whose coder runs ``cells`` and then calls
+    finish, against a model under test at $1 a call, weighed at ``call_usd`` before any
+    is counted. The host has opened a run capped at ``cap``, and stopped it for
+    ``stopped`` before the session; with ``counted`` False the kernel is not handed it."""
+    dataset = comments(tmp_path)
+    cache = tmp_path / "answers.db"
+    ledger = open_ledger(cache, cap=cap, call_usd=call_usd)
+    if stopped is not None:
+        ledger.stop("tuning_budget", stopped)
+    under_test = TargetUnderTest(truth_of(dataset), fail=fail)
+    monkeypatch.setattr("iterate.llm.factory.build_client", lambda *a, **k: under_test)
+    if counted:
+        monkeypatch.setenv(TUNING_RUN_ENV, ledger.run)
+    else:
+        monkeypatch.delenv(TUNING_RUN_ENV, raising=False)
+    keep_import_hooks(monkeypatch)
+    kernel = InProcessKernel(tmp_path / "kernel")
+    coder = _FakeLLM([*(_run(code) for code in cells), _finish(), _finish(), _finish()])
+    agent = CodingAgent(
+        coder,
+        kernel,  # type: ignore[arg-type]
+        metric="accuracy",
+        preamble=codegen.prompt_session_preamble(),
+        extra_inputs={codegen.META_JSON: meta_json(dataset, cache)},
+        floor_cell=codegen.prompt_fallback_baseline(),
+        family="prompt",
+        install=False,
+        max_cells=max_cells,
+    )
+    out = agent.run(dataset=dataset, brief="b", experiment_id="it-1", starting_code=starting_code)
+    return out, under_test, ledger, kernel
+
+
+def test_a_session_the_budget_stops_ends_at_the_next_cell_and_is_not_scored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Three sample calls, then the submit is cut after its first: $68 pays four $1
+    calls beside the next one's $64 worst case. The cell after the stop never runs, no
+    floor is banked in the submit's place, and the model under test is never asked
+    again."""
+    cells = ("ask(BASE, X_train.head(3))", "submit(BASE)", "print('after the stop')")
+
+    with caplog.at_level("INFO", logger="iterate.core.coder"):
+        out, under_test, ledger, kernel = _budget_session(tmp_path, monkeypatch, cells, cap=68.0)
+
+    why = "the tuning budget of $68 cannot pay for another call: $4.00 spent so far"
+    assert out.result.metrics is None
+    assert out.result.error == f"not scored: {why}"
+    assert out.predictions_sha256 is None
+    assert [c.code for c in out.cells if c.source == "agent"] == list(cells[:2])
+    assert not any(c.source == "fallback" for c in out.cells)
+    assert "call the finish tool now" in str(out.cells[-1].error)
+    assert under_test.calls == 4
+    assert kernel.read_output(codegen.TUNING_BUDGET_TXT) == why.encode()
+    assert ledger.stopped() == ("tuning_budget", why)
+    assert "coder[it-1]: the tuning spend stopped a pass; ending the session" in caplog.text
+
+
+def test_a_submit_complete_before_the_budget_stopped_the_session_is_scored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The submit's eight calls fit under $75; the sample after it is cut after three."""
+    cells = ("submit(BASE)", "ask(BASE, X_train.head(20))", "print('after the stop')")
+
+    out, under_test, _, kernel = _budget_session(tmp_path, monkeypatch, cells, cap=75.0)
+
+    assert out.result.error is None
+    assert out.result.metrics is not None
+    assert out.result.metrics.primary_value == 1.0
+    assert codegen.PROMPT_JSON in out.result.artifacts
+    assert [c.code for c in out.cells if c.source == "agent"] == list(cells[:2])
+    assert not any(c.source == "fallback" for c in out.cells)
+    assert under_test.calls == 11
+    assert kernel.read_output(codegen.TUNING_BUDGET_TXT) is not None
+
+
+_WRITE_OWN = (
+    "    pd.Series(['toxic'] * len(X_holdout)).to_csv('predictions.csv', index=False, "
+    "header=False)\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("cells", "cap"),
+    [
+        # The stopped submit wrote nothing; the cell writes predictions of its own.
+        ((f"try:\n    submit(BASE)\nexcept Exception:\n{_WRITE_OWN}",), 68.0),
+        # A complete submit first, then a cell writes over it once a sample is stopped.
+        (
+            (
+                "submit(BASE)",
+                f"try:\n    ask(BASE, X_train.head(20))\nexcept Exception:\n{_WRITE_OWN}",
+            ),
+            75.0,
+        ),
+    ],
+    ids=["no-submit", "over-a-submit"],
+)
+def test_predictions_a_cell_wrote_after_catching_the_stop_are_not_scored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cells: tuple[str, ...], cap: float
+) -> None:
+    out, _, _, _ = _budget_session(tmp_path, monkeypatch, cells, cap=cap)
+
+    assert out.result.metrics is None
+    assert str(out.result.error).startswith("not scored: the tuning budget of ")
+    assert not any(c.source == "fallback" for c in out.cells)
+
+
+def test_a_submit_whose_predictions_a_cell_removed_is_not_scored_from_the_carried_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The carried code's answers are in the cache, so after the stop it would still
+    write predictions, and they would be scored in the session's place."""
+    cells = (
+        "submit(BASE)",
+        "import os\nos.remove('predictions.csv')\n"
+        "try:\n    ask(BASE, X_train.head(20))\nexcept Exception:\n    pass",
+    )
+
+    out, under_test, _, _ = _budget_session(
+        tmp_path, monkeypatch, cells, cap=75.0, starting_code="submit(BASE)"
+    )
+
+    why = "the tuning budget of $75 cannot pay for another call: $11.00 spent so far"
+    assert out.result.metrics is None
+    assert out.result.error == f"not scored: {why}"
+    assert not any(c.source == "fallback" for c in out.cells)
+    assert under_test.calls == 11
+
+
+def test_a_sample_too_big_for_what_is_left_leaves_the_session_its_submit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Weighed at $3 a call before any is counted, the 32-record sample does not fit
+    $75 and is refused before its first call; the 8-record submit fits, and is scored."""
+    cells = ("ask(BASE, X_train)", "submit(BASE)")
+
+    out, under_test, ledger, kernel = _budget_session(
+        tmp_path, monkeypatch, cells, cap=75.0, call_usd=3.0
+    )
+
+    assert out.result.error is None
+    assert out.result.metrics is not None
+    sample = next(c for c in out.cells if c.code == cells[0])
+    assert "PassTooBig" in str(sample.error)
+    assert "; sample at most about 25 records, or submit now" in str(sample.error)
+    assert under_test.calls == 8
+    assert kernel.read_output(codegen.TUNING_BUDGET_TXT) is None
+    assert ledger.stopped() is None
+
+
+def test_a_floor_the_budget_stops_is_not_banked_in_the_sessions_place(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The session submitted nothing, and the run was already stopped: the carried code
+    is refused before it calls anyone, and the canned answer is not credited to the
+    brief."""
+    why = "the tuning budget of $100 cannot pay for another experiment of about 8 calls"
+
+    out, under_test, _, kernel = _budget_session(
+        tmp_path,
+        monkeypatch,
+        ("print('looking')",),
+        cap=100.0,
+        stopped=why,
+        starting_code="submit(BASE)",
+        max_cells=3,
+    )
+
+    assert out.result.metrics is None
+    assert out.result.error == f"not scored: {why}"
+    assert [c.source for c in out.cells].count("fallback") == 2
+    assert under_test.calls == 0
+    assert kernel.read_output(codegen.PREDICTIONS_CSV) == b"not toxic\n" * 8
+
+
+def test_a_providers_spend_limit_ends_the_session_unscored_with_no_run_counted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class UnpaidError(Exception):
+        status_code = 402
+
+    out, under_test, _, _ = _budget_session(
+        tmp_path,
+        monkeypatch,
+        ("submit(BASE)", "print('after the stop')"),
+        counted=False,
+        fail=UnpaidError("payment required"),
+    )
+
+    assert out.result.metrics is None
+    assert out.result.error == (
+        "not scored: the provider says this account's spend limit is reached "
+        "(HTTP 402: payment required)"
+    )
+    assert len([c for c in out.cells if c.source == "agent"]) == 1
+    assert not any(c.source == "fallback" for c in out.cells)
+    assert under_test.calls == 1
+
+
+class _ReadsKernel(_RouteKernel):
+    """Writes the tuning budget's marker after ``spent_after`` agent cells, and keeps
+    every name read."""
+
+    def __init__(self, results: list[CellResult], spent_after: int, **kw: Any) -> None:
+        super().__init__(results, **kw)
+        self.spent_after = spent_after
+        self.reads: list[str] = []
+
+    def read_output(self, name: str) -> bytes | None:
+        self.reads.append(name)
+        if name == codegen.TUNING_BUDGET_TXT:
+            ran = len(self.executed) - 1
+            return b"the tuning budget is spent" if ran >= self.spent_after else None
+        return super().read_output(name)
+
+
+def test_a_table_session_never_looks_for_the_marker(tmp_path: Path) -> None:
+    """Only a prompt session calls a model it pays for."""
+    ds = _dataset(tmp_path)
+    kernel = _ReadsKernel([CellResult("loaded", "")], 0, predictions=b"0\n" * ds.n_test)
+    fake = _FakeLLM([_run("print(1)"), _finish(), _finish()])
+
+    out = CodingAgent(fake, kernel, metric="f1", max_cells=4).run(  # type: ignore[arg-type]
+        dataset=ds, brief="b", experiment_id="table"
+    )
+
+    assert out.result.error is None
+    assert codegen.TUNING_BUDGET_TXT not in kernel.reads
+
+
+def test_an_inspection_the_budget_stops_ends_at_the_next_cell(tmp_path: Path) -> None:
+    ds = _dataset(tmp_path)
+    kernel = _ReadsKernel([CellResult("loaded", "")], 1)
+    fake = _FakeLLM([_run("print('rows:', 1)"), _run("print('never run')"), _finish()])
+
+    CodingAgent(fake, kernel, metric="f1", family="prompt").inspect(  # type: ignore[arg-type]
+        dataset=ds
+    )
+
+    assert len(fake.calls) == 1
+    assert not any("never run" in code for code in kernel.executed)

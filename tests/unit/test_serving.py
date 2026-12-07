@@ -11,7 +11,7 @@ import json
 import pytest
 from pydantic import ValidationError
 
-from iterate.core import serving
+from iterate.core import serving, tuning
 from iterate.schemas.serving import (
     CpuReference,
     Host,
@@ -186,6 +186,27 @@ def test_an_api_model_costs_tokens_times_price() -> None:
     assert profile.usd_per_1k_requests == pytest.approx(per_request * 1000)
     assert profile.chosen.usd_per_month == pytest.approx(per_request * 1000 * 730)
     assert "rate limits are not modelled" in profile.basis
+
+
+def test_an_api_request_is_priced_by_the_tuning_spend_arithmetic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[tuple[float, ...]] = []
+
+    def per_call(*given: float, rate: float = 1.0) -> float:
+        seen.append((*given, rate))
+        return 0.5
+
+    monkeypatch.setattr(tuning, "per_call_usd", per_call)
+    facts = ServingFacts(
+        family="prompt", provider="openai", model="mini", tokens_in=180, tokens_out=4
+    )
+    profile = serving.profile(facts, 1000, _prices())
+
+    assert seen == [(180, 4, 0.15, 0.6, 1.0)]
+    assert profile.usd_per_1k_requests == pytest.approx(500)
+    assert profile.chosen is not None
+    assert profile.chosen.usd_per_month == pytest.approx(0.5 * 1000 * 730)
 
 
 def test_instances_round_up_to_cover_the_rate() -> None:
@@ -412,9 +433,9 @@ def test_a_provider_with_no_public_price_is_unpriced() -> None:
     facts = serving.facts_from_prompt(None, provider="groq", model="llama-3.3-70b-versatile")
     profile = serving.profile(facts, 1000, _prices())
 
-    assert profile.unpriced_because == "no public price for llama-3.3-70b-versatile on groq"
+    assert profile.unpriced_because == "no live price for llama-3.3-70b-versatile on groq"
     assert profile.render() == [
-        "serving: not priced: no public price for llama-3.3-70b-versatile on groq"
+        "serving: not priced: no live price for llama-3.3-70b-versatile on groq"
     ]
 
 
@@ -456,6 +477,24 @@ def test_zero_reported_tokens_are_not_a_measurement() -> None:
 
     assert facts.records_measured == 0
     assert facts.tokens_in == pytest.approx(407 / 4)
+    assert "the backend reported no token usage" in facts.basis[0]
+
+
+def test_answers_whose_replies_carried_no_usage_are_named_as_the_reason() -> None:
+    """The shape submit() writes: nothing measured, and records answered fresh."""
+    record = json.dumps(
+        {
+            "system": "s" * 400,
+            "user_template": "{input}",
+            "tokens_in_per_record": None,
+            "tokens_out_per_record": None,
+            "records_measured": 0,
+            "records_unmetered": 50,
+        }
+    )
+    facts = serving.facts_from_prompt(record, provider="openai", model="mini")
+
+    assert facts.records_measured == 0
     assert "the backend reported no token usage" in facts.basis[0]
 
 

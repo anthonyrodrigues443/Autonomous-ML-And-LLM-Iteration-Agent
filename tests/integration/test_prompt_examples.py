@@ -96,6 +96,7 @@ def test_a_session_runs_and_submits_on_the_example(
         target_backend="ollama",
         target_model="scripted",
         cache_path=tmp_path / "answers.db",
+        run=None,
     )
     job = prompt_target.build_code_job(
         Candidate(description="x", changes={"code": "pass"}, rationale="r")
@@ -131,6 +132,7 @@ def test_the_holdout_answers_are_absent_from_both_examples(repo_root: Path) -> N
             task="t",
             target_backend="ollama",
             target_model="scripted",
+            run=None,
         ).build_code_job(Candidate(description="x", changes={"code": "pass"}, rationale="r"))
 
         header = job.inputs[codegen.HOLDOUT_CSV].decode().splitlines()[0]

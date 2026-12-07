@@ -29,6 +29,7 @@ class Rules:
 # answers and a prompt run cannot yet stop it, while an answer is allowed 64 tokens.
 _FAMILIES: dict[str, Rules | None] = {
     "claude-haiku-4-5": Rules(temperature=True, force_tool=True, tool_prompt_tokens=588),
+    "claude-haiku-5-5": Rules(disable_thinking=True, force_tool=True, tool_prompt_tokens=406),
     "claude-sonnet-5": Rules(disable_thinking=True, force_tool=True, tool_prompt_tokens=474),
     "claude-opus-5": Rules(disable_thinking=True, force_tool=True, tool_prompt_tokens=406),
     # Its lowest setting, between_tools, is not tried yet.

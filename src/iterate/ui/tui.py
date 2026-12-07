@@ -426,6 +426,7 @@ def run_in_tui(
     if app.quit_requested:
         # Hard quit: hand back the loop's live snapshot so the CLI still prints
         # the summary table of everything that finished before the stop.
+        controller.quit_now = True
         snapshot = controller.snapshot
         return snapshot() if callable(snapshot) else None
     if app.error is not None:

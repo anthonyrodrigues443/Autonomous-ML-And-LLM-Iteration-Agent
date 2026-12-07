@@ -362,3 +362,61 @@ def test_a_pause_typed_during_a_wait_does_not_end_it_and_parks_the_next_checkpoi
     threading.Timer(0.3, lambda: ctrl.submit_line("resume")).start()
     assert ctrl.checkpoint(None) >= 0.2
     assert ctrl.take_brief_notes() == ["carry on"]
+
+
+def test_stop_typed_while_the_run_waits_winds_it_down_and_never_quits_at_once() -> None:
+    """Nothing runs during the wait, so the run ends with its record written: the hard
+    quit, which leaves before the record is written, is not called."""
+    from iterate.core.interactive import RunController
+
+    said: list[str] = []
+    ctrl = RunController(reply=said.append)
+    quit_at_once: list[int] = []
+    ctrl.on_stop_now = lambda: quit_at_once.append(1)
+
+    def answer(text: str) -> None:
+        said.append(text)
+        if text == "more money?":
+            ctrl.submit_line("stop")
+
+    ctrl.bind_reply(answer)
+    ctrl.wait_until(lambda: False, ask="more money?", status="waiting for a tuning budget")
+
+    assert ctrl.abort_requested
+    assert ctrl.quit_now
+    assert quit_at_once == []
+    assert "stopping — the run ends with its best so far" in said
+
+
+def test_resume_typed_while_the_run_waits_says_what_it_waits_for() -> None:
+    from iterate.core.interactive import RunController
+
+    said: list[str] = []
+    ctrl = RunController()
+    replies = iter(["resume", "stop"])
+
+    def answer(text: str) -> None:
+        said.append(text)
+        if text == "more money?" or text.startswith("the run is waiting"):
+            ctrl.submit_line(next(replies))
+
+    ctrl.bind_reply(answer)
+    ctrl.wait_until(lambda: False, ask="more money?", status="waiting for a tuning budget")
+
+    assert "resuming" not in said
+    assert (
+        "the run is waiting for a tuning budget: type what it asked for, or stop" in said
+    )
+
+
+def test_stop_outside_a_wait_still_quits_at_once() -> None:
+    from iterate.core.interactive import RunController
+
+    ctrl = RunController()
+    quit_at_once: list[int] = []
+    ctrl.on_stop_now = lambda: quit_at_once.append(1)
+
+    ctrl.submit_line("stop")
+
+    assert quit_at_once == [1]
+    assert not ctrl.quit_now

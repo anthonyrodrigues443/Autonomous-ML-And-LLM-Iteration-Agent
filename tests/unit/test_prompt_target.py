@@ -78,6 +78,7 @@ def _target(dataset: TabularDataset, **kwargs: Any) -> PromptTarget:
         "task": "Say whether the comment is toxic.",
         "target_backend": "ollama",
         "target_model": "fake-12b",
+        "run": None,
     }
     return PromptTarget(dataset, **{**defaults, **kwargs})
 
@@ -807,6 +808,36 @@ def test_submit_keeps_the_tokens_the_model_under_test_spent_per_record(
     assert f"ask: {dataset.n_test} calls, 0 cached" in capsys.readouterr().out
 
 
+def test_a_backend_that_reports_no_usage_is_named_as_the_reason_for_the_estimate(
+    dataset: TabularDataset, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fresh answers with no usage are not answers from the cache, and a second pass the
+    cache serves whole still is."""
+    from iterate.core import serving
+
+    class Unmetered(ScriptedClient):
+        def chat(self, messages: list[Message], **kwargs: Any) -> ChatResponse:
+            reply = super().chat(messages, **kwargs)
+            return reply.model_copy(update={"usage": Usage()})
+
+    monkeypatch.setattr("iterate.llm.factory.build_client", lambda *a, **k: Unmetered("toxic"))
+    target = _target(dataset, cache_path=tmp_path / "answers.db")
+    job = target.build_code_job(Candidate(description="x", changes={"code": "pass"}, rationale="r"))
+    for name, blob in job.inputs.items():
+        (tmp_path / name).write_bytes(blob)
+    monkeypatch.chdir(tmp_path)
+    namespace: dict[str, Any] = {}
+    exec(codegen.prompt_session_preamble(), namespace)
+
+    def basis() -> str:
+        namespace["submit"](namespace["BASELINE_PROMPT"])
+        record = (tmp_path / codegen.PROMPT_JSON).read_text()
+        return serving.facts_from_prompt(record, provider="openai", model="mini").basis[0]
+
+    assert "the backend reported no token usage" in basis()
+    assert "every holdout answer came from the cache" in basis()
+
+
 class _InProcessKernel:
     """Cells run in this process, in a folder of their own."""
 
@@ -1147,3 +1178,612 @@ def test_a_cell_that_marks_its_own_unusable_answers_as_unanswered_is_not_scored(
 
     assert out.result.metrics is None
     assert "submit() did not report" in str(out.result.error)
+
+
+# ─── the tuning spend: one run's token, carried to every pass (v0.7 Day 7) ────
+
+
+def _rows(tmp_path: Path, n: int, name: str) -> TabularDataset:
+    lines = ["text,label"] + [f"comment {i},{'toxic' if i % 2 else 'fine'}" for i in range(n)]
+    (tmp_path / name).write_text("\n".join(lines), encoding="utf-8")
+    return load_csv(tmp_path / name, target="label")
+
+
+def _ledger(
+    db: Path,
+    *,
+    prices: tuple[float | None, float | None] = (1.0, 1.0),
+    budget: float | None = None,
+) -> Any:
+    import uuid
+
+    from iterate.core.prompt_runtime import AnswerCache
+    from iterate.core.spend import SpendLedger
+
+    return SpendLedger.open(
+        AnswerCache(db),
+        uuid.uuid4().hex,
+        provider="ollama",
+        model="fake-12b",
+        usd_per_1m_in=prices[0],
+        usd_per_1m_out=prices[1],
+        prices_read_on="2026-09-30",
+        budget_usd=budget,
+        cap_usd=None,
+        reserve_usd=0.0,
+        call_usd=None,
+    )
+
+
+def _spent_over(ledger: Any, usd: float, calls: int) -> None:
+    """The loop's spend as ``calls`` replies of the same price: the re-score is sent
+    under the whole budget, and its admission weighs its calls at the run's average."""
+    from iterate.core.spend import _RECORD_SPEND
+
+    written = ledger._cache.write(
+        _RECORD_SPEND, (ledger.run, "ollama|", "fake-12b", calls, round(usd * 1e6), 0, usd)
+    )
+    assert written is None
+
+
+def _won(prompt_json: dict[str, Any]) -> Any:
+    from types import SimpleNamespace
+
+    raw = json.dumps(prompt_json)
+    return SimpleNamespace(
+        best=SimpleNamespace(result=SimpleNamespace(artifacts={codegen.PROMPT_JSON: raw}))
+    )
+
+
+def test_every_constructor_field_carries_over_to_the_rescore_target(
+    dataset: TabularDataset, tmp_path: Path
+) -> None:
+    """Built field by field, the re-score dropped max_workers and name, and would have
+    dropped the run's token: the largest pass of a run, uncounted and uncapped."""
+    import inspect
+
+    from iterate.core.prompting import Prompt
+
+    given: dict[str, Any] = {
+        "metric": "f1",
+        "task": "t",
+        "target_backend": "groq",
+        "target_model": "qwen/qwen3.8-27b",
+        "target_base_url": "https://api.groq.com/openai/v1",
+        "target_api_key": "gsk-test",
+        "average": "macro",
+        "name": "loop-name",
+        "cache_path": tmp_path / "answers.db",
+        "run": "run-7",
+        "max_workers": 3,
+    }
+    swapped = ("self", "dataset", "starting_prompt")
+    fields = [n for n in inspect.signature(PromptTarget.__init__).parameters if n not in swapped]
+    # A field added to the constructor is added here, and so checked below.
+    assert sorted(fields) == sorted(given)
+
+    loop = PromptTarget(dataset, **given)
+    full = _rows(tmp_path, 60, "full.csv")
+    winner = Prompt(system="the winner", user_template="{text}")
+    twin = loop.rescored_on(full, winner)
+
+    for name in fields:
+        attribute = f"_{name}" if hasattr(loop, f"_{name}") else name
+        assert getattr(twin, attribute) == getattr(loop, attribute) == given[name], name
+    assert twin._dataset is full
+    assert twin.baseline_prompt == winner
+    assert loop._dataset is dataset
+    assert loop.baseline_prompt != winner
+
+
+def test_a_host_pass_counts_every_billed_reply_into_its_run(
+    dataset: TabularDataset, scripted: Any, tmp_path: Path
+) -> None:
+    db = tmp_path / "answers.db"
+    ledger = _ledger(db)
+    client = scripted("not toxic")
+
+    assert _target(dataset, cache_path=db, run=ledger.run).baseline().succeeded
+    totals = ledger.totals()
+    assert totals["requests"] == client.calls == dataset.n_test
+    assert (totals["prompt_tokens"], totals["completion_tokens"]) == (
+        5 * dataset.n_test,
+        dataset.n_test,
+    )
+    assert [(r["scope"], r["model"]) for r in totals["by_model"]] == [("ollama|", "fake-12b")]
+    assert totals["usd"] == pytest.approx(6 * dataset.n_test / 1e6)
+
+    # The same pass again is served whole from the cache: nothing is billed.
+    assert _target(dataset, cache_path=db, run=ledger.run).baseline().succeeded
+    assert ledger.totals()["requests"] == dataset.n_test
+
+
+def test_a_target_with_no_run_counts_nothing(
+    dataset: TabularDataset, scripted: Any, tmp_path: Path
+) -> None:
+    """A sweep, or a target built before a run opens its ledger."""
+    import sqlite3
+
+    db = tmp_path / "answers.db"
+    ledger = _ledger(db)
+    scripted("not toxic")
+
+    assert _target(dataset, cache_path=db, run=None).baseline().succeeded
+    assert ledger.totals()["requests"] == 0
+    assert sqlite3.connect(db).execute("SELECT COUNT(*) FROM tuning_spend").fetchone() == (0,)
+
+
+def test_a_host_pass_the_budget_cannot_pay_for_is_not_scored_and_asks_nothing(
+    dataset: TabularDataset, scripted: Any, tmp_path: Path
+) -> None:
+    import uuid
+
+    from iterate.core.prompt_runtime import AnswerCache
+    from iterate.core.spend import SpendLedger
+
+    db = tmp_path / "answers.db"
+    ledger = SpendLedger.open(
+        AnswerCache(db),
+        uuid.uuid4().hex,
+        provider="groq",
+        model="fake-12b",
+        usd_per_1m_in=1.0,
+        usd_per_1m_out=1.0,
+        prices_read_on="2026-09-30",
+        budget_usd=0.01,
+        cap_usd=0.01,
+        reserve_usd=0.0,
+        call_usd=0.01,
+    )
+    client = scripted("not toxic")
+
+    result = _target(dataset, cache_path=db, run=ledger.run).baseline()
+
+    assert result.metrics is None
+    assert str(result.error).startswith("not scored: the tuning budget of $0.01 cannot pay")
+    assert client.calls == 0
+
+
+@pytest.mark.parametrize(
+    ("cap", "error", "reason"),
+    [
+        (0.01, True, "provider_spend_limit"),
+        (0.000001, False, "tuning_budget"),
+    ],
+)
+def test_a_baseline_the_spend_stopped_ends_the_run_saying_why(
+    dataset: TabularDataset,
+    scripted: Any,
+    tmp_path: Path,
+    cap: float,
+    error: bool,
+    reason: str,
+) -> None:
+    """Refused by the budget before any call, or turned away by the provider at the
+    first: the run ends at the baseline and says which."""
+    import uuid
+
+    from iterate.core.agent_loop import run_supervised
+    from iterate.core.memory import InMemoryMemory
+    from iterate.core.prompt_runtime import AnswerCache
+    from iterate.core.spend import SpendLedger
+    from iterate.core.terminator import MaxIterations
+
+    class QuotaError(RuntimeError):
+        status_code = 429
+
+        def __init__(self) -> None:
+            super().__init__("You exceeded your quota")
+            self.body = {"error": {"code": "insufficient_quota", "message": str(self)}}
+
+    db = tmp_path / "answers.db"
+    ledger = SpendLedger.open(
+        AnswerCache(db),
+        uuid.uuid4().hex,
+        provider="openai",
+        model="fake-12b",
+        usd_per_1m_in=1.0,
+        usd_per_1m_out=1.0,
+        prices_read_on="2026-09-25",
+        budget_usd=cap,
+        cap_usd=cap,
+        reserve_usd=0.0,
+        call_usd=0.000001,
+    )
+    ledger.set_pass_size(dataset.n_test)
+    client = scripted(QuotaError() if error else "not toxic")
+
+    result = run_supervised(
+        # One record at a time, so the provider's no is the first call and the last.
+        target=_target(dataset, cache_path=db, run=ledger.run, max_workers=1),
+        dataset=dataset,
+        supervisor=None,  # type: ignore[arg-type]
+        make_coder=None,  # type: ignore[arg-type]
+        terminator=MaxIterations(3),
+        memory=InMemoryMemory(),
+        data_summary="d",
+        tuning_stop=ledger.stopped_code,
+    )
+
+    assert result.stopped_because == reason
+    assert str(result.baseline.error).startswith("not scored: ")
+    assert client.calls == (1 if error else 0)
+    stop = ledger.stopped()
+    assert stop is not None
+    assert stop[0] == reason
+    if not error:
+        assert "cannot pay for this pass" in stop[1]
+
+
+def test_a_baseline_the_provider_failed_under_a_small_budget_reads_baseline_failed(
+    dataset: TabularDataset, scripted: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The budget pays for the baseline and not for a typical experiment, and the
+    provider answers nothing: the run failed, not the budget."""
+    import uuid
+
+    import iterate.core.prompt_runtime as runtime
+    from iterate.core.agent_loop import run_supervised
+    from iterate.core.memory import InMemoryMemory
+    from iterate.core.prompt_runtime import AnswerCache
+    from iterate.core.spend import SpendLedger
+    from iterate.core.terminator import MaxIterations
+
+    class UnavailableError(RuntimeError):
+        status_code = 503
+
+    monkeypatch.setattr(runtime, "_SECOND_ASK_WAIT", 0.0)
+    db = tmp_path / "answers.db"
+    ledger = SpendLedger.open(
+        AnswerCache(db),
+        uuid.uuid4().hex,
+        provider="openai",
+        model="fake-12b",
+        usd_per_1m_in=1.0,
+        usd_per_1m_out=1.0,
+        prices_read_on="2026-09-25",
+        budget_usd=0.01,
+        cap_usd=0.01,
+        reserve_usd=0.0,
+        call_usd=0.0001,
+    )
+    ledger.set_pass_size(1_000)
+    client = scripted(UnavailableError("service unavailable"))
+
+    result = run_supervised(
+        target=_target(dataset, cache_path=db, run=ledger.run, max_workers=1),
+        dataset=dataset,
+        supervisor=None,  # type: ignore[arg-type]
+        make_coder=None,  # type: ignore[arg-type]
+        terminator=MaxIterations(3),
+        memory=InMemoryMemory(),
+        data_summary="d",
+        tuning_stop=ledger.stopped_code,
+    )
+
+    assert client.calls > 0
+    assert "did not answer" in str(result.baseline.error)
+    assert result.stopped_because == "baseline_failed"
+    assert ledger.stopped() is None
+
+
+def test_answer_keys_are_where_a_host_pass_files_its_answers(
+    dataset: TabularDataset, scripted: Any, tmp_path: Path
+) -> None:
+    db = tmp_path / "answers.db"
+    target = _target(dataset, cache_path=db, run=None)
+    assert target.uncached_records() == dataset.n_test
+    scripted("not toxic")
+
+    assert target.baseline().succeeded
+
+    assert target.uncached_records() == 0
+    # Another prompt's answers are not this one's.
+    from iterate.core.prompting import Prompt
+
+    other = target.rescored_on(dataset, Prompt(system="another", user_template="{text}"))
+    assert other.uncached_records() == dataset.n_test
+    # With no cache every record is paid for.
+    assert _target(dataset, cache_path=None, run=None).uncached_records() == dataset.n_test
+
+
+def test_the_final_rescore_counts_into_the_loops_run(tmp_path: Path, scripted: Any) -> None:
+    from rich.console import Console
+
+    from iterate.cli import _rescore_winner_on_full_holdout
+
+    db = tmp_path / "answers.db"
+    ledger = _ledger(db)
+    full, loop = _rows(tmp_path, 40, "full.csv"), _rows(tmp_path, 20, "loop.csv")
+    client = scripted("toxic")
+
+    final = _rescore_winner_on_full_holdout(
+        _won({"system": "s", "user_template": "{text}"}),
+        full,
+        _target(loop, cache_path=db, run=ledger.run, max_workers=3),
+        console=Console(record=True, width=400),
+        ledger=ledger,
+    )
+
+    assert final is not None
+    assert final["n"] == full.n_test
+    assert ledger.totals()["requests"] == client.calls == full.n_test
+
+
+def _plan(budget: float) -> Any:
+    from iterate.cli import _TuningPlan
+    from iterate.core import tuning
+    from iterate.core.prompt_runtime import _DEFAULT_WORKERS, answer_tool
+    from iterate.schemas.serving import Host
+
+    row = Host(
+        cloud="ollama",
+        name="fake-12b",
+        kind="api",
+        usd_per_1m_in=1.0,
+        usd_per_1m_out=1.0,
+        source="test",
+        read_on="2026-09-30",
+    )
+    est = tuning.estimate(
+        provider="ollama",
+        model="fake-12b",
+        row=row,
+        unpriced_because=None,
+        system="s",
+        loop_records=["comment 1"] * 4,
+        rest_records=["comment 2"] * 4,
+        train_records=["comment 3"] * 4,
+        tool=answer_tool(["fine", "toxic"]),
+        answer_cap=64,
+        cached_loop=0,
+        max_iterations=3,
+        patience=1,
+        workers=_DEFAULT_WORKERS,
+    )
+    return _TuningPlan("ollama", "fake-12b", budget=budget, free=False, row=row, estimate=est)
+
+
+def _rescore(
+    tmp_path: Path, ledger: Any, plan: Any, measured: dict[str, Any]
+) -> tuple[dict[str, Any] | None, str]:
+    from rich.console import Console
+
+    from iterate.cli import _rescore_winner_on_full_holdout
+
+    full, loop = _rows(tmp_path, 40, "full.csv"), _rows(tmp_path, 20, "loop.csv")
+    console = Console(record=True, width=400)
+    final = _rescore_winner_on_full_holdout(
+        _won({"system": "s", "user_template": "{text}", **measured}),
+        full,
+        _target(loop, cache_path=tmp_path / "answers.db", run=ledger.run),
+        console=console,
+        ledger=ledger,
+        tuning=plan,
+    )
+    return final, " ".join(console.export_text().split())
+
+
+def test_the_final_rescore_is_skipped_when_what_is_left_cannot_cover_it(
+    tmp_path: Path, scripted: Any
+) -> None:
+    ledger = _ledger(tmp_path / "answers.db", budget=1.0)
+    ledger.record("ollama|", "fake-12b", 995_000, 0)  # $0.995 of the $1 spent
+    client = scripted("toxic")
+
+    final, said = _rescore(
+        tmp_path, ledger, _plan(1.0), {"tokens_in_per_record": 1000, "tokens_out_per_record": 0}
+    )
+
+    assert final is None
+    assert client.calls == 0
+    assert ledger.cap() is None
+    # 8 holdout records at 1,000 tokens in and $1 a million.
+    assert (
+        "final re-score skipped: it would cost about $0.008 and $0.005 of the tuning budget "
+        "is left; keeping the loop score"
+    ) in said
+
+
+def test_the_final_rescore_runs_when_what_is_left_covers_it(tmp_path: Path, scripted: Any) -> None:
+    ledger = _ledger(tmp_path / "answers.db", budget=1.0)
+    _spent_over(ledger, 0.99, 990)  # $0.01 left
+    client = scripted("toxic")
+
+    final, said = _rescore(
+        tmp_path, ledger, _plan(1.0), {"tokens_in_per_record": 1000, "tokens_out_per_record": 0}
+    )
+
+    assert final is not None
+    assert client.calls == 8
+    assert "skipped" not in said
+    assert ledger.cap() == pytest.approx(1.0)
+
+
+def test_the_final_rescore_leaves_room_for_the_calls_in_flight(
+    tmp_path: Path, scripted: Any
+) -> None:
+    """Weighed as its own admission weighs it: $0.99 spent and $0.004 held for the calls
+    in flight leave $0.006, under the 8 records' $0.008."""
+    import uuid
+
+    from iterate.core.prompt_runtime import AnswerCache
+    from iterate.core.spend import SpendLedger
+
+    ledger = SpendLedger.open(
+        AnswerCache(tmp_path / "answers.db"),
+        uuid.uuid4().hex,
+        provider="ollama",
+        model="fake-12b",
+        usd_per_1m_in=1.0,
+        usd_per_1m_out=1.0,
+        prices_read_on="2026-09-30",
+        budget_usd=1.0,
+        cap_usd=None,
+        reserve_usd=0.004,
+        call_usd=None,
+    )
+    ledger.record("ollama|", "fake-12b", 990_000, 0)
+    client = scripted("toxic")
+
+    final, said = _rescore(
+        tmp_path, ledger, _plan(1.0), {"tokens_in_per_record": 1000, "tokens_out_per_record": 0}
+    )
+
+    assert final is None
+    assert client.calls == 0
+    assert (
+        "final re-score skipped: it would cost about $0.008 and $0.006 of the tuning budget "
+        "is left; keeping the loop score"
+    ) in said
+
+
+# The winner's submit: 500 tokens in per record served, and 2,000 more paid on the
+# retries of its 4 measured records, so asking a record again costs 1,000 tokens in.
+_RETRIED = {
+    "tokens_in_per_record": 500,
+    "tokens_out_per_record": 0,
+    "records_measured": 4,
+    "tokens_retried_in": 2000,
+    "tokens_retried_out": 0,
+}
+
+
+def test_the_rescore_is_priced_with_what_the_winners_retries_cost(
+    tmp_path: Path, scripted: Any
+) -> None:
+    """An unusable answer is asked again and never cached, so the re-score pays for its
+    retries too: priced at the served tokens alone it would start, then be cut."""
+    ledger = _ledger(tmp_path / "answers.db", budget=1.0)
+    ledger.record("ollama|", "fake-12b", 994_000, 0)  # $0.006 of the $1 left
+    client = scripted("toxic")
+
+    final, said = _rescore(tmp_path, ledger, _plan(1.0), _RETRIED)
+
+    assert final is None
+    assert client.calls == 0
+    assert (
+        "final re-score skipped: it would cost about $0.008 and $0.006 of the tuning budget "
+        "is left; keeping the loop score"
+    ) in said
+
+
+def test_a_rescore_left_enough_for_its_retries_runs(tmp_path: Path, scripted: Any) -> None:
+    ledger = _ledger(tmp_path / "answers.db", budget=1.0)
+    _spent_over(ledger, 0.99, 990)  # $0.01 left
+    client = scripted("toxic")
+
+    final, said = _rescore(tmp_path, ledger, _plan(1.0), _RETRIED)
+
+    assert final is not None
+    assert client.calls == 8
+    assert "skipped" not in said
+
+
+def test_a_winner_measured_before_retries_were_kept_is_priced_at_its_served_tokens(
+    tmp_path: Path, scripted: Any
+) -> None:
+    ledger = _ledger(tmp_path / "answers.db", budget=1.0)
+    _spent_over(ledger, 0.994, 1988)  # $0.006 left, over the 8 records' $0.004
+    client = scripted("toxic")
+
+    final, _ = _rescore(
+        tmp_path, ledger, _plan(1.0), {"tokens_in_per_record": 500, "tokens_out_per_record": 0}
+    )
+
+    assert final is not None
+    assert client.calls == 8
+
+
+def test_the_rescore_is_priced_at_the_estimates_dearest_call_when_nothing_was_measured(
+    tmp_path: Path, scripted: Any
+) -> None:
+    plan = _plan(1.0)
+    ledger = _ledger(tmp_path / "answers.db", budget=1.0)
+    # Left: a little under the 8 records at the dearest call.
+    ledger.record("ollama|", "fake-12b", round((1.0 - 7.5 * plan.estimate.call[1]) * 1e6), 0)
+    client = scripted("toxic")
+
+    final, said = _rescore(tmp_path, ledger, plan, {})
+
+    assert final is None
+    assert client.calls == 0
+    assert "final re-score skipped: it would cost about" in said
+
+
+def test_a_rescore_whose_records_are_all_answered_costs_nothing_and_runs(
+    tmp_path: Path, scripted: Any
+) -> None:
+    ledger = _ledger(tmp_path / "answers.db")
+    client = scripted("toxic")
+    first, _ = _rescore(tmp_path, ledger, _plan(1.0), {})
+    assert first is not None
+    asked = client.calls
+    ledger.record("ollama|", "fake-12b", 1_000_000, 0)  # the whole budget spent
+
+    final, said = _rescore(tmp_path, ledger, _plan(1.0), {})
+
+    assert final == first
+    assert client.calls == asked
+    assert "skipped" not in said
+
+
+def test_a_rescore_the_providers_spend_limit_stopped_is_skipped(
+    tmp_path: Path, scripted: Any
+) -> None:
+    ledger = _ledger(tmp_path / "answers.db")
+    why = "the provider says this account's spend limit is reached (HTTP 429: insufficient_quota)"
+    ledger.stop("provider_spend_limit", why)
+    client = scripted("toxic")
+
+    final, said = _rescore(tmp_path, ledger, None, {})
+
+    assert final is None
+    assert client.calls == 0
+    assert f"final re-score skipped: the provider stopped the calls ({why}); keeping" in said
+
+
+def test_a_large_label_set_can_be_read_without_a_second_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The estimate reads the labels above the archive; the target built later warns."""
+    lines = ["text,intent"] + [f"row {i},intent {i % 60}" for i in range(600)]
+    (tmp_path / "many.csv").write_text("\n".join(lines), encoding="utf-8")
+    many = load_csv(tmp_path / "many.csv", target="intent", stratify=False)
+
+    with caplog.at_level("WARNING", logger="iterate.targets.prompt"):
+        assert label_set(many, warn=False) is None
+    assert not caplog.records
+    with caplog.at_level("WARNING", logger="iterate.targets.prompt"):
+        assert label_set(many) is None
+    assert "more than the 50-item answer tool can carry" in caplog.text
+
+
+def test_the_ceiling_sweep_counts_nothing(
+    tmp_path: Path, scripted: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A sweep is not a run: its targets carry no token."""
+    from evals import corpus, prompt_ceilings
+
+    built: list[dict[str, Any]] = []
+    real = prompt_ceilings.PromptTarget
+
+    def spy(dataset: TabularDataset, **kwargs: Any) -> PromptTarget:
+        built.append(kwargs)
+        return real(dataset, **kwargs)
+
+    monkeypatch.setattr(prompt_ceilings, "PromptTarget", spy)
+    _rows(tmp_path, 40, "eval.csv")
+    scripted("toxic")
+
+    _, results = prompt_ceilings.sweep(
+        corpus.Dataset("one", tmp_path / "eval.csv", "label", "accuracy", task="t"),
+        task="say whether it is toxic",
+        target_backend="ollama",
+        target_model="fake-12b",
+        records=5,
+    )
+
+    assert results
+    assert built
+    assert all(kwargs["run"] is None for kwargs in built)

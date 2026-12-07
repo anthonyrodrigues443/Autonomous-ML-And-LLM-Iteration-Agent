@@ -254,3 +254,35 @@ def test_ordinary_chatter_stays_dim() -> None:
 
     assert not _specialist_style("coder[iter-01]: session ended without a valid submission")
     assert not _specialist_style("loaded: (1200, 1) train / (300, 1) holdout")
+
+
+@pytest.mark.parametrize("quit_now", [True, False])
+def test_the_caller_is_told_when_the_loop_may_still_be_running(
+    monkeypatch: pytest.MonkeyPatch, quit_now: bool
+) -> None:
+    """A hard quit hands back the snapshot while the loop's thread may still be inside a
+    cell: the caller stops the run's spend before it re-scores anything."""
+    from iterate.ui import tui
+
+    class _App:
+        def __init__(self, run_fn: object, controller: RunController, *, title: str) -> None:
+            self.quit_requested = quit_now
+            self.error = None
+            self.result = "finished"
+
+        def post_reply(self, text: str) -> None: ...
+
+        def render_event(self, kind: str, payload: object) -> None: ...
+
+        def quit_immediately(self) -> None: ...
+
+        def run(self) -> None: ...
+
+    monkeypatch.setattr(tui, "IterateTUI", _App)
+    ctrl = RunController()
+    ctrl.snapshot = lambda: "snapshot"
+
+    shown = tui.run_in_tui(lambda: None, ctrl, title="t", configure_logging=lambda **kw: None)
+
+    assert shown == ("snapshot" if quit_now else "finished")
+    assert ctrl.quit_now is quit_now

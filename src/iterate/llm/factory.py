@@ -13,6 +13,7 @@ provider's own, looked up by the provider's name, and never the harness's.
 from __future__ import annotations
 
 import importlib.util
+import ipaddress
 import logging
 import os
 from dataclasses import dataclass, field
@@ -251,6 +252,29 @@ def is_self_hosted(name: str) -> bool:
 def takes_a_key(name: str) -> bool:
     known = _PROVIDERS.get(name)
     return known is not None and known.wire != "ollama"
+
+
+def on_own_network(url: str | None) -> bool:
+    """Whether an address is on this machine or a private network: localhost, a
+    `.localhost` name, or a loopback, private or link-local IP. A name that needs DNS to
+    place is not."""
+    host = _host(url)
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return ip.is_loopback or ip.is_private or ip.is_link_local
+
+
+def has_no_api_fees(provider: Provider) -> bool:
+    """Ollama, or a server you run at an address on this machine or a private network,
+    key or no key. A server named as one you run at any other address may be a gateway
+    that bills, and is a paid provider with no price row."""
+    if wire_of(provider.name) == "ollama":
+        return True
+    return is_self_hosted(provider.name) and on_own_network(provider.base_url)
 
 
 def provider_name(backend: str, base_url: str | None) -> str:
@@ -634,12 +658,14 @@ __all__ = [
     "build_target_client",
     "cache_scope",
     "harness_backends",
+    "has_no_api_fees",
     "is_self_hosted",
     "known_providers",
     "not_a_harness",
     "not_callable",
     "not_ready",
     "ollama_refusal",
+    "on_own_network",
     "own_key_env",
     "own_key_for",
     "prompt_provider",

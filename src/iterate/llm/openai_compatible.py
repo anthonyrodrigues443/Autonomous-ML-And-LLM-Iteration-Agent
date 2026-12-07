@@ -19,7 +19,7 @@ from openai import (
     OpenAI,
     RateLimitError,
 )
-from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
+from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
 from iterate.config import get_settings
 from iterate.schemas.llm import ChatResponse, ToolCall, Usage
@@ -31,6 +31,29 @@ if TYPE_CHECKING:
 
 # Transient failures worth retrying; bad requests / auth errors are not.
 _RETRYABLE = (APIConnectionError, APITimeoutError, RateLimitError, InternalServerError)
+# The 429s OpenAI sends once the account's spend limit or quota is reached: no wait
+# lifts them.
+_SPEND_LIMIT_CODES = frozenset(
+    {
+        "organization_spend_limit_exceeded",
+        "project_spend_limit_exceeded",
+        "credit_balance_exhausted",
+        "insufficient_quota",
+    }
+)
+# No OpenAI model bills its Fast tier (once named Priority) at more than twice its
+# standard row.
+_FAST_TIER_RATE = 2.0
+_FAST_TIERS = ("priority", "fast")
+
+
+def _worth_retrying(exc: BaseException) -> bool:
+    if isinstance(exc, RateLimitError) and (
+        getattr(exc, "code", None) in _SPEND_LIMIT_CODES
+        or getattr(exc, "type", None) in _SPEND_LIMIT_CODES
+    ):
+        return False
+    return isinstance(exc, _RETRYABLE)
 
 
 def keep_openais_own_at_home(client: OpenAI, base_url: str) -> OpenAI:
@@ -145,7 +168,7 @@ class OpenAICompatibleClient:
         return self._to_chat_response(self._create(oai_messages, params))
 
     @retry(
-        retry=retry_if_exception_type(_RETRYABLE),
+        retry=retry_if_exception(_worth_retrying),
         stop=stop_after_attempt(3),
         wait=wait_exponential(min=1, max=10),
         reraise=True,
@@ -205,12 +228,16 @@ class OpenAICompatibleClient:
                     arguments=_parse_arguments(tc.function.arguments),
                 )
             )
-        usage = Usage()
+        # The tier the reply was served on, whatever was asked: a project can default
+        # to Fast.
+        rate = _FAST_TIER_RATE if getattr(completion, "service_tier", None) in _FAST_TIERS else 1.0
+        usage = Usage(rate=rate)
         if completion.usage is not None:
             usage = Usage(
                 prompt_tokens=completion.usage.prompt_tokens,
                 completion_tokens=completion.usage.completion_tokens,
                 total_tokens=completion.usage.total_tokens,
+                rate=rate,
             )
         return ChatResponse(
             content=message.content,

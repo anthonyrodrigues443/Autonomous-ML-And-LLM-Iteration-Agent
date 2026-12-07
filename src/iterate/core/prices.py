@@ -657,11 +657,9 @@ def describe() -> list[str]:
     lines.append(
         f"timm: {sum(len(v) for v in sizes.values())} rows over {len(sizes)} networks, {source.kind} {source.date}"
     )
-    read = sorted({row.read_on for row in base.api_models})
-    when = read[0] if len(read) == 1 else f"read {read[0]} to {read[-1]}"
     lines.append(
-        f"api models: {len(base.api_models)} rows, shipped {when} "
-        "(no cloud publishes these as a feed)"
+        "api models: none stored; a prompt run reads its model's price live from the "
+        "provider's own page (anthropic, openai, groq, together, deepseek) when it starts"
     )
     return lines
 

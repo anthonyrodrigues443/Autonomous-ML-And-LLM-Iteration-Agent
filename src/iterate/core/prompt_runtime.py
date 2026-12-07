@@ -7,10 +7,14 @@ unusably is retried, then recorded as unparseable and scored as wrong. A row the
 provider never answered is not the model's answer: it is asked once more after the
 pass, and if it is still unanswered it comes back as NO_REPLY and is left out of the
 score, or, past one row in five, the pass raises.
+
+In a run with a spend ledger every billed reply is counted as it lands, and a call or a
+pass the tuning budget cannot pay for is never sent.
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -21,7 +25,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from iterate.schemas.llm import Message, ToolSpec
 
@@ -30,7 +34,9 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from iterate.core.prompting import Prompt
+    from iterate.core.spend import SpendLedger
     from iterate.llm.base import LLMClient
+    from iterate.schemas.llm import Usage
 
 log = logging.getLogger(__name__)
 
@@ -59,11 +65,60 @@ _TURNED_DOWN = ("tool_use_failed", "error parsing tool call")
 # drop its hard records from its own score.
 _REFUSED_AS_SENT = (400, 413, 422)
 
+# What a provider says when the account's own spend limit is reached, which no wait
+# lifts: Anthropic's tier cap (429), Groq's cap (400) and OpenAI's caps and quota (429)
+# name it in a code, and a limit set on an Anthropic account says it in words (400).
+# A 402 is a bill the account has not paid, on every provider.
+_SPEND_LIMIT_CODES = frozenset(
+    {
+        "enforced_spend_limit_reached",
+        "blocked_api_access",
+        "organization_spend_limit_exceeded",
+        "project_spend_limit_exceeded",
+        "credit_balance_exhausted",
+        "insufficient_quota",
+    }
+)
+_SPEND_LIMIT_WORDS = ("You have reached your specified API usage limits",)
+_UNPAID = 402
+_DETAIL_CHARS = 120
+
+# The kernel's environment variable holding the token of the run it belongs to.
+TUNING_RUN_ENV = "ITERATE_TUNING_RUN"
+
 
 class NoReplyError(RuntimeError):
     """The provider answered none of the tries for more than one record in five, asked
     twice: an outage, a rate limit that outlasted the retries, a key or a model it
     refuses. Too few records are left to score the pass on."""
+
+
+class TuningBudgetSpent(NoReplyError):  # noqa: N818
+    """The tuning budget cannot pay for the next call, or the next pass, to the model
+    under test.
+
+    A NoReplyError, so a pass it cuts is not scored, on the host and in a session
+    alike. Nothing it stops is asked again or left out as a record never answered.
+    """
+
+    code = "tuning_budget"
+
+
+class ProviderSpendLimit(TuningBudgetSpent):
+    """The provider said the account's own spend limit is reached. No wait lifts it,
+    and what it turns away is not the model's answer."""
+
+    code = "provider_spend_limit"
+
+
+class PassTooBig(TuningBudgetSpent):
+    """Pass admission: what is left cannot pay for this pass, though it may pay for a
+    smaller one, so no stop is stored. ``fits`` is about how many of its calls it pays
+    for."""
+
+    def __init__(self, message: str, fits: int = 0) -> None:
+        super().__init__(message)
+        self.fits = fits
 
 
 @dataclass
@@ -76,9 +131,21 @@ class AskStats:
     no_reply: int = 0
     # Where, in the pass, the provider never answered: what submit() reports.
     no_reply_rows: list[int] = field(default_factory=list)
+    # Paid: every billed try, retries of an unusable answer included.
     prompt_tokens: int = 0
     completion_tokens: int = 0
     errors: list[str] = field(default_factory=list)
+    # Served: the one call whose reply became each record's answer, over the records
+    # where it is known. What serving the prompt costs per record, never the spend.
+    served_prompt_tokens: int = 0
+    served_completion_tokens: int = 0
+    served_records: int = 0
+    # Paid for the tries whose reply did not become the record's answer: what asking
+    # the same records again costs beyond the served tokens.
+    retried_prompt_tokens: int = 0
+    retried_completion_tokens: int = 0
+    # Answered fresh by a reply that carried no usage: no tokens to measure, not none spent.
+    unmetered: int = 0
 
     def summary(self) -> str:
         parts = [f"{self.calls} calls", f"{self.cached} cached"]
@@ -96,12 +163,23 @@ class AnswerCache:
     prompt gets re-run, and a session re-tries a prompt it has already scored. Both
     become free. Falls back to memory if the path cannot be opened, because a broken
     cache must never stop a run.
+
+    The same file keeps the tokens of the call behind each answer and each run's tuning
+    spend: it is the one file a confined kernel may write outside its folder.
     """
 
     def __init__(self, path: Path | str | None) -> None:
+        from iterate.core.spend import SPEND_TABLES
+
         self._lock = threading.Lock()
         self._memory: dict[str, str] = {}
+        self._tokens: dict[str, tuple[int, int]] = {}
         self._conn: sqlite3.Connection | None = None
+        self._path = path
+        # Each side table is a feature of its own: one that cannot be made on this db
+        # turns off, and the answers are still served.
+        self._tokens_ok = False
+        self._warned = False
         if path is None:
             return
         try:
@@ -111,6 +189,37 @@ class AnswerCache:
             self._conn = conn
         except sqlite3.Error as exc:
             log.info("answer cache unavailable at %s (%s); using memory only", path, exc)
+            return
+        self._tokens_ok = self._create(conn, _ANSWER_TOKENS_TABLE)
+        for statement in SPEND_TABLES:
+            self._create(conn, statement)
+
+    @property
+    def path(self) -> Path | str | None:
+        return self._path
+
+    @property
+    def opened(self) -> bool:
+        """Whether the answers are on disk, not in memory only."""
+        return self._conn is not None
+
+    def _create(self, conn: sqlite3.Connection, statement: str) -> bool:
+        try:
+            conn.execute(statement)
+            conn.commit()
+        except sqlite3.Error as exc:
+            self._rollback()
+            log.info("answer cache at %s cannot hold a side table (%s)", self._path, exc)
+            return False
+        return True
+
+    def _rollback(self) -> None:
+        # A failed write left open holds its lock, and every other process's read then
+        # waits it out and fails.
+        if self._conn is None:
+            return
+        with contextlib.suppress(sqlite3.Error):
+            self._conn.rollback()
 
     def get(self, key: str) -> str | None:
         with self._lock:
@@ -118,24 +227,108 @@ class AnswerCache:
                 return self._memory[key]
             if self._conn is None:
                 return None
-            row = self._conn.execute("SELECT value FROM answers WHERE key = ?", (key,)).fetchone()
+            try:
+                row = self._conn.execute(
+                    "SELECT value FROM answers WHERE key = ?", (key,)
+                ).fetchone()
+            except sqlite3.Error as exc:
+                log.info("answer cache read failed at %s (%s); asking the model", self._path, exc)
+                return None
             if row is None:
                 return None
             self._memory[key] = str(row[0])
             return self._memory[key]
 
-    def put(self, key: str, value: str) -> None:
+    def tokens(self, key: str) -> tuple[int, int] | None:
+        """The (prompt, completion) tokens of the one call that produced the answer
+        filed under ``key``, or None where they were never stored."""
+        with self._lock:
+            if key in self._tokens:
+                return self._tokens[key]
+            if self._conn is None or not self._tokens_ok:
+                return None
+            try:
+                row = self._conn.execute(
+                    "SELECT prompt_tokens, completion_tokens FROM answer_tokens WHERE key = ?",
+                    (key,),
+                ).fetchone()
+            except sqlite3.Error as exc:
+                log.info("answer cache read failed at %s (%s)", self._path, exc)
+                return None
+            if row is None:
+                return None
+            self._tokens[key] = (int(row[0]), int(row[1]))
+            return self._tokens[key]
+
+    def put(self, key: str, value: str, tokens: tuple[int, int] | None = None) -> None:
         with self._lock:
             self._memory[key] = value
+            if tokens is not None:
+                self._tokens[key] = tokens
             if self._conn is None:
                 return
             try:
                 self._conn.execute(
                     "INSERT OR REPLACE INTO answers (key, value) VALUES (?, ?)", (key, value)
                 )
+                if tokens is not None and self._tokens_ok:
+                    self._conn.execute(
+                        "INSERT OR REPLACE INTO answer_tokens "
+                        "(key, prompt_tokens, completion_tokens) VALUES (?, ?, ?)",
+                        (key, *tokens),
+                    )
                 self._conn.commit()
-            except sqlite3.Error:
-                pass
+            except sqlite3.Error as exc:
+                self._rollback()
+                if not self._warned:
+                    self._warned = True
+                    log.info(
+                        "answer cache write failed at %s (%s); kept in memory", self._path, exc
+                    )
+
+    def write(self, statement: str, params: Sequence[Any]) -> str | None:
+        """One statement, committed: None, or what the db could not do."""
+        with self._lock:
+            if self._conn is None:
+                return "cannot be opened"
+            try:
+                self._conn.execute(statement, params)
+                self._conn.commit()
+            except sqlite3.Error as exc:
+                self._rollback()
+                return f"cannot be written ({exc})"
+            return None
+
+    def write_many(self, statement: str, rows: Sequence[Sequence[Any]]) -> str | None:
+        """One statement over every row, committed as one: None, or what the db could
+        not do, in which case no row is written."""
+        with self._lock:
+            if self._conn is None:
+                return "cannot be opened"
+            try:
+                self._conn.executemany(statement, rows)
+                self._conn.commit()
+            except sqlite3.Error as exc:
+                self._rollback()
+                return f"cannot be written ({exc})"
+            return None
+
+    def read(self, statement: str, params: Sequence[Any]) -> list[Any]:
+        """Every row, read to the end so no cursor is left holding the db. Raises
+        sqlite3.Error, including when there is no db."""
+        with self._lock:
+            if self._conn is None:
+                raise sqlite3.OperationalError("the db cannot be opened")
+            return self._conn.execute(statement, params).fetchall()
+
+
+# Tokens beside each answer in a table of their own: an older iterate's INSERT OR
+# REPLACE into answers rewrites the answers row whole and leaves this one standing.
+_ANSWER_TOKENS_TABLE = (
+    "CREATE TABLE IF NOT EXISTS answer_tokens ("
+    "key TEXT PRIMARY KEY, prompt_tokens INTEGER NOT NULL, completion_tokens INTEGER NOT NULL"
+    ") WITHOUT ROWID"
+)
 
 
 def _key(scope: str, model: str, prompt: Prompt, rendered: str) -> str:
@@ -246,6 +439,32 @@ def coerce(text: str | None, labels: Sequence[str] | None) -> str:
     return next(str(label) for label in labels if str(label).strip().casefold() == matched)
 
 
+class _Asked(NamedTuple):
+    answer: str
+    # Paid: every try that got a reply.
+    prompt_tokens: int
+    completion_tokens: int
+    error: str | None
+    # False when no try got a reply from the provider.
+    replied: bool
+    # The one call whose reply became the answer, where the reply said what it cost.
+    served: tuple[int, int] | None
+    # That reply came and said nothing of its tokens.
+    unmetered: bool = False
+
+
+def _answer_cap(
+    labels: Sequence[str] | None, numeric_range: tuple[float | None, float | None] | None
+) -> int:
+    return _ANSWER_MAX_TOKENS if labels or numeric_range else _FREE_TEXT_MAX_TOKENS
+
+
+def _tool_for(
+    labels: Sequence[str] | None, numeric_range: tuple[float | None, float | None] | None
+) -> ToolSpec:
+    return numeric_answer_tool(*numeric_range) if numeric_range else answer_tool(labels)
+
+
 def _one(
     client: LLMClient,
     prompt: Prompt,
@@ -253,66 +472,133 @@ def _one(
     labels: Sequence[str] | None,
     retries: int,
     numeric_range: tuple[float | None, float | None] | None = None,
-) -> tuple[str, int, int, str | None, bool]:
-    """One record. Returns (answer, prompt_tokens, completion_tokens, error, replied):
-    ``replied`` is False when no try got a reply from the provider."""
+    *,
+    before_try: Callable[[], None] | None = None,
+    on_reply: Callable[[Usage], None] | None = None,
+    on_spend_limit: Callable[[str], None] | None = None,
+) -> _Asked:
+    """One record.
+
+    ``before_try`` runs before every call, outside the try, so a budget it refuses
+    stops the record. ``on_reply`` sees the usage of every reply, unusable ones
+    included: each was billed.
+    """
     messages = [
         Message(role="system", content=prompt.system),
         Message(role="user", content=rendered),
     ]
-    tools = [
-        numeric_answer_tool(*numeric_range) if numeric_range else answer_tool(labels)
-    ]
+    tools = [_tool_for(labels, numeric_range)]
     last_error: str | None = None
     replied = False
     prompt_tokens = 0
     completion_tokens = 0
+    served: tuple[int, int] | None = None
+    # Unlike replied, never set by a request the provider turned down: no reply landed.
+    landed = False
 
-    cap = _ANSWER_MAX_TOKENS if labels or numeric_range else _FREE_TEXT_MAX_TOKENS
+    cap = _answer_cap(labels, numeric_range)
 
     for _ in range(retries + 1):
+        if before_try is not None:
+            before_try()
         try:
             reply = client.chat(messages, tools=tools, temperature=0.0, max_tokens=cap)
         except Exception as exc:
+            if (why := _spend_limit(exc)) is not None:
+                if on_spend_limit is not None:
+                    on_spend_limit(why)
+                raise ProviderSpendLimit(why) from exc
             last_error = f"{type(exc).__name__}: {exc}"
             replied = replied or _turned_down(exc)
             continue
-        replied = True
+        replied = landed = True
+        if on_reply is not None:
+            on_reply(reply.usage)
         # Counted even on a retry: a run that burned three calls to get one answer
         # spent three calls, and cost that only counts successes is not cost.
         prompt_tokens += reply.usage.prompt_tokens
         completion_tokens += reply.usage.completion_tokens
-        raw = (
-            reply.tool_calls[0].arguments.get("value")
-            if reply.tool_calls
-            else reply.content
+        # A reply with no usage block reads as zero tokens, which is unknown, not free.
+        served = (
+            (reply.usage.prompt_tokens, reply.usage.completion_tokens)
+            if reply.usage.prompt_tokens or reply.usage.completion_tokens
+            else None
         )
+        raw = reply.tool_calls[0].arguments.get("value") if reply.tool_calls else reply.content
         text = None if raw is None else str(raw)
-        answer = (
-            coerce_number(text, *numeric_range) if numeric_range else coerce(text, labels)
-        )
+        answer = coerce_number(text, *numeric_range) if numeric_range else coerce(text, labels)
         if answer != UNPARSEABLE:
-            return answer, prompt_tokens, completion_tokens, None, True
+            return _Asked(
+                answer, prompt_tokens, completion_tokens, None, True, served, served is None
+            )
         last_error = "model did not produce a usable answer"
 
-    return UNPARSEABLE, prompt_tokens, completion_tokens, last_error, replied
+    return _Asked(
+        UNPARSEABLE,
+        prompt_tokens,
+        completion_tokens,
+        last_error,
+        replied,
+        served,
+        landed and served is None,
+    )
+
+
+def _status(exc: BaseException) -> int | None:
+    status = getattr(exc, "status_code", None)
+    if not isinstance(status, int):
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+    return status if isinstance(status, int) else None
+
+
+def _said(exc: BaseException) -> str:
+    """The error's words and the body the provider sent with it."""
+    try:
+        body = str(getattr(getattr(exc, "response", None), "text", "") or "")
+    except Exception:
+        body = ""
+    return f"{exc} {body}"
 
 
 def _turned_down(exc: BaseException) -> bool:
     """The provider replied, and what it refused was the request as sent or the
     model's own tool call: an answer the prompt earned, not a record left unanswered."""
-    response = getattr(exc, "response", None)
-    status = getattr(exc, "status_code", None)
-    if not isinstance(status, int):
-        status = getattr(response, "status_code", None)
-    if status in _REFUSED_AS_SENT:
+    if _status(exc) in _REFUSED_AS_SENT:
         return True
-    try:
-        body = str(getattr(response, "text", "") or "")
-    except Exception:
-        body = ""
-    said = f"{exc} {body}"
+    said = _said(exc)
     return any(words in said for words in _TURNED_DOWN)
+
+
+def _spend_limit(exc: BaseException) -> str | None:
+    """Why the provider takes no more calls from this account, or None when the error
+    says nothing of the account's spend limit."""
+    status = _status(exc)
+    body = getattr(exc, "body", None)
+    # Anthropic's body wraps the error; the OpenAI library hands over the error itself.
+    error = body.get("error") if isinstance(body, dict) else None
+    fields: dict[str, Any] = (
+        error if isinstance(error, dict) else body if isinstance(body, dict) else {}
+    )
+    details = fields.get("details")
+    named = (
+        getattr(exc, "code", None),
+        fields.get("code"),
+        fields.get("type"),
+        details.get("error_code") if isinstance(details, dict) else None,
+    )
+    said = _said(exc)
+    code = next((c for c in named if isinstance(c, str) and c in _SPEND_LIMIT_CODES), None)
+    code = code or next((c for c in sorted(_SPEND_LIMIT_CODES) if c in said), None)
+    worded = any(words in said for words in _SPEND_LIMIT_WORDS)
+    if status != _UNPAID and code is None and not worded:
+        return None
+    message = str(fields.get("message") or getattr(exc, "message", None) or exc)
+    detail = code or " ".join(message.split())
+    if len(detail) > _DETAIL_CHARS:
+        detail = detail[: _DETAIL_CHARS - 3].rstrip() + "..."
+    if status is not None:
+        detail = f"HTTP {status}: {detail}"
+    return f"the provider says this account's spend limit is reached ({detail})"
 
 
 def _humanise(seconds: float) -> str:
@@ -340,11 +626,18 @@ def ask(
     retries: int = _DEFAULT_RETRIES,
     stats: AskStats | None = None,
     strict: bool = True,
+    ledger: SpendLedger | None = None,
 ) -> list[str]:
     """Run `prompt` over every record and return one answer per record, in order.
 
     ``strict`` raises NoReplyError past one record in five never answered; a pass
     that is not scored, a sample looked at in a session, returns NO_REPLY for them.
+
+    With a ``ledger``, a pass whose uncached records the tuning budget cannot pay for
+    is refused before any call, every billed reply is counted, and a call that would
+    not fit under the cap is never sent: TuningBudgetSpent leaves the pass, which is
+    not scored. A provider's own spend limit (ProviderSpendLimit) leaves it the same
+    way, ledger or none.
 
     A fresh client per worker thread: the backends are HTTP clients that were never
     promised to be thread-safe, and one shared connection quietly serialising the
@@ -356,6 +649,14 @@ def ask(
     answers: list[str | None] = [None] * len(rows)
     missed: dict[int, str] = {}
     local = threading.local()
+    cap = _answer_cap(labels, numeric_range)
+    tool = _tool_for(labels, numeric_range)
+    # Set by the first record the provider turns away for the account's spend limit:
+    # every record after it stops before its call.
+    halted: list[str] = []
+    # The dearest uncached call of the pass at its worst: the room each call in flight
+    # beside another is kept at.
+    pass_worst: list[float] = [0.0]
 
     def client() -> LLMClient:
         existing = getattr(local, "client", None)
@@ -364,11 +665,36 @@ def ask(
             local.client = existing
         return existing
 
+    def model_name() -> str:
+        return model if model is not None else client().model
+
+    def halt(why: str) -> None:
+        halted.append(why)
+        if ledger is not None:
+            ledger.stop(ProviderSpendLimit.code, why)
+
+    def guard(worst: float | None) -> None:
+        if halted:
+            raise ProviderSpendLimit(halted[0])
+        if ledger is not None:
+            ledger.check(worst, pass_worst[0])
+
+    def record(usage: Usage, worst: float | None) -> None:
+        if ledger is not None:
+            ledger.record(
+                cache_scope,
+                model_name(),
+                usage.prompt_tokens,
+                usage.completion_tokens,
+                usage.rate,
+                worst_usd=worst,
+            )
+
     def handle(index: int, *, again: bool = False) -> None:
         rendered = render(prompt.user_template, rows[index], columns)
         # With the model's name in hand no client is built for an answer already
         # cached, so a pass served whole from the cache needs no key.
-        key = _key(cache_scope, model if model is not None else client().model, prompt, rendered)
+        key = _key(cache_scope, model_name(), prompt, rendered)
 
         if cache is not None and (hit := cache.get(key)) is not None:
             # A twin of a record the provider missed can have been answered since.
@@ -378,28 +704,74 @@ def ask(
                 counters.cached += 1
             if hit == UNPARSEABLE:
                 counters.unparseable += 1
+            if (tokens := cache.tokens(key)) is not None:
+                counters.served_prompt_tokens += tokens[0]
+                counters.served_completion_tokens += tokens[1]
+                counters.served_records += 1
             return
 
-        answer, prompt_tokens, completion_tokens, error, replied = _one(
-            client(), prompt, rendered, labels, retries, numeric_range
+        # The record's worst case: its input sized as the estimate sizes a call, and
+        # the answer cap out.
+        worst = (
+            ledger.worst_call_usd(len(prompt.system) + len(rendered), tool, model_name(), cap)
+            if ledger is not None
+            else None
         )
-        answers[index] = answer
+        asked = _one(
+            client(),
+            prompt,
+            rendered,
+            labels,
+            retries,
+            numeric_range,
+            before_try=lambda: guard(worst),
+            on_reply=lambda usage: record(usage, worst),
+            on_spend_limit=halt,
+        )
+        answers[index] = asked.answer
         if not again:
             counters.calls += 1
-        counters.prompt_tokens += prompt_tokens
-        counters.completion_tokens += completion_tokens
-        if not replied:
-            missed[index] = error or "no reply"
+        counters.prompt_tokens += asked.prompt_tokens
+        counters.completion_tokens += asked.completion_tokens
+        served = asked.served or (0, 0)
+        if asked.served is not None:
+            counters.served_prompt_tokens += served[0]
+            counters.served_completion_tokens += served[1]
+            counters.served_records += 1
+        counters.retried_prompt_tokens += asked.prompt_tokens - served[0]
+        counters.retried_completion_tokens += asked.completion_tokens - served[1]
+        counters.unmetered += asked.unmetered
+        if not asked.replied:
+            missed[index] = asked.error or "no reply"
             return
         missed.pop(index, None)
-        if answer == UNPARSEABLE:
+        if asked.answer == UNPARSEABLE:
             counters.unparseable += 1
-            if error:
-                counters.errors.append(error)
+            if asked.error:
+                counters.errors.append(asked.error)
         elif cache is not None:
             # Only successes are cached. Caching a failure would make a transient
             # network blip permanent for the rest of the run.
-            cache.put(key, answer)
+            cache.put(key, asked.answer, asked.served)
+
+    if rows and ledger is not None:
+        # Admitted whole or not started, so the budget does not cut a pass half way.
+        # Every record that misses is billed, twins included.
+        name = model_name()
+        unasked = [
+            text
+            for text in (render(prompt.user_template, row, columns) for row in rows)
+            if cache is None or cache.get(_key(cache_scope, name, prompt, text)) is None
+        ]
+        pass_worst[0] = max(
+            (
+                ledger.worst_call_usd(len(prompt.system) + len(text), tool, name, cap) or 0.0
+                for text in unasked
+            ),
+            default=0.0,
+        )
+        ledger.note_workers(max(1, min(max_workers, len(rows))))
+        ledger.admit(len(unasked), pass_worst[0])
 
     if rows:
         # A pass over a few hundred records is minutes of model calls with nothing
@@ -435,8 +807,14 @@ def ask(
                 if done % step == 0 or done == len(rows):
                     log.info("prompt pass: %d/%d records", done, len(rows))
 
-        with ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(rows)))) as pool:
-            list(pool.map(tracked, range(len(rows))))
+        # A reply the db would not take is written once the pass ends: a kernel's last
+        # pass has no later write to carry it.
+        try:
+            with ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(rows)))) as pool:
+                list(pool.map(tracked, range(len(rows))))
+        finally:
+            if ledger is not None:
+                ledger.flush()
 
     if missed:
         log.warning(
@@ -445,8 +823,12 @@ def ask(
             int(_SECOND_ASK_WAIT),
         )
         time.sleep(_SECOND_ASK_WAIT)
-        with ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(missed)))) as pool:
-            list(pool.map(lambda index: handle(index, again=True), sorted(missed)))
+        try:
+            with ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(missed)))) as pool:
+                list(pool.map(lambda index: handle(index, again=True), sorted(missed)))
+        finally:
+            if ledger is not None:
+                ledger.flush()
     if missed:
         counters.no_reply += len(missed)
         counters.no_reply_rows.extend(sorted(missed))
@@ -474,6 +856,7 @@ def make_ask(
     cache_path: Path | str | None = None,
     max_workers: int = _DEFAULT_WORKERS,
     scoped: bool = False,
+    run: str | None = None,
 ) -> Callable[..., list[str]]:
     """Build the `ask` a session cell calls. Bound to ONE model, on purpose.
 
@@ -489,11 +872,17 @@ def make_ask(
     ``scoped`` files each answer under the provider and the host that gave it. A
     notebook delivered before v0.7 passes nothing, and finds the answers it paid for
     where it left them.
+
+    ``run`` is the token of the run whose tuning spend this ask counts and whose cap it
+    obeys, found in the answer cache. With none, or a run that has ended (a delivered
+    notebook run by hand, the evals), nothing is counted or capped.
     """
+    from iterate.core.spend import SpendLedger
     from iterate.llm import factory
 
     cache = AnswerCache(cache_path)
     scope = factory.cache_scope(backend, base_url) if scoped else ""
+    ledger = SpendLedger.attach(cache, run) if run and cache_path is not None else None
 
     def client_factory() -> LLMClient:
         key = (
@@ -523,6 +912,7 @@ def make_ask(
             max_workers=max_workers,
             stats=stats,
             strict=strict,
+            ledger=ledger,
         )
 
     return bound
@@ -530,10 +920,14 @@ def make_ask(
 
 __all__ = [
     "NO_REPLY",
+    "TUNING_RUN_ENV",
     "UNPARSEABLE",
     "AnswerCache",
     "AskStats",
     "NoReplyError",
+    "PassTooBig",
+    "ProviderSpendLimit",
+    "TuningBudgetSpent",
     "answer_tool",
     "ask",
     "coerce",

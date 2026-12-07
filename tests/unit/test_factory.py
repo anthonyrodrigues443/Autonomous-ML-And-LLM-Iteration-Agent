@@ -186,16 +186,18 @@ def test_a_name_iterate_does_not_know_is_refused_with_the_names_it_does() -> Non
 
 
 def test_a_refused_key_is_a_reason_and_a_provider_out_of_reach_is_not() -> None:
+    import httpx
     from openai import APIConnectionError, AuthenticationError
 
     found = _provider("groq", settings=_settings(groq_api_key="gsk-wrong"))
-    response = SimpleNamespace(request=None, status_code=401, headers={})
+    request = httpx.Request("GET", "https://api.groq.com/openai/v1/models")
+    response = httpx.Response(401, request=request)
 
     def refuses(provider: factory.Provider, timeout: float, model: str | None) -> None:
-        raise AuthenticationError("bad key", response=response, body=None)  # type: ignore[arg-type]
+        raise AuthenticationError("bad key", response=response, body=None)
 
     def unreachable(provider: factory.Provider, timeout: float, model: str | None) -> None:
-        raise APIConnectionError(request=None)  # type: ignore[arg-type]
+        raise APIConnectionError(request=request)
 
     why = factory.refused_key(found, lister=refuses)
     assert why == (
@@ -784,3 +786,56 @@ def test_a_gateways_own_id_line_survives_the_merge_of_either_library(
     assert not {"openai-organization", "openai-project", "x-team"} & set(
         _merged_as_openai_3_does(groq)
     )
+
+
+# ─── which provider has no API fees ──────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("url", "here"),
+    [
+        ("http://localhost:8000/v1", True),
+        ("http://LOCALHOST./v1", True),
+        ("http://gpu.localhost:8000/v1", True),
+        ("http://127.0.0.1:8000/v1", True),
+        ("http://[::1]:8000/v1", True),
+        ("http://10.0.0.5:8000/v1", True),
+        ("http://172.16.4.2/v1", True),
+        ("http://192.168.1.20:8000/v1", True),
+        ("http://169.254.10.1/v1", True),
+        ("http://[fd00::5]:8000/v1", True),
+        ("https://openrouter.ai/api/v1", False),
+        ("http://8.8.8.8/v1", False),
+        ("http://gpu-box.lan:8000/v1", False),
+        ("http://localhost.evil.com/v1", False),
+        ("not an address", False),
+        (None, False),
+    ],
+)
+def test_an_address_on_this_machine_or_a_private_network(url: str | None, here: bool) -> None:
+    assert factory.on_own_network(url) is here
+
+
+@pytest.mark.parametrize(
+    ("name", "url", "key", "free"),
+    [
+        ("ollama", "http://localhost:11434", None, True),
+        ("ollama", "https://ollama.example.com", None, True),
+        ("vllm", "http://localhost:8000/v1", None, True),
+        ("vllm", "http://192.168.1.20:8000/v1", "local-secret", True),
+        ("openai-compatible", "http://127.0.0.1:4000/v1", "sk-local", True),
+        ("openai-compatible", "https://openrouter.ai/api/v1", "sk-or", False),
+        ("openai-compatible", "https://my-box.example.com/v1", None, False),
+        ("vllm", "http://gpu-box.lan:8000/v1", None, False),
+        ("groq", "https://api.groq.com/openai/v1", "gsk", False),
+        ("openai", "http://localhost:8000/v1", "sk", False),
+        ("anthropic", "https://api.anthropic.com", "sk-ant", False),
+    ],
+)
+def test_ollama_and_a_server_you_run_nearby_have_no_api_fees(
+    name: str, url: str, key: str | None, free: bool
+) -> None:
+    """A server named as one you run, at an address off this machine and its network, may
+    be a gateway that bills."""
+    provider = factory.Provider(name, base_url=url, api_key=key)
+    assert factory.has_no_api_fees(provider) is free

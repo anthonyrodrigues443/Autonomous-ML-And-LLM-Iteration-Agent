@@ -14,6 +14,7 @@ import contextlib
 import importlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -21,6 +22,8 @@ import signal
 import sys
 import tempfile
 import threading
+import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -46,16 +49,20 @@ if TYPE_CHECKING:
     from iterate.adapters.data.images import OutsideDataError
     from iterate.adapters.data.linking import Inventory, LinkedFrames, LinkError
     from iterate.adapters.data.workspace import Sides
+    from iterate.core.agent_loop import TuningTopUp
+    from iterate.core.api_prices import NoLivePrice
     from iterate.core.interactive import RunController
     from iterate.core.linker import Linker
     from iterate.core.memory import Memory
     from iterate.core.orchestrator import RunResult
     from iterate.core.serving import Wall
+    from iterate.core.spend import SpendLedger
+    from iterate.core.tuning import TuningEstimate
     from iterate.llm.factory import Provider, UnderTest
     from iterate.schemas.experiment import Candidate, Experiment, ExperimentResult
     from iterate.schemas.link import LinkPlan
     from iterate.schemas.monitor import DataReport
-    from iterate.schemas.serving import ServingProfile
+    from iterate.schemas.serving import Host, Prices, ServingProfile
     from iterate.targets.model import ModelTarget
 
 app = typer.Typer(
@@ -783,6 +790,7 @@ def _install_saved_packages(*, install: bool | None, compute: str | None) -> Non
 
 @app.command()
 def run(
+    ctx: typer.Context,
     data: Path | None = typer.Option(
         None,
         "--data",
@@ -1002,6 +1010,15 @@ def run(
         "the models that fit, the best score wins. Refused before the run starts when "
         'even the baseline is over it. Type "budget $80" or "no budget" mid-run to move it.',
     ),
+    tuning_budget: float | None = typer.Option(
+        None,
+        "--tuning-budget",
+        help="Dollars this run may spend calling the model under test: the baseline, every "
+        "sample and submit, and the winner's re-score, not the harness. When what is left "
+        'cannot pay for another experiment, a run on a terminal waits for "tuning $N" to '
+        "raise it, and one with no one to ask ends with its best so far. A paid API whose "
+        "price page lists the model only.",
+    ),
     output: Path | None = typer.Option(
         None,
         "--output",
@@ -1043,6 +1060,7 @@ def run(
     from iterate.core.critic import Critic
     from iterate.core.memory import SqliteMemory
     from iterate.core.orchestrator import Orchestrator
+    from iterate.core.prompt_runtime import TUNING_RUN_ENV
     from iterate.core.proposer import Proposer, summarize_dataset
     from iterate.core.reconstructor import Reconstructor
     from iterate.core.researcher import Researcher
@@ -1090,6 +1108,14 @@ def run(
         raise typer.BadParameter(
             f"--serving-budget is dollars a month above zero, got {serving_budget:g}"
         )
+    if tuning_budget is not None and not (math.isfinite(tuning_budget) and tuning_budget > 0):
+        raise typer.BadParameter(f"--tuning-budget is dollars above zero, got {tuning_budget:g}")
+    if tuning_budget is not None and task is None:
+        raise typer.BadParameter(
+            "--tuning-budget counts calls to the model under test, which only a prompt run "
+            "(--task) has"
+        )
+    deadline_seconds = _parse_duration(until) if until is not None else None
     clouds = (cloud.lower(),) if cloud is not None else None
 
     # ─── First run with no saved config? Offer the setup wizard. ───────────
@@ -1130,6 +1156,11 @@ def run(
     # before the link copies a file or an install downloads a gigabyte.
     if folders:
         _refuse_for_images(compute=compute, task=task, code=code)
+    if task is not None and not code:
+        raise typer.BadParameter(
+            "--spec picks a table estimator from a fixed list, and a prompt run writes and "
+            "scores prompts. Drop --spec"
+        )
     if baseline is not None and source is None:
         raise typer.BadParameter("--baseline requires --source")
     metric, average = _checked_names(metric, average)
@@ -1266,6 +1297,13 @@ def run(
     )
     wall_model = under_test_model
     wall_prompt_chars = _prompt_chars(task, prompt_file)
+    live_price, no_live_price = _live_price(under_test, under_test_model, task=task)
+    if serving_budget is not None and no_live_price is not None and under_test is not None:
+        raise typer.BadParameter(
+            f"no live price for {under_test_model} on {under_test.name}: {no_live_price}. "
+            "--serving-budget cannot price a prompt run without one. "
+            + _no_price_remedy(no_live_price, "--serving-budget")
+        )
     wall = _build_wall(
         family=wall_family,
         budget=serving_budget,
@@ -1276,6 +1314,7 @@ def run(
         provider=wall_provider,
         model=wall_model,
         prompt_chars=wall_prompt_chars,
+        api_row=live_price,
     )
     if wall.budget is not None:
         _refuse_over_budget(
@@ -1287,6 +1326,30 @@ def run(
             provider=wall_provider,
             model=wall_model,
             prompt_chars=wall_prompt_chars,
+        )
+
+    # ─── The tuning spend: estimated before a paid prompt run starts ───────
+    # ABSOLUTE: the kernel reads this from meta.json in its own temp working
+    # directory, where a relative path would resolve to a throwaway cache.
+    answer_cache = (Path(settings.iterate_runs_dir).parent / "prompt-answers.db").resolve()
+    tuning_plan: _TuningPlan | None = None
+    if task is not None:
+        assert under_test is not None  # settled with the task above
+        tuning_plan = _tuning_estimate(
+            dataset,
+            under_test=under_test,
+            backend=target_backend or backend,
+            model=under_test_model,
+            prices=wall.prices,
+            task=task,
+            prompt_file=prompt_file,
+            metric=metric,
+            loop_holdout=loop_holdout,
+            cache_path=answer_cache,
+            budget=tuning_budget,
+            max_iterations=max_iterations,
+            patience=patience,
+            no_live_price=no_live_price,
         )
 
     # ─── e2b compute? API key required. ────────────────────────────────────
@@ -1345,9 +1408,10 @@ def run(
     metric = run_setup.metric
     direction = metric_direction(metric)
     is_prompt_run = task is not None
-    # ABSOLUTE: the kernel reads this from meta.json in its own temp working
-    # directory, where a relative path would resolve to a throwaway cache.
-    answer_cache = (Path(settings.iterate_runs_dir).parent / "prompt-answers.db").resolve()
+    # One run's spend on the model under test, counted by the host and its kernel alike
+    # under a token of its own: the memory's run id is made after the baseline has spent.
+    run_token: str | None = None
+    ledger: SpendLedger | None = None
     if is_prompt_run:
         from iterate.adapters.data.tabular import with_smaller_holdout
 
@@ -1358,6 +1422,7 @@ def run(
         # number finally quoted is measured on more data than any intermediate one.
         full_dataset = dataset
         dataset = with_smaller_holdout(dataset, loop_holdout) if loop_holdout else dataset
+        run_token = uuid.uuid4().hex
         if dataset.n_test < full_dataset.n_test:
             console.print(
                 f"[dim]scoring candidates on {dataset.n_test} of "
@@ -1378,7 +1443,16 @@ def run(
             api_key=(under_test.api_key or NO_KEY) if under_test is not None else None,
             cache_path=answer_cache,
             allow_free_text=allow_free_text,
+            run=run_token,
         )
+        assert tuning_plan is not None  # every prompt run settles one
+        ledger = _open_tuning_ledger(
+            answer_cache, run_token, tuning_plan, loop_calls=dataset.n_test
+        )
+        # A crash, an interrupt or an early exit unwinds through the command's context;
+        # os._exit and an unhandled signal do not, and only the run's own kernels hold
+        # the token that reads an open row.
+        ctx.call_on_close(ledger.close)
     elif prepared is not None:
         model_target = _image_target(prepared, metric=metric, average=average)
     else:
@@ -1402,9 +1476,11 @@ def run(
     # its Memory on the thread that will actually use it.
 
     # ─── Terminator ────────────────────────────────────────────────────────
-    deadline_seconds = _parse_duration(until) if until is not None else None
     terminator = default_terminator(
-        max_iterations=max_iterations, patience=patience, deadline_seconds=deadline_seconds
+        max_iterations=max_iterations,
+        patience=patience,
+        deadline_seconds=deadline_seconds,
+        tuning=ledger.stop_reason if ledger is not None else None,
     )
 
     mode = "cell-by-cell" if code else "spec"
@@ -1420,6 +1496,8 @@ def run(
             f"epochs at {min(BASELINE_SIZE, prepared.image_size)} px, with no time limit[/dim]\n"
         )
 
+    # Set when the TUI hands back the loop's snapshot on a hard quit.
+    hard_quit = False
     if code:
         session_inputs = codegen.build_inputs(dataset)
         if family_meta is not None:
@@ -1524,11 +1602,22 @@ def run(
                     # deliberately — the main thread is blocked inside the loop
                     # and cannot be joined; notebooks + memory are already on
                     # disk, and orphaned kernels self-reap.
+                    if ledger is not None:
+                        with contextlib.suppress(Exception):
+                            ledger.stop(_STOPPED_BY_HAND, _STOPPED_BY_HAND_WHY)
                     snap = ctrl.snapshot
                     result = snap() if callable(snap) else None
                     if result is not None:
                         with contextlib.suppress(Exception):
-                            _render_summary(cast("RunResult", result), metric, wall=wall)
+                            _render_summary(
+                                cast("RunResult", result),
+                                metric,
+                                wall=wall,
+                                tuning=_tuning_spend(ledger, tuning_plan),
+                            )
+                    if ledger is not None:
+                        with contextlib.suppress(Exception):
+                            ledger.close()
                     console.print(
                         ">> stopped — everything already saved is under .iterate/",
                         style="cyan",
@@ -1600,11 +1689,15 @@ def run(
         slot_lock = threading.Lock()
         slot_open = [True]
 
+        # The run's token only: a key never rides this door, and the ledger it names
+        # holds the prices and the cap.
+        kernel_env = {TUNING_RUN_ENV: run_token} if run_token is not None else None
+
         def make_coder() -> CodingAgent:
             kernel: StatefulKernel = (
                 E2BKernel(api_key=e2b_api_key)
                 if compute == "e2b"
-                else LocalKernel(confinement=confinement, target_key=target_key)
+                else LocalKernel(confinement=confinement, target_key=target_key, env=kernel_env)
             )
             family: dict[str, Any] = {}
             if is_prompt_run:
@@ -1712,6 +1805,9 @@ def run(
                 controller=controller,
                 family=role_family,
                 wall=wall,
+                tuning_stop=ledger.stopped_code if ledger is not None else None,
+                tuning_check=ledger.stop_reason if ledger is not None else None,
+                tuning_top_up=_tuning_top_up(ledger),
             )
 
         try:
@@ -1733,6 +1829,7 @@ def run(
                     raise typer.Exit(0)
             else:
                 result = _run_loop()
+            hard_quit = controller is not None and controller.quit_now
         finally:
             if staged_model is not None:
                 with slot_lock:
@@ -1795,15 +1892,33 @@ def run(
     # What the winner costs to serve, priced once and shown in three places: the
     # summary line, best.json, prompts.yaml.
     serving_profile = _serving_profile(result, wall, clouds=clouds, region=region)
+    tuning_spend: _TuningSpend | None = None
     if is_prompt_run:
         # For a prompt run the artifact is the prompt, and a notebook cannot say
         # which of its cells held the winner. Written by the harness, never by the
         # agent: `best` is the loop's own, which honours the Critic and the budget.
         from iterate.deliver import prompt_record
 
-        final_score = _rescore_winner_on_full_holdout(
-            result, full_dataset, model_target, console=console
-        )
+        assert ledger is not None
+        assert tuning_plan is not None
+        final_score: dict[str, Any] | None = None
+        if hard_quit:
+            # The loop's thread may still be inside a cell: the money stops first, for
+            # its kernel too, and no re-score is sent beside it.
+            ledger.stop(_STOPPED_BY_HAND, _STOPPED_BY_HAND_WHY)
+            console.print(
+                f"[dim]final re-score skipped: {_STOPPED_BY_HAND_WHY}; keeping the loop score[/dim]"
+            )
+        else:
+            final_score = _rescore_winner_on_full_holdout(
+                result,
+                full_dataset,
+                model_target,
+                console=console,
+                ledger=ledger,
+                tuning=tuning_plan,
+            )
+        tuning_spend = _tuning_spend(ledger, tuning_plan)
         record = prompt_record.write(
             run_dir,
             task=str(task),
@@ -1823,7 +1938,9 @@ def run(
             baseline_records=(
                 result.baseline.metrics.n_samples if result.baseline.metrics is not None else None
             ),
+            tuning=_tuning_block(tuning_spend) if tuning_spend is not None else None,
         )
+        ledger.close()
         console.print(f"[dim]prompts written to {record}[/dim]")
     elif result.best is not None and result.best.result is not None:
         if prepared is not None:
@@ -1856,7 +1973,7 @@ def run(
         )
 
     # ─── Summary ───────────────────────────────────────────────────────────
-    _render_summary(result, metric, serving=serving_profile, wall=wall)
+    _render_summary(result, metric, serving=serving_profile, wall=wall, tuning=tuning_spend)
 
 
 prices_app = typer.Typer(
@@ -2051,7 +2168,13 @@ def _copy_report(dataset: Any, run_dir: Path) -> None:
 
 
 def _rescore_winner_on_full_holdout(
-    result: Any, full_dataset: Any, loop_target: Any, *, console: Any
+    result: Any,
+    full_dataset: Any,
+    loop_target: Any,
+    *,
+    console: Any,
+    ledger: SpendLedger | None = None,
+    tuning: _TuningPlan | None = None,
 ) -> dict[str, Any] | None:
     """Measure the winning prompt once on the WHOLE holdout.
 
@@ -2061,12 +2184,16 @@ def _rescore_winner_on_full_holdout(
     number a user quotes. This pays for one full pass, on the winner only, and that
     is the figure `prompts.yaml` reports.
 
+    With a ``ledger``, a re-score the provider's spend limit has stopped, or one what
+    is left of the tuning budget cannot cover, is skipped with a note. Only a re-score
+    that is sent lifts the loop's cap to the whole budget, so a run that sends none
+    keeps the stop that ended its loop.
+
     Never raises: a re-score that fails leaves the loop's number in place with a
     note, rather than losing a finished run to a last-minute model call.
     """
     from iterate.core import codegen
     from iterate.core.prompting import Prompt
-    from iterate.targets.prompt import PromptTarget
 
     best = result.best
     if best is None or best.result is None or full_dataset.n_test <= loop_target._dataset.n_test:
@@ -2075,25 +2202,22 @@ def _rescore_winner_on_full_holdout(
     if not raw:
         return None
     try:
-        winner = Prompt.from_dict(json.loads(raw))
-    except (ValueError, TypeError):
+        submitted = json.loads(raw)
+        winner = Prompt.from_dict(submitted)
+    except (ValueError, TypeError, AttributeError):
         return None
 
+    full_target = loop_target.rescored_on(full_dataset, winner)
+    if ledger is not None and (skipped := _rescore_skipped(ledger, tuning, submitted, full_target)):
+        console.print(
+            f"[dim]final re-score skipped: {escape(skipped)}; keeping the loop score[/dim]"
+        )
+        return None
+    if ledger is not None and (budget := ledger.budget()) is not None:
+        ledger.set_cap(budget)
     console.print(
         f"[dim]re-scoring the winning prompt on all {full_dataset.n_test} holdout "
         f"records for the final number[/dim]"
-    )
-    full_target = PromptTarget(
-        full_dataset,
-        metric=loop_target._metric,
-        average=loop_target._average,
-        task=loop_target._task,
-        target_backend=loop_target._target_backend,
-        target_model=loop_target._target_model,
-        target_base_url=loop_target._target_base_url,
-        target_api_key=loop_target._target_api_key,
-        cache_path=loop_target._cache_path,
-        starting_prompt=winner,
     )
     try:
         final = full_target.baseline()
@@ -2109,6 +2233,54 @@ def _rescore_winner_on_full_holdout(
         )
         return None
     return {"score": final.metrics.primary_value, "n": final.metrics.n_samples}
+
+
+def _rescore_skipped(
+    ledger: SpendLedger, plan: _TuningPlan | None, submitted: Any, full_target: Any
+) -> str | None:
+    """Why the re-score is not run, or None. Priced from the tokens the winner's own
+    submit measured per record, with what its retries cost beside them, else the
+    estimate's dearest call, over the records the answer cache does not already answer."""
+    from iterate.core import tuning
+    from iterate.core.prompt_runtime import ProviderSpendLimit
+
+    stop = ledger.stopped()
+    if stop is not None and stop[0] == ProviderSpendLimit.code:
+        return f"the provider stopped the calls ({stop[1]})"
+    budget = ledger.budget()
+    if plan is None or budget is None or plan.estimate is None or plan.row is None:
+        return None
+    measured = submitted if isinstance(submitted, dict) else {}
+
+    def number(name: str) -> float | None:
+        value = measured.get(name)
+        return float(value) if isinstance(value, int | float) else None
+
+    tokens_in, tokens_out = number("tokens_in_per_record"), number("tokens_out_per_record")
+    per_record = plan.estimate.call[1]
+    if tokens_in is not None and tokens_out is not None:
+        # The served tokens are one call per record; an unusable answer is asked again
+        # and never cached, so its retries are paid on the re-score too.
+        records = number("records_measured") or 0.0
+        if records > 0:
+            tokens_in += (number("tokens_retried_in") or 0.0) / records
+            tokens_out += (number("tokens_retried_out") or 0.0) / records
+        per_record = tuning.per_call_usd(
+            tokens_in,
+            tokens_out,
+            plan.row.usd_per_1m_in or 0.0,
+            plan.row.usd_per_1m_out or 0.0,
+        )
+    cost = full_target.uncached_records() * per_record
+    # Weighed as the pass's own admission weighs it, room for the calls in flight kept.
+    left = budget - ledger.spent() - ledger.reserve()
+    # A re-score the cache answers whole is free, and runs over any budget.
+    if cost <= 0 or cost <= left:
+        return None
+    return (
+        f"it would cost about {tuning.small_money(cost)} and "
+        f"{tuning.small_money(max(left, 0.0))} of the tuning budget is left"
+    )
 
 
 def _read_starting_prompt(path: Path) -> Any:
@@ -2237,7 +2409,7 @@ def _model_under_test(
     """The model a prompt run tunes its prompt for: who serves it, where, and with
     whose key. Every refusal a prompt run's model settings can earn is raised here,
     before anything is written."""
-    from iterate.llm import factory
+    from iterate.llm import factory, reasoning_models
 
     if compute == "e2b":
         raise typer.BadParameter(
@@ -2342,9 +2514,12 @@ def _model_under_test(
         others = list(saved_as.values())
     except (factory.ProviderError, ValueError) as exc:
         raise typer.BadParameter(str(exc)) from exc
+    model_named = target_model or model or settings.iterate_model
+    # Before the key is looked at, since no key makes these callable.
+    if (why := reasoning_models.refused(under_test.name, model_named)) is not None:
+        raise typer.BadParameter(why)
     if (why := factory.not_callable(under_test, given_as=given_as, library=False)) is not None:
         raise typer.BadParameter(why)
-    model_named = target_model or model or settings.iterate_model
     if factory.wire_of(under_test.name) == "anthropic":
         from iterate.llm.claude_models import refused
 
@@ -2434,6 +2609,7 @@ def _build_prompt_target(
     api_key: str | None = None,
     cache_path: Path,
     allow_free_text: bool = False,
+    run: str | None,
 ) -> Any:
     from iterate.core.scoring import requires_proba
     from iterate.targets.prompt import PromptTarget, target_kind
@@ -2471,6 +2647,7 @@ def _build_prompt_target(
         target_base_url=base_url,
         target_api_key=api_key,
         cache_path=cache_path,
+        run=run,
         starting_prompt=_read_starting_prompt(prompt_file) if prompt_file else None,
     )
 
@@ -2602,16 +2779,21 @@ def _build_wall(
     provider: str,
     model: str,
     prompt_chars: int,
+    api_row: Host | None = None,
 ) -> Wall:
     """The one price table this run quotes from, with the budget on it when one was given,
-    and the reading of a finished experiment that the loop and the end of the run share."""
+    and the reading of a finished experiment that the loop and the end of the run share.
+    A prompt run's model is priced only by ``api_row``, read live from its provider."""
     from functools import partial
 
     from iterate.core import serving
 
+    prices = serving.load_prices(clouds, region)
+    if api_row is not None:
+        prices = prices.model_copy(update={"api_models": [api_row]})
     return serving.Wall(
         requests_per_hour=requests_per_hour,
-        prices=serving.load_prices(clouds, region),
+        prices=prices,
         budget=budget,
         facts_of=partial(
             serving.experiment_facts,
@@ -2699,6 +2881,429 @@ def _refuse_over_budget(
         f"{wall.requests_per_hour:,} requests an hour on {priced.host}, above your "
         f"--serving-budget of {money(wall.budget)}{tail}"
     )
+
+
+# Training rows the estimate sizes a tuned prompt's examples from.
+_ESTIMATE_TRAIN_ROWS = 200
+# The stop a hard quit writes to the run's spend: set_cap lifts only a tuning-budget stop.
+_STOPPED_BY_HAND = "stopped_by_user"
+_STOPPED_BY_HAND_WHY = "the run was stopped by hand"
+
+
+@dataclass(frozen=True)
+class _TuningPlan:
+    """What a prompt run settles about its spend on the model under test before it
+    starts: the model, what a call costs, and the budget there is to count against."""
+
+    provider: str
+    model: str
+    # None when there are no dollars to count: no --tuning-budget, or no API fees.
+    budget: float | None
+    # No API fees: Ollama, or a server the user runs on this machine or a private network.
+    free: bool
+    row: Host | None = None
+    estimate: TuningEstimate | None = None
+
+
+@dataclass(frozen=True)
+class _TuningSpend:
+    """What the run spent on the model under test, for the summary and prompts.yaml."""
+
+    plan: _TuningPlan
+    totals: dict[str, Any]
+    # Read after the re-score, so a provider stop it met is shown.
+    stop: tuple[str, str] | None = None
+    # The budget the run ended with: the one typed on the command line, or a higher one
+    # typed while it ran.
+    budget: float | None = None
+
+
+def _dim(line: str) -> None:
+    console.print(line, style="dim", markup=False, highlight=False)
+
+
+def _live_price(
+    under_test: Provider | None, model: str, *, task: str | None
+) -> tuple[Host | None, NoLivePrice | None]:
+    """The model under test's price, read now from its provider's own page, or why it
+    could not be: on a prompt run with API fees only. The pages price the provider's
+    public host; a regional one bills more, so it has no live price."""
+    from iterate.core import api_prices
+    from iterate.llm import factory
+
+    if task is None or under_test is None or factory.has_no_api_fees(under_test):
+        return None, None
+    public = factory.resolve_base_url(under_test.name, None)
+    if public and under_test.base_url and not factory.same_place(under_test.base_url, public):
+        return None, api_prices.NoLivePrice(
+            f"its page prices {factory.shown(public)}, not {factory.shown(under_test.base_url)}, "
+            "which can bill more"
+        )
+    try:
+        row = api_prices.read(under_test.name, model)
+    except api_prices.NoLivePrice as exc:
+        return None, exc
+    _dim(
+        f"price of {model} on {under_test.name}: {_per_million(row.usd_per_1m_in)} in and "
+        f"{_per_million(row.usd_per_1m_out)} out per million tokens, read live from {row.source}"
+    )
+    return row, None
+
+
+def _no_price_remedy(why: NoLivePrice | None, flag: str) -> str:
+    """What to do about a missing live price: a page that did not answer fails every
+    model of its provider, so only waiting or dropping the flag helps."""
+    from iterate.core.api_prices import PageUnreadable
+
+    if isinstance(why, PageUnreadable):
+        return f"Run again when the page answers, or drop {flag}"
+    return f"Drop {flag}, or pick a model its provider's page lists"
+
+
+def _per_million(usd: float | None) -> str:
+    return f"${usd:,.4f}".rstrip("0").rstrip(".") if usd is not None else "?"
+
+
+def _premium_caveat(provider: str, model: str) -> str | None:
+    """What a reply can be billed above the list price at, which nothing before the
+    first reply says."""
+    counted = "the spend counts each reply at the rate it was billed"
+    if provider == "anthropic" and model.startswith(
+        ("claude-haiku-5-5", "claude-sonnet-5", "claude-opus-5")
+    ):
+        return f"  x1.1 where the Anthropic workspace serves in the US only; {counted}"
+    if provider == "openai":
+        return f"  up to x2 where the OpenAI project's service tier is Fast; {counted}"
+    return None
+
+
+def _tuning_estimate(
+    dataset: Any,
+    *,
+    under_test: Provider,
+    backend: str,
+    model: str,
+    prices: Prices,
+    task: str,
+    prompt_file: Path | None,
+    metric: str | None,
+    loop_holdout: int,
+    cache_path: Path,
+    budget: float | None,
+    max_iterations: int,
+    patience: int,
+    no_live_price: NoLivePrice | None = None,
+) -> _TuningPlan:
+    """What a prompt run is likely to spend on the model under test, printed before a
+    paid API run starts, and every refusal --tuning-budget can earn. Above the archive:
+    it reads the answer cache and writes nothing. The price is the one read live from
+    the provider's page; ``no_live_price`` says why there is none."""
+    from iterate.core import tuning
+    from iterate.core.prompt_runtime import _DEFAULT_WORKERS, _answer_cap, _tool_for
+    from iterate.core.prompting import baseline_prompt
+    from iterate.core.scoring import task_for_metric
+    from iterate.llm import factory
+    from iterate.targets.prompt import answer_keys, label_set, numeric_range
+
+    provider = under_test.name
+    if factory.has_no_api_fees(under_test):
+        if budget is not None:
+            _dim(
+                f"--tuning-budget: {model} on {provider} has no API fees here, so there is "
+                "nothing to count"
+            )
+        return _TuningPlan(provider, model, budget=None, free=True)
+    row = prices.api(provider, model)
+    if row is None:
+        # A server you run off this machine and its network may be a gateway that bills.
+        own = factory.is_self_hosted(provider)
+        where = f"{model} on {provider}"
+        if own:
+            where += f" at {factory.shown(under_test.base_url)}"
+        why = str(no_live_price) if no_live_price else f"{provider} has no price page iterate reads"
+        if budget is not None:
+            raise typer.BadParameter(
+                f"no live price for {where}: {why}. --tuning-budget cannot count dollars "
+                "without one. "
+                + (
+                    "A server you run has no API fees only on this machine or a private network. "
+                    if own
+                    else ""
+                )
+                + _no_price_remedy(no_live_price, "--tuning-budget")
+            )
+        _dim(f"no live price for {where} ({why}): the tuning spend cannot be estimated")
+        return _TuningPlan(provider, model, budget=None, free=False)
+
+    kind = task_for_metric(metric) if metric is not None else dataset.task
+    # The target that is built below says so when a label set is too large to send.
+    labels = label_set(dataset, warn=False) if kind == "classification" else None
+    numeric = numeric_range(dataset) if kind == "regression" else None
+    prompt = (
+        _read_starting_prompt(prompt_file)
+        if prompt_file is not None
+        else baseline_prompt(task, labels)
+    )
+    columns = list(dataset.features)
+    holdout = dataset.test_features
+    in_loop = min(loop_holdout, len(holdout)) if loop_holdout else len(holdout)
+
+    def rendered(frame: Any) -> list[str]:
+        return [prompt.rendered_for(r, columns) for r in frame.to_dict(orient="records")]
+
+    loop_records = rendered(holdout.head(in_loop))
+    rest_records = rendered(holdout.iloc[in_loop:])
+
+    def keys(records: list[str]) -> list[str]:
+        return answer_keys(
+            prompt, records, backend=backend, model=model, base_url=under_test.base_url
+        )
+
+    train_records = rendered(dataset.train_features.head(_ESTIMATE_TRAIN_ROWS))
+
+    def sized(loop: list[str], rest: list[str]) -> TuningEstimate:
+        return tuning.estimate(
+            provider=provider,
+            model=model,
+            row=row,
+            unpriced_because=None,
+            system=prompt.system,
+            loop_records=loop,
+            rest_records=rest,
+            train_records=train_records,
+            tool=_tool_for(labels, numeric),
+            answer_cap=_answer_cap(labels, numeric),
+            cached_loop=tuning.cached_count(cache_path, keys(loop)),
+            max_iterations=max_iterations,
+            patience=patience,
+            workers=_DEFAULT_WORKERS,
+        )
+
+    est = sized(loop_records, rest_records)
+    for line in tuning.render(est, budget):
+        _dim(line)
+    if (caveat := _premium_caveat(provider, model)) is not None:
+        _dim(caveat)
+    if budget is not None and not est.run_fits(budget):
+        # A budget that pays for the baseline and not one experiment after it would buy a
+        # score and stop before anything could beat it.
+        fixed = (
+            "the baseline pass, one typical experiment, room for the calls in flight and the "
+            "winner's re-score come"
+            if rest_records
+            else "the baseline pass, one typical experiment and room for the calls in flight come"
+        )
+        advice = "Raise it"
+        if rest_records:
+            # Of every --loop-holdout, only the whole holdout drops the re-score's share,
+            # though its experiments submit over more records.
+            whole = sized(loop_records + rest_records, [])
+            if whole.run_fits(budget):
+                advice += (
+                    ", or pass --loop-holdout 0: every candidate is then scored on all "
+                    f"{whole.baseline_calls:,} holdout records, about "
+                    f"{tuning.small_money(whole.needed)} for the baseline, one experiment and "
+                    "room for the calls in flight, and there is no re-score to hold"
+                )
+        raise typer.BadParameter(
+            f"{fixed} to about {tuning.small_money(est.needed)}, above your --tuning-budget of "
+            f"{tuning.budget_text(budget)}. {advice}"
+        )
+    return _TuningPlan(provider, model, budget=budget, free=False, row=row, estimate=est)
+
+
+def _open_tuning_ledger(
+    cache_path: Path, run: str, plan: _TuningPlan, *, loop_calls: int
+) -> SpendLedger:
+    """The run's spend ledger, in the answer cache where its kernel finds it. The loop's
+    cap is the budget less the re-score's share, held for the winner from the start, and
+    the budget as typed is kept beside it for every message to name. The cap, the room
+    for the calls in flight and the first average are the estimate's, so the baseline
+    pass is admitted by the same test that let the run start."""
+    from iterate.core.prompt_runtime import AnswerCache, TuningBudgetSpent
+    from iterate.core.spend import SpendLedger
+
+    est, row = plan.estimate, plan.row
+    cap = est.loop_cap(plan.budget) if plan.budget is not None and est is not None else None
+    try:
+        ledger = SpendLedger.open(
+            AnswerCache(cache_path),
+            run,
+            provider=plan.provider,
+            model=plan.model,
+            usd_per_1m_in=row.usd_per_1m_in if row is not None else None,
+            usd_per_1m_out=row.usd_per_1m_out if row is not None else None,
+            prices_read_on=row.read_on if row is not None else None,
+            budget_usd=plan.budget,
+            cap_usd=cap,
+            reserve_usd=est.in_flight if est is not None else 0.0,
+            call_usd=est.call_typ if est is not None else None,
+        )
+    except TuningBudgetSpent as exc:
+        # Below the archive, like the refusals of the target built before it.
+        console.print(str(exc), markup=False, highlight=False)
+        raise typer.Exit(1) from exc
+    # Another experiment starts only when what is left pays for a typical one, samples
+    # and submit together, so pass admission rarely cuts a session; with no estimate, a
+    # pass over the loop slice.
+    ledger.set_pass_size(est.experiment_calls[1] if est is not None else loop_calls)
+    return ledger
+
+
+def _tuning_spend(ledger: SpendLedger | None, plan: _TuningPlan | None) -> _TuningSpend | None:
+    if ledger is None or plan is None:
+        return None
+    return _TuningSpend(
+        plan=plan, totals=ledger.totals(), stop=ledger.stopped(), budget=ledger.budget()
+    )
+
+
+def _tuning_top_up(ledger: SpendLedger | None) -> TuningTopUp | None:
+    """How a typed "tuning $N" raises the tuning budget while the run runs, and what an
+    interactive run says when the budget runs out and it waits for one. None when the
+    run has no tuning budget to raise."""
+    from iterate.core.agent_loop import TuningTopUp
+    from iterate.core.tuning import budget_text, small_money
+
+    if ledger is None:
+        return None
+    if ledger.budget() is None:
+
+        def nothing_to_raise(_: float) -> tuple[bool, str]:
+            return False, (
+                "this run has no tuning budget to raise: it was started without "
+                "--tuning-budget, or its model has no API fees"
+            )
+
+        return TuningTopUp(raise_to=nothing_to_raise, ask=lambda: "")
+    counted = ledger
+
+    def raise_to(budget: float) -> tuple[bool, str]:
+        current = counted.budget() or 0.0
+        if budget <= current:
+            return False, (
+                f"the tuning budget is {budget_text(current)} and can only go up while the run "
+                f'runs; type a higher one, e.g. "tuning {budget_text(current * 2)}"'
+            )
+        if (failed := counted.raise_budget(budget)) is not None:
+            return False, (
+                f"the raise was not saved (the answer cache {failed}); the tuning budget is "
+                f"still {budget_text(current)}. Type it again"
+            )
+        return True, (
+            f"tuning budget is now {budget_text(budget)} ({small_money(counted.spent())} spent "
+            "so far); it holds from the session's next cell on"
+        )
+
+    def ask() -> str:
+        stop = counted.stopped()
+        why = (
+            stop[1]
+            if stop is not None
+            else f"the tuning budget of {budget_text(counted.budget() or 0.0)} is spent"
+        )
+        return (
+            f'{why}. Type "tuning $N" to raise it and go on from here, or "stop" to end the '
+            "run with its best so far; the clocks are suspended while this waits."
+        )
+
+    return TuningTopUp(raise_to=raise_to, ask=ask, short=counted.stop_reason)
+
+
+def _count(n: int) -> str:
+    """A token count at a glance: 950, 61k, 2.6M."""
+    value, unit = float(n), ""
+    for bigger in ("k", "M", "B"):
+        if round(value, 1 if value < 10 else 0) < 1000:
+            break
+        value, unit = value / 1000, bigger
+    if not unit:
+        return f"{n:,}"
+    text = f"{value:.1f}" if value < 10 else f"{value:.0f}"
+    return text.removesuffix(".0") + unit
+
+
+def _tuning_lines(
+    spend: _TuningSpend, stopped_because: str, *, baseline_scored: bool = True
+) -> list[str]:
+    """Why the spend stopped the run, when it did, and what the run spent on the model
+    under test. A run whose baseline was never scored kept no best."""
+    from iterate.core.prompt_runtime import ProviderSpendLimit, TuningBudgetSpent
+    from iterate.core.tuning import budget_text, small_money
+
+    plan, totals, budget = spend.plan, spend.totals, spend.budget
+    usd = totals["usd"]
+    lines: list[str] = []
+    if stopped_because == TuningBudgetSpent.code and budget is not None:
+        if not baseline_scored:
+            lines.append(
+                f"the tuning budget of {budget_text(budget)} cannot pay for the baseline pass "
+                f"({small_money(usd or 0.0)} spent). Run again with a higher --tuning-budget."
+            )
+        else:
+            why = (
+                spend.stop[1]
+                if spend.stop is not None and spend.stop[0] == TuningBudgetSpent.code
+                else f"the tuning budget of {budget_text(budget)} cannot pay for another "
+                f"experiment ({small_money(usd or 0.0)} spent)"
+            )
+            lines.append(
+                f"{why}; the run kept its best so far. A new run with a higher "
+                "--tuning-budget starts again from your starting prompt; answers already "
+                "cached cost it nothing."
+            )
+    if ProviderSpendLimit.code in (stopped_because, spend.stop[0] if spend.stop else None):
+        why = spend.stop[1] if spend.stop else "its spend limit"
+        kept = " The run kept its best so far." if baseline_scored else ""
+        lines.append(f"the provider stopped the calls: {why}.{kept}")
+    if totals["requests"]:
+        what = f"{plan.provider} {plan.model}"
+        if usd is not None:
+            of = f" of {budget_text(budget)}" if budget is not None else ""
+            head = f"{small_money(usd)}{of} on {what}"
+        else:
+            head = f"{'no API fees' if plan.free else 'no live price'} on {what}"
+        calls = totals["requests"]
+        lines.append(
+            f"tuning spend: {head}, {calls:,} call{'' if calls == 1 else 's'}, "
+            f"{_count(totals['prompt_tokens'])} tokens in and "
+            f"{_count(totals['completion_tokens'])} out, calls to the model under test only"
+        )
+    return lines
+
+
+def _tuning_block(spend: _TuningSpend) -> dict[str, Any]:
+    """The run's spend on the model under test, as prompts.yaml keeps it."""
+    plan, totals = spend.plan, spend.totals
+
+    def dollars(usd: float | None) -> float | None:
+        return round(float(usd), 6) if usd is not None else None
+
+    block: dict[str, Any] = {
+        "spent_usd": dollars(totals["usd"]),
+        "budget_usd": spend.budget,
+        "calls": totals["requests"],
+        "tokens_in": totals["prompt_tokens"],
+        "tokens_out": totals["completion_tokens"],
+        "prices_read_on": plan.row.read_on if plan.row is not None else None,
+        "counts": "calls to the model under test only",
+    }
+    if totals["usd"] is None:
+        block["unpriced"] = (
+            "no API fees" if plan.free else f"no live price for {plan.model} on {plan.provider}"
+        )
+    block["by_model"] = [
+        {
+            "scope": row["scope"],
+            "model": row["model"],
+            "calls": row["requests"],
+            "tokens_in": row["prompt_tokens"],
+            "tokens_out": row["completion_tokens"],
+            "spent_usd": dollars(row["usd"]),
+        }
+        for row in totals["by_model"]
+    ]
+    return block
 
 
 def _serving_profile(
@@ -3158,6 +3763,7 @@ def _render_summary(
     *,
     serving: ServingProfile | None = None,
     wall: Wall | None = None,
+    tuning: _TuningSpend | None = None,
 ) -> None:
     from iterate.core.agent_loop import COMPARED_ON_COMMON
 
@@ -3204,6 +3810,12 @@ def _render_summary(
     console.print(f"\n[bold]stopped:[/bold] {result.stopped_because}")
     if result.stopped_because == "over_budget":
         console.print(_over_budget_stop(wall), markup=False, highlight=False)
+    for line in (
+        _tuning_lines(tuning, result.stopped_because, baseline_scored=baseline_score is not None)
+        if tuning is not None
+        else ()
+    ):
+        console.print(line, markup=False, highlight=False)
     if result.best is not None and result.best.result and result.best.result.metrics:
         improvement = (
             result.best.result.metrics.primary_value - baseline_score
@@ -3228,8 +3840,16 @@ def _render_summary(
             "[dim]no candidate within the serving budget beat the baseline; what the wall "
             "held back was never tried.[/dim]"
         )
-    else:
-        console.print("[dim]no candidate beat the baseline.[/dim]")
+    elif not _spend_stopped_the_baseline(result, tuning):
+        if not result.history and result.stopped_because in (
+            "tuning_budget",
+            "provider_spend_limit",
+        ):
+            console.print(
+                "[dim]no candidate was tried: the spend stopped the run after the baseline.[/dim]"
+            )
+        else:
+            console.print("[dim]no candidate beat the baseline.[/dim]")
     if wall is not None and wall.refused:
         # What the wall turned away, by how far each got, priced at the budget of the
         # moment, so a run that found nothing says why and one that did says what it
@@ -3259,6 +3879,18 @@ def _render_summary(
                 markup=False,
                 highlight=False,
             )
+
+
+def _spend_stopped_the_baseline(result: RunResult, tuning: _TuningSpend | None) -> bool:
+    """Whether the tuning spend stopped a baseline that was never scored, which the
+    summary's spend lines then say: there was nothing for a candidate to beat."""
+    from iterate.core.prompt_runtime import ProviderSpendLimit, TuningBudgetSpent
+
+    return (
+        tuning is not None
+        and result.baseline.metrics is None
+        and result.stopped_because in (TuningBudgetSpent.code, ProviderSpendLimit.code)
+    )
 
 
 def _over_budget_beat(result: RunResult) -> bool:

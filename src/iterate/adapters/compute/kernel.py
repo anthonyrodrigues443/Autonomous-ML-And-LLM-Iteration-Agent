@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 from iterate.adapters.compute import confine
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 _EPERM_PATH = re.compile(r"\[Errno 1\] Operation not permitted: '([^']+)'")
@@ -254,9 +254,18 @@ class LocalKernel:
         *,
         confinement: confine.Confinement | None = None,
         target_key: str | None = None,
+        env: Mapping[str, str] | None = None,
     ) -> None:
+        # The one door for the target's key is `target_key`: a name the scrub would
+        # keep out never rides in here.
+        if refused := sorted(name for name in env or {} if is_secret(name)):
+            raise ValueError(
+                f"{', '.join(refused)} reads as a secret, and a kernel is handed no secret "
+                "but its target's key"
+            )
         self._confinement = confinement or confine.Confinement()
         self._target_key = target_key
+        self._env = dict(env or {})
         self._confined: bool | None = None
         self._programs: frozenset[str] = frozenset()
         self._km: Any = None
@@ -286,6 +295,7 @@ class LocalKernel:
         self._scratch = tempfile.TemporaryDirectory(prefix="itk-", dir="/tmp")
         scratch = Path(os.path.realpath(self._scratch.name))
         env = {k: v for k, v in os.environ.items() if k != "OLDPWD" and not is_secret(k)}
+        env |= self._env
         env |= {
             "PWD": os.path.realpath(self._workdir),
             "TMPDIR": str(scratch),

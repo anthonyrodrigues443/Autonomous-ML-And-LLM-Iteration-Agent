@@ -7,6 +7,7 @@ path before the CodeProposer (Day 4) generates real functions.
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING, Any
 
 import pandas as pd
@@ -15,6 +16,20 @@ import pytest
 from iterate.adapters.compute.runner import LocalCodeRunner
 from iterate.adapters.data.tabular import load_csv
 from iterate.core import codegen
+from iterate.core.prompt_runtime import (
+    TUNING_RUN_ENV,
+    PassTooBig,
+    ProviderSpendLimit,
+    TuningBudgetSpent,
+)
+from tests.unit.prompt_fixtures import (
+    TargetUnderTest,
+    comments,
+    keep_import_hooks,
+    open_ledger,
+    prompt_folder,
+    truth_of,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -737,3 +752,228 @@ def test_the_notebook_setup_cell_without_a_recipe_still_clears_the_folder(
     exec(compile(codegen.vision_notebook_setup(None), "<setup>", "exec"), {})
     assert not (tmp_path / codegen.PREDICTIONS_CSV).exists()
     assert not (tmp_path / codegen.INCUMBENT_JSON).exists()
+
+
+# ─── the prompt session's helpers and the tuning spend (v0.7 Day 7) ──────────
+
+
+class _UnpaidError(Exception):
+    status_code = 402
+
+
+def _prompt_session(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    run: str | None = None,
+    **target: Any,
+) -> tuple[dict[str, Any], TargetUnderTest, Path]:
+    """The prompt preamble exec'd as a kernel runs it, in its own folder, with ``run``
+    in the environment as the host puts it there."""
+    dataset = comments(tmp_path)
+    folder = prompt_folder(tmp_path / "kernel", dataset, tmp_path / "answers.db")
+    under_test = TargetUnderTest(truth_of(dataset), **target)
+    monkeypatch.setattr("iterate.llm.factory.build_client", lambda *a, **k: under_test)
+    if run is None:
+        monkeypatch.delenv(TUNING_RUN_ENV, raising=False)
+    else:
+        monkeypatch.setenv(TUNING_RUN_ENV, run)
+    monkeypatch.chdir(folder)
+    keep_import_hooks(monkeypatch)
+    namespace: dict[str, Any] = {}
+    exec(codegen.prompt_session_preamble(), namespace)
+    return namespace, under_test, folder
+
+
+def test_submit_prices_a_record_by_the_one_call_that_answered_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Serving pays one call a record. A record asked again for an unusable reply was
+    billed twice, and priced at that it would read as a dearer prompt."""
+    dataset = comments(tmp_path / "data")
+    first = str(dataset.test_features["text"].iloc[0])
+    ns, under_test, folder = _prompt_session(
+        tmp_path, monkeypatch, unusable={first: 1}, tokens=(100, 5)
+    )
+
+    ns["submit"](ns["BASE"])
+
+    submitted = json.loads((folder / codegen.PROMPT_JSON).read_text())
+    assert under_test.calls == dataset.n_test + 1
+    assert submitted["records_measured"] == dataset.n_test
+    assert submitted["tokens_in_per_record"] == 100.0
+    assert submitted["tokens_out_per_record"] == 5.0
+    assert submitted["tokens_paid_in"] == 100 * (dataset.n_test + 1)
+    assert submitted["tokens_paid_out"] == 5 * dataset.n_test + 30
+    # The try thrown away: what asking these records again pays beyond serving them.
+    assert (submitted["tokens_retried_in"], submitted["tokens_retried_out"]) == (100, 30)
+
+
+def test_a_resubmit_from_the_cache_measures_what_its_answers_cost(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The answers served from the cache kept their tokens, so the re-submit still has
+    a price. Only the record that is never usable is asked again, and it counts once,
+    at its last reply, not at every try."""
+    dataset = comments(tmp_path / "data")
+    never = str(dataset.test_features["text"].iloc[0])
+    ns, under_test, folder = _prompt_session(
+        tmp_path, monkeypatch, unusable={never: 1000}, tokens=(100, 5)
+    )
+    ns["submit"](ns["BASE"])
+    before = under_test.calls
+
+    ns["submit"](ns["BASE"])
+
+    submitted = json.loads((folder / codegen.PROMPT_JSON).read_text())
+    assert under_test.calls - before == 3
+    assert submitted["records_measured"] == dataset.n_test
+    assert submitted["tokens_in_per_record"] == 100.0
+    assert submitted["tokens_out_per_record"] == (5 * (dataset.n_test - 1) + 30) / dataset.n_test
+    assert (submitted["tokens_paid_in"], submitted["tokens_paid_out"]) == (300, 90)
+    # Its last reply is served; the two before it were retried, and cached answers
+    # retried nothing this pass.
+    assert (submitted["tokens_retried_in"], submitted["tokens_retried_out"]) == (200, 60)
+
+
+def test_a_pass_whose_answers_came_with_no_token_count_measures_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reply that says nothing of what it cost is unknown, not free."""
+    ns, _, folder = _prompt_session(tmp_path, monkeypatch, tokens=(0, 0))
+
+    ns["submit"](ns["BASE"])
+
+    submitted = json.loads((folder / codegen.PROMPT_JSON).read_text())
+    assert submitted["records_measured"] == 0
+    assert submitted["records_unmetered"] == 8
+    assert submitted["tokens_in_per_record"] is None
+    assert submitted["tokens_out_per_record"] is None
+
+
+def test_a_session_counts_its_calls_into_the_run_the_host_opened(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ledger = open_ledger(tmp_path / "answers.db", cap=None)
+    ns, _, _ = _prompt_session(tmp_path, monkeypatch, run=ledger.run)
+
+    ns["ask"](ns["BASE"], ns["X_train"].head(3))
+    ns["submit"](ns["BASE"])
+
+    totals = ledger.totals()
+    assert totals["requests"] == 3 + 8
+    assert totals["usd"] == 11.0
+    assert [(row["scope"], row["model"]) for row in totals["by_model"]] == [("ollama|", "fake-12b")]
+
+
+def test_a_session_handed_no_run_counts_and_caps_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A delivered notebook run by hand: no run in its environment."""
+    ledger = open_ledger(tmp_path / "answers.db", cap=0.5)
+    ns, under_test, folder = _prompt_session(tmp_path, monkeypatch)
+
+    ns["submit"](ns["BASE"])
+
+    assert under_test.calls == 8
+    assert ledger.totals()["requests"] == 0
+    assert not (folder / codegen.TUNING_BUDGET_TXT).exists()
+
+
+def test_a_pass_the_budget_stops_leaves_its_reason_and_tells_the_coder_to_finish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """$68 pays four $1 calls with the next one's $64 worst case and $1 in flight
+    beside them; the fifth is never sent. Nothing is written as a submission, and the
+    provider is not said to have missed anything."""
+    ledger = open_ledger(tmp_path / "answers.db", cap=68.0)
+    ns, under_test, folder = _prompt_session(tmp_path, monkeypatch, run=ledger.run)
+
+    with pytest.raises(TuningBudgetSpent) as stopped:
+        ns["submit"](ns["BASE"])
+
+    why = "the tuning budget of $68 cannot pay for another call: $4.00 spent so far"
+    assert under_test.calls == 4
+    assert (folder / codegen.TUNING_BUDGET_TXT).read_text() == why
+    assert type(stopped.value) is TuningBudgetSpent
+    assert str(stopped.value) == (
+        f"{why}; no more calls to the model can be made this session, so call the finish tool now"
+    )
+    for name in (codegen.NO_REPLY_TXT, codegen.PREDICTIONS_CSV, codegen.PROMPT_JSON):
+        assert not (folder / name).exists(), name
+    assert ledger.stopped() == ("tuning_budget", why)
+
+
+@pytest.mark.parametrize(
+    ("cap", "next_step"),
+    [
+        (5.0, "sample at most about 5 records, or submit now"),
+        (0.5, "no sample fits what is left, so submit now or call the finish tool"),
+    ],
+)
+def test_a_sample_too_big_for_what_is_left_is_refused_and_the_session_goes_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cap: float, next_step: str
+) -> None:
+    """Refused before its first call, it stops nothing: a smaller sample, or the submit,
+    may still be paid for, so no marker ends the session."""
+    ledger = open_ledger(tmp_path / "answers.db", cap=cap)
+    ns, under_test, folder = _prompt_session(tmp_path, monkeypatch, run=ledger.run)
+
+    with pytest.raises(PassTooBig) as refused:
+        ns["ask"](ns["BASE"], ns["X_train"].head(20))
+
+    assert under_test.calls == 0
+    assert "cannot pay for this pass: 20 calls at about $1.00 each" in str(refused.value)
+    assert str(refused.value).endswith(f"; {next_step}")
+    assert not (folder / codegen.TUNING_BUDGET_TXT).exists()
+    assert ledger.stopped() is None
+
+
+def test_a_submit_too_big_for_what_is_left_ends_the_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A submit is the whole holdout, and cannot be made smaller."""
+    ledger = open_ledger(tmp_path / "answers.db", cap=5.0)
+    ns, under_test, folder = _prompt_session(tmp_path, monkeypatch, run=ledger.run)
+
+    with pytest.raises(PassTooBig) as refused:
+        ns["submit"](ns["BASE"])
+
+    why = (
+        "the tuning budget of $5 cannot pay for this pass: 8 calls at about $1.00 each; "
+        "$5.00 is left"
+    )
+    assert under_test.calls == 0
+    assert (folder / codegen.TUNING_BUDGET_TXT).read_text() == why
+    assert str(refused.value) == (
+        f"{why}; the tuning budget cannot pay for a submit of the holdout, so call the finish "
+        "tool now"
+    )
+
+
+def test_a_providers_spend_limit_ends_the_pass_the_same_way(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no run to count against as well: the provider's own limit holds whether or
+    not iterate counts."""
+    ns, under_test, folder = _prompt_session(
+        tmp_path, monkeypatch, fail=_UnpaidError("payment required")
+    )
+
+    with pytest.raises(ProviderSpendLimit) as stopped:
+        ns["submit"](ns["BASE"])
+
+    why = "the provider says this account's spend limit is reached (HTTP 402: payment required)"
+    assert under_test.calls == 1
+    assert (folder / codegen.TUNING_BUDGET_TXT).read_text() == why
+    assert str(stopped.value) == (
+        f"{why}; the provider takes no more calls from this account, so call the finish tool now"
+    )
+    assert not (folder / codegen.NO_REPLY_TXT).exists()
+
+
+def test_the_run_token_is_not_a_variable_the_coder_sees() -> None:
+    """The namespace listing shows every plain value a cell defines."""
+    preamble = codegen.prompt_session_preamble()
+    assert "TUNING_RUN_ENV as _TUNING_RUN_ENV" in preamble
+    assert "run=os.environ.get(_TUNING_RUN_ENV)" in preamble

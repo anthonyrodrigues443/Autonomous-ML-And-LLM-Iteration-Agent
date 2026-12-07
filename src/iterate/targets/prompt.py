@@ -8,6 +8,7 @@ training answer, computed with no model involved.
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import os
@@ -17,12 +18,24 @@ import pandas as pd
 
 from iterate.adapters.compute.base import CodeJob
 from iterate.core import codegen
-from iterate.core.prompt_runtime import NO_REPLY, UNPARSEABLE, AskStats, NoReplyError, make_ask
+from iterate.core.prompt_runtime import (
+    _DEFAULT_WORKERS,
+    NO_REPLY,
+    UNPARSEABLE,
+    AnswerCache,
+    AskStats,
+    NoReplyError,
+    PassTooBig,
+    _key,
+    make_ask,
+)
 from iterate.core.prompting import Prompt, baseline_prompt
 from iterate.core.scoring import score, task_for_metric
+from iterate.core.spend import SpendLedger
 from iterate.schemas.experiment import ExperimentResult, Metrics
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from pathlib import Path
 
     from iterate.adapters.compute.runner import RunResult
@@ -71,7 +84,7 @@ def target_kind(dataset: TabularDataset) -> str:
     return "numeric" if pd.api.types.is_numeric_dtype(target) else "free_text"
 
 
-def label_set(dataset: TabularDataset) -> list[str] | None:
+def label_set(dataset: TabularDataset, *, warn: bool = True) -> list[str] | None:
     """The allowed answers, taken from the TRAINING column only.
 
     Reading the holdout column to build the enum would leak the answer key's shape
@@ -90,6 +103,8 @@ def label_set(dataset: TabularDataset) -> list[str] | None:
         # the right call — the prompt would otherwise be mostly a list of options —
         # but it removes the guarantee that an answer is IN the set, so coercion
         # takes over and the user is told rather than left to find out.
+        if not warn:
+            return None
         log.warning(
             "%d distinct answers is more than the %d-item answer tool can carry, so "
             "replies are matched by text instead of constrained. Expect more "
@@ -99,6 +114,22 @@ def label_set(dataset: TabularDataset) -> list[str] | None:
         )
         return None
     return values
+
+
+def answer_keys(
+    prompt: Prompt,
+    rendered: Sequence[str],
+    *,
+    backend: str,
+    model: str,
+    base_url: str | None,
+) -> list[str]:
+    """Where the host's own pass files the answer to each rendered record under
+    ``prompt`` in the answer cache: what finds a record already answered."""
+    from iterate.llm import factory
+
+    scope = factory.cache_scope(backend, base_url)
+    return [_key(scope, model, prompt, text) for text in rendered]
 
 
 def majority_answer(dataset: TabularDataset) -> str:
@@ -143,7 +174,10 @@ class PromptTarget:
         average: str | None = None,
         name: str = "prompt",
         cache_path: Path | str | None = None,
-        max_workers: int = 8,
+        # The token of the run whose tuning spend these calls count into, or None where
+        # nothing is counted. No default: a site that forgets it fails at once.
+        run: str | None,
+        max_workers: int = _DEFAULT_WORKERS,
         starting_prompt: Prompt | None = None,
     ) -> None:
         self.name = name
@@ -164,6 +198,7 @@ class PromptTarget:
         # Held in memory for the host's own calls. Never written to meta.json.
         self._target_api_key = target_api_key
         self._cache_path = cache_path
+        self._run = run
         self._max_workers = max_workers
         # The user's production prompt when they have one, otherwise the minimal
         # honest prompt built from their one-line task. Either way it is measured
@@ -181,6 +216,45 @@ class PromptTarget:
     @property
     def model_under_test(self) -> str:
         return self._target_model
+
+    @property
+    def max_workers(self) -> int:
+        return self._max_workers
+
+    def rescored_on(self, dataset: TabularDataset, prompt: Prompt) -> PromptTarget:
+        """This target over ``dataset``'s holdout with ``prompt`` as its baseline, every
+        other field carried over, the run's token among them.
+
+        The labels, the numeric range and the median come from the training rows, which
+        a holdout of another size leaves as they were.
+        """
+        twin = copy.copy(self)
+        twin._dataset = dataset
+        twin._baseline_prompt = prompt
+        return twin
+
+    def uncached_records(self) -> int:
+        """How many holdout records a pass of the baseline prompt would pay for: the
+        ones the answer cache does not already answer."""
+        from pathlib import Path
+
+        from iterate.core.tuning import cached_count
+
+        columns = list(self._dataset.features)
+        rendered = [
+            self._baseline_prompt.rendered_for(row, columns)
+            for row in self._dataset.test_features.to_dict(orient="records")
+        ]
+        keys = answer_keys(
+            self._baseline_prompt,
+            rendered,
+            backend=self._target_backend,
+            model=self._target_model,
+            base_url=self._target_base_url,
+        )
+        if self._cache_path is None:
+            return len(keys)
+        return len(keys) - cached_count(Path(self._cache_path), keys)
 
     # ─── BenchmarkTarget ───────────────────────────────────────────────────
     def baseline(self) -> ExperimentResult:
@@ -303,6 +377,7 @@ class PromptTarget:
             cache_path=self._cache_path,
             max_workers=self._max_workers,
             scoped=True,
+            run=self._run,
         )
         rows = self._dataset.test_features.to_dict(orient="records")
         log.info(
@@ -315,6 +390,19 @@ class PromptTarget:
         stats = AskStats()
         try:
             answers = ask(prompt, rows, stats=stats)
+        except PassTooBig as exc:
+            # Admission stores no stop, and the loop reads only a stop the run holds: a
+            # host pass it refused cannot be made smaller, so it stops the run here.
+            ledger = (
+                SpendLedger.attach(AnswerCache(self._cache_path), self._run)
+                if self._run and self._cache_path is not None
+                else None
+            )
+            if ledger is not None:
+                ledger.stop(exc.code, str(exc))
+            return ExperimentResult(
+                experiment_id=experiment_id, error=f"not scored: {exc}", logs=stats.summary()
+            )
         except NoReplyError as exc:
             return ExperimentResult(
                 experiment_id=experiment_id, error=f"not scored: {exc}", logs=stats.summary()
@@ -429,4 +517,4 @@ def _tail(text: str | None) -> str:
     return text[-_OUTPUT_TAIL_CHARS:]
 
 
-__all__ = ["PromptTarget", "label_set", "majority_answer"]
+__all__ = ["PromptTarget", "answer_keys", "label_set", "majority_answer"]

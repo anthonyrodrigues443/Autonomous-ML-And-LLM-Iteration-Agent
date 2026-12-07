@@ -114,6 +114,7 @@ def build(
     serving: dict[str, Any] | None = None,
     loop_best: Any = _BY_SCORES,
     baseline_records: int | None = None,
+    tuning: dict[str, Any] | None = None,
 ) -> str:
     """Render the whole record. Pure, so it is testable without a run.
 
@@ -123,6 +124,7 @@ def build(
     basis for quoting one. When it is present it leads the file, because it is the
     only number here a user should put in a sentence. `serving` is the winner's
     serving profile, what it costs a month to run at the request rate, with its basis.
+    `tuning` is what the run spent calling the model under test, never the harness.
     """
     entries: list[dict[str, Any]] = [
         {
@@ -189,6 +191,8 @@ def build(
         )
     if serving is not None:
         document["serving"] = serving
+    if tuning is not None:
+        document["tuning"] = tuning
     document["versions"] = entries
     body = str(yaml.safe_dump(document, sort_keys=False, allow_unicode=True, width=100))
     return "".join(f"# {line}\n" for line in _HEADER.splitlines()) + "\n" + body

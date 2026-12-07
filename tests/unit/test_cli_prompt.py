@@ -36,6 +36,7 @@ def _target(eval_csv: Path, metric: str = "f1", **kwargs: object) -> object:
         "model": "gemma4:12b",
         "base_url": None,
         "cache_path": eval_csv.parent / "answers.db",
+        "run": None,
     }
     return _build_prompt_target(load_csv(eval_csv, target="label"), **{**defaults, **kwargs})
 
@@ -130,6 +131,7 @@ def test_a_free_text_answer_column_is_refused_before_the_run(tmp_path: Path) -> 
             model="gemma4:12b",
             base_url=None,
             cache_path=tmp_path / "answers.db",
+            run=None,
         )
 
 
@@ -149,6 +151,7 @@ def test_free_text_can_be_forced_with_eyes_open(tmp_path: Path) -> None:
         base_url=None,
         cache_path=tmp_path / "answers.db",
         allow_free_text=True,
+        run=None,
     )
 
     assert target.labels is None  # no enum to constrain with

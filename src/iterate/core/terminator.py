@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from iterate.schemas.experiment import Experiment, ExperimentResult
 
 
@@ -111,6 +113,19 @@ class Plateau:
         return "plateau" if (max(self._scores) - min(self._scores)) < self._epsilon else None
 
 
+class TuningBudget:
+    """Stop when the run's spend on the model under test says so: "tuning_budget" when
+    what is left of the tuning budget cannot pay for another experiment,
+    "provider_spend_limit" when the provider stopped the account's calls. Read from the
+    spend ledger, which the host and its kernel both count into."""
+
+    def __init__(self, stop_reason: Callable[[], str | None]) -> None:
+        self._stop_reason = stop_reason
+
+    def update_and_check(self, state: LoopState) -> str | None:
+        return self._stop_reason()
+
+
 class Composite:
     """Combine terminators: call all (each accumulates state), return the first reason."""
 
@@ -118,10 +133,14 @@ class Composite:
         if not terminators:
             raise ValueError("Composite requires at least one terminator")
         self._terminators = list(terminators)
+        # Every terminator's answer on the last check, in order: a run whose tuning
+        # budget is raised goes on only when none of the others stopped it too.
+        self.last_reasons: list[str | None] = []
 
     def update_and_check(self, state: LoopState) -> str | None:
         # Call each so internal state stays correct; return the first non-None reason.
         reasons = [t.update_and_check(state) for t in self._terminators]
+        self.last_reasons = reasons
         for reason in reasons:
             if reason is not None:
                 return reason
@@ -133,9 +152,14 @@ def default_terminator(
     max_iterations: int = 10,
     patience: int = 3,
     deadline_seconds: float | None = None,
+    tuning: Callable[[], str | None] | None = None,
 ) -> Terminator:
-    """A sane default Composite for typical use (always bounded by max_iterations)."""
-    parts: list[Terminator] = [MaxIterations(max_iterations), Patience(patience)]
+    """A sane default Composite for typical use (always bounded by max_iterations).
+    ``tuning`` is the spend ledger's stop reason, on a prompt run."""
+    # The spend's stop goes first: a session it cut counts as a miss, so patience or
+    # max_iterations can fire on the same iteration and must not take the label.
+    parts: list[Terminator] = [TuningBudget(tuning)] if tuning is not None else []
+    parts += [MaxIterations(max_iterations), Patience(patience)]
     if deadline_seconds is not None:
         parts.append(Deadline(deadline_seconds))
     return Composite(*parts)
@@ -150,5 +174,6 @@ __all__ = [
     "Patience",
     "Plateau",
     "Terminator",
+    "TuningBudget",
     "default_terminator",
 ]

@@ -98,7 +98,7 @@ def _status(code: int) -> Exception:
 # ─── the request each family takes ────────────────────────────────────────────
 
 
-def test_haiku_is_forced_to_the_tool_at_temperature_zero(
+def test_haiku_4_5_is_forced_to_the_tool_at_temperature_zero(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client, sent = _client(monkeypatch, "claude-haiku-4-5", _reply(_tool_use("ironic")))
@@ -124,7 +124,7 @@ def test_haiku_is_forced_to_the_tool_at_temperature_zero(
     assert params["max_tokens"] == 64
 
 
-@pytest.mark.parametrize("model", ["claude-sonnet-5", "claude-opus-5"])
+@pytest.mark.parametrize("model", ["claude-haiku-5-5", "claude-sonnet-5", "claude-opus-5"])
 def test_a_model_that_rejects_temperature_is_sent_none_and_thinks_no_more(
     monkeypatch: pytest.MonkeyPatch, model: str
 ) -> None:
@@ -151,8 +151,18 @@ def test_a_model_that_cannot_be_forced_or_stop_thinking_is_asked_nothing_it_refu
 
 
 def test_a_prompt_run_calls_only_the_families_it_knows_can_answer_in_64_tokens() -> None:
-    assert claude_models.RUNS == ("claude-haiku-4-5", "claude-sonnet-5", "claude-opus-5")
-    for model in ("claude-haiku-4-5", "claude-haiku-4-5-20251001", "claude-opus-5"):
+    assert claude_models.RUNS == (
+        "claude-haiku-4-5",
+        "claude-haiku-5-5",
+        "claude-sonnet-5",
+        "claude-opus-5",
+    )
+    for model in (
+        "claude-haiku-4-5",
+        "claude-haiku-4-5-20251001",
+        "claude-haiku-5-5",
+        "claude-opus-5",
+    ):
         assert claude_models.refused(model) is None
     for model in (
         "claude-opus-5-5",
@@ -170,6 +180,8 @@ def test_a_prompt_run_calls_only_the_families_it_knows_can_answer_in_64_tokens()
     assert claude_models.rules_for("claude-opus-5").disable_thinking
     assert not claude_models.rules_for("claude-opus-5-5").force_tool
     assert claude_models.rules_for("claude-haiku-4-5-20251001").temperature
+    assert not claude_models.rules_for("claude-haiku-5-5").temperature
+    assert claude_models.rules_for("claude-haiku-5-5").disable_thinking
 
 
 def test_a_conversation_with_tool_turns_takes_the_messages_api_shape(
@@ -260,6 +272,19 @@ def test_a_reply_cut_off_at_the_cap_is_no_answer(
     answer = client.chat(_ASK, tools=[_TOOL], max_tokens=64)
     # "reads as ironic, but" would be read as ironic.
     assert (answer.tool_calls, answer.content) == ([], None)
+
+
+@pytest.mark.parametrize(("geo", "rate"), [("us", 1.1), ("global", 1.0), (None, 1.0)])
+def test_a_reply_served_in_the_us_only_is_counted_at_its_premium(
+    monkeypatch: pytest.MonkeyPatch, geo: str | None, rate: float
+) -> None:
+    """A workspace can keep inference in the US without the request asking for it; the
+    reply says where it ran, and US-only costs more on every token."""
+    reply = _reply(_tool_use("ironic"))
+    reply.usage = anthropic.types.Usage(input_tokens=500, output_tokens=20, inference_geo=geo)
+    client, _ = _client(monkeypatch, "claude-sonnet-5", reply)
+    usage = client.chat(_ASK, tools=[_TOOL], max_tokens=64).usage
+    assert (usage.prompt_tokens, usage.completion_tokens, usage.rate) == (500, 20, rate)
 
 
 # ─── retries ──────────────────────────────────────────────────────────────────

@@ -14,11 +14,14 @@ from iterate.core.terminator import (
     Patience,
     Plateau,
     Terminator,
+    TuningBudget,
     default_terminator,
 )
 from iterate.schemas.experiment import Candidate, Experiment, ExperimentResult, Metrics
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from iterate.core.terminator import AttemptOutcome
 
 
@@ -199,3 +202,103 @@ def test_all_concretes_satisfy_the_protocol() -> None:
     assert isinstance(Deadline(1.0), Terminator)
     assert isinstance(Plateau(2, 0.01), Terminator)
     assert isinstance(Composite(MaxIterations(1)), Terminator)
+    assert isinstance(TuningBudget(lambda: None), Terminator)
+
+
+# ─── TuningBudget ──────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("reason", [None, "tuning_budget", "provider_spend_limit"])
+def test_tuning_budget_says_what_the_ledger_says(reason: str | None) -> None:
+    asked: list[int] = []
+
+    def stop_reason() -> str | None:
+        asked.append(1)
+        return reason
+
+    t = TuningBudget(stop_reason)
+
+    assert t.update_and_check(_state(iteration=1)) == reason
+    assert t.update_and_check(_state(iteration=2)) == reason
+    assert len(asked) == 2  # read afresh every iteration, never remembered
+
+
+def test_default_terminator_adds_the_tuning_budget_only_when_given() -> None:
+    t = default_terminator(max_iterations=10, patience=10, tuning=lambda: "tuning_budget")
+    assert t.update_and_check(_state(iteration=1, outcome="improved")) == "tuning_budget"
+
+    t = default_terminator(max_iterations=10, patience=10)
+    assert t.update_and_check(_state(iteration=1, outcome="improved")) is None
+
+
+@pytest.mark.parametrize(
+    ("max_iterations", "patience"),
+    [(1, 10), (10, 1), (1, 1)],
+)
+def test_the_tuning_budget_names_a_stop_patience_or_the_last_iteration_also_makes(
+    max_iterations: int, patience: int
+) -> None:
+    """A session the budget cut counts as a miss, so patience or max_iterations can fire
+    on the same iteration: the money's stop keeps the label, and the others still count."""
+    t = default_terminator(
+        max_iterations=max_iterations, patience=patience, tuning=lambda: "tuning_budget"
+    )
+    assert t.update_and_check(_state(iteration=1, outcome="no_improvement")) == "tuning_budget"
+
+
+def test_the_other_stops_still_count_while_the_budget_holds() -> None:
+    t = default_terminator(max_iterations=2, patience=10, tuning=lambda: None)
+    assert t.update_and_check(_state(iteration=1)) is None
+    assert t.update_and_check(_state(iteration=2)) == "max_iterations"
+
+
+def _ledger(tmp_path: Path, *, cap: float | None) -> object:
+    import uuid
+
+    from iterate.core.prompt_runtime import AnswerCache
+    from iterate.core.spend import SpendLedger
+
+    # A token of its own: this process keeps what it knows of a run by its token.
+    return SpendLedger.open(
+        AnswerCache(tmp_path / "answers.db"),
+        uuid.uuid4().hex,
+        provider="groq",
+        model="qwen/qwen3.8-27b",
+        usd_per_1m_in=1.0,
+        usd_per_1m_out=1.0,
+        prices_read_on="2026-09-30",
+        budget_usd=cap,
+        cap_usd=cap,
+        reserve_usd=0.0,
+        call_usd=0.001,
+    )
+
+
+def test_the_run_stops_for_the_tuning_budget_when_another_experiment_cannot_be_paid(
+    tmp_path: Path,
+) -> None:
+    from iterate.core.spend import SpendLedger
+
+    ledger = _ledger(tmp_path, cap=1.0)
+    assert isinstance(ledger, SpendLedger)
+    ledger.set_pass_size(100)
+    t = default_terminator(max_iterations=10, patience=10, tuning=ledger.stop_reason)
+    # 100 calls at $0.001 fit under $1 with nothing spent.
+    assert t.update_and_check(_state(iteration=1, outcome="improved")) is None
+
+    ledger.record("groq|api.groq.com/openai/v1", "qwen/qwen3.8-27b", 950_000, 0)
+    # $0.95 spent, at $0.95 a call measured: one more experiment is far past the cap.
+    assert t.update_and_check(_state(iteration=2, outcome="improved")) == "tuning_budget"
+    assert ledger.stopped() is not None
+
+
+def test_the_run_stops_for_the_providers_spend_limit(tmp_path: Path) -> None:
+    from iterate.core.spend import SpendLedger
+
+    ledger = _ledger(tmp_path, cap=None)
+    assert isinstance(ledger, SpendLedger)
+    t = default_terminator(max_iterations=10, patience=10, tuning=ledger.stop_reason)
+    assert t.update_and_check(_state(iteration=1, outcome="improved")) is None
+
+    ledger.stop("provider_spend_limit", "the provider says this account's spend limit is reached")
+    assert t.update_and_check(_state(iteration=2, outcome="improved")) == "provider_spend_limit"

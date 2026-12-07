@@ -44,7 +44,8 @@ class RunResult:
     history: list[Experiment]
     best: Experiment | None
     # "max_iterations" | "patience" | "plateau" | "deadline" | "baseline_failed" |
-    # "supervisor" | "over_budget" | "stopped-by-user" | "interrupted"
+    # "supervisor" | "over_budget" | "tuning_budget" | "provider_spend_limit" |
+    # "stopped-by-user" | "interrupted"
     stopped_because: str
     run_id: str = ""  # the Memory run id; "" when the baseline failed before a run started
 

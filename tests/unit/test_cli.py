@@ -36,6 +36,19 @@ def test_run_help_shows_code_and_compute_flags() -> None:
     assert "--install" in result.output
 
 
+def test_run_help_says_what_the_tuning_budget_counts() -> None:
+    result = CliRunner(env={"COLUMNS": "1000"}).invoke(app, ["run", "--help"])
+    assert result.exit_code == 0
+    said = " ".join("".join(c for c in result.output if c not in "│╭╰─╮╯").split())
+    assert "--tuning-budget" in said
+    assert (
+        "Dollars this run may spend calling the model under test: the baseline, every sample "
+        "and submit, and the winner's re-score, not the harness."
+    ) in said
+    assert 'a run on a terminal waits for "tuning $N" to raise it' in said
+    assert "A paid API whose price page lists the model only." in said
+
+
 def test_setup_saves_local_defaults(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
     # backend=ollama, model=blank, compute=local, install=no, prompt providers=any
