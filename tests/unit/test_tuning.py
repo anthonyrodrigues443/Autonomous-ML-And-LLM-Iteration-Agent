@@ -24,6 +24,7 @@ from iterate.core.prompt_runtime import (
     numeric_answer_tool,
 )
 from iterate.schemas.serving import Host
+from tests.unit.price_fixtures import live_price_row
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -273,10 +274,19 @@ def test_the_newer_claude_tokenizer_makes_more_tokens_of_the_same_text() -> None
     haiku = _irony(provider="anthropic", model="claude-haiku-4-5")
     sonnet = _irony(provider="anthropic", model="claude-sonnet-5")
     opus = _irony(provider="anthropic", model="claude-opus-5")
+    haiku_5_5 = _irony(provider="anthropic", model="claude-haiku-5-5")
 
     text = haiku.tokens_in[0] - tuning.TEMPLATE_TOKENS - 588
     assert sonnet.tokens_in[0] == pytest.approx(text * 1.3 + tuning.TEMPLATE_TOKENS + 474)
     assert opus.tokens_in[0] == pytest.approx(text * 1.3 + tuning.TEMPLATE_TOKENS + 406)
+    assert haiku_5_5.tokens_in[0] == pytest.approx(text * 1.3 + tuning.TEMPLATE_TOKENS + 406)
+
+
+def test_a_haiku_5_5_call_is_priced_at_its_tokens_and_its_live_price() -> None:
+    row = live_price_row("anthropic", "claude-haiku-5-5")
+    est = _irony(provider="anthropic", model="claude-haiku-5-5", row=row)
+
+    assert est.call_typ == pytest.approx((est.tokens_in_typ * 0.10 + est.tokens_out[0] * 0.50) / 1e6)
 
 
 def test_the_input_counts_the_system_the_record_the_tool_and_the_template() -> None:

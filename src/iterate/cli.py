@@ -2969,7 +2969,9 @@ def _premium_caveat(provider: str, model: str) -> str | None:
     """What a reply can be billed above the list price at, which nothing before the
     first reply says."""
     counted = "the spend counts each reply at the rate it was billed"
-    if provider == "anthropic" and model.startswith(("claude-sonnet-5", "claude-opus-5")):
+    if provider == "anthropic" and model.startswith(
+        ("claude-haiku-5-5", "claude-sonnet-5", "claude-opus-5")
+    ):
         return f"  x1.1 where the Anthropic workspace serves in the US only; {counted}"
     if provider == "openai":
         return f"  up to x2 where the OpenAI project's service tier is Fast; {counted}"
@@ -3844,7 +3846,9 @@ def _render_summary(
             "tuning_budget",
             "provider_spend_limit",
         ):
-            console.print("[dim]no candidate was tried: the spend stopped the run after the baseline.[/dim]")
+            console.print(
+                "[dim]no candidate was tried: the spend stopped the run after the baseline.[/dim]"
+            )
         else:
             console.print("[dim]no candidate beat the baseline.[/dim]")
     if wall is not None and wall.refused:

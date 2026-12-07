@@ -98,7 +98,7 @@ def _status(code: int) -> Exception:
 # ─── the request each family takes ────────────────────────────────────────────
 
 
-def test_haiku_is_forced_to_the_tool_at_temperature_zero(
+def test_haiku_4_5_is_forced_to_the_tool_at_temperature_zero(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client, sent = _client(monkeypatch, "claude-haiku-4-5", _reply(_tool_use("ironic")))
@@ -124,7 +124,7 @@ def test_haiku_is_forced_to_the_tool_at_temperature_zero(
     assert params["max_tokens"] == 64
 
 
-@pytest.mark.parametrize("model", ["claude-sonnet-5", "claude-opus-5"])
+@pytest.mark.parametrize("model", ["claude-haiku-5-5", "claude-sonnet-5", "claude-opus-5"])
 def test_a_model_that_rejects_temperature_is_sent_none_and_thinks_no_more(
     monkeypatch: pytest.MonkeyPatch, model: str
 ) -> None:
@@ -151,8 +151,18 @@ def test_a_model_that_cannot_be_forced_or_stop_thinking_is_asked_nothing_it_refu
 
 
 def test_a_prompt_run_calls_only_the_families_it_knows_can_answer_in_64_tokens() -> None:
-    assert claude_models.RUNS == ("claude-haiku-4-5", "claude-sonnet-5", "claude-opus-5")
-    for model in ("claude-haiku-4-5", "claude-haiku-4-5-20251001", "claude-opus-5"):
+    assert claude_models.RUNS == (
+        "claude-haiku-4-5",
+        "claude-haiku-5-5",
+        "claude-sonnet-5",
+        "claude-opus-5",
+    )
+    for model in (
+        "claude-haiku-4-5",
+        "claude-haiku-4-5-20251001",
+        "claude-haiku-5-5",
+        "claude-opus-5",
+    ):
         assert claude_models.refused(model) is None
     for model in (
         "claude-opus-5-5",
@@ -170,6 +180,8 @@ def test_a_prompt_run_calls_only_the_families_it_knows_can_answer_in_64_tokens()
     assert claude_models.rules_for("claude-opus-5").disable_thinking
     assert not claude_models.rules_for("claude-opus-5-5").force_tool
     assert claude_models.rules_for("claude-haiku-4-5-20251001").temperature
+    assert not claude_models.rules_for("claude-haiku-5-5").temperature
+    assert claude_models.rules_for("claude-haiku-5-5").disable_thinking
 
 
 def test_a_conversation_with_tool_turns_takes_the_messages_api_shape(

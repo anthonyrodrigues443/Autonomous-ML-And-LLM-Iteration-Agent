@@ -88,7 +88,6 @@ def test_a_shipped_price_is_dated_by_the_day_its_own_rows_were_read() -> None:
     )
 
 
-
 def test_a_prompts_serving_price_says_it_was_read_live() -> None:
     from tests.unit.price_fixtures import live_price_row
 
@@ -106,6 +105,7 @@ def test_a_prompts_serving_price_says_it_was_read_live() -> None:
     [
         ("claude-haiku-4-5", 588),
         ("claude-haiku-4-5-20251001", 588),
+        ("claude-haiku-5-5", 406),
         ("claude-sonnet-5", 474),
         ("claude-opus-5", 406),
     ],

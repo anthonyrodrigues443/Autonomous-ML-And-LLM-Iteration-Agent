@@ -2112,7 +2112,7 @@ def test_a_claude_model_a_prompt_run_cannot_ask_is_refused_up_front(
     )
     text = _refused(result, tmp_path)
     assert f"{model} {said}" in text
-    assert "Pick claude-haiku-4-5, claude-sonnet-5 or claude-opus-5" in text
+    assert "Pick claude-haiku-4-5, claude-haiku-5-5, claude-sonnet-5 or claude-opus-5" in text
 
 
 def test_a_claude_model_the_key_is_not_served_is_refused_up_front(
@@ -3885,8 +3885,7 @@ def test_a_budget_under_a_baseline_with_no_rescore_says_the_baseline_alone(
     with pytest.raises(typer.BadParameter) as refused:
         cli_module._tuning_estimate(**inputs, budget=0.000001)
     assert str(refused.value).startswith(
-        "the baseline pass, one typical experiment and room for the calls in flight come to "
-        "about $"
+        "the baseline pass, one typical experiment and room for the calls in flight come to about $"
     )
     assert str(refused.value).endswith("Raise it")
 
@@ -3923,6 +3922,7 @@ def test_a_premium_tier_is_named_where_a_reply_can_be_billed_above_the_list(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     assert cli_module._premium_caveat("anthropic", "claude-opus-5") is not None
+    assert cli_module._premium_caveat("anthropic", "claude-haiku-5-5") is not None
     assert cli_module._premium_caveat("anthropic", "claude-haiku-4-5") is None
     assert cli_module._premium_caveat("groq", "qwen/qwen3.8-27b") is None
     result, _ = _prompt_run(
@@ -4555,7 +4555,7 @@ def test_a_typed_tuning_budget_only_goes_up_and_keeps_the_rescores_share(
     moved, said = top_up.raise_to(0.5)
     assert not moved
     assert said == (
-        'the tuning budget is $1 and can only go up while the run runs; type a higher one, e.g. '
+        "the tuning budget is $1 and can only go up while the run runs; type a higher one, e.g. "
         '"tuning $2"'
     )
     assert ledger.budget() == 1.0
@@ -4577,7 +4577,7 @@ def test_the_tuning_ask_says_why_the_run_stopped_and_how_to_go_on(tmp_path: Path
     ledger.stop("tuning_budget", "the tuning budget of $1 cannot pay for another call")
 
     assert top_up.ask() == (
-        "the tuning budget of $1 cannot pay for another call. Type \"tuning $N\" to raise it "
+        'the tuning budget of $1 cannot pay for another call. Type "tuning $N" to raise it '
         'and go on from here, or "stop" to end the run with its best so far; the clocks are '
         "suspended while this waits."
     )
@@ -4619,7 +4619,9 @@ def test_the_cli_hands_the_loop_a_tuning_top_up_that_moves_the_runs_row(
 ) -> None:
     from iterate.core.agent_loop import TuningTopUp
 
-    result, built = _prompt_run(tmp_path, monkeypatch, [*_QWEN, "--tuning-budget", "5"], env=_GROQ_KEY)
+    result, built = _prompt_run(
+        tmp_path, monkeypatch, [*_QWEN, "--tuning-budget", "5"], env=_GROQ_KEY
+    )
     assert result.exit_code == 0, result.output
     top_up = built["loop"]["tuning_top_up"]
     assert isinstance(top_up, TuningTopUp)

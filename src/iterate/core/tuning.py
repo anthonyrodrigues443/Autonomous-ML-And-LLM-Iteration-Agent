@@ -42,7 +42,7 @@ FEW_SHOT_ROWS = (3, 6)
 ADDED_RULE_CHARS = (150, 800)
 CHARS_PER_TOKEN = 4.0
 # Claude families whose tokenizer makes more tokens of the same text.
-DENSER_TOKENIZER = ("claude-sonnet-5", "claude-opus-5")
+DENSER_TOKENIZER = ("claude-haiku-5-5", "claude-sonnet-5", "claude-opus-5")
 DENSER_TOKENIZER_FACTOR = 1.3
 # The chat template around every call's text.
 TEMPLATE_TOKENS = 10
