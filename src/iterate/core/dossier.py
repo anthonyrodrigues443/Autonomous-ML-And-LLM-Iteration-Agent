@@ -141,19 +141,25 @@ def data_facts_from_cells(cells: list[dict[str, Any]]) -> list[str]:
 
 
 def _val_trail(cells: list[dict[str, Any]]) -> list[float]:
-    """Validation scores the session printed, in order, consecutive repeats dropped."""
+    """Validation scores the session printed, in order, consecutive repeats dropped.
+
+    The score is a line's last number, except on rank()'s "sample score" line, which
+    prints the leader's score after its own.
+    """
     trail: list[float] = []
     for cell in cells:
         for raw in (cell.get("stdout") or "").splitlines():
             if raw.startswith(("FIT ", "MODEL ", "SUBMITTED ")):
                 continue  # an image session's own payloads; the val line beside them scores
+            if raw.startswith("rank warning:"):
+                continue  # its numbers are the quoted training row's
             low = raw.lower()
             if "val" not in low and "score" not in low:
                 continue
             found = _FLOAT.findall(raw)
             if not found:
                 continue
-            value = float(found[-1])
+            value = float(found[0] if raw.startswith("sample score") else found[-1])
             if not trail or trail[-1] != value:
                 trail.append(value)
     return trail[-8:]

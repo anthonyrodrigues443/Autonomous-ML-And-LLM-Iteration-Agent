@@ -1653,8 +1653,8 @@ _PROMPT_MOVES: dict[str, str] = {
         "to the system message saying how to judge it"
     ),
     "few-shot": (
-        "add 3 to 6 examples drawn from TRAINING rows, chosen to cover the confusions "
-        "the mistakes revealed rather than the easy cases"
+        "add 3 to 6 examples drawn from EXAMPLES, the training rows never measured, chosen "
+        "to cover the confusions the mistakes revealed rather than the easy cases"
     ),
     "output-discipline": ("make the answer format unmistakable so no reply comes back unusable"),
     "decision-rule": (

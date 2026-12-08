@@ -313,6 +313,44 @@ def test_a_record_written_with_no_tuning_spend_has_no_tuning_block(tmp_path: Pat
     assert "tuning" not in yaml.safe_load(path.read_text(encoding="utf-8"))
 
 
+def test_the_call_settings_sit_right_after_the_model_under_test(tmp_path: Path) -> None:
+    from iterate.core.call_settings import CallSettings
+
+    call = CallSettings(max_tokens=64, temperature=None, thinking="disabled").as_dict()
+    path = prompt_record.write(
+        tmp_path,
+        task="t",
+        metric="accuracy",
+        direction="maximize",
+        model_under_test="claude-haiku-5-5",
+        baseline_prompt=BASELINE,
+        baseline_score=0.5,
+        history=[],
+        serving={"requests_per_hour": 1000},
+        call=call,
+    )
+    document = yaml.safe_load(path.read_text(encoding="utf-8"))
+
+    assert document["call"] == call
+    assert CallSettings.from_dict(document["call"]).max_tokens == 64
+    keys = list(document)
+    assert keys.index("model_under_test") + 1 == keys.index("call") < keys.index("serving")
+
+
+def test_a_record_written_with_no_call_settings_has_no_call_block() -> None:
+    text = prompt_record.build(
+        task="t",
+        metric="accuracy",
+        direction="maximize",
+        model_under_test="m",
+        baseline_prompt=BASELINE,
+        baseline_score=0.5,
+        history=[],
+    )
+
+    assert "call" not in yaml.safe_load(text)
+
+
 def test_a_version_over_the_serving_budget_is_never_marked_best() -> None:
     """The loop never banks it, so the file must not tell the user to ship it: a best
     the user cannot afford to serve is the one thing the wall exists to prevent."""

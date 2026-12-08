@@ -8,6 +8,7 @@ path before the CodeProposer (Day 4) generates real functions.
 from __future__ import annotations
 
 import json
+import re
 from typing import TYPE_CHECKING, Any
 
 import pandas as pd
@@ -18,6 +19,7 @@ from iterate.adapters.data.tabular import load_csv
 from iterate.core import codegen
 from iterate.core.prompt_runtime import (
     TUNING_RUN_ENV,
+    NoReplyError,
     PassTooBig,
     ProviderSpendLimit,
     TuningBudgetSpent,
@@ -813,8 +815,8 @@ def test_a_resubmit_from_the_cache_measures_what_its_answers_cost(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The answers served from the cache kept their tokens, so the re-submit still has
-    a price. Only the record that is never usable is asked again, and it counts once,
-    at its last reply, not at every try."""
+    a price and pays nothing. The record that is never usable is cached too, at its
+    last reply, so it is not billed a second time (call 4)."""
     dataset = comments(tmp_path / "data")
     never = str(dataset.test_features["text"].iloc[0])
     ns, under_test, folder = _prompt_session(
@@ -826,14 +828,12 @@ def test_a_resubmit_from_the_cache_measures_what_its_answers_cost(
     ns["submit"](ns["BASE"])
 
     submitted = json.loads((folder / codegen.PROMPT_JSON).read_text())
-    assert under_test.calls - before == 3
+    assert (before, under_test.calls - before) == (dataset.n_test + 2, 0)
     assert submitted["records_measured"] == dataset.n_test
     assert submitted["tokens_in_per_record"] == 100.0
     assert submitted["tokens_out_per_record"] == (5 * (dataset.n_test - 1) + 30) / dataset.n_test
-    assert (submitted["tokens_paid_in"], submitted["tokens_paid_out"]) == (300, 90)
-    # Its last reply is served; the two before it were retried, and cached answers
-    # retried nothing this pass.
-    assert (submitted["tokens_retried_in"], submitted["tokens_retried_out"]) == (200, 60)
+    assert (submitted["tokens_paid_in"], submitted["tokens_paid_out"]) == (0, 0)
+    assert (submitted["tokens_retried_in"], submitted["tokens_retried_out"]) == (0, 0)
 
 
 def test_a_pass_whose_answers_came_with_no_token_count_measures_nothing(
@@ -977,3 +977,656 @@ def test_the_run_token_is_not_a_variable_the_coder_sees() -> None:
     preamble = codegen.prompt_session_preamble()
     assert "TUNING_RUN_ENV as _TUNING_RUN_ENV" in preamble
     assert "run=os.environ.get(_TUNING_RUN_ENV)" in preamble
+
+
+# ─── the ranked sample (v0.7 Day 8) ───────────────────────────────────────────
+
+_REVIEW_TASK = "Say whether the review is positive."
+_REVIEW_LABELS = ["neg", "pos"]
+
+
+def _review(i: int) -> str:
+    # Zero-padded and closed by words, so no record's text sits inside another's.
+    return f"review {i:04d} of the film"
+
+
+def _review_truth(i: int) -> str:
+    return "pos" if i % 2 == 0 else "neg"
+
+
+def _flip(answer: str) -> str:
+    return "neg" if answer == "pos" else "pos"
+
+
+class _ByPrompt:
+    """The model under test, answering by system message. BASE is right except on
+    every fifth review; a system message in ``rules`` answers as its rule says."""
+
+    def __init__(self) -> None:
+        self.rules: dict[str, Any] = {}
+        self.asked: list[tuple[str, int]] = []
+        self.sent: list[tuple[float | None, int | None]] = []
+
+    @property
+    def model(self) -> str:
+        return "fake-12b"
+
+    def chat(
+        self,
+        messages: list[Any],
+        *,
+        tools: list[Any] | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> Any:
+        from iterate.schemas.llm import ChatResponse, ToolCall, Usage
+
+        system, text = str(messages[0].content), str(messages[-1].content)
+        i = int(re.search(r"review (\d+)", text).group(1))  # type: ignore[union-attr]
+        self.asked.append((system, i))
+        self.sent.append((temperature, max_tokens))
+        rule = self.rules.get(system)
+        if rule is not None:
+            answer = rule(i)
+        else:
+            answer = _flip(_review_truth(i)) if i % 5 == 0 else _review_truth(i)
+        return ChatResponse(
+            model="fake-12b",
+            tool_calls=[ToolCall(id="1", name="answer", arguments={"value": answer})],
+            usage=Usage(prompt_tokens=100, completion_tokens=1),
+        )
+
+    def asked_by(self, system: str) -> list[int]:
+        return [i for s, i in self.asked if s == system]
+
+
+def _rank_session(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    rows: int = 1000,
+    settings: dict[str, Any] | None = None,
+    cap: float | None = None,
+    kernel: str = "kernel",
+    truth: Any = _review_truth,
+    metric: str = "accuracy",
+    extra: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], _ByPrompt, Path]:
+    """A kernel folder of ``rows`` training reviews, half positive, and 20 held out, its
+    answers cached beside the folder. ``extra`` adds columns, each a value of the row."""
+    from iterate.core.prompting import baseline_prompt
+
+    folder = tmp_path / kernel
+    folder.mkdir()
+    more = extra or {}
+
+    def columns(ids: range) -> dict[str, list[Any]]:
+        return {"text": [_review(i) for i in ids]} | {
+            name: [value(i) for i in ids] for name, value in more.items()
+        }
+
+    pd.DataFrame({**columns(range(rows)), "label": [truth(i) for i in range(rows)]}).to_csv(
+        folder / codegen.TRAIN_CSV, index=False
+    )
+    pd.DataFrame(columns(range(rows, rows + 20))).to_csv(folder / codegen.HOLDOUT_CSV, index=False)
+    meta: dict[str, Any] = {
+        "target": "label",
+        "task": _REVIEW_TASK,
+        "features": ["text", *more],
+        "labels": sorted({truth(i) for i in range(rows)}),
+        "metric": metric,
+        "family": "prompt",
+        "task_kind": "classification",
+        "numeric_range": None,
+        "median": None,
+        "target_backend": "ollama",
+        "target_model": "fake-12b",
+        "target_base_url": None,
+        "cache_path": str(tmp_path / "answers.db"),
+        "max_workers": 1,
+        "baseline_prompt": baseline_prompt(_REVIEW_TASK, _REVIEW_LABELS).as_dict(),
+    }
+    if metric != "accuracy":
+        values = [float(truth(i)) for i in range(rows)]
+        meta.update(
+            labels=None,
+            task_kind="regression",
+            numeric_range=[min(values), max(values)],
+            median=sorted(values)[rows // 2],
+        )
+    if settings is not None:
+        meta["target_settings"] = settings
+    (folder / codegen.META_JSON).write_text(json.dumps(meta))
+    model = _ByPrompt()
+    monkeypatch.setattr("iterate.llm.factory.build_client", lambda *a, **k: model)
+    if cap is None:
+        monkeypatch.delenv(TUNING_RUN_ENV, raising=False)
+    else:
+        monkeypatch.setenv(TUNING_RUN_ENV, open_ledger(tmp_path / "answers.db", cap=cap).run)
+    monkeypatch.chdir(folder)
+    keep_import_hooks(monkeypatch)
+    namespace: dict[str, Any] = {}
+    exec(codegen.prompt_session_preamble(), namespace)
+    return namespace, model, folder
+
+
+def _variant(ns: dict[str, Any], model: _ByPrompt, name: str, rule: Any) -> Any:
+    from iterate.core.prompting import Prompt
+
+    model.rules[name] = rule
+    return Prompt(system=name, user_template=ns["BASE"].user_template)
+
+
+def _sample_ids(ns: dict[str, Any], size: int) -> list[int]:
+    return [int(str(t).split()[1]) for t in ns["X_train"].iloc[ns["_order"][:size]]["text"]]
+
+
+def _board(folder: Path) -> list[dict[str, Any]]:
+    lines = (folder / codegen.BOARD_JSONL).read_text().splitlines()
+    return [json.loads(line) for line in lines]
+
+
+def test_the_sample_is_drawn_and_checked_before_any_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ns, model, _ = _rank_session(tmp_path, monkeypatch)
+
+    out = capsys.readouterr().out
+    assert (ns["_base_n"], ns["_cap"]) == (100, 200)
+    assert len(ns["SAMPLE"]) == len(ns["SAMPLE_TRUTH"]) == 100
+    assert list(ns["SAMPLE_TRUTH"].value_counts()) == [50, 50]
+    # The few-shot pool is every row past the cap, never one that can be measured.
+    assert len(ns["EXAMPLES"]) == len(ns["EXAMPLES_TRUTH"]) == 800
+    assert set(ns["EXAMPLES"].index).isdisjoint(ns["X_train"].index[ns["_order"][:200]])
+    assert "sample check: 100 of 1000 training rows; label shares within 0 points" in out
+    assert "sample check warning" not in out
+    assert "SAMPLE: 100 training rows every prompt is ranked on, up to 200" in out
+    assert "EXAMPLES: 800 rows for few-shot examples, never measured" in out
+    assert model.asked == []
+
+
+def test_rank_asks_the_base_sample_and_a_clear_loser_stops_there(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ns, model, folder = _rank_session(tmp_path, monkeypatch)
+    base = ns["BASE"].system
+    loser = _variant(ns, model, "always wrong", lambda i: _flip(_review_truth(i)))
+
+    assert ns["rank"](ns["BASE"]) == pytest.approx(0.81)
+    assert ns["rank"](loser) == pytest.approx(0.0)
+
+    sample = _sample_ids(ns, 100)
+    assert sorted(model.asked_by(base)) == sorted(sample)
+    assert sorted(model.asked_by("always wrong")) == sorted(sample)
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[-2] == (
+        "sample score 0.8100 for BASE on 100 records; BASE leads until a variant is clearly better"
+    )
+    assert lines[-1] == "sample score 0.0000 vs leader 0.8100 on the same 100; clearly worse"
+    assert ns["best"]() == ns["BASE"]
+    assert [(r["verdict"], r["n"]) for r in _board(folder)] == [("base", 100), ("worse", 100)]
+
+
+def test_a_variant_ranked_first_ranks_base_before_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ns, model, folder = _rank_session(tmp_path, monkeypatch)
+    winner = _variant(ns, model, "always right", _review_truth)
+
+    assert ns["rank"](winner) == pytest.approx(1.0)
+
+    out = capsys.readouterr().out
+    assert "sample score 0.8100 for BASE on 100 records" in out
+    assert out.splitlines()[-1] == (
+        "sample score 1.0000 vs leader 0.8100 on the same 100; clearly better"
+    )
+    assert ns["best"]() == winner
+    board = _board(folder)
+    assert [r["verdict"] for r in board] == ["base", "better"]
+    assert board[1] == {
+        "system": "always right",
+        "user_template": ns["BASE"].user_template,
+        "score": 1.0,
+        "leader_score": 0.81,
+        "n": 100,
+        "verdict": "better",
+    }
+
+
+def test_the_leader_changes_only_on_a_clear_win_and_is_compared_without_new_calls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ns, model, _ = _rank_session(tmp_path, monkeypatch)
+    winner = _variant(ns, model, "always right", _review_truth)
+    loser = _variant(ns, model, "always wrong", lambda i: _flip(_review_truth(i)))
+    ns["rank"](winner)
+    asked = len(model.asked)
+
+    ns["rank"](loser)
+
+    assert len(model.asked) - asked == 100  # the leader's answers are held
+    assert capsys.readouterr().out.splitlines()[-1] == (
+        "sample score 0.0000 vs leader 1.0000 on the same 100; clearly worse"
+    )
+    assert ns["best"]() == winner
+    # The leader ranked again is its own score, with no call.
+    assert ns["rank"](winner) == pytest.approx(1.0)
+    assert len(model.asked) - asked == 100
+
+
+def _close_rule(ns: dict[str, Any]) -> Any:
+    """BASE's answers, except one record BASE got right is answered wrong and one it got
+    wrong is answered right: the same score, two records apart, a tie at any size."""
+    sample = _sample_ids(ns, 100)
+    right = next(i for i in sample if i % 5)
+    wrong = next(i for i in sample if not i % 5)
+
+    def rule(i: int) -> str:
+        base = _flip(_review_truth(i)) if i % 5 == 0 else _review_truth(i)
+        return _flip(base) if i in (right, wrong) else base
+
+    return rule
+
+
+def test_a_close_call_grows_both_prompts_by_the_next_rows_only_up_to_the_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ns, model, folder = _rank_session(tmp_path, monkeypatch)
+    base = ns["BASE"].system
+    tie = _variant(ns, model, "a tie", _close_rule(ns))
+
+    ns["rank"](tie)
+
+    # Each prompt asked once per record of the first 200 of the order, and no more.
+    first, grown = _sample_ids(ns, 100), _sample_ids(ns, 200)
+    assert sorted(model.asked_by(base)) == sorted(grown)
+    assert sorted(model.asked_by("a tie")) == sorted(grown)
+    assert sorted(model.asked_by(base)[100:]) == sorted(set(grown) - set(first))
+    assert capsys.readouterr().out.splitlines()[-1] == (
+        "sample score 0.8650 vs leader 0.8650 on the same 200 (extended once: close call); "
+        "too close to call at the cap"
+    )
+    assert ns["best"]() == ns["BASE"]
+    assert _board(folder)[-1]["verdict"] == "close"
+    assert _board(folder)[-1]["n"] == 200
+
+
+def test_the_budget_stopping_an_extension_ends_that_rank_with_what_it_has(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """$280 pays BASE's 100 and the variant's 100 beside the room for the call in flight;
+    the next 100 rows are refused before a call, and the session goes on."""
+    ns, model, folder = _rank_session(tmp_path, monkeypatch, cap=280.0)
+    tie = _variant(ns, model, "a tie", _close_rule(ns))
+
+    score = ns["rank"](tie)
+
+    out = capsys.readouterr().out.splitlines()
+    assert len(model.asked) == 200
+    assert out[-2].startswith(
+        "rank: the tuning budget stopped the close call at 100 records (the tuning budget of "
+        "$280 cannot pay for this pass: 100 calls"
+    )
+    assert out[-1] == (
+        "sample score 0.8100 vs leader 0.8100 on the same 100; too close to call; the budget "
+        "stopped it"
+    )
+    assert score == pytest.approx(0.81)
+    assert not (folder / codegen.TUNING_BUDGET_TXT).exists()
+    assert _board(folder)[-1]["verdict"] == "close"
+
+
+def test_a_rank_the_budget_cannot_start_says_what_it_needs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ns, model, folder = _rank_session(tmp_path, monkeypatch, cap=50.0)
+
+    with pytest.raises(PassTooBig) as refused:
+        ns["rank"](ns["BASE"])
+
+    assert model.asked == []
+    assert str(refused.value).endswith("; rank needs about 100 calls; submit what you have")
+    assert "cannot pay for this pass: 100 calls at about $1.00 each" in str(refused.value)
+    assert not (folder / codegen.TUNING_BUDGET_TXT).exists()
+
+
+def test_the_rank_line_is_the_score_the_critic_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The leader's score follows the variant's on the line; the trail takes the
+    variant's, not the last number printed."""
+    from iterate.core import dossier
+
+    ns, model, _ = _rank_session(tmp_path, monkeypatch)
+    capsys.readouterr()
+    ns["rank"](_variant(ns, model, "always wrong", lambda i: _flip(_review_truth(i))))
+    ns["rank"](_variant(ns, model, "always right", _review_truth))
+
+    printed = capsys.readouterr().out
+    cell = {"stdout": printed, "source": "agent", "code": "rank(v)"}
+    assert dossier._val_trail([cell]) == [0.81, 0.0, 1.0]
+    assert dossier.data_facts_from_cells([cell]) == []
+
+
+def test_rank_warns_when_a_prompt_quotes_a_measured_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from iterate.core.prompting import Prompt
+
+    ns, _, _ = _rank_session(tmp_path, monkeypatch)
+    ns["rank"](ns["BASE"])
+    measured = _review(_sample_ids(ns, 200)[150])
+    unmeasured = str(ns["EXAMPLES"]["text"].iloc[0])
+    copied = Prompt(system=f"Example: {measured} -> pos", user_template="{input}")
+    honest = Prompt(system=f"Example: {unmeasured} -> pos", user_template="{input}")
+    capsys.readouterr()
+
+    ns["rank"](honest)
+    assert "rank warning" not in capsys.readouterr().out
+    ns["rank"](copied)
+    warned = capsys.readouterr().out.splitlines()[0]
+
+    assert warned == (
+        "rank warning: this prompt quotes 1 measured training row(s) word for word, e.g. "
+        f"{measured!r}; take few-shot examples from EXAMPLES, or its sample score stops "
+        "predicting the holdout"
+    )
+
+
+def test_a_category_other_rows_share_is_no_quoted_row_and_a_row_counts_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A long value many rows or the holdout hold names a category; a measured row quoted
+    in two of its cells is one row."""
+    from iterate.core.prompting import Prompt
+
+    ns, _, _ = _rank_session(
+        tmp_path,
+        monkeypatch,
+        extra={
+            "country": lambda i: "United-States" if i % 3 else "Outlying-Islands",
+            "note": lambda i: f"note on review {i:04d}",
+        },
+    )
+    ns["rank"](ns["BASE"])
+    measured = _sample_ids(ns, 200)[150]
+    rule = Prompt(system="People from United-States tend to say pos.", user_template="{input}")
+    copied = Prompt(
+        system=f"Example: {_review(measured)}, note on review {measured:04d} -> pos",
+        user_template="{input}",
+    )
+    capsys.readouterr()
+
+    ns["rank"](rule)
+    assert "rank warning" not in capsys.readouterr().out
+    ns["rank"](copied)
+    assert capsys.readouterr().out.startswith(
+        "rank warning: this prompt quotes 1 measured training row(s) word for word"
+    )
+
+
+def test_records_the_provider_missed_are_asked_again_by_the_next_rank(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An outage during BASE's pass is not held for the session, as the answer cache
+    never holds one: once the provider answers, the next rank asks those records again."""
+    ns, model, _ = _rank_session(tmp_path, monkeypatch)
+
+    def outage(i: int) -> str:
+        raise RuntimeError("503")
+
+    model.rules[ns["BASE"].system] = outage
+    ns["rank"](ns["BASE"])
+    del model.rules[ns["BASE"].system]
+    during = len(model.asked_by(ns["BASE"].system))
+    capsys.readouterr()
+    right = _variant(ns, model, "always right", _review_truth)
+    ns["rank"](right)
+
+    assert capsys.readouterr().out.splitlines()[-1] == (
+        "sample score 1.0000 vs leader 0.8100 on the same 100; clearly better"
+    )
+    assert ns["best"]() == right
+    assert sorted(model.asked_by(ns["BASE"].system)[during:]) == sorted(_sample_ids(ns, 100))
+
+
+def test_submit_says_when_its_prompt_was_never_ranked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ns, model, folder = _rank_session(tmp_path, monkeypatch)
+    winner = _variant(ns, model, "always right", _review_truth)
+    stranger = _variant(ns, model, "never ranked", _review_truth)
+    ns["rank"](winner)
+    capsys.readouterr()
+
+    ns["submit"](ns["best"]())
+    assert "never ranked" not in capsys.readouterr().out
+    ns["submit"](stranger)
+    out = capsys.readouterr().out
+
+    assert out.splitlines()[0] == (
+        "note: this prompt was never ranked, so nothing compared it with the leader on "
+        "SAMPLE; rank(prompt) first, then submit(best())"
+    )
+    assert json.loads((folder / codegen.PROMPT_JSON).read_text())["system"] == "never ranked"
+
+
+def test_best_before_any_rank_is_base(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ns, model, _ = _rank_session(tmp_path, monkeypatch)
+
+    assert ns["best"]() == ns["BASE"]
+    assert "nothing is ranked yet" in capsys.readouterr().out
+    assert model.asked == []
+
+
+def test_rank_refuses_a_string_with_how_to_build_a_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ns, _, _ = _rank_session(tmp_path, monkeypatch)
+
+    with pytest.raises(TypeError, match=r"rank takes a Prompt, not str: build one with Prompt\("):
+        ns["rank"]("say pos or neg")
+
+
+def test_a_small_training_set_is_its_own_sample_and_leaves_no_examples(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ns, model, _ = _rank_session(tmp_path, monkeypatch, rows=60)
+
+    assert (ns["_base_n"], ns["_cap"], len(ns["EXAMPLES"])) == (60, 60, 0)
+    assert "EXAMPLES: none, every training row can be measured" in capsys.readouterr().out
+    ns["rank"](_variant(ns, model, "always right", _review_truth))
+    assert len(model.asked) == 120
+
+
+def test_the_settings_in_meta_json_reach_every_call_and_file_its_answers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from iterate.core.call_settings import CallSettings
+    from iterate.core.prompt_runtime import AnswerCache, _key
+    from iterate.core.prompting import render
+
+    settings = CallSettings(max_tokens=200, temperature=None, thinking="disabled")
+    ns, model, _ = _rank_session(tmp_path, monkeypatch, settings=settings.as_dict())
+
+    ns["rank"](ns["BASE"])
+
+    assert set(model.sent) == {(None, 200)}
+    first = _review(_sample_ids(ns, 1)[0])
+    call = {"max_tokens": 200, "temperature": None}
+    key = _key(
+        "ollama|", "fake-12b", ns["BASE"], render("{input}", {"text": first}, ["text"]), call
+    )
+    assert AnswerCache(tmp_path / "answers.db").get(key) is not None
+
+
+def test_a_meta_json_with_no_settings_sends_day_7s_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A notebook delivered before Day 8: temperature 0 and the 64-token cap, and the
+    answers filed under the key Day 7 filed them under."""
+    from iterate.core.prompt_runtime import AnswerCache, _key
+    from iterate.core.prompting import render
+
+    ns, model, _ = _rank_session(tmp_path, monkeypatch)
+
+    ns["rank"](ns["BASE"])
+
+    assert set(model.sent) == {(0.0, 64)}
+    first = _review(_sample_ids(ns, 1)[0])
+    key = _key("ollama|", "fake-12b", ns["BASE"], render("{input}", {"text": first}, ["text"]))
+    assert AnswerCache(tmp_path / "answers.db").get(key) is not None
+
+
+def test_the_host_draws_the_kernels_sample_and_finds_its_answers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The probe's record is the sample's first: asked on the host at the run's settings,
+    it is filed where the kernel's rank(BASE) looks, so that record is free there."""
+    from iterate.core import slices
+    from iterate.core.call_settings import CallSettings
+    from iterate.core.prompt_runtime import AskStats, make_ask
+    from iterate.core.prompting import baseline_prompt
+    from iterate.schemas.experiment import Candidate
+    from iterate.targets.prompt import PromptTarget
+
+    pd.DataFrame(
+        {
+            # Commas, quotes, unicode and a JSON record: what a CSV round trip can change.
+            "text": [f'comment, "number" {i} \u2713 {{"k": {i}}}' for i in range(300)],
+            "label": ["toxic" if i % 4 == 0 else "not toxic" for i in range(300)],
+        }
+    ).to_csv(tmp_path / "data.csv", index=False)
+    dataset = load_csv(tmp_path / "data.csv", target="label")
+    settings = CallSettings(max_tokens=100)
+    target = PromptTarget(
+        dataset,
+        metric="accuracy",
+        task="Say whether the comment is toxic.",
+        target_backend="ollama",
+        target_model="fake-12b",
+        cache_path=tmp_path / "answers.db",
+        run=None,
+        settings=settings,
+    )
+    frame = codegen.kernel_train_frame(dataset)
+    order = slices.slice_order(frame["label"].tolist(), kind="classification")
+    first = frame.drop(columns=["label"]).iloc[order[:1]].to_dict(orient="records")
+    under_test = TargetUnderTest(truth_of(dataset))
+    monkeypatch.setattr("iterate.llm.factory.build_client", lambda *a, **k: under_test)
+    probe = make_ask(
+        columns=list(dataset.features),
+        labels=target.labels,
+        backend="ollama",
+        model="fake-12b",
+        cache_path=tmp_path / "answers.db",
+        scoped=True,
+        settings=settings.as_dict(),
+    )
+    probe(baseline_prompt("Say whether the comment is toxic.", target.labels), first)
+    assert under_test.calls == 1
+
+    folder = tmp_path / "kernel"
+    folder.mkdir()
+    job = target.build_code_job(Candidate(description="x", changes={"code": "pass"}, rationale="r"))
+    for name, blob in job.inputs.items():
+        (folder / name).write_bytes(blob)
+    monkeypatch.chdir(folder)
+    keep_import_hooks(monkeypatch)
+    ns: dict[str, Any] = {}
+    exec(codegen.prompt_session_preamble(), ns)
+    stats = AskStats()
+    ns["_ask"](ns["BASE"], ns["SAMPLE"].head(1).to_dict(orient="records"), stats=stats)
+
+    assert ns["_train"].equals(frame)
+    assert ns["_order"] == order
+    assert (stats.cached, stats.calls, under_test.calls) == (1, 0, 1)
+
+
+def test_bases_sample_is_paid_once_per_run_not_once_per_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    first, model, _ = _rank_session(tmp_path, monkeypatch, kernel="session-1")
+    first["rank"](first["BASE"])
+    second, again, _ = _rank_session(tmp_path, monkeypatch, kernel="session-2")
+    capsys.readouterr()
+
+    assert second["rank"](second["BASE"]) == pytest.approx(0.81)
+    assert (len(model.asked), again.asked) == (100, [])
+    assert second["_order"] == first["_order"]
+
+
+def test_labels_the_cap_cannot_hold_five_of_are_named_before_any_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """60 intents of 4 rows each: 240 rows would hold 4 of each, and the cap is 200."""
+    ns, model, _ = _rank_session(
+        tmp_path, monkeypatch, rows=240, truth=lambda i: f"intent {i % 60:02d}"
+    )
+
+    out = capsys.readouterr().out
+    assert (ns["_base_n"], ns["_cap"]) == (200, 200)
+    named = next(line for line in out.splitlines() if "labels have fewer than" in line)
+    assert named.startswith("sample check: ")
+    assert " labels have fewer than 5 records in SAMPLE: intent " in named
+    assert named.endswith(" ...")
+    assert model.asked == []
+
+
+def test_a_variant_the_provider_never_answers_is_not_ranked_on_records_it_lacks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A record never answered is left out of both prompts' scores; with none left there
+    is nothing to compare, and the leader stands."""
+    ns, model, folder = _rank_session(tmp_path, monkeypatch)
+
+    def outage(i: int) -> str:
+        raise RuntimeError("503")
+
+    silent = _variant(ns, model, "never answered", outage)
+    ns["rank"](silent)
+
+    assert capsys.readouterr().out.splitlines()[-1] == (
+        "sample score nan vs leader nan on the same 0; no record has an answer from both, so "
+        "nothing to compare"
+    )
+    assert ns["best"]() == ns["BASE"]
+    assert (folder / codegen.NO_REPLY_TXT).exists()
+    # Strict JSON, and not "answers the same": it was never answered, so never ranked.
+    assert _board(folder)[-1] == {
+        "system": "never answered",
+        "user_template": ns["BASE"].user_template,
+        "score": None,
+        "leader_score": None,
+        "n": 0,
+        "verdict": "unanswered",
+    }
+    assert "NaN" not in (folder / codegen.BOARD_JSONL).read_text()
+    with pytest.raises(NoReplyError):
+        ns["submit"](silent)
+    assert "never ranked" in capsys.readouterr().out
+
+
+def test_a_metric_lower_is_better_ranks_the_lower_error_clearly_better(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """rmse: the scores print as rmse, and the variant with the smaller error leads."""
+    ns, model, folder = _rank_session(
+        tmp_path, monkeypatch, truth=lambda i: str(i % 5), metric="rmse"
+    )
+    model.rules[ns["BASE"].system] = lambda i: str((i % 5 + 1) % 5)
+    exact = _variant(ns, model, "exact", lambda i: str(i % 5))
+    worse = _variant(ns, model, "worse", lambda i: "0" if i % 5 > 2 else "4")
+    capsys.readouterr()
+
+    assert ns["rank"](exact) == pytest.approx(0.0)
+    ns["rank"](worse)
+
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[1].endswith("; clearly better")
+    assert lines[1].startswith("sample score 0.0000 vs leader 2.")
+    assert lines[2].endswith("; clearly worse")
+    assert ns["best"]() == exact
+    assert [r["verdict"] for r in _board(folder)] == ["base", "better", "worse"]

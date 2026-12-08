@@ -20,6 +20,8 @@ from iterate.schemas.experiment import ExperimentResult, Metrics
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    import pandas as pd
+
     from iterate.adapters.data.tabular import TabularDataset
 
 # File names exchanged with the runner's working directory.
@@ -36,6 +38,9 @@ PROBABILITIES_CSV = "probabilities.csv"
 # predictions it produced. A run's real output is the prompt you can put into
 # production, and a notebook cannot tell you which of its cells held the winner.
 PROMPT_JSON = "prompt.json"
+# One line per `rank()`: the prompt, its sample score against the leader's on the same
+# records, how many, and the verdict. What the session tried, beside what it submitted.
+BOARD_JSONL = "board.jsonl"
 # Written when the provider left records of a session's pass unanswered. Read only when
 # the session ends with no predictions, so a full submission still stands, and a floor
 # is never banked in the place of prompts that were not answered.
@@ -208,11 +213,12 @@ def session_preamble() -> str:
 
 
 def prompt_session_preamble() -> str:
-    """The prompt path's opening cell: the tabular data contract plus three
-    helpers. ``ask`` runs a prompt over records against the one model under test,
-    ``evaluate`` scores with the RUN'S metric, and ``submit`` runs the prompt over
-    the holdout and writes predictions and prompt together, so a prompt cannot be
-    submitted apart from the predictions it produced.
+    """The prompt path's opening cell: the tabular data contract, the fixed training
+    sample and its helpers. ``ask`` runs a prompt over records against the one model
+    under test, ``evaluate`` scores with the RUN'S metric, ``rank`` scores a prompt
+    against the leader on the sample, ``best`` is the leader, and ``submit`` runs the
+    prompt over the holdout and writes predictions and prompt together, so a prompt
+    cannot be submitted apart from the predictions it produced.
     """
     return (
         "import os\n"
@@ -225,7 +231,10 @@ def prompt_session_preamble() -> str:
         "from iterate.core.prompt_runtime import make_ask, AskStats, UNPARSEABLE, NO_REPLY, NoReplyError\n"
         "from iterate.core.prompt_runtime import TuningBudgetSpent, ProviderSpendLimit, "
         "PassTooBig, TUNING_RUN_ENV as _TUNING_RUN_ENV\n"
-        "from iterate.core.scoring import score as _score\n"
+        "from iterate.core.scoring import score as _score, direction as _direction\n"
+        "from iterate.core.prompt_runtime import scorer_for as _scorer_for\n"
+        "from iterate.core import slices as _slices\n"
+        "import re as _re\n"
         f"with open({META_JSON!r}) as _f:\n"
         "    _meta = json.load(_f)\n"
         "_target = _meta['target']\n"
@@ -246,12 +255,24 @@ def prompt_session_preamble() -> str:
         "backend=_meta['target_backend'], model=_meta['target_model'], "
         "base_url=_meta.get('target_base_url'), cache_path=_meta.get('cache_path'), "
         "max_workers=int(_meta.get('max_workers') or 8), scoped=True, "
-        "run=os.environ.get(_TUNING_RUN_ENV))\n"
+        "run=os.environ.get(_TUNING_RUN_ENV), settings=_meta.get('target_settings'))\n"
         "BASELINE_PROMPT = Prompt(**_meta['baseline_prompt'])\n"
         # Three sessions across two live runs died a cell each to NameError on
         # BASEL_PROMPT / BASELINES_PROMPT. The name is long and a 12B fumbles it; a
         # short alias costs one line and removes a recurring wasted turn.
         "BASE = BASELINE_PROMPT\n"
+        # Every prompt is ranked on the same seeded, label-balanced cut of the training
+        # rows; the rows past the cap are never measured, so few-shot comes from there.
+        "_sample_kind = _meta.get('sample_kind') or _task_kind\n"
+        "_order = _slices.slice_order(y_train.tolist(), kind=_sample_kind)\n"
+        "_cap = _slices.cap_for(len(X_train))\n"
+        "_base_n = _slices.base_size(_order, y_train.tolist(), kind=_sample_kind, cap=_cap)\n"
+        "SAMPLE, SAMPLE_TRUTH = X_train.iloc[_order[:_base_n]], y_train.iloc[_order[:_base_n]]\n"
+        "EXAMPLES, EXAMPLES_TRUTH = X_train.iloc[_order[_cap:]], y_train.iloc[_order[_cap:]]\n"
+        "_check = _slices.check_sample(_train.iloc[_order[:_base_n]], _train, target=_target, "
+        "kind=_sample_kind)\n"
+        "_short = _slices.short_labels(_order, y_train.tolist(), _base_n, kind=_sample_kind)\n"
+        f"_BOARD_JSONL = {BOARD_JSONL!r}\n"
         "def _ask_with_stats(prompt, rows, strict=True):\n"
         "    frame = rows.to_dict(orient='records') if hasattr(rows, 'to_dict') else list(rows)\n"
         "    stats = AskStats()\n"
@@ -260,13 +281,10 @@ def prompt_session_preamble() -> str:
         # Ahead of NoReplyError, which it is: the pass was stopped for money, not left
         # unanswered, and a cell that goes on would only be refused again. A sample too
         # big for what is left made no call and stopped nothing: a smaller one, or the
-        # submit, may still be paid for, so the session goes on.
+        # submit, may still be paid for, so the session goes on, and the caller words it.
         "    except TuningBudgetSpent as _spent:\n"
         "        if isinstance(_spent, PassTooBig) and not strict:\n"
-        "            _fit = (f'sample at most about {_spent.fits:,} records, or submit now' "
-        "if _spent.fits else 'no sample fits what is left, so submit now or call the "
-        "finish tool')\n"
-        "            raise PassTooBig(f'{_spent}; {_fit}', _spent.fits) from None\n"
+        "            raise\n"
         f"        with open({TUNING_BUDGET_TXT!r}, 'w') as _f:\n"
         "            _f.write(str(_spent))\n"
         "        if isinstance(_spent, ProviderSpendLimit):\n"
@@ -289,7 +307,13 @@ def prompt_session_preamble() -> str:
         "    return out, stats\n"
         # A sample is looked at, never scored, so a record missed there does not stop it.
         "def ask(prompt, rows):\n"
-        "    out, stats = _ask_with_stats(prompt, rows, strict=False)\n"
+        "    try:\n"
+        "        out, stats = _ask_with_stats(prompt, rows, strict=False)\n"
+        "    except PassTooBig as _big:\n"
+        "        _fit = (f'sample at most about {_big.fits:,} records, or submit now' "
+        "if _big.fits else 'no sample fits what is left, so submit now or call the "
+        "finish tool')\n"
+        "        raise PassTooBig(f'{_big}; {_fit}', _big.fits, _big.calls) from None\n"
         "    print('ask:', stats.summary())\n"
         "    return out\n"
         "def evaluate(answers, truth):\n"
@@ -309,8 +333,10 @@ def prompt_session_preamble() -> str:
         "    else:\n"
         "        values = _score('classification', [str(t) for t in raw], "
         "[str(a) for a in answers], include=(_metric,), open_vocabulary=True)\n"
-        "    return values[_metric]\n"
-        "def submit(prompt):\n"
+        "    return values[_metric]\n" + _RANK_HELPERS + "def submit(prompt):\n"
+        "    if isinstance(prompt, Prompt) and _pid(prompt) not in _ranked:\n"
+        "        print('note: this prompt was never ranked, so nothing compared it with the "
+        "leader on SAMPLE; rank(prompt) first, then submit(best())')\n"
         "    answers, _stats = _ask_with_stats(prompt, X_holdout)\n"
         "    print('ask:', _stats.summary())\n"
         f"    pd.Series(answers).to_csv({PREDICTIONS_CSV!r}, index=False, header=False)\n"
@@ -345,6 +371,15 @@ def prompt_session_preamble() -> str:
         "print('loaded:', X_train.shape, 'train /', X_holdout.shape, 'holdout; answers:', "
         "(_labels if _labels else 'free text'))\n"
         "print('task:', TASK)\n"
+        "print(_check.line)\n"
+        "for _w in _check.warnings:\n"
+        "    print('sample check warning:', _w)\n"
+        "if _short:\n"
+        "    print('sample check:', len(_short), 'labels have fewer than', _slices.MIN_PER_LABEL, "
+        "'records in SAMPLE:', ', '.join(_short[:10]) + (' ...' if len(_short) > 10 else ''))\n"
+        "print('SAMPLE:', _base_n, 'training rows every prompt is ranked on, up to', _cap, "
+        "'for a close call;', (f'EXAMPLES: {len(EXAMPLES)} rows for few-shot examples, never "
+        "measured' if len(EXAMPLES) else 'EXAMPLES: none, every training row can be measured'))\n"
         # A worked example, PRINTED rather than only described in the instructions.
         # The first live prompt run called .split() on a Prompt and then handed one
         # to re.sub: the wording said what the objects were and never showed one
@@ -357,26 +392,145 @@ def prompt_session_preamble() -> str:
 # cell is on screen before the model writes one.
 _WORKED_EXAMPLE = [
     "",
-    "HOW TO WORK — copy this shape:",
-    "  sample  = X_train.head(120)              # a SAMPLE; a full pass is minutes",
-    "  truth   = y_train.head(120)",
-    "  answers = ask(BASE, sample)              # BASE is short for BASELINE_PROMPT",
-    "  print(evaluate(answers, truth))          # scores with THIS run's metric",
+    "HOW TO WORK, copy this shape:",
+    "  print(SAMPLE.head(), SAMPLE_TRUTH.value_counts())   # every prompt is ranked on SAMPLE",
+    "  rank(BASE)                          # BASE is short for BASELINE_PROMPT",
     "",
-    "  wrong = [(sample.iloc[i].to_dict(), t, a)",
-    "           for i, (t, a) in enumerate(zip(truth, answers))",
+    "  answers = ask(BASE, SAMPLE)         # free: rank(BASE) already asked these",
+    "  wrong = [(SAMPLE.iloc[i].to_dict(), t, a)",
+    "           for i, (t, a) in enumerate(zip(SAMPLE_TRUTH, answers))",
     "           if str(t) != str(a) and a != NO_REPLY]   # NO_REPLY: the provider, not the model",
     "  for row, t, a in wrong[:10]: print(t, '!=', a, '|', row)",
     "",
     "  better = Prompt(system=BASE.system + chr(10) + 'your one change',",
     "                  user_template=BASE.user_template)",
-    "  print(evaluate(ask(better, sample), truth))   # SAME sample, like for like",
-    "  submit(better)                                # then call the finish tool",
+    "  rank(better)                        # one change per variant; a close call gets more rows",
+    "  submit(best())                      # the leader; then call the finish tool",
     "",
+    "Few-shot examples come from EXAMPLES and EXAMPLES_TRUTH only: those rows are never",
+    "measured, so a copied example cannot lift a score.",
     "A Prompt is an OBJECT, not a string: read .system and .user_template and build",
     "a new one with Prompt(...). String methods on it will raise.",
     "",
 ]
+
+# rank() pairs a variant with the leader on SAMPLE; a close call grows both by the
+# next rows of the same order, up to the cap, and only a clear win changes the leader.
+_RANK_HELPERS = """\
+_close_score = _scorer_for(_metric, _task_kind, median=_median)
+_sign = 1.0 if _direction(_metric) == 'maximize' else -1.0
+_held = {}
+_ranked = set()
+_leader = [None]
+_texts = [{str(v).strip() for v in row.values() if isinstance(v, str) and len(v.strip()) >= 12}
+          for row in X_train.to_dict(orient='records')]
+_rows_with = {}
+for _cells in _texts:
+    for _v in _cells:
+        _rows_with[_v] = _rows_with.get(_v, 0) + 1
+_in_holdout = {str(v).strip() for row in X_holdout.to_dict(orient='records')
+               for v in row.values() if isinstance(v, str)}
+# Only text one measured row holds: a value other rows or the holdout share is a category.
+_measured = {v: p for p in _order[:_cap] for v in sorted(_texts[p])
+             if _rows_with[v] == 1 and v not in _in_holdout}
+def _pid(prompt):
+    return (prompt.system, prompt.user_template)
+def _answers_on(prompt, size):
+    have = _held.setdefault(_pid(prompt), {})
+    # A record the provider never answered is asked again, as the answer cache would.
+    todo = [p for p in _order[:size] if have.get(p, NO_REPLY) == NO_REPLY]
+    if todo:
+        out, _ = _ask_with_stats(prompt, _pristine_inputs['X_train'].iloc[todo], strict=False)
+        have.update(zip(todo, out))
+    return [have[p] for p in _order[:size]]
+def _paired(*answers):
+    size = len(answers[0])
+    truth = _pristine_inputs['y_train'].iloc[_order[:size]].tolist()
+    kept = [i for i in range(size) if all(a[i] != NO_REPLY for a in answers)]
+    if not kept:
+        return [float('nan')] * len(answers), 0
+    picked = [truth[i] for i in kept]
+    scores = [_sign * _close_score(picked, [a[i] for i in kept]) for a in answers]
+    return scores, len(kept)
+def _post(prompt, score, leader_score, n, verdict):
+    def _num(x):
+        return None if x is None or x != x else x
+    with open(_BOARD_JSONL, 'a') as _f:
+        _f.write(json.dumps({'system': prompt.system, 'user_template': prompt.user_template,
+                             'score': _num(score), 'leader_score': _num(leader_score), 'n': n,
+                             'verdict': verdict}) + chr(10))
+def _first_pass(prompt, size):
+    try:
+        return _answers_on(prompt, size)
+    except PassTooBig as _big:
+        raise PassTooBig(f'{_big}; rank needs about {_big.calls:,} calls; submit what you have',
+                         _big.fits, _big.calls) from None
+def rank(prompt):
+    if not isinstance(prompt, Prompt):
+        raise TypeError(f'rank takes a Prompt, not {type(prompt).__name__}: build one with '
+                        'Prompt(system=..., user_template=...)')
+    text = prompt.system + chr(10) + prompt.user_template
+    copied = [m for m in _measured if m in text
+              and _re.search(r'(?<!\\w)' + _re.escape(m) + r'(?!\\w)', text)]
+    if copied:
+        print(f'rank warning: this prompt quotes {len({_measured[m] for m in copied})} measured '
+              f'training row(s) word for word, e.g. {copied[0][:60]!r}; take few-shot examples '
+              'from EXAMPLES, or its sample score stops predicting the holdout')
+    if _leader[0] is None:
+        (base,), n = _paired(_first_pass(BASE, _base_n))
+        _leader[0] = BASE
+        _ranked.add(_pid(BASE))
+        print(f'sample score {base:.4f} for BASE on {n} records; BASE leads until a variant '
+              'is clearly better')
+        _post(BASE, base, None, n, 'base')
+        if _pid(prompt) == _pid(BASE):
+            return base
+    leader = _leader[0]
+    if _pid(prompt) == _pid(leader):
+        (mine,), n = _paired(_answers_on(leader, _base_n))
+        print(f'sample score {mine:.4f} on {n} records; this prompt is the leader')
+        return mine
+    size, steps, stopped = _base_n, 0, None
+    lead = _first_pass(leader, size)
+    mine = _first_pass(prompt, size)
+    truth = _pristine_inputs['y_train'].iloc[_order[:size]].tolist()
+    verdict = _slices.close_call(lead, mine, truth, _close_score, skip=(NO_REPLY,))[0]
+    while verdict == 'close' and size < _cap:
+        grown = _slices.next_size(size, _cap)
+        try:
+            grown_lead = _answers_on(leader, grown)
+            grown_mine = _answers_on(prompt, grown)
+        except PassTooBig as _big:
+            stopped = _big
+            break
+        size, steps = grown, steps + 1
+        lead, mine = grown_lead, grown_mine
+        truth = _pristine_inputs['y_train'].iloc[_order[:size]].tolist()
+        verdict = _slices.close_call(lead, mine, truth, _close_score, skip=(NO_REPLY,))[0]
+    (score, leader_score), n = _paired(mine, lead)
+    if not n:
+        verdict = 'unanswered'
+    if verdict == 'better':
+        _leader[0] = prompt
+    if n:
+        _ranked.add(_pid(prompt))
+    if stopped is not None:
+        print(f'rank: the tuning budget stopped the close call at {size} records ({stopped})')
+    said = {'worse': 'clearly worse', 'better': 'clearly better', 'same': 'answers the same'}
+    how = said.get(verdict) or ('too close to call; the budget stopped it' if stopped
+                                else 'too close to call at the cap')
+    if not n:
+        how = 'no record has an answer from both, so nothing to compare'
+    grew = f' (extended {"once" if steps == 1 else f"{steps} times"}: close call)' if steps else ''
+    print(f'sample score {score:.4f} vs leader {leader_score:.4f} on the same {n}{grew}; {how}')
+    _post(prompt, score, leader_score, n, verdict)
+    return score
+def best():
+    if _leader[0] is None:
+        print('best: nothing is ranked yet, so this is BASE')
+        return BASE
+    return _leader[0]
+"""
 
 
 # Prepended to every agent cell: restores the canonical inputs from the pristine
@@ -963,18 +1117,34 @@ def build_inputs(dataset: TabularDataset) -> dict[str, bytes]:
     The holdout target is never written — it stays host-side for scoring, so the
     sealed holdout cannot leak through the sandbox boundary.
     """
-    train = dataset.train_features.copy()
-    train[dataset.target] = dataset.train_target.to_numpy()
     meta = {
         "target": dataset.target,
         "task": task_for_metric_safe(dataset),
         "features": list(dataset.features),
     }
     return {
-        TRAIN_CSV: train.to_csv(index=False).encode(),
+        TRAIN_CSV: _train_csv(dataset),
         HOLDOUT_CSV: dataset.test_features.to_csv(index=False).encode(),
         META_JSON: json.dumps(meta).encode(),
     }
+
+
+def _train_csv(dataset: TabularDataset) -> bytes:
+    train = dataset.train_features.copy()
+    train[dataset.target] = dataset.train_target.to_numpy()
+    text: str = train.to_csv(index=False)
+    return text.encode()
+
+
+def kernel_train_frame(dataset: TabularDataset) -> pd.DataFrame:
+    """The training rows as a session reads train.csv, target column included: what the
+    host draws the sample from and renders records with, so its answers are filed
+    under the keys the session's are."""
+    import io
+
+    import pandas as pd
+
+    return pd.read_csv(io.BytesIO(_train_csv(dataset)))
 
 
 def task_for_metric_safe(dataset: TabularDataset) -> str:

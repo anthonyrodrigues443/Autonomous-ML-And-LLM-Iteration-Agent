@@ -32,6 +32,23 @@ from iterate.schemas.experiment import Candidate, Experiment, ExperimentResult, 
 pytestmark = pytest.mark.unit
 
 runner = CliRunner(env={"COLUMNS": "1000"})
+_REAL_PROBE = cli_module._probe_target
+
+
+@pytest.fixture(autouse=True)
+def _the_probe_answers_without_a_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A prompt run's probe calls the model under test before the archive; here it
+    answers 16 tokens for nothing, unless a test puts the real probe back."""
+    from iterate.core import tuning
+
+    def stubbed(*args: Any, **kwargs: Any) -> Any:
+        return cli_module._Probe(
+            answer=tuning.AnswerSize(16.0, "the probe's reply"),
+            in_factor=1.0,
+            cost="The probe made 1 call.",
+        )
+
+    monkeypatch.setattr(cli_module, "_probe_target", stubbed)
 
 
 # ─── Helpers ─────────────────────────────────────────────────────────────
@@ -528,6 +545,7 @@ def _stub_run_supervised(
 
         captured["target"] = target
         captured["terminator"] = terminator
+        captured["data_summary"] = data_summary
         captured["tuning_stop"] = tuning_stop
         captured["tuning_check"] = kwargs.get("tuning_check")
         captured["tuning_top_up"] = kwargs.get("tuning_top_up")
@@ -1161,18 +1179,25 @@ def _prompt_run(
     env: dict[str, str] | None = None,
     saved: dict[str, Any] | None = None,
     task: str | None = "say whether the comment is toxic",
+    probe_client: Any = None,
+    rows: int = 30,
+    label: Any = None,
+    data: list[str] | None = None,
     **stub: Any,
 ) -> tuple[Any, dict[str, Any]]:
     """A prompt run with no provider key in the environment but the ones given, in a
-    folder of its own. Returns the CLI result and what the prompt target was built
-    with; the run is stubbed, so nothing is called. ``task`` None makes it a table run;
-    ``stub`` goes to the stubbed loop."""
+    folder of its own, on an eval set of ``rows`` comments, each labelled toxic or clean
+    or ``label(i)``, or on the files ``data`` names. Returns the CLI result and what
+    the prompt target was built with; the run is stubbed, so nothing is called.
+    ``task`` None makes it a table run; ``stub`` goes to the stubbed loop. The probe is
+    the fixture's stub unless ``probe_client`` is given: the real probe then asks it, as
+    does every other host call to the model under test."""
     from iterate import userconfig
     from iterate.config import get_settings
+    from iterate.llm import factory
 
-    lines = ["text,label"] + [
-        f"comment {i},{'toxic' if i % 3 == 0 else 'clean'}" for i in range(30)
-    ]
+    labelled = label or (lambda i: "toxic" if i % 3 == 0 else "clean")
+    lines = ["text,label"] + [f"comment {i},{labelled(i)}" for i in range(rows)]
     (tmp_path / "eval.csv").write_text("\n".join(lines), encoding="utf-8")
     # Each call starts from a folder no run has touched, with a memory from a run before
     # and --fresh: a refusal below the archive would move it.
@@ -1204,6 +1229,18 @@ def _prompt_run(
         return real(dataset, **kwargs)
 
     monkeypatch.setattr(cli_module, "_build_prompt_target", spy)
+    probed: list[Any] = []
+    if probe_client is None:
+        stubbed = cli_module._probe_target
+
+        def stubbed_probe(asking: Any, sample: Any, **kwargs: Any) -> Any:
+            probed.append((asking, sample))
+            return stubbed(asking, sample, **kwargs)
+
+        monkeypatch.setattr(cli_module, "_probe_target", stubbed_probe)
+    else:
+        monkeypatch.setattr(cli_module, "_probe_target", _REAL_PROBE)
+        monkeypatch.setattr(factory, "build_target_client", lambda *a, **kw: probe_client)
     captured = _stub_run_supervised(monkeypatch, **stub)
     get_settings.cache_clear()
     try:
@@ -1211,7 +1248,8 @@ def _prompt_run(
             app,
             [
                 "run",
-                *["--data", "eval.csv", "--target", "label", "--metric", "f1"],
+                *(data or ["--data", "eval.csv"]),
+                *["--target", "label", "--metric", "f1"],
                 *(["--task", task] if task is not None else []),
                 *["--no-research", "--plain", "--fresh", "--memory", str(tmp_path / "m.db")],
                 *extra,
@@ -1222,6 +1260,7 @@ def _prompt_run(
     built["kernel"] = captured.get("kernel")
     built["harness"] = captured.get("harness")
     built["loop"] = captured
+    built["probed"] = probed
     return result, built
 
 
@@ -1234,6 +1273,25 @@ def _refused(result: Any, tmp_path: Path) -> str:
     assert not (tmp_path / ".iterate").exists()
     assert sorted(p.name for p in tmp_path.glob("m*")) == ["m.db"]
     assert (tmp_path / "m.db").read_bytes() == _THE_RUN_BEFORE
+    return " ".join(_plain(result.output).split())
+
+
+def _refused_after_probe(result: Any, tmp_path: Path) -> str:
+    """The refusal's text, from a run refused once its probe was made: no run folder, the
+    memory where it was, and the run's spend closed, holding what the probe cost."""
+    import sqlite3
+
+    assert result.exit_code != 0, result.output
+    assert not (tmp_path / ".iterate" / "runs").exists()
+    assert sorted(p.name for p in tmp_path.glob("m*")) == ["m.db"]
+    assert (tmp_path / "m.db").read_bytes() == _THE_RUN_BEFORE
+    conn = sqlite3.connect(tmp_path / ".iterate" / "prompt-answers.db")
+    try:
+        closed = conn.execute("SELECT closed_at FROM tuning_runs").fetchall()
+    finally:
+        conn.close()
+    assert len(closed) == 1
+    assert closed[0][0] is not None
     return " ".join(_plain(result.output).split())
 
 
@@ -1340,7 +1398,12 @@ def test_a_key_saved_for_a_provider_reaches_the_model_under_test(
     assert result.exit_code == 0, result.output
     assert built["kernel"]._target_key == "sk-saved-for-prompts"
     text = " ".join(_plain(result.output).split())
-    assert "key from the saved config; prompt providers allowed: openai" in text
+    # The request's settings come between where the model is called and the list.
+    assert (
+        "key from the saved config; answers in up to 64 tokens, thinking left to the model, "
+        "temperature 0; "
+        "prompt providers allowed: openai"
+    ) in text
     assert "sk-saved-for-prompts" not in text
 
 
@@ -1460,7 +1523,9 @@ def test_a_key_the_provider_refuses_stops_the_run_before_anything_is_written(
 
     def refuses(provider: Any, timeout: float, model: str | None) -> None:
         request = httpx.Request("GET", "https://api.groq.com/openai/v1/models")
-        raise AuthenticationError("bad key", response=httpx.Response(401, request=request), body=None)
+        raise AuthenticationError(
+            "bad key", response=httpx.Response(401, request=request), body=None
+        )
 
     monkeypatch.setattr("iterate.llm.factory._list_models", refuses)
     result, _ = _prompt_run(
@@ -3326,12 +3391,13 @@ def test_a_budget_under_the_baseline_and_the_rescore_is_refused(
         [*_QWEN, "--loop-holdout", "2", "--tuning-budget", "0.00001"],
         env=_GROQ_KEY,
     )
-    said = _refused(result, tmp_path)
+    said = _refused_after_probe(result, tmp_path)
     assert (
         "the baseline pass, one typical experiment, room for the calls in flight and the "
         "winner's re-score come to about $"
     ) in said
-    assert said.endswith("above your --tuning-budget of $0.00001. Raise it")
+    # Refused after the probe, so it says what the probe cost.
+    assert said.endswith("above your --tuning-budget of $0.00001. Raise it. The probe made 1 call.")
     # The estimate it was refused on was printed first.
     assert "tuning spend estimate, calls to groq qwen/qwen3.8-27b only" in said
 
@@ -3530,8 +3596,9 @@ def test_a_refusal_inside_the_loop_names_the_budget_the_user_typed(
 def test_the_loop_weighs_a_typical_experiment_not_one_pass_over_the_slice(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """What is left pays for fifty passes over the 2-record slice and a fifth of a
-    typical experiment's samples and submit: the loop stops."""
+    """What is left pays for dozens of passes over the 2-record slice and not quite a
+    typical experiment's ranks and submit: the loop stops. The 24 training rows are the
+    sample and its cap, so a typical experiment ranks about 3 prompts on all 24."""
     from iterate.core import tuning
 
     result, built = _prompt_run(
@@ -3542,11 +3609,13 @@ def test_the_loop_weighs_a_typical_experiment_not_one_pass_over_the_slice(
     )
     assert result.exit_code == 0, result.output
     ledger = built["loop"]["tuning_stop"].__self__
-    typical = tuning.SAMPLE_CALLS[1] + round(tuning.SUBMIT_CALLS_PER_RECORD[0] * 2)
-    assert ledger._pass_calls == typical
+    typical = round(tuning.VARIANTS_PER_EXPERIMENT[1] * 24) + round(
+        tuning.SUBMIT_CALLS_PER_RECORD[0] * 2
+    )
+    assert ledger._pass_calls == typical == 79
 
     each = ledger.average_call_usd()
-    ledger.set_cap(ledger.spent() + ledger.reserve() + 100 * each)
+    ledger.set_cap(ledger.spent() + ledger.reserve() + (typical - 1) * each)
 
     assert ledger.stop_reason() == "tuning_budget"
     assert f"cannot pay for another experiment of about {typical} calls" in ledger.stopped()[1]
@@ -3751,8 +3820,6 @@ def _estimate_inputs(tmp_path: Path) -> dict[str, Any]:
             update={"api_models": [live_price_row("groq", "qwen/qwen3.8-27b")]}
         ),
         "task": "say whether the comment is toxic",
-        "prompt_file": None,
-        "metric": "f1",
         "loop_holdout": 10,
         "cache_path": tmp_path / "answers.db",
         "max_iterations": 10,
@@ -3760,9 +3827,80 @@ def _estimate_inputs(tmp_path: Path) -> dict[str, Any]:
     }
 
 
-def _admit_the_baseline(inputs: dict[str, Any], plan: Any) -> list[str]:
-    """The baseline pass the run sends, through the ledger the run opens, answered at a
-    few tokens a call: pass admission refusing it raises."""
+# What the probe measured, as the CLI's own stub has it: 16 tokens out, the guess's input.
+_PROBED = {"answer": (16.0, "the probe's reply"), "in_factor": 1.0}
+
+
+def _asking(inputs: dict[str, Any], **settings: Any) -> Any:
+    return cli_module._settle_asking(
+        inputs["dataset"],
+        under_test=inputs["under_test"],
+        backend=inputs["backend"],
+        model=inputs["model"],
+        task=inputs["task"],
+        prompt_file=None,
+        metric="f1",
+        max_tokens=settings.get("max_tokens"),
+        effort=settings.get("effort"),
+    )
+
+
+def _planned(
+    inputs: dict[str, Any],
+    *,
+    budget: float | None,
+    probe: Any = None,
+    run: str | None = None,
+    probe_tokens: tuple[int, int] | None = None,
+    opened: list[Any] | None = None,
+) -> Any:
+    """The tuning plan as a run settles it: priced, its spend opened, the probe's call
+    measured, then estimated. Refused as the run refuses, with the spend closed. With
+    ``probe_tokens`` the probe's reply is counted in the run's spend first; the ledger
+    is kept in ``opened``."""
+    import uuid
+
+    from iterate.core import tuning
+    from iterate.llm import factory
+
+    dataset = inputs["dataset"]
+    asking = _asking(inputs)
+    plan = cli_module._tuning_price(
+        inputs["under_test"], model=inputs["model"], prices=inputs["prices"], budget=budget
+    )
+    ledger = cli_module._open_tuning_ledger(
+        inputs["cache_path"], run or uuid.uuid4().hex, plan, max_tokens=asking.settings.max_tokens
+    )
+    if opened is not None:
+        opened.append(ledger)
+    if probe_tokens is not None:
+        scope = factory.cache_scope(inputs["backend"], inputs["under_test"].base_url)
+        ledger.record(scope, inputs["model"], *probe_tokens)
+    holdout = inputs["loop_holdout"]
+    return cli_module._tuning_estimate(
+        dataset,
+        plan=plan,
+        asking=asking,
+        sample=cli_module._draw_sample(dataset, metric="f1"),
+        probe=probe
+        or cli_module._Probe(
+            answer=tuning.AnswerSize(*_PROBED["answer"]),
+            in_factor=_PROBED["in_factor"],
+            cost="The probe made 1 call.",
+        ),
+        in_loop=min(holdout, dataset.n_test) if holdout else dataset.n_test,
+        cache_path=inputs["cache_path"],
+        max_iterations=inputs["max_iterations"],
+        patience=inputs["patience"],
+        ledger=ledger,
+    )
+
+
+def _admit_the_baseline(
+    inputs: dict[str, Any], plan: Any, ledger: Any = None, tokens: tuple[int, int] = (10, 1)
+) -> list[str]:
+    """The baseline pass the run sends, through the ledger the run opens and plans, or
+    the one given, answered at ``tokens`` a call: pass admission refusing it raises."""
     import uuid
 
     from iterate.core import prompt_runtime
@@ -3773,8 +3911,12 @@ def _admit_the_baseline(inputs: dict[str, Any], plan: Any) -> list[str]:
 
     dataset, est = inputs["dataset"], plan.estimate
     labels = label_set(dataset)
-    ledger = cli_module._open_tuning_ledger(
-        inputs["cache_path"], uuid.uuid4().hex, plan, loop_calls=est.baseline_calls
+    if ledger is None:
+        ledger = cli_module._open_tuning_ledger(
+            inputs["cache_path"], uuid.uuid4().hex, plan, max_tokens=64
+        )
+    cli_module._plan_tuning_ledger(
+        ledger, plan, loop_calls=est.baseline_calls, in_factor=1.0, probe_cost="The probe ran."
     )
 
     class _Answers:
@@ -3784,7 +3926,7 @@ def _admit_the_baseline(inputs: dict[str, Any], plan: Any) -> list[str]:
             return ChatResponse(
                 model=inputs["model"],
                 tool_calls=[ToolCall(id="1", name="answer", arguments={"value": "toxic"})],
-                usage=Usage(prompt_tokens=10, completion_tokens=1),
+                usage=Usage(prompt_tokens=tokens[0], completion_tokens=tokens[1]),
             )
 
     return prompt_runtime.ask(
@@ -3800,13 +3942,25 @@ def _admit_the_baseline(inputs: dict[str, Any], plan: Any) -> list[str]:
     )
 
 
+def _closed(cache_path: Path, run: str) -> bool:
+    import sqlite3
+
+    conn = sqlite3.connect(cache_path)
+    try:
+        row = conn.execute("SELECT closed_at FROM tuning_runs WHERE run = ?", (run,)).fetchone()
+    finally:
+        conn.close()
+    return row is not None and row[0] is not None
+
+
 def test_a_budget_the_run_starts_on_pays_for_its_baseline_and_one_experiment(
     tmp_path: Path,
 ) -> None:
     """The refusal before the run asks for the fixed part and one typical experiment by
     pass admission's own test, so a run never pays for a baseline it cannot try to beat:
-    a hair under is refused above the archive, a budget the baseline alone fits is
-    refused too, and a hair over starts and its baseline is admitted."""
+    a hair under is refused above the archive with the run's spend closed, a budget the
+    baseline alone fits is refused too, and a hair over starts and its baseline is
+    admitted."""
     import dataclasses
 
     import typer
@@ -3814,30 +3968,96 @@ def test_a_budget_the_run_starts_on_pays_for_its_baseline_and_one_experiment(
     from iterate.core.prompt_runtime import PassTooBig
 
     inputs = _estimate_inputs(tmp_path)
-    est = cli_module._tuning_estimate(**inputs, budget=None).estimate
+    est = _planned(inputs, budget=None).estimate
     assert est is not None
     assert est.fixed == pytest.approx(
         est.rescore_reserve + est.workers * est.call[1] + est.baseline_uncached * est.call_typ
     )
     assert est.needed == pytest.approx(est.fixed + est.experiment_calls[1] * est.call_typ)
 
-    with pytest.raises(typer.BadParameter):
-        cli_module._tuning_estimate(**inputs, budget=est.needed * (1 - 1e-6))
+    with pytest.raises(typer.BadParameter) as under:
+        _planned(inputs, budget=est.needed * (1 - 1e-6), run="hair-under")
+    assert str(under.value).endswith(". The probe made 1 call.")
+    assert _closed(inputs["cache_path"], "hair-under")
     # The baseline alone fits, and no experiment after it would.
     assert est.baseline_fits(est.fixed * (1 + 1e-9))
     with pytest.raises(typer.BadParameter) as short:
-        cli_module._tuning_estimate(**inputs, budget=est.fixed * (1 + 1e-9))
+        _planned(inputs, budget=est.fixed * (1 + 1e-9))
     assert "one typical experiment" in str(short.value)
-    assert not (tmp_path / "answers.db").exists()
 
     # Admission at the baseline still applies the ledger's own test.
-    under = cli_module._tuning_estimate(**inputs, budget=None)
+    under_plan = _planned(inputs, budget=None)
     with pytest.raises(PassTooBig):
-        _admit_the_baseline(inputs, dataclasses.replace(under, budget=est.fixed * (1 - 1e-6)))
+        _admit_the_baseline(inputs, dataclasses.replace(under_plan, budget=est.fixed * (1 - 1e-6)))
 
-    fits = cli_module._tuning_estimate(**inputs, budget=est.needed * (1 + 1e-9))
+    fits = _planned(inputs, budget=est.needed * (1 + 1e-9))
     assert fits.estimate == est
     assert len(_admit_the_baseline(inputs, fits)) == est.baseline_calls
+
+
+def test_a_probe_dearer_than_the_typical_call_is_held_by_the_check_before_the_run(
+    tmp_path: Path,
+) -> None:
+    """The probe is the ledger's first reply: its spend, its call and its reply's room are
+    what admission weighs the baseline and the next experiment with, so the check before
+    the run does too. A hair over what that asks starts a run whose baseline, answered at
+    the probe's call, is admitted and can pay for an experiment after it; a hair under is
+    refused."""
+    import typer
+
+    inputs = _estimate_inputs(tmp_path)
+    plain = _planned(inputs, budget=None).estimate
+    probed = _planned(inputs, budget=None, probe_tokens=(2_000, 16)).estimate
+    assert plain is not None
+    assert probed is not None
+    assert probed.spent > 0
+    assert probed.call_weighed > plain.call_weighed == plain.call_typ
+    assert probed.needed > plain.needed
+
+    with pytest.raises(typer.BadParameter):
+        _planned(inputs, budget=probed.needed * (1 - 1e-6), probe_tokens=(2_000, 16))
+    opened: list[Any] = []
+    fits = _planned(
+        inputs, budget=probed.needed * (1 + 1e-9), probe_tokens=(2_000, 16), opened=opened
+    )
+    (ledger,) = opened
+    assert len(_admit_the_baseline(inputs, fits, ledger, (2_000, 16))) == probed.baseline_calls
+    assert ledger.stop_reason() is None
+
+
+def test_a_plan_the_db_will_not_take_says_what_the_probe_cost(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Refused after the probe, like every refusal after it: the probe was billed."""
+    import sqlite3
+
+    import typer
+
+    inputs = _estimate_inputs(tmp_path)
+    budget = _planned(inputs, budget=None, probe_tokens=(360, 33)).estimate.needed * 2
+    opened: list[Any] = []
+    plan = _planned(inputs, budget=budget, probe_tokens=(360, 33), opened=opened)
+    (ledger,) = opened
+    ledger._cache._conn.execute("PRAGMA busy_timeout = 50")
+    writer = sqlite3.connect(inputs["cache_path"])
+    writer.execute("BEGIN IMMEDIATE")
+    capsys.readouterr()
+    try:
+        with pytest.raises(typer.Exit):
+            cli_module._plan_tuning_ledger(
+                ledger,
+                plan,
+                loop_calls=10,
+                in_factor=1.0,
+                probe_cost="The probe made 1 call, $0.00042 counted in this run's tuning spend.",
+            )
+    finally:
+        writer.rollback()
+        writer.close()
+
+    said = " ".join(capsys.readouterr().out.split())
+    assert said.startswith("the tuning budget cannot be counted: the answer cache at ")
+    assert said.endswith(". The probe made 1 call, $0.00042 counted in this run's tuning spend.")
 
 
 def test_the_whole_holdout_in_the_loop_is_offered_only_where_its_baseline_is_admitted(
@@ -3852,8 +4072,9 @@ def test_the_whole_holdout_in_the_loop_is_offered_only_where_its_baseline_is_adm
     from iterate.core import tuning
 
     inputs = _estimate_inputs(tmp_path)
-    est = cli_module._tuning_estimate(**inputs, budget=None).estimate
-    whole = cli_module._tuning_estimate(**{**inputs, "loop_holdout": 0}, budget=None).estimate
+    whole_inputs = {**inputs, "loop_holdout": 0}
+    est = _planned(inputs, budget=None).estimate
+    whole = _planned(whole_inputs, budget=None).estimate
     assert est is not None
     assert whole is not None
     assert whole.rescore_reserve == 0
@@ -3861,7 +4082,7 @@ def test_the_whole_holdout_in_the_loop_is_offered_only_where_its_baseline_is_adm
 
     offered = (whole.needed + est.needed) / 2
     with pytest.raises(typer.BadParameter) as helps:
-        cli_module._tuning_estimate(**inputs, budget=offered)
+        _planned(inputs, budget=offered)
     assert (
         "Raise it, or pass --loop-holdout 0: every candidate is then scored on all 40 holdout "
         f"records, about {tuning.small_money(whole.needed)} for the baseline, one experiment "
@@ -3870,12 +4091,11 @@ def test_the_whole_holdout_in_the_loop_is_offered_only_where_its_baseline_is_adm
 
     # A hair under what the whole holdout needs, it is not offered.
     with pytest.raises(typer.BadParameter) as does_not:
-        cli_module._tuning_estimate(**inputs, budget=whole.needed * (1 - 1e-6))
-    assert str(does_not.value).endswith("Raise it")
-    assert not (tmp_path / "answers.db").exists()
+        _planned(inputs, budget=whole.needed * (1 - 1e-6))
+    assert str(does_not.value).endswith("Raise it. The probe made 1 call.")
 
-    taken = cli_module._tuning_estimate(**{**inputs, "loop_holdout": 0}, budget=offered)
-    assert len(_admit_the_baseline(inputs, taken)) == 40
+    taken = _planned(whole_inputs, budget=offered)
+    assert len(_admit_the_baseline(whole_inputs, taken)) == 40
 
 
 def test_a_budget_under_a_baseline_with_no_rescore_says_the_baseline_alone(
@@ -3885,14 +4105,15 @@ def test_a_budget_under_a_baseline_with_no_rescore_says_the_baseline_alone(
 
     inputs = {**_estimate_inputs(tmp_path), "loop_holdout": 0}
     with pytest.raises(typer.BadParameter) as refused:
-        cli_module._tuning_estimate(**inputs, budget=0.000001)
+        _planned(inputs, budget=0.000001)
     assert str(refused.value).startswith(
         "the baseline pass, one typical experiment and room for the calls in flight come to about $"
     )
-    assert str(refused.value).endswith("Raise it")
+    assert str(refused.value).endswith("Raise it. The probe made 1 call.")
 
 
 def test_answers_already_cached_are_left_out_of_the_baseline(tmp_path: Path) -> None:
+    """Filed at Day 7's request, which the run's default settings are on groq."""
     from iterate.core.prompt_runtime import AnswerCache
     from iterate.core.prompting import baseline_prompt
     from iterate.targets.prompt import answer_keys, label_set
@@ -3915,9 +4136,38 @@ def test_answers_already_cached_are_left_out_of_the_baseline(tmp_path: Path) -> 
     ):
         cache.put(key, "toxic")
 
-    est = cli_module._tuning_estimate(**inputs, budget=None).estimate
+    est = _planned(inputs, budget=None).estimate
     assert est is not None
     assert (est.baseline_calls, est.baseline_cached) == (10, 4)
+
+
+def test_answers_cached_at_other_settings_are_asked_again(tmp_path: Path) -> None:
+    from iterate.core.prompt_runtime import AnswerCache
+    from iterate.core.prompting import baseline_prompt
+    from iterate.targets.prompt import answer_keys, label_set
+
+    inputs = _estimate_inputs(tmp_path)
+    dataset = inputs["dataset"]
+    prompt = baseline_prompt(inputs["task"], label_set(dataset))
+    first = [
+        prompt.rendered_for(r, list(dataset.features))
+        for r in dataset.test_features.head(4).to_dict(orient="records")
+    ]
+    cache = AnswerCache(inputs["cache_path"])
+    for key in answer_keys(
+        prompt,
+        first,
+        backend="groq",
+        model="qwen/qwen3.8-27b",
+        base_url="https://api.groq.com/openai/v1",
+        settings=_asking(inputs, max_tokens=128).settings,
+        default_cap=64,
+    ):
+        cache.put(key, "toxic")
+
+    est = _planned(inputs, budget=None).estimate
+    assert est is not None
+    assert est.baseline_cached == 0
 
 
 def test_a_premium_tier_is_named_where_a_reply_can_be_billed_above_the_list(
@@ -3940,7 +4190,7 @@ def test_a_premium_tier_is_named_where_a_reply_can_be_billed_above_the_list(
     ) in _said(result)
 
 
-def test_a_budget_a_hair_under_what_the_run_needs_writes_nothing_and_one_over_scores_it(
+def test_a_budget_a_hair_under_what_the_run_needs_is_refused_and_one_over_scores_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     seen: dict[str, Any] = {}
@@ -3966,7 +4216,7 @@ def test_a_budget_a_hair_under_what_the_run_needs_writes_nothing_and_one_over_sc
     assert (
         "the baseline pass, one typical experiment, room for the calls in flight and the "
         "winner's re-score come to about $"
-    ) in _refused(result, tmp_path)
+    ) in _refused_after_probe(result, tmp_path)
 
     scored: list[Any] = []
     result, built = _prompt_run(
@@ -4115,6 +4365,469 @@ def test_the_loop_reads_the_stored_stop_at_its_baseline_and_weighs_an_experiment
     assert stored.__self__ is check.__self__
     stops = [t for t in loop["terminator"]._terminators if isinstance(t, TuningBudget)]
     assert stops[0]._stop_reason.__func__ is SpendLedger.stop_reason
+
+
+# ─── the settings of the model under test, and the probe (v0.7 Day 8) ────
+
+
+class _ProbeClient:
+    """The model under test as the probe meets it: every call answers ``value`` through
+    the answer tool, or in plain words when it is None, billed at ``usage``, or raises
+    ``error``. Keeps what each request asked for."""
+
+    def __init__(
+        self,
+        value: str | None = "toxic",
+        *,
+        usage: tuple[int, int] = (120, 33),
+        model: str = "m",
+        error: Exception | None = None,
+    ) -> None:
+        self.value, self.usage, self.model, self.error = value, usage, model, error
+        self.requests: list[dict[str, Any]] = []
+
+    def chat(self, messages: Any, *, tools: Any = None, **kwargs: Any) -> Any:
+        from iterate.schemas.llm import ChatResponse, ToolCall, Usage
+
+        self.requests.append({**kwargs, "user": messages[-1].content})
+        if self.error is not None:
+            raise self.error
+        calls = (
+            [ToolCall(id="1", name="answer", arguments={"value": self.value})]
+            if self.value is not None
+            else []
+        )
+        return ChatResponse(
+            model=self.model,
+            content=None if calls else "hmm, hard to say",
+            tool_calls=calls,
+            usage=Usage(prompt_tokens=self.usage[0], completion_tokens=self.usage[1]),
+        )
+
+
+def _first_record(tmp_path: Path) -> tuple[Any, dict[str, Any]]:
+    """The base sample's first record of the eval set `_prompt_run` writes, drawn as the
+    session draws it, and the starting prompt it is asked with."""
+    from iterate.adapters.data.tabular import load_csv
+    from iterate.core.prompting import baseline_prompt
+    from iterate.targets.prompt import label_set
+
+    dataset = load_csv(tmp_path / "eval.csv", target="label", task="classification")
+    prompt = baseline_prompt("say whether the comment is toxic", label_set(dataset))
+    return prompt, cli_module._draw_sample(dataset, metric="f1").first
+
+
+def _spend_rows(tmp_path: Path) -> list[tuple[Any, ...]]:
+    import sqlite3
+
+    conn = sqlite3.connect(tmp_path / ".iterate" / "prompt-answers.db")
+    try:
+        return conn.execute(
+            "SELECT scope, requests, prompt_tokens, completion_tokens FROM tuning_spend"
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+def test_the_settings_flags_reach_the_target_the_line_and_the_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from iterate.core.call_settings import CallSettings
+
+    result, built = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        [*_QWEN, "--target-max-tokens", "128", "--target-effort", "None "],
+        env=_GROQ_KEY,
+    )
+    assert result.exit_code == 0, result.output
+    asked = CallSettings(max_tokens=128)
+    assert built["settings"] == asked
+    assert json.loads(built["loop"]["target"].meta_json())["target_settings"] == asked.as_dict()
+    assert built["probed"][0][0].settings == asked
+    assert (
+        "model under test: groq qwen/qwen3.8-27b at https://api.groq.com/openai/v1, key from "
+        "GROQ_API_KEY; answers in up to 128 tokens, thinking left to the model, temperature 0"
+    ) in _said(result)
+    assert _prompts_yaml(tmp_path)["call"] == asked.as_dict()
+
+
+def test_with_no_settings_flags_a_run_asks_as_day_7_did(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from iterate.core.call_settings import CallSettings, legacy
+
+    result, built = _prompt_run(tmp_path, monkeypatch, _QWEN, env=_GROQ_KEY)
+    assert result.exit_code == 0, result.output
+    assert built["settings"] == CallSettings(max_tokens=64) == legacy("groq", "m", 64)
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [["--target-max-tokens", "128"], ["--target-effort", "none"]],
+)
+def test_the_settings_flags_on_a_run_with_no_task_are_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flags: list[str]
+) -> None:
+    result, _ = _prompt_run(tmp_path, monkeypatch, flags, task=None)
+    assert (
+        "--target-max-tokens and --target-effort set the calls to the model under test, "
+        "which only a prompt run (--task) has"
+    ) in _refused(result, tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("effort", "says"),
+    [
+        (
+            "turbo",
+            "--target-effort is one of none | low | medium | high | xhigh | max, got 'turbo'",
+        ),
+        ("LOW", "--target-effort low: only none is taken for now"),
+        ("max", "--target-effort max: only none is taken for now"),
+    ],
+)
+def test_an_effort_not_taken_is_refused_before_anything_is_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, effort: str, says: str
+) -> None:
+    result, built = _prompt_run(
+        tmp_path, monkeypatch, [*_QWEN, "--target-effort", effort], env=_GROQ_KEY
+    )
+    assert says in _refused(result, tmp_path)
+    assert built["probed"] == []
+
+
+def test_a_cap_of_no_tokens_is_refused_before_anything_is_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result, _ = _prompt_run(
+        tmp_path, monkeypatch, [*_QWEN, "--target-max-tokens", "0"], env=_GROQ_KEY
+    )
+    assert "--target-max-tokens" in _refused(result, tmp_path)
+
+
+def test_a_cap_over_the_models_own_limit_is_refused_before_anything_is_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from iterate.core import call_settings
+
+    monkeypatch.setattr(
+        call_settings,
+        "rules_for_run",
+        lambda provider, model: call_settings.ModelRules(max_output=100),
+    )
+    result, built = _prompt_run(
+        tmp_path, monkeypatch, [*_QWEN, "--target-max-tokens", "200"], env=_GROQ_KEY
+    )
+    assert "--target-max-tokens 200: this model writes at most 100 tokens" in _refused(
+        result, tmp_path
+    )
+    assert built["probed"] == []
+
+
+def test_the_sample_is_drawn_and_checked_before_anything_is_priced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result, built = _prompt_run(tmp_path, monkeypatch, _QWEN, env=_GROQ_KEY)
+    assert result.exit_code == 0, result.output
+    said = _said(result)
+    assert "sample check: 24 of 24 training rows; label shares within 0 points" in said
+    assert said.index("sample check:") < said.index("price of qwen/qwen3.8-27b on groq")
+    assert said.index("model under test:") < said.index("tuning spend estimate")
+    asking, sample = built["probed"][0]
+    assert (sample.size, sample.cap) == (24, 24)
+    assert asking.prompt == _first_record(tmp_path)[0]
+
+
+@pytest.mark.parametrize(
+    ("rows", "pool"),
+    [
+        (30, "Few-shot pool: none. Every training row can be measured, so EXAMPLES has no rows."),
+        (300, "Few-shot pool: EXAMPLES, 40 training rows that are never measured."),
+    ],
+)
+def test_the_supervisor_is_told_whether_examples_hold_any_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rows: int, pool: str
+) -> None:
+    """Up to 200 training rows every row can be measured, so few-shot has nothing to draw
+    from; the ladder's few-shot rungs wait for a pool the data summary counts."""
+    from iterate.prompts import PROMPTS
+
+    result, built = _prompt_run(tmp_path, monkeypatch, _QWEN, env=_GROQ_KEY, rows=rows)
+    assert result.exit_code == 0, result.output
+    assert built["loop"]["data_summary"].endswith(pool)
+    waits = "the Few-shot pool line in the data summary counts some EXAMPLES rows"
+    for ladder in ("prompt_system", "prompt_scoring_system"):
+        assert waits in PROMPTS["supervisor"][ladder]
+
+
+def test_the_probe_measures_a_call_that_sizes_the_estimate_and_the_runs_spend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from iterate.core import tuning
+    from iterate.core.prompt_runtime import answer_tool
+
+    client = _ProbeClient(usage=(360, 33))
+    planned: list[Any] = []
+    real = cli_module._tuning_estimate
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        planned.append(real(*args, **kwargs))
+        return planned[-1]
+
+    monkeypatch.setattr(cli_module, "_tuning_estimate", spy)
+    result, built = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        [*_QWEN, "--loop-holdout", "2", "--tuning-budget", "5"],
+        env=_GROQ_KEY,
+        probe_client=client,
+    )
+    assert result.exit_code == 0, result.output
+    said = _said(result)
+    # 360 in at $0.80 a million and 33 out at $4.
+    assert "probe: 1 call on a training record, 33 tokens out of 64, $0.00042 " in said
+    assert "one answer: about 33 tokens (the probe's reply), at most 64" in said
+    assert said.index("probe: 1 call") < said.index("tuning spend estimate")
+    assert said.index("tuning spend estimate") < said.index("scoring candidates on 2 of 6")
+    assert [(r["temperature"], r["max_tokens"]) for r in client.requests] == [(0.0, 64)]
+
+    prompt, first = _first_record(tmp_path)
+    assert client.requests[0]["user"] == prompt.rendered_for(first, ["text"])
+    guess = tuning.call_tokens_in(
+        len(prompt.system) + len(prompt.rendered_for(first, ["text"])),
+        answer_tool(["clean", "toxic"]),
+    )
+    row = _row(tmp_path, built["run"])
+    assert row["in_factor"] == pytest.approx(360 / guess)
+    assert row["max_tokens"] == 64
+    est = planned[0].estimate
+    assert (est.in_factor, est.tokens_out, est.answer_basis) == (
+        pytest.approx(360 / guess),
+        (33.0, 64.0),
+        "the probe's reply",
+    )
+    unscaled = tuning.call_tokens_in(len(prompt.system) + 9, answer_tool(["clean", "toxic"]))
+    assert est.tokens_in[0] > unscaled * 2
+    assert est.call_typ == row["call_usd"]
+    assert 4.9 < row["cap_usd"] < 5.0
+    # The probe is in the run's spend, once.
+    assert _spend_rows(tmp_path) == [("groq|api.groq.com/openai/v1", 1, 360, 33)]
+    record = _prompts_yaml(tmp_path)
+    assert (record["tuning"]["calls"], record["tuning"]["tokens_out"]) == (1, 33)
+
+
+@pytest.mark.parametrize("answers", ["labels", "numbers", "free text"])
+def test_the_probes_record_is_the_first_of_the_sessions_sample_and_free_there(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answers: str
+) -> None:
+    """The session's own preamble, run on the inputs the run hands its kernel, draws a
+    SAMPLE whose first record is the one the probe asked, filed under the key the
+    session looks for at the run's settings, so asking it there costs nothing."""
+    from iterate.core import codegen
+    from iterate.core.prompt_runtime import TUNING_RUN_ENV, AskStats
+    from tests.unit.prompt_fixtures import keep_import_hooks
+
+    flags, label, reply, answered = {
+        "labels": (["--metric", "f1"], None, "toxic", "toxic"),
+        "numbers": (["--metric", "rmse"], lambda i: str(i % 7), "3", "3.0"),
+        "free text": (["--metric", "accuracy", "--allow-free-text"], None, "hi", "hi"),
+    }[answers]
+    data = None
+    if answers == "free text":
+        # Every answer its own: no split by label can be drawn, so the user gives one.
+        for name, ids in (("train.csv", range(30)), ("holdout.csv", range(30, 40))):
+            lines = ["text,label"] + [f"comment {i},reply number {i}" for i in ids]
+            (tmp_path / name).write_text("\n".join(lines), encoding="utf-8")
+        data = ["--train", "train.csv", "--holdout", "holdout.csv"]
+    client = _ProbeClient(reply)
+    handed: dict[str, bytes] = {}
+
+    def keep_inputs(target: Any) -> None:
+        job = target.build_code_job(
+            Candidate(description="x", changes={"code": "pass"}, rationale="r")
+        )
+        handed.update(job.inputs)
+
+    result, _ = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        [*_QWEN, *flags, "--target-max-tokens", "128"],
+        env=_GROQ_KEY,
+        probe_client=client,
+        on_target=keep_inputs,
+        label=label,
+        data=data,
+    )
+    assert result.exit_code == 0, result.output
+    assert [r["max_tokens"] for r in client.requests] == [128]
+
+    folder = tmp_path / "kernel"
+    folder.mkdir()
+    for name, blob in handed.items():
+        (folder / name).write_bytes(blob)
+    monkeypatch.chdir(folder)
+    monkeypatch.delenv(TUNING_RUN_ENV, raising=False)
+    keep_import_hooks(monkeypatch)
+    ns: dict[str, Any] = {}
+    exec(codegen.prompt_session_preamble(), ns)
+    stats = AskStats()
+    first = ns["SAMPLE"].head(1).to_dict(orient="records")
+
+    assert ns["_ask"](ns["BASE"], first, stats=stats) == [answered]
+    assert client.requests[0]["user"] == ns["BASE"].rendered_for(first[0], ["text"])
+    assert (stats.cached, stats.calls, len(client.requests)) == (1, 0, 1)
+
+
+def test_a_probe_answered_from_the_cache_spends_nothing_and_still_measures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+
+    client = _ProbeClient(usage=(360, 33))
+    result, _ = _prompt_run(tmp_path, monkeypatch, _QWEN, env=_GROQ_KEY, probe_client=client)
+    assert result.exit_code == 0, result.output
+    kept = tmp_path.parent / f"{tmp_path.name}-cache.db"
+    shutil.copy(tmp_path / ".iterate" / "prompt-answers.db", kept)
+    # _prompt_run starts from a folder with no .iterate: the earlier cache is put back.
+    real_ignore = cli_module._ignore_run_folder
+
+    def with_cache(runs_dir: Path) -> None:
+        real_ignore(runs_dir)
+        answers = runs_dir.parent / "prompt-answers.db"
+        if not answers.exists():
+            shutil.copy(kept, answers)
+
+    monkeypatch.setattr(cli_module, "_ignore_run_folder", with_cache)
+    result, _ = _prompt_run(tmp_path, monkeypatch, _QWEN, env=_GROQ_KEY, probe_client=client)
+    assert result.exit_code == 0, result.output
+    said = _said(result)
+    assert (
+        "probe: answered from the cache at these settings, 33 tokens out of 64, nothing spent"
+    ) in said
+    assert "one answer: about 33 tokens (the probe's reply), at most 64" in said
+    assert len(client.requests) == 1
+
+
+def test_a_free_model_is_probed_too_and_says_free(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = _ProbeClient(usage=(90, 12), model="gemma4:12b")
+    result, built = _prompt_run(
+        tmp_path, monkeypatch, ["--target-model", "gemma4:12b"], probe_client=client
+    )
+    assert result.exit_code == 0, result.output
+    said = _said(result)
+    assert "probe: 1 call on a training record, 12 tokens out of 64, free" in said
+    assert "tuning spend estimate" not in said
+    assert _spend_rows(tmp_path) == [("ollama|localhost:11434", 1, 90, 12)]
+    assert _row(tmp_path, built["run"])["cap_usd"] is None
+    assert "tuning spend: no API fees on ollama gemma4:12b, 1 call," in said
+
+
+@pytest.mark.parametrize(
+    ("client", "says"),
+    [
+        (
+            _ProbeClient(None, usage=(120, 64)),
+            "probe: groq qwen/qwen3.8-27b wrote all 64 tokens an answer is allowed on one "
+            "training record, so its answers would be cut. Pass a larger --target-max-tokens, "
+            "such as 512.",
+        ),
+        (
+            _ProbeClient(None, usage=(120, 20)),
+            "probe: groq qwen/qwen3.8-27b gave no usable answer on one training record (model "
+            "did not produce a usable answer), in 20 of the 64 tokens --target-max-tokens "
+            "allows, so no cap cut it.",
+        ),
+    ],
+)
+def test_a_probe_with_no_usable_answer_refuses_the_run_saying_what_it_cost(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, client: _ProbeClient, says: str
+) -> None:
+    from iterate.core.prompt_runtime import _DEFAULT_RETRIES
+
+    result, built = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        [*_QWEN, "--tuning-budget", "5"],
+        env=_GROQ_KEY,
+        probe_client=client,
+    )
+    said = _refused_after_probe(result, tmp_path)
+    tries = _DEFAULT_RETRIES + 1
+    assert says in said
+    assert f"The probe made {tries} calls, $" in said
+    assert said.endswith("counted in this run's tuning spend.")
+    assert _spend_rows(tmp_path)[0][1] == tries
+    assert "target" not in built["loop"]
+
+
+def test_a_probe_the_provider_never_answers_refuses_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+
+    request = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+    client = _ProbeClient(error=httpx.ConnectError("no route", request=request))
+    result, _ = _prompt_run(
+        tmp_path, monkeypatch, [*_QWEN, "--tuning-budget", "5"], env=_GROQ_KEY, probe_client=client
+    )
+    said = _refused_after_probe(result, tmp_path)
+    assert (
+        "probe: groq qwen/qwen3.8-27b did not answer one training record, asked twice "
+        "(ConnectError: no route). The probe spent nothing."
+    ) in said
+    assert _spend_rows(tmp_path) == []
+
+
+def test_a_budget_under_one_call_refuses_the_probe_before_it_is_sent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = _ProbeClient()
+    result, built = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        [*_QWEN, "--tuning-budget", "0.0000001"],
+        env=_GROQ_KEY,
+        probe_client=client,
+    )
+    said = _refused_after_probe(result, tmp_path)
+    assert (
+        "the probe, one call to groq qwen/qwen3.8-27b on a training record, was not sent: the "
+        "tuning budget of $0.0000001 cannot pay for another call"
+    ) in said
+    assert said.endswith("The probe spent nothing.")
+    assert client.requests == []
+    assert "target" not in built["loop"]
+    import sqlite3
+
+    conn = sqlite3.connect(tmp_path / ".iterate" / "prompt-answers.db")
+    try:
+        stops = conn.execute("SELECT stopped_code FROM tuning_runs").fetchall()
+    finally:
+        conn.close()
+    assert stops == [("tuning_budget",)]
+
+
+def test_claude_is_probed_with_no_temperature(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("anthropic")
+    client = _ProbeClient(model="claude-haiku-4-5")
+    result, built = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        ["--target-backend", "anthropic", "--target-model", "claude-haiku-4-5"],
+        env={"ANTHROPIC_API_KEY": "sk-ant-env"},
+        probe_client=client,
+    )
+    assert result.exit_code == 0, result.output
+    assert [(r["temperature"], r["max_tokens"]) for r in client.requests] == [(None, 64)]
+    assert built["settings"].temperature is None
+    assert (
+        "answers in up to 64 tokens, thinking left to the model, temperature not sent"
+    ) in _said(result)
 
 
 # ─── a server you run, and a gateway ─────────────────────────────────────

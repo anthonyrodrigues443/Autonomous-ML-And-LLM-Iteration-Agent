@@ -155,3 +155,62 @@ def test_free_text_can_be_forced_with_eyes_open(tmp_path: Path) -> None:
     )
 
     assert target.labels is None  # no enum to constrain with
+
+
+def test_the_settings_the_run_resolved_reach_the_target(eval_csv: Path) -> None:
+    from iterate.core.call_settings import CallSettings
+
+    asked = CallSettings(max_tokens=128)
+    target = _target(eval_csv, settings=asked)
+
+    assert target.settings == asked
+    assert _target(eval_csv).settings is None
+
+
+def test_a_metric_the_researcher_has_not_picked_yet_is_checked_later(eval_csv: Path) -> None:
+    """Before the Researcher runs there is no metric to refuse; the free-text check still
+    runs."""
+    from iterate.cli import _refuse_prompt_answers
+
+    _refuse_prompt_answers(load_csv(eval_csv, target="label"), metric=None, allow_free_text=False)
+    with pytest.raises(typer.BadParameter, match="probabilities"):
+        _refuse_prompt_answers(
+            load_csv(eval_csv, target="label"), metric="roc_auc", allow_free_text=False
+        )
+
+
+@pytest.mark.parametrize("prompt", [True, False])
+def test_the_researcher_is_offered_no_probability_metric_on_a_prompt_run(
+    eval_csv: Path, monkeypatch: pytest.MonkeyPatch, prompt: bool
+) -> None:
+    """Its pick is known only after the probe is paid for, so on a prompt run it cannot
+    pick a metric the run would then refuse. A table run keeps every metric."""
+    from types import SimpleNamespace
+
+    from iterate.cli import _resolve_setup
+    from iterate.core.researcher import Setup
+    from iterate.core.scoring import PROBA_METRICS
+
+    offered: list[list[str]] = []
+
+    class _Researcher:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        def research(self, *, allowed_metrics: list[str], **kwargs: object) -> object:
+            offered.append(allowed_metrics)
+            return SimpleNamespace(setup=Setup(metric="roc_auc"))
+
+    monkeypatch.setattr("iterate.core.researcher.Researcher", _Researcher)
+
+    resolved = _resolve_setup(
+        dataset=load_csv(eval_csv, target="label"),
+        explicit=None,
+        data_summary="",
+        client=None,
+        enabled=True,
+        prompt=prompt,
+    )
+
+    assert bool(set(offered[0]) & PROBA_METRICS) is not prompt
+    assert resolved.metric == ("f1" if prompt else "roc_auc")

@@ -13,7 +13,15 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from iterate.core.prompt_runtime import PassTooBig, ProviderSpendLimit, TuningBudgetSpent
-from iterate.core.tuning import budget_text, call_tokens_in, pass_fits, per_call_usd, small_money
+from iterate.core.tuning import (
+    TEMPLATE_TOKENS,
+    budget_text,
+    call_tokens_in,
+    pass_fits,
+    per_call_usd,
+    small_money,
+)
+from iterate.llm.claude_models import rules_for
 
 if TYPE_CHECKING:
     from iterate.core.prompt_runtime import AnswerCache
@@ -23,15 +31,20 @@ log = logging.getLogger(__name__)
 
 # budget_usd is the budget the user typed (NULL with none), the one every message names;
 # cap_usd is what the calls may reach now, the budget less the re-score's share until the
-# re-score itself.
+# re-score itself. max_tokens and in_factor size a call at its worst alike everywhere.
 _TUNING_RUNS_TABLE = (
     "CREATE TABLE IF NOT EXISTS tuning_runs ("
     "run TEXT PRIMARY KEY, provider TEXT, model TEXT, "
     "usd_per_1m_in REAL, usd_per_1m_out REAL, prices_read_on TEXT, "
     "budget_usd REAL, cap_usd REAL, reserve_usd REAL NOT NULL DEFAULT 0, call_usd REAL, "
     "host_pid INTEGER, opened_at REAL, closed_at REAL, "
-    "stopped_code TEXT, stopped_why TEXT)"
+    "stopped_code TEXT, stopped_why TEXT, max_tokens INTEGER, in_factor REAL)"
 )
+# Columns a db made before Day 8 lacks: added when a run opens on it, or a kernel attaches.
+_ADDED_RUN_COLUMNS = (("max_tokens", "INTEGER"), ("in_factor", "REAL"))
+# Claude families whose tokenizer makes more tokens of the same text, as Day 7 sized them.
+_DENSER_TOKENIZER = ("claude-haiku-5-5", "claude-sonnet-5", "claude-opus-5")
+_DENSER_TOKENIZER_FACTOR = 1.3
 _TUNING_SPEND_TABLE = (
     "CREATE TABLE IF NOT EXISTS tuning_spend ("
     "run TEXT NOT NULL, scope TEXT NOT NULL, model TEXT NOT NULL, "
@@ -118,6 +131,32 @@ def _tally_for(run: str) -> _ProcessTally:
         return _TALLIES.setdefault(run, _ProcessTally())
 
 
+def _unmeasured_tokens_in(text_chars: float, tool: ToolSpec, provider: str, model: str) -> float:
+    """A call's input tokens as Day 7 sized them, for a run no probe has measured: the
+    denser tokenizers, and the tool prompt Anthropic adds to every call with a tool."""
+    text = call_tokens_in(text_chars, tool) - TEMPLATE_TOKENS
+    if model.startswith(_DENSER_TOKENIZER):
+        text *= _DENSER_TOKENIZER_FACTOR
+    tool_prompt = rules_for(model).tool_prompt_tokens if provider == "anthropic" else 0
+    return text + TEMPLATE_TOKENS + tool_prompt
+
+
+def _add_run_columns(cache: AnswerCache) -> str | None:
+    """What the db could not do adding the columns a run row has since Day 8, or None."""
+    try:
+        have = {str(row[1]) for row in cache.read("PRAGMA table_info(tuning_runs)", ())}
+    except sqlite3.Error as exc:
+        return f"cannot be read ({exc})"
+    for name, kind in _ADDED_RUN_COLUMNS:
+        if name in have:
+            continue
+        failed = cache.write(f"ALTER TABLE tuning_runs ADD COLUMN {name} {kind}", ())
+        # Another process may have added it since the read.
+        if failed is not None and "duplicate column" not in failed:
+            return failed
+    return None
+
+
 def _stopped_error(stop: tuple[str, str]) -> TuningBudgetSpent:
     code, why = stop
     return ProviderSpendLimit(why) if code == ProviderSpendLimit.code else TuningBudgetSpent(why)
@@ -146,6 +185,8 @@ class SpendLedger:
         stored: bool,
         refuse: str | None = None,
         follow: bool = False,
+        max_tokens: int | None = None,
+        in_factor: float | None = None,
     ) -> None:
         self._cache = cache
         self._run = run
@@ -160,6 +201,8 @@ class SpendLedger:
         # A kernel's ledger takes the cap and the budget from the run's row at every
         # read, so a budget raised while a session runs holds in it at once.
         self._follow = follow
+        self._max_tokens = max_tokens
+        self._in_factor = in_factor
         self._pass_calls = 0
         self._tally = _tally_for(run)
 
@@ -178,30 +221,38 @@ class SpendLedger:
         cap_usd: float | None,
         reserve_usd: float,
         call_usd: float | None,
+        max_tokens: int | None = None,
+        in_factor: float | None = None,
     ) -> SpendLedger:
         """The host's ledger for a run, written where its kernel will find it.
         ``budget_usd`` is the budget as the user typed it, which every message names;
-        ``cap_usd`` is the loop's share of it. With a cap and nowhere to count, raises: a
-        run that cannot count cannot be capped."""
-        failed = cache.write(
-            "INSERT INTO tuning_runs (run, provider, model, usd_per_1m_in, usd_per_1m_out, "
-            "prices_read_on, budget_usd, cap_usd, reserve_usd, call_usd, host_pid, opened_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                run,
-                provider,
-                model,
-                usd_per_1m_in,
-                usd_per_1m_out,
-                prices_read_on,
-                budget_usd,
-                cap_usd,
-                reserve_usd,
-                call_usd,
-                os.getpid(),
-                time.time(),
-            ),
-        )
+        ``cap_usd`` is the loop's share of it. Opened before the probe, so the cap, the
+        room and the average can come later from `plan`. With a cap and nowhere to
+        count, raises: a run that cannot count cannot be capped."""
+        failed = _add_run_columns(cache) if cache.opened else None
+        if failed is None:
+            failed = cache.write(
+                "INSERT INTO tuning_runs (run, provider, model, usd_per_1m_in, "
+                "usd_per_1m_out, prices_read_on, budget_usd, cap_usd, reserve_usd, call_usd, "
+                "host_pid, opened_at, max_tokens, in_factor) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    run,
+                    provider,
+                    model,
+                    usd_per_1m_in,
+                    usd_per_1m_out,
+                    prices_read_on,
+                    budget_usd,
+                    cap_usd,
+                    reserve_usd,
+                    call_usd,
+                    os.getpid(),
+                    time.time(),
+                    max_tokens,
+                    in_factor,
+                ),
+            )
         if failed is not None and cap_usd is not None:
             raise TuningBudgetSpent(
                 f"the tuning budget cannot be counted: the answer cache at {cache.path} {failed}"
@@ -222,6 +273,8 @@ class SpendLedger:
             reserve=reserve_usd,
             call_usd=call_usd,
             stored=failed is None,
+            max_tokens=max_tokens,
+            in_factor=in_factor,
         )
         if failed is not None:
             with _TALLIES_LOCK:
@@ -257,6 +310,8 @@ class SpendLedger:
                 reserve=host._reserve,
                 call_usd=host._call_usd,
                 stored=False,
+                max_tokens=host._max_tokens,
+                in_factor=host._in_factor,
             )
 
         def refused(why: str) -> SpendLedger:
@@ -273,19 +328,29 @@ class SpendLedger:
                 refuse=f"the tuning spend cannot be counted: the answer cache at {cache.path} {why}",
             )
 
-        try:
-            rows = cache.read(
+        def read() -> list[Any]:
+            return cache.read(
                 "SELECT usd_per_1m_in, usd_per_1m_out, cap_usd, reserve_usd, call_usd, "
-                "closed_at, provider, budget_usd FROM tuning_runs WHERE run = ?",
+                "closed_at, provider, budget_usd, max_tokens, in_factor "
+                "FROM tuning_runs WHERE run = ?",
                 (run,),
             )
+
+        try:
+            try:
+                rows = read()
+            except sqlite3.Error as exc:
+                # A db made before Day 8 that no run has opened since lacks the columns.
+                if "no such column" not in str(exc) or _add_run_columns(cache) is not None:
+                    raise
+                rows = read()
         except sqlite3.Error as exc:
             if cache.opened and "no such table" in str(exc):
                 return None
             return refused(f"cannot be read ({exc})" if cache.opened else "cannot be opened")
         if not rows or rows[0][5] is not None:
             return None
-        usd_in, usd_out, cap, reserve, call_usd, _, provider, budget = rows[0]
+        usd_in, usd_out, cap, reserve, call_usd, _, provider, budget, out_cap, factor = rows[0]
         if cap is not None:
             unwritable = cache.write(
                 "UPDATE tuning_runs SET host_pid = host_pid WHERE run = ?", (run,)
@@ -303,6 +368,8 @@ class SpendLedger:
             call_usd=call_usd,
             stored=True,
             follow=True,
+            max_tokens=out_cap,
+            in_factor=factor,
         )
 
     @property
@@ -325,10 +392,17 @@ class SpendLedger:
         self, text_chars: float, tool: ToolSpec, model: str, answer_cap: int
     ) -> float | None:
         """One call at its worst: ``text_chars`` of prompt and record sized as the
-        estimate sizes a call, and the answer cap out. None when the run has no price."""
-        return self._usd(
-            call_tokens_in(text_chars, tool, provider=self._provider, model=model), answer_cap
+        estimate sizes a call, at the run's input factor, and the larger of
+        ``answer_cap`` and the run's own cap out, so the host and its kernel size it
+        alike. With no factor measured yet (the probe's own call, or a run Day 7 opened),
+        sized as Day 7 sized it. None when the run has no price. ``model`` is the one
+        asked."""
+        tokens_in = (
+            _unmeasured_tokens_in(text_chars, tool, self._provider, model)
+            if self._in_factor is None
+            else call_tokens_in(text_chars, tool, in_factor=self._in_factor)
         )
+        return self._usd(tokens_in, max(answer_cap, self._max_tokens or 0))
 
     def note_workers(self, workers: int) -> None:
         """A pass about to send up to ``workers`` calls at once in this process."""
@@ -552,9 +626,45 @@ class SpendLedger:
                 self._tally.stop = stop
         return failed
 
+    def plan(
+        self,
+        *,
+        cap: float | None,
+        reserve: float,
+        call_usd: float | None,
+        pass_calls: int,
+        in_factor: float,
+    ) -> None:
+        """The estimate's numbers, set once the probe has measured a call: the loop's
+        cap, the room for the calls in flight, the first average, the calls one more
+        experiment is weighed at, and the input factor every worst call is sized by.
+        With a cap and nowhere to write them, raises, as `open` does."""
+        self._cap, self._reserve, self._call_usd = cap, reserve, call_usd
+        self._in_factor = in_factor
+        self.set_pass_size(pass_calls)
+        if not self._stored:
+            return
+        failed = self._cache.write(
+            "UPDATE tuning_runs SET cap_usd = ?, reserve_usd = ?, call_usd = ?, in_factor = ? "
+            "WHERE run = ?",
+            (cap, reserve, call_usd, in_factor, self._run),
+        )
+        if failed is not None and cap is not None:
+            raise TuningBudgetSpent(
+                f"the tuning budget cannot be counted: the answer cache at {self._cache.path} "
+                f"{failed}"
+            )
+        if failed is not None:
+            log.warning("the tuning spend's estimate was not saved: the answer cache %s", failed)
+
     def set_pass_size(self, calls: int) -> None:
         """The calls one more experiment of the loop is weighed at in stop_reason()."""
         self._pass_calls = max(0, calls)
+
+    def dearest_reply_usd(self) -> float:
+        """The dearest reply this process has counted for the run, which the room for
+        the calls in flight is sized by."""
+        return self._state().priciest
 
     def average_call_usd(self) -> float | None:
         """The dollars of one call: measured once any is, else the run's estimate."""

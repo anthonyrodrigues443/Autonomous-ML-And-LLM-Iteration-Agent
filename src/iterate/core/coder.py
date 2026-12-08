@@ -462,6 +462,15 @@ class CodingAgent:
                 unreported := codegen.unreported_no_reply(None, preds)
             ):
                 result = result.model_copy(update={"error": unreported, "metrics": None})
+            if (
+                self._family == "prompt"
+                and (board := self._kernel.read_output(codegen.BOARD_JSONL)) is not None
+            ):
+                artifacts = {
+                    **result.artifacts,
+                    codegen.BOARD_JSONL: board.decode(errors="replace"),
+                }
+                result = result.model_copy(update={"artifacts": artifacts})
             # The image path's twin: the recipe a submit helper recorded, kept only when
             # it still describes the predictions on disk (a later cell, or the floor,
             # can have written over them).

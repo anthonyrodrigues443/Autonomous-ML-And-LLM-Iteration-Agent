@@ -234,3 +234,38 @@ def test_validation_scores_are_still_kept_out_of_the_data_facts() -> None:
 
     assert d.data_facts == ["rows 1000"]
     assert d.val_trail == [0.55, 0.61, 0.58]
+
+
+def test_a_rank_line_scores_the_variant_not_the_leader_after_it() -> None:
+    """rank() prints the leader's score after the variant's; the last number on the
+    line is the leader's, and the trail is the session's own tries."""
+    cells = [
+        _cell(
+            "sample score 0.7100 for BASE on 100 records; BASE leads until a variant is "
+            "clearly better\n"
+            "sample score 0.7400 vs leader 0.7100 on the same 200 (extended once: close "
+            "call); clearly better\n"
+            "sample score 0.6000 vs leader 0.7400 on the same 100; clearly worse"
+        )
+    ]
+
+    assert dossier.build(_experiment(cells)).val_trail == [0.71, 0.74, 0.6]
+
+
+def test_the_copied_row_warning_gives_the_trail_no_number_from_the_quoted_row() -> None:
+    cells = [
+        _cell(
+            "rank warning: this prompt quotes 1 measured training row(s) word for word, e.g. "
+            "'rated 4.5 out of 5 by the reviewer'; take few-shot examples from EXAMPLES, or "
+            "its sample score stops predicting the holdout\n"
+            "sample score 0.8100 vs leader 0.7100 on the same 100; clearly better"
+        )
+    ]
+
+    assert dossier.build(_experiment(cells)).val_trail == [0.81]
+
+
+def test_a_table_sessions_cv_line_still_records_its_mean() -> None:
+    cells = [_cell("CV scores: [0.7812 0.8034 0.8456] mean 0.8101\nval score 0.82")]
+
+    assert dossier.build(_experiment(cells)).val_trail == [0.8101, 0.82]

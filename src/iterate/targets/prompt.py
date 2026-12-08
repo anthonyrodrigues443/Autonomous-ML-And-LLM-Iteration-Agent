@@ -26,7 +26,9 @@ from iterate.core.prompt_runtime import (
     AskStats,
     NoReplyError,
     PassTooBig,
+    _answer_cap,
     _key,
+    call_key_for,
     make_ask,
 )
 from iterate.core.prompting import Prompt, baseline_prompt
@@ -40,6 +42,7 @@ if TYPE_CHECKING:
 
     from iterate.adapters.compute.runner import RunResult
     from iterate.adapters.data.tabular import TabularDataset
+    from iterate.core.call_settings import CallSettings
     from iterate.schemas.experiment import Candidate
 
 log = logging.getLogger(__name__)
@@ -123,13 +126,36 @@ def answer_keys(
     backend: str,
     model: str,
     base_url: str | None,
+    settings: CallSettings | None = None,
+    default_cap: int | None = None,
 ) -> list[str]:
     """Where the host's own pass files the answer to each rendered record under
-    ``prompt`` in the answer cache: what finds a record already answered."""
+    ``prompt`` in the answer cache: what finds a record already answered.
+
+    With ``settings``, ``default_cap`` is the answer cap the run's labels give
+    (`prompt_runtime._answer_cap`), Day 7's for this model.
+    """
     from iterate.llm import factory
 
+    if settings is not None and default_cap is None:
+        raise TypeError("answer_keys: settings need the run's default_cap to be filed under")
     scope = factory.cache_scope(backend, base_url)
-    return [_key(scope, model, prompt, text) for text in rendered]
+    call = call_key_for(
+        settings,
+        provider=factory.provider_name(backend, base_url),
+        model=model,
+        default_cap=default_cap or 0,
+    )
+    return [_key(scope, model, prompt, text, call) for text in rendered]
+
+
+def sample_kind(dataset: TabularDataset, metric: str) -> str:
+    """The kind `slices.slice_order` draws the training sample by: the labels, five
+    bands of the number, or one shuffle for free text."""
+    kind = task_for_metric(metric)
+    if kind == "classification" and target_kind(dataset) == "free_text":
+        return "free_text"
+    return kind
 
 
 def majority_answer(dataset: TabularDataset) -> str:
@@ -179,6 +205,8 @@ class PromptTarget:
         run: str | None,
         max_workers: int = _DEFAULT_WORKERS,
         starting_prompt: Prompt | None = None,
+        # The request every call sends, in the kernel too; None is Day 7's request.
+        settings: CallSettings | None = None,
     ) -> None:
         self.name = name
         self._dataset = dataset
@@ -200,6 +228,7 @@ class PromptTarget:
         self._cache_path = cache_path
         self._run = run
         self._max_workers = max_workers
+        self._settings = settings
         # The user's production prompt when they have one, otherwise the minimal
         # honest prompt built from their one-line task. Either way it is measured
         # rather than assumed: `baseline()` runs it like any other candidate.
@@ -220,6 +249,10 @@ class PromptTarget:
     @property
     def max_workers(self) -> int:
         return self._max_workers
+
+    @property
+    def settings(self) -> CallSettings | None:
+        return self._settings
 
     def rescored_on(self, dataset: TabularDataset, prompt: Prompt) -> PromptTarget:
         """This target over ``dataset``'s holdout with ``prompt`` as its baseline, every
@@ -251,6 +284,8 @@ class PromptTarget:
             backend=self._target_backend,
             model=self._target_model,
             base_url=self._target_base_url,
+            settings=self._settings,
+            default_cap=_answer_cap(self._labels, self._numeric_range),
         )
         if self._cache_path is None:
             return len(keys)
@@ -272,7 +307,7 @@ class PromptTarget:
         return CodeJob(
             script=codegen.assemble_script(code),
             inputs=inputs,
-            outputs=[codegen.PREDICTIONS_CSV, codegen.PROMPT_JSON],
+            outputs=[codegen.PREDICTIONS_CSV, codegen.PROMPT_JSON, codegen.BOARD_JSONL],
             packages=codegen.required_imports(code),
         )
 
@@ -294,6 +329,8 @@ class PromptTarget:
         artifacts = dict(result.artifacts)
         if (submitted := run_result.outputs.get(codegen.PROMPT_JSON)) is not None:
             artifacts[codegen.PROMPT_JSON] = submitted.decode(errors="replace")
+        if (board := run_result.outputs.get(codegen.BOARD_JSONL)) is not None:
+            artifacts[codegen.BOARD_JSONL] = board.decode(errors="replace")
         if unreported := codegen.unreported_no_reply(
             submitted, run_result.outputs.get(codegen.PREDICTIONS_CSV)
         ):
@@ -311,7 +348,7 @@ class PromptTarget:
         The api key is deliberately absent — it travels in the environment, so it
         never lands on disk beside data the generated code reads.
         """
-        payload = {
+        payload: dict[str, object] = {
             "target": self._dataset.target,
             "task": self._task,
             "features": list(self._dataset.features),
@@ -331,7 +368,10 @@ class PromptTarget:
             "cache_path": str(self._cache_path) if self._cache_path else None,
             "max_workers": self._max_workers,
             "baseline_prompt": self._baseline_prompt.as_dict(),
+            "sample_kind": sample_kind(self._dataset, self._metric),
         }
+        if self._settings is not None:
+            payload["target_settings"] = self._settings.as_dict()
         return json.dumps(payload).encode()
 
     _warned_about_parallelism = False
@@ -378,6 +418,7 @@ class PromptTarget:
             max_workers=self._max_workers,
             scoped=True,
             run=self._run,
+            settings=None if self._settings is None else self._settings.as_dict(),
         )
         rows = self._dataset.test_features.to_dict(orient="records")
         log.info(
@@ -517,4 +558,4 @@ def _tail(text: str | None) -> str:
     return text[-_OUTPUT_TAIL_CHARS:]
 
 
-__all__ = ["PromptTarget", "answer_keys", "label_set", "majority_answer"]
+__all__ = ["PromptTarget", "answer_keys", "label_set", "majority_answer", "sample_kind"]

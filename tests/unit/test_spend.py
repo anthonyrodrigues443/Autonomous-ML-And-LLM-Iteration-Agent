@@ -985,3 +985,208 @@ def test_a_raise_the_db_would_not_take_is_undone_with_its_stop(tmp_path: Path) -
     assert (host.budget(), host.cap()) == (0.01, pytest.approx(0.008))
     assert host.stopped() is not None
     assert host.stopped()[0] == TuningBudgetSpent.code  # type: ignore[index]
+
+
+# ─── the run's cap out and input factor (v0.7 Day 8) ─────────────────────
+
+# tuning_runs as Day 7 made it, before max_tokens and in_factor.
+_DAY_7_RUNS_TABLE = (
+    "CREATE TABLE tuning_runs ("
+    "run TEXT PRIMARY KEY, provider TEXT, model TEXT, "
+    "usd_per_1m_in REAL, usd_per_1m_out REAL, prices_read_on TEXT, "
+    "budget_usd REAL, cap_usd REAL, reserve_usd REAL NOT NULL DEFAULT 0, call_usd REAL, "
+    "host_pid INTEGER, opened_at REAL, closed_at REAL, "
+    "stopped_code TEXT, stopped_why TEXT)"
+)
+
+
+def _tool() -> Any:
+    from iterate.core.prompt_runtime import answer_tool
+
+    return answer_tool(["toxic", "not toxic"])
+
+
+def _worst(text_chars: int, out: int, in_factor: float = 1.0) -> float:
+    from iterate.core import tuning
+
+    tokens_in = tuning.call_tokens_in(text_chars, _tool(), in_factor=in_factor)
+    return tuning.per_call_usd(tokens_in, out, 1.0, 5.0)
+
+
+def _open_sized(path: Path, run: str, *, cap: float | None, max_tokens: int | None) -> SpendLedger:
+    return SpendLedger.open(
+        AnswerCache(path),
+        run,
+        provider="anthropic",
+        model=MODEL,
+        usd_per_1m_in=1.0,
+        usd_per_1m_out=5.0,
+        prices_read_on="2026-09-30",
+        budget_usd=cap,
+        cap_usd=cap,
+        reserve_usd=0.0,
+        call_usd=None,
+        max_tokens=max_tokens,
+    )
+
+
+def _day_7_db(path: Path, run: str, model: str = MODEL) -> None:
+    """An answer cache as Day 7 left it, with ``run`` open on it."""
+    made = sqlite3.connect(path)
+    made.execute("CREATE TABLE answers (key TEXT PRIMARY KEY, value TEXT)")
+    made.execute("INSERT INTO answers VALUES ('k', 'toxic')")
+    made.execute(_DAY_7_RUNS_TABLE)
+    made.execute(
+        "INSERT INTO tuning_runs (run, provider, model, usd_per_1m_in, usd_per_1m_out, "
+        "cap_usd, call_usd, opened_at) VALUES (?, 'anthropic', ?, 1.0, 5.0, 5.0, 0.001, 0)",
+        (run, model),
+    )
+    made.commit()
+    made.close()
+
+
+def _day_7_worst(text_chars: int, out: int, model: str) -> float:
+    """A call at its worst as Day 7 sized it: Claude's denser tokenizers and the tool
+    prompt Anthropic adds, at no measured factor."""
+    from iterate.core import tuning
+    from iterate.llm.claude_models import rules_for
+
+    text = tuning.call_tokens_in(text_chars, _tool()) - tuning.TEMPLATE_TOKENS
+    denser = (
+        1.3 if model.startswith(("claude-haiku-5-5", "claude-sonnet-5", "claude-opus-5")) else 1.0
+    )
+    tokens_in = text * denser + tuning.TEMPLATE_TOKENS + rules_for(model).tool_prompt_tokens
+    return tuning.per_call_usd(tokens_in, out, 1.0, 5.0)
+
+
+def test_a_db_from_day_7_opens_and_gains_the_run_columns_when_a_run_opens(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "answers.db"
+    earlier = _token()
+    _day_7_db(path, earlier)
+
+    assert AnswerCache(path).get("k") == "toxic"
+    run = _token()
+    host = _open_sized(path, run, cap=5.0, max_tokens=128)
+
+    assert host.stored
+    assert _row(path, run, "max_tokens", "in_factor") == (128, None)
+    assert _row(path, earlier, "max_tokens", "in_factor", "cap_usd") == (None, None, 5.0)
+    # A run Day 7 left open is read at Day 7's sizes: the call's own cap, and the tool
+    # prompt no probe measured.
+    day_7 = SpendLedger.attach(AnswerCache(path), earlier)
+    assert day_7 is not None
+    assert day_7.worst_call_usd(400, _tool(), MODEL, 64) == pytest.approx(
+        _day_7_worst(400, 64, MODEL)
+    )
+    assert _day_7_worst(400, 64, MODEL) > _worst(400, 64)
+    # The next run on the db finds the columns there.
+    assert _open_sized(path, _token(), cap=None, max_tokens=64).stored
+
+
+@pytest.mark.parametrize("model", [MODEL, "claude-sonnet-5"])
+def test_a_kernel_attaches_to_a_run_day_7_opened_on_a_db_no_day_8_run_has_opened(
+    tmp_path: Path, model: str
+) -> None:
+    """iterate upgraded while a Day 7 run works: its next kernel reads the run, adding the
+    columns, and sizes a call as Day 7 did."""
+    path = tmp_path / "answers.db"
+    earlier = _token()
+    _day_7_db(path, earlier, model)
+
+    kernel = SpendLedger.attach(AnswerCache(path), earlier)
+
+    assert kernel is not None
+    kernel.check(kernel.worst_call_usd(400, _tool(), model, 64))
+    assert kernel.cap() == pytest.approx(5.0)
+    assert kernel.worst_call_usd(400, _tool(), model, 64) == pytest.approx(
+        _day_7_worst(400, 64, model)
+    )
+    assert _row(path, earlier, "max_tokens", "in_factor") == (None, None)
+
+
+def test_a_run_opened_before_its_probe_is_capped_at_the_whole_budget_until_planned(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "answers.db"
+    run = _token()
+    host = _open_sized(path, run, cap=5.0, max_tokens=64)
+
+    assert _row(path, run, "budget_usd", "cap_usd", "reserve_usd", "call_usd") == (
+        5.0,
+        5.0,
+        0.0,
+        None,
+    )
+    host.record(SCOPE, MODEL, 1000, 10)
+    host.plan(cap=4.9, reserve=0.02, call_usd=0.003, pass_calls=584, in_factor=2.5)
+
+    assert _row(path, run, "cap_usd", "reserve_usd", "call_usd", "in_factor", "max_tokens") == (
+        4.9,
+        0.02,
+        0.003,
+        2.5,
+        64,
+    )
+    assert (host.cap(), host.budget(), host._pass_calls) == (4.9, 5.0, 584)
+    # The probe's reply is counted once, and is the average from here on.
+    assert host.totals()["requests"] == 1
+    assert host.average_call_usd() == pytest.approx(0.00105)
+    kernel = SpendLedger.attach(AnswerCache(path), run)
+    assert kernel is not None
+    assert (kernel.cap(), kernel.reserve()) == (4.9, 0.02)
+
+
+@pytest.mark.parametrize("cap", [64, 128])
+def test_a_calls_worst_case_is_sized_alike_in_the_host_and_its_kernel(
+    tmp_path: Path, cap: int
+) -> None:
+    """At the probe's input factor, and the larger of the call's cap and the run's: a
+    kernel reads both from the run's row."""
+    path = tmp_path / "answers.db"
+    run = _token()
+    host = _open_sized(path, run, cap=5.0, max_tokens=128)
+    host.plan(cap=4.9, reserve=0.0, call_usd=None, pass_calls=1, in_factor=3.0)
+    kernel = SpendLedger.attach(AnswerCache(path), run)
+    assert kernel is not None
+
+    expected = _worst(400, 128, in_factor=3.0)
+    assert host.worst_call_usd(400, _tool(), MODEL, cap) == pytest.approx(expected)
+    assert kernel.worst_call_usd(400, _tool(), MODEL, cap) == pytest.approx(expected)
+    assert kernel.worst_call_usd(400, _tool(), MODEL, 512) == pytest.approx(
+        _worst(400, 512, in_factor=3.0)
+    )
+
+
+def test_a_plan_a_capped_run_cannot_write_refuses_the_run(tmp_path: Path) -> None:
+    """A kernel reads the cap from the db: one the db would not take is no cap at all."""
+    path = tmp_path / "answers.db"
+    capped = _open_sized(path, _token(), cap=5.0, max_tokens=64)
+    free = _open_sized(path, _token(), cap=None, max_tokens=64)
+    writer = _held(path, capped)
+    free._cache._conn.execute("PRAGMA busy_timeout = 50")  # type: ignore[union-attr]
+    try:
+        with pytest.raises(TuningBudgetSpent, match="the tuning budget cannot be counted"):
+            capped.plan(cap=4.9, reserve=0.0, call_usd=0.001, pass_calls=10, in_factor=1.2)
+        free.plan(cap=None, reserve=0.0, call_usd=None, pass_calls=10, in_factor=1.2)
+    finally:
+        writer.rollback()
+        writer.close()
+
+    assert free._pass_calls == 10
+
+
+def test_the_plan_of_a_run_the_db_would_not_take_reaches_the_passes_it_attaches(
+    tmp_path: Path,
+) -> None:
+    run = _token()
+    host = _open_sized(tmp_path, run, cap=None, max_tokens=128)  # a directory, not a db
+    host.plan(cap=None, reserve=0.01, call_usd=0.002, pass_calls=5, in_factor=2.0)
+    passes = SpendLedger.attach(AnswerCache(tmp_path), run)
+
+    assert passes is not None
+    assert passes.worst_call_usd(400, _tool(), MODEL, 64) == pytest.approx(
+        _worst(400, 128, in_factor=2.0)
+    )
+    assert passes.average_call_usd() == pytest.approx(0.002)

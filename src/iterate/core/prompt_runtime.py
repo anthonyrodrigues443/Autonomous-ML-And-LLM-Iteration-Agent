@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
     from pathlib import Path
 
+    from iterate.core.call_settings import CallSettings
     from iterate.core.prompting import Prompt
     from iterate.core.spend import SpendLedger
     from iterate.llm.base import LLMClient
@@ -114,11 +115,12 @@ class ProviderSpendLimit(TuningBudgetSpent):
 class PassTooBig(TuningBudgetSpent):
     """Pass admission: what is left cannot pay for this pass, though it may pay for a
     smaller one, so no stop is stored. ``fits`` is about how many of its calls it pays
-    for."""
+    for, and ``calls`` how many it needed."""
 
-    def __init__(self, message: str, fits: int = 0) -> None:
+    def __init__(self, message: str, fits: int = 0, calls: int = 0) -> None:
         super().__init__(message)
         self.fits = fits
+        self.calls = calls
 
 
 @dataclass
@@ -331,12 +333,33 @@ _ANSWER_TOKENS_TABLE = (
 )
 
 
-def _key(scope: str, model: str, prompt: Prompt, rendered: str) -> str:
-    # With no scope the key is the one every answer before v0.7 was filed under.
-    fields = {"model": model, "system": prompt.system, "user": rendered}
+def _key(
+    scope: str,
+    model: str,
+    prompt: Prompt,
+    rendered: str,
+    call: Mapping[str, object] | None = None,
+) -> str:
+    # With no scope the key is the one every answer before v0.7 was filed under, and
+    # with no call the one every answer before Day 8 was.
+    fields: dict[str, object] = {"model": model, "system": prompt.system, "user": rendered}
     if scope:
         fields["scope"] = scope
+    if call:
+        fields["call"] = dict(call)
     return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
+
+
+def call_key_for(
+    settings: CallSettings | None, *, provider: str, model: str, default_cap: int
+) -> dict[str, object]:
+    """The part of ``settings`` an answer is filed under: the fields that differ from
+    the request Day 7 sent this model."""
+    if settings is None:
+        return {}
+    from iterate.core.call_settings import legacy
+
+    return settings.key_fields(legacy(provider, model, default_cap))
 
 
 # A number the model wrote, possibly wrapped in prose: "4", "4.5", "I'd say 3".
@@ -451,6 +474,8 @@ class _Asked(NamedTuple):
     served: tuple[int, int] | None
     # That reply came and said nothing of its tokens.
     unmetered: bool = False
+    # A reply landed: an unusable answer is then the model's own, and kept.
+    landed: bool = False
 
 
 def _answer_cap(
@@ -476,12 +501,13 @@ def _one(
     before_try: Callable[[], None] | None = None,
     on_reply: Callable[[Usage], None] | None = None,
     on_spend_limit: Callable[[str], None] | None = None,
+    settings: CallSettings | None = None,
 ) -> _Asked:
     """One record.
 
     ``before_try`` runs before every call, outside the try, so a budget it refuses
     stops the record. ``on_reply`` sees the usage of every reply, unusable ones
-    included: each was billed.
+    included: each was billed. With no ``settings`` the request is Day 7's.
     """
     messages = [
         Message(role="system", content=prompt.system),
@@ -496,13 +522,14 @@ def _one(
     # Unlike replied, never set by a request the provider turned down: no reply landed.
     landed = False
 
-    cap = _answer_cap(labels, numeric_range)
+    cap = settings.max_tokens if settings is not None else _answer_cap(labels, numeric_range)
+    temperature = settings.temperature if settings is not None else 0.0
 
     for _ in range(retries + 1):
         if before_try is not None:
             before_try()
         try:
-            reply = client.chat(messages, tools=tools, temperature=0.0, max_tokens=cap)
+            reply = client.chat(messages, tools=tools, temperature=temperature, max_tokens=cap)
         except Exception as exc:
             if (why := _spend_limit(exc)) is not None:
                 if on_spend_limit is not None:
@@ -529,7 +556,7 @@ def _one(
         answer = coerce_number(text, *numeric_range) if numeric_range else coerce(text, labels)
         if answer != UNPARSEABLE:
             return _Asked(
-                answer, prompt_tokens, completion_tokens, None, True, served, served is None
+                answer, prompt_tokens, completion_tokens, None, True, served, served is None, True
             )
         last_error = "model did not produce a usable answer"
 
@@ -541,6 +568,7 @@ def _one(
         replied,
         served,
         landed and served is None,
+        landed,
     )
 
 
@@ -627,11 +655,16 @@ def ask(
     stats: AskStats | None = None,
     strict: bool = True,
     ledger: SpendLedger | None = None,
+    settings: CallSettings | None = None,
+    call_key: Mapping[str, object] | None = None,
 ) -> list[str]:
     """Run `prompt` over every record and return one answer per record, in order.
 
     ``strict`` raises NoReplyError past one record in five never answered; a pass
     that is not scored, a sample looked at in a session, returns NO_REPLY for them.
+
+    ``settings`` are the request's, Day 7's with none; ``call_key`` is what of them
+    each answer is filed under (`call_key_for`).
 
     With a ``ledger``, a pass whose uncached records the tuning budget cannot pay for
     is refused before any call, every billed reply is counted, and a call that would
@@ -649,7 +682,7 @@ def ask(
     answers: list[str | None] = [None] * len(rows)
     missed: dict[int, str] = {}
     local = threading.local()
-    cap = _answer_cap(labels, numeric_range)
+    cap = settings.max_tokens if settings is not None else _answer_cap(labels, numeric_range)
     tool = _tool_for(labels, numeric_range)
     # Set by the first record the provider turns away for the account's spend limit:
     # every record after it stops before its call.
@@ -694,7 +727,7 @@ def ask(
         rendered = render(prompt.user_template, rows[index], columns)
         # With the model's name in hand no client is built for an answer already
         # cached, so a pass served whole from the cache needs no key.
-        key = _key(cache_scope, model_name(), prompt, rendered)
+        key = _key(cache_scope, model_name(), prompt, rendered, call_key)
 
         if cache is not None and (hit := cache.get(key)) is not None:
             # A twin of a record the provider missed can have been answered since.
@@ -727,6 +760,7 @@ def ask(
             before_try=lambda: guard(worst),
             on_reply=lambda usage: record(usage, worst),
             on_spend_limit=halt,
+            settings=settings,
         )
         answers[index] = asked.answer
         if not again:
@@ -749,9 +783,9 @@ def ask(
             counters.unparseable += 1
             if asked.error:
                 counters.errors.append(asked.error)
-        elif cache is not None:
-            # Only successes are cached. Caching a failure would make a transient
-            # network blip permanent for the rest of the run.
+        # An unusable answer a reply brought is the model's, and asked again it is billed
+        # again. One the provider turned away is not cached.
+        if cache is not None and (asked.answer != UNPARSEABLE or asked.landed):
             cache.put(key, asked.answer, asked.served)
 
     if rows and ledger is not None:
@@ -761,7 +795,7 @@ def ask(
         unasked = [
             text
             for text in (render(prompt.user_template, row, columns) for row in rows)
-            if cache is None or cache.get(_key(cache_scope, name, prompt, text)) is None
+            if cache is None or cache.get(_key(cache_scope, name, prompt, text, call_key)) is None
         ]
         pass_worst[0] = max(
             (
@@ -771,7 +805,11 @@ def ask(
             default=0.0,
         )
         ledger.note_workers(max(1, min(max_workers, len(rows))))
-        ledger.admit(len(unasked), pass_worst[0])
+        try:
+            ledger.admit(len(unasked), pass_worst[0])
+        except PassTooBig as refused:
+            refused.calls = len(unasked)
+            raise
 
     if rows:
         # A pass over a few hundred records is minutes of model calls with nothing
@@ -844,6 +882,39 @@ def ask(
     return [a if a is not None else UNPARSEABLE for a in answers]
 
 
+def scorer_for(
+    metric: str, task_kind: str, *, median: float | None = None
+) -> Callable[[Sequence[Any], Sequence[Any]], float]:
+    """``score(truth, answers)``: the session's `evaluate` number for ``metric``, negated
+    when lower is better, so higher is always better. Only the one metric is computed:
+    a close call scores a thousand resamples."""
+    import numpy as np
+
+    from iterate.core.scoring import PANEL, REGISTRY, Inputs, direction, resolve_average
+
+    spec = PANEL.get(metric) or REGISTRY[metric]
+    sign = 1.0 if direction(metric) == "maximize" else -1.0
+
+    def score(truth: Sequence[Any], answers: Sequence[Any]) -> float:
+        if task_kind == "regression":
+            expected: list[Any] = [float(t) for t in truth]
+            given: list[Any] = [median if str(a) == UNPARSEABLE else float(a) for a in answers]
+        else:
+            expected, given = [str(t) for t in truth], [str(a) for a in answers]
+        classes = np.unique(np.asarray(expected))
+        inputs = Inputs(
+            y_true=expected,
+            y_pred=given,
+            y_proba=None,
+            classes=classes,
+            average=resolve_average(None, binary=len(classes) <= 2),
+            open_vocabulary=task_kind != "regression",
+        )
+        return sign * float(spec.compute(inputs))
+
+    return score
+
+
 def make_ask(
     *,
     columns: Sequence[str],
@@ -857,6 +928,7 @@ def make_ask(
     max_workers: int = _DEFAULT_WORKERS,
     scoped: bool = False,
     run: str | None = None,
+    settings: Mapping[str, object] | None = None,
 ) -> Callable[..., list[str]]:
     """Build the `ask` a session cell calls. Bound to ONE model, on purpose.
 
@@ -876,13 +948,24 @@ def make_ask(
     ``run`` is the token of the run whose tuning spend this ask counts and whose cap it
     obeys, found in the answer cache. With none, or a run that has ended (a delivered
     notebook run by hand, the evals), nothing is counted or capped.
+
+    ``settings`` is `CallSettings.as_dict()`. A notebook delivered before Day 8 passes
+    none and sends Day 7's request.
     """
+    from iterate.core.call_settings import CallSettings
     from iterate.core.spend import SpendLedger
     from iterate.llm import factory
 
     cache = AnswerCache(cache_path)
     scope = factory.cache_scope(backend, base_url) if scoped else ""
     ledger = SpendLedger.attach(cache, run) if run and cache_path is not None else None
+    asked = None if settings is None else CallSettings.from_dict(settings)
+    filed = call_key_for(
+        asked,
+        provider=factory.provider_name(backend, base_url),
+        model=model,
+        default_cap=_answer_cap(labels, numeric_range),
+    )
 
     def client_factory() -> LLMClient:
         key = (
@@ -913,6 +996,8 @@ def make_ask(
             stats=stats,
             strict=strict,
             ledger=ledger,
+            settings=asked,
+            call_key=filed,
         )
 
     return bound
@@ -930,6 +1015,8 @@ __all__ = [
     "TuningBudgetSpent",
     "answer_tool",
     "ask",
+    "call_key_for",
     "coerce",
     "make_ask",
+    "scorer_for",
 ]

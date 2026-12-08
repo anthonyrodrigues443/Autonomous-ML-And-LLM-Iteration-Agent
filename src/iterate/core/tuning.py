@@ -1,12 +1,12 @@
 """The tuning spend: what a prompt run is likely to pay the model under test.
 
 Not the serving cost (what the winner costs a month to serve) and not the harness's
-own calls: the one-off calls to the model under test during the run, the baseline,
-the coder's samples and submits, the inspect sessions and the winner's re-score.
-`estimate` sizes them from the rendered records and the price row before the run
-starts, `render` says it in plain lines, and `per_call_usd` is the one arithmetic the
-Pricer and the spend counter share. It runs above the archive, so it imports nothing
-heavy and never writes a file.
+own calls: the one-off calls to the model under test during the run, the probe, the
+baseline, the coder's ranks and submits, the inspect sessions and the winner's re-score.
+`estimate` sizes them from the rendered records, the probe's measured call and the price
+row before the run starts, `render` says it in plain lines, and `per_call_usd` is the one
+arithmetic the Pricer and the spend counter share. It runs above the archive, so it
+imports nothing heavy and never writes a file.
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from iterate.llm.claude_models import rules_for
+from iterate.core.slices import CAP_MIN, SAMPLE_RECORDS, STEP
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -26,26 +26,36 @@ if TYPE_CHECKING:
     from iterate.schemas.llm import ToolSpec
     from iterate.schemas.serving import Host
 
-# One experiment as a session makes it today, and Day 8 changes how a pass is built:
-# the coder's sample calls over training rows (low, typical, high), then its submit
+# One experiment as a session makes it (low, typical, high): the prompts it ranks, BASE
+# among them, each on the base sample and its close calls' extensions, then its submit
 # calls per record of the loop slice (typical, high).
-SAMPLE_CALLS = (425, 500, 800)
+VARIANTS_PER_EXPERIMENT = (2.3, 3.2, 8.0)
+# Extension steps of slices.STEP records per prompt ranked; the high end takes every one
+# to the cap.
+EXTEND_STEPS_PER_VARIANT = (0.0, 0.83, math.inf)
 SUBMIT_CALLS_PER_RECORD = (1.04, 2.0)
 # An inspect session loads the same preamble, so it can ask too.
 INSPECT_SESSIONS = 2
 INSPECT_CALLS = 120
-# Tokens in a label or number answer; the high end is the answer cap itself.
-ANSWER_TOKENS = 16
 # What tuning adds to the starting system text (typical, high): few-shot training rows,
 # and the rules written around them.
 FEW_SHOT_ROWS = (3, 6)
 ADDED_RULE_CHARS = (150, 800)
 CHARS_PER_TOKEN = 4.0
-# Claude families whose tokenizer makes more tokens of the same text.
-DENSER_TOKENIZER = ("claude-haiku-5-5", "claude-sonnet-5", "claude-opus-5")
-DENSER_TOKENIZER_FACTOR = 1.3
 # The chat template around every call's text.
 TEMPLATE_TOKENS = 10
+
+
+@dataclass(frozen=True)
+class AnswerSize:
+    """The tokens of a typical answer, and where the number comes from."""
+
+    typical: float
+    basis: str
+
+
+# For a call the probe could not measure.
+ASSUMED_ANSWER = AnswerSize(16.0, "assumed")
 
 _KEYS_PER_QUERY = 500
 
@@ -69,14 +79,19 @@ def pass_fits(spent: float, room: float, calls: int, each: float, cap: float) ->
     return spent + room + calls * each <= cap
 
 
-def call_tokens_in(text_chars: float, tool: ToolSpec, *, provider: str, model: str) -> float:
-    """One request's input tokens from the characters of its system and record text:
-    the answer tool's schema, the chat template and, on Anthropic, the tool prompt it
-    adds to every call with a tool."""
+def call_tokens_in(text_chars: float, tool: ToolSpec, *, in_factor: float = 1.0) -> float:
+    """One request's input tokens from the characters of its system and record text, the
+    answer tool's schema and the chat template, times ``in_factor``, the probe's measure
+    of what the tokenizer and any tool prompt the provider adds make of that guess."""
     tool_chars = len(json.dumps(tool.parameters)) + len(tool.name) + len(tool.description)
-    tool_prompt = rules_for(model).tool_prompt_tokens if provider == "anthropic" else 0
-    text = text_chars + tool_chars
-    return text / CHARS_PER_TOKEN * _tokenizer_factor(model) + TEMPLATE_TOKENS + tool_prompt
+    return ((text_chars + tool_chars) / CHARS_PER_TOKEN + TEMPLATE_TOKENS) * in_factor
+
+
+def in_factor_of(billed_in: float, text_chars: float, tool: ToolSpec) -> float:
+    """The probe's billed input tokens over `call_tokens_in`'s guess for the same call;
+    1.0 when nothing was billed."""
+    guess = call_tokens_in(text_chars, tool)
+    return billed_in / guess if billed_in > 0 and guess > 0 else 1.0
 
 
 def small_money(usd: float) -> str:
@@ -111,8 +126,8 @@ class TuningEstimate:
     """What a prompt run is likely to spend on the model under test, before it starts.
 
     Calls are billed requests. The dollar fields (call, call_typ, baseline, experiment,
-    rescore, rescore_reserve, in_flight, fixed, whole) are 0.0 when `unpriced_because`
-    says why nothing can be priced.
+    rescore, rescore_reserve, in_flight, spent, room, call_weighed, fixed, whole) are 0.0
+    when `unpriced_because` says why nothing can be priced.
     """
 
     provider: str
@@ -124,6 +139,11 @@ class TuningEstimate:
     tokens_in_typ: float
     # One answer: typical, the answer cap.
     tokens_out: tuple[float, float]
+    answer_basis: str
+    in_factor: float
+    # The base sample every prompt is ranked on, and the cap a close call extends to.
+    sample_records: int
+    cap_records: int
     baseline_calls: int
     baseline_cached: int
     experiment_calls: tuple[int, int, int]
@@ -142,9 +162,15 @@ class TuningEstimate:
     # any reply is measured.
     workers: int
     in_flight: float
-    # What a budget must hold before the baseline's first call: the re-score's share, the
-    # room for the calls in flight, and the baseline's uncached calls at `call_typ`, the
-    # ledger's average until a reply is measured.
+    # What the run's ledger holds before the baseline, the probe's: the dollars spent, the
+    # room admission keeps beside the baseline (every worker at the dearest reply, where
+    # that is more than `in_flight`), and the call the baseline and the next experiment
+    # are weighed at (the measured average where it is dearer than `call_typ`).
+    spent: float
+    room: float
+    call_weighed: float
+    # What a budget must hold before the baseline's first call: the re-score's share,
+    # what is spent, the room, and the baseline's uncached calls at `call_weighed`.
     fixed: float
     whole: tuple[float, float]
 
@@ -162,9 +188,13 @@ class TuningEstimate:
 
     def baseline_fits(self, budget: float) -> bool:
         """Whether pass admission starts the baseline under ``budget``, by admission's
-        own test on a run that has spent nothing."""
+        own test on what the ledger holds before it."""
         return pass_fits(
-            0.0, self.in_flight, self.baseline_uncached, self.call_typ, self.loop_cap(budget)
+            self.spent,
+            self.room,
+            self.baseline_uncached,
+            self.call_weighed,
+            self.loop_cap(budget),
         )
 
     @property
@@ -172,13 +202,13 @@ class TuningEstimate:
         """What a budget must hold for the run to be worth starting: the fixed part and
         one typical experiment after it, else the baseline is paid for and the run stops
         before anything can beat it."""
-        return self.fixed + self.experiment
+        return self.fixed + self.experiment_calls[1] * self.call_weighed
 
     def run_fits(self, budget: float) -> bool:
         """Whether ``budget`` pays for the baseline and one typical experiment, by the
-        same test pass admission applies, at the call the ledger starts from."""
+        same test pass admission applies to the baseline, on what the ledger holds."""
         calls = self.baseline_uncached + self.experiment_calls[1]
-        return pass_fits(0.0, self.in_flight, calls, self.call_typ, self.loop_cap(budget))
+        return pass_fits(self.spent, self.room, calls, self.call_weighed, self.loop_cap(budget))
 
 
 def estimate(
@@ -197,11 +227,20 @@ def estimate(
     max_iterations: int,
     patience: int,
     workers: int,
+    sample_records: int = SAMPLE_RECORDS,
+    cap_records: int = CAP_MIN,
+    answer: AnswerSize = ASSUMED_ANSWER,
+    in_factor: float = 1.0,
+    spent: float = 0.0,
+    measured_call: float | None = None,
+    dearest_reply: float = 0.0,
 ) -> TuningEstimate:
     """The run's likely spend from what is in hand before it starts: the starting system
     text, the rendered records of the loop slice, the rest of the holdout and a sample of
-    training rows, the answer tool, the price row, and how many calls a pass sends at
-    once.
+    training rows, the answer tool, the price row, how many calls a pass sends at once,
+    the base sample and its cap (by default those of 200 to 2,000 training rows), the
+    probe's answer size and input factor, and what the run's ledger holds from the probe:
+    the dollars spent, its average call and its dearest reply.
 
     The low end is `patience` experiments at the low call count on the starting prompt,
     with no re-score, since that runs only when a prompt beats the baseline. The high end
@@ -216,21 +255,27 @@ def estimate(
 
     def tokens_in(added_chars: float) -> float:
         text = len(system) + added_chars + record_chars
-        return call_tokens_in(text, tool, provider=provider, model=model)
+        return call_tokens_in(text, tool, in_factor=in_factor)
 
     tin_low = tokens_in(0.0)
     tin_typ = tokens_in(FEW_SHOT_ROWS[0] * example_chars + ADDED_RULE_CHARS[0])
     tin_high = tokens_in(FEW_SHOT_ROWS[1] * example_chars + ADDED_RULE_CHARS[1])
-    out_typ, out_high = float(min(ANSWER_TOKENS, answer_cap)), float(answer_cap)
+    out_typ, out_high = float(min(answer.typical, answer_cap)), float(answer_cap)
 
     most = max(max_iterations, 0)
     experiments = (min(max(patience, 0), most), most)
+    extendable = max(cap_records - sample_records, 0)
+
+    def ranked(end: int) -> int:
+        extended = min(EXTEND_STEPS_PER_VARIANT[end] * STEP, extendable)
+        return round(VARIANTS_PER_EXPERIMENT[end] * (sample_records + extended))
+
     submit_typ = round(SUBMIT_CALLS_PER_RECORD[0] * loop)
     submit_high = round(SUBMIT_CALLS_PER_RECORD[1] * loop)
     per_experiment = (
-        SAMPLE_CALLS[0] + submit_typ,
-        SAMPLE_CALLS[1] + submit_typ,
-        SAMPLE_CALLS[2] + submit_high,
+        ranked(0) + submit_typ,
+        ranked(1) + submit_typ,
+        ranked(2) + submit_high,
     )
     rescore_calls = len(rest_records)
     inspect_high = INSPECT_SESSIONS * INSPECT_CALLS
@@ -241,7 +286,7 @@ def estimate(
 
     if row is None and unpriced_because is None:
         unpriced_because = f"no live price for {model} on {provider}"
-    call_typ = baseline = experiment = rescore = reserve = in_flight = 0.0
+    call_typ = baseline = experiment = rescore = reserve = in_flight = room = weighed = held = 0.0
     call = whole = (0.0, 0.0)
     if row is not None and unpriced_because is None:
         price_in, price_out = row.usd_per_1m_in or 0.0, row.usd_per_1m_out or 0.0
@@ -263,15 +308,15 @@ def estimate(
         # dearest call, or the others beside the pass's own dearest record.
         dearest = max(
             (
-                usd(
-                    call_tokens_in(len(system) + len(r), tool, provider=provider, model=model),
-                    out_high,
-                )
+                usd(call_tokens_in(len(system) + len(r), tool, in_factor=in_factor), out_high)
                 for r in loop_records
             ),
             default=0.0,
         )
         in_flight = max(workers * call_high, (min(workers, loop) - 1) * dearest)
+        room = max(in_flight, max(1, min(workers, loop)) * dearest_reply)
+        weighed = max(call_typ, measured_call or 0.0)
+        held = spent
         whole = (
             baseline + experiments[0] * per_experiment[0] * call_low,
             uncached * usd(tin_low, out_high)
@@ -286,6 +331,10 @@ def estimate(
         tokens_in=(tin_low, tin_high),
         tokens_in_typ=tin_typ,
         tokens_out=(out_typ, out_high),
+        answer_basis=answer.basis,
+        in_factor=in_factor,
+        sample_records=sample_records,
+        cap_records=cap_records,
         baseline_calls=loop,
         baseline_cached=cached,
         experiment_calls=per_experiment,
@@ -301,7 +350,10 @@ def estimate(
         rescore_reserve=reserve,
         workers=workers,
         in_flight=in_flight,
-        fixed=reserve + in_flight + uncached * call_typ,
+        spent=held,
+        room=room,
+        call_weighed=weighed,
+        fixed=reserve + held + room + uncached * weighed,
         whole=whole,
     )
 
@@ -314,13 +366,20 @@ def render(est: TuningEstimate, budget: float | None) -> list[str]:
 
     basis = f"price read live {est.read_on}" if est.priced else f"no dollars: {est.unpriced_because}"
     loop = est.baseline_calls
+    ranked = (
+        f"about {round(VARIANTS_PER_EXPERIMENT[1])} prompts ranked on the same "
+        f"{est.sample_records:,} training records"
+    )
+    if est.cap_records > est.sample_records:
+        ranked += f", close calls extended toward {est.cap_records:,}"
     lines = [
         f"tuning spend estimate, calls to {est.provider} {est.model} only ({basis}):",
+        f"  one answer: about {_tokens(est.tokens_out[0])} ({est.answer_basis}), at most "
+        f"{est.tokens_out[1]:,.0f}",
         f"  baseline: {est.baseline_uncached:,} calls{cost(est.baseline)} "
         f"({est.baseline_cached:,} of {loop:,} already cached)",
         f"  each experiment: about {_about(est.experiment_calls[1])} calls"
-        f"{cost(est.experiment)} (the coder's sample passes over training rows, about "
-        f"{SAMPLE_CALLS[1]} calls, and its submit over the {loop:,}-record slice)",
+        f"{cost(est.experiment)} ({ranked}, and the submit over the {loop:,}-record slice)",
     ]
     if est.rescore_calls:
         lines.append(
@@ -405,8 +464,9 @@ def cached_count(cache_path: Path, keys: Sequence[str]) -> int:
     return sum(1 for key in keys if key in found)
 
 
-def _tokenizer_factor(model: str) -> float:
-    return DENSER_TOKENIZER_FACTOR if model.startswith(DENSER_TOKENIZER) else 1.0
+def _tokens(count: float) -> str:
+    shown = f"{count:,.0f}"
+    return f"{shown} token" if shown == "1" else f"{shown} tokens"
 
 
 def _mean_chars(records: Sequence[str]) -> float:
@@ -427,11 +487,14 @@ def _about(calls: int) -> str:
 
 
 __all__ = [
+    "ASSUMED_ANSWER",
+    "AnswerSize",
     "TuningEstimate",
     "budget_text",
     "cached_count",
     "call_tokens_in",
     "estimate",
+    "in_factor_of",
     "pass_fits",
     "per_call_usd",
     "render",

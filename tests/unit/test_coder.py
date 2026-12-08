@@ -2046,6 +2046,21 @@ def test_a_submit_whose_predictions_a_cell_removed_is_not_scored_from_the_carrie
     assert under_test.calls == 11
 
 
+def test_the_board_a_session_ranked_on_is_kept_with_its_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The live path reads its outputs here, as it reads prompt.json: what the session
+    tried, beside what it submitted."""
+    cells = ("rank(BASE)", "submit(best())")
+
+    out, under_test, _, _ = _budget_session(tmp_path, monkeypatch, cells)
+
+    assert out.result.error is None
+    board = [json.loads(line) for line in out.result.artifacts[codegen.BOARD_JSONL].splitlines()]
+    assert [(row["verdict"], row["n"], row["score"]) for row in board] == [("base", 32, 1.0)]
+    assert under_test.calls == 32 + 8
+
+
 def test_a_sample_too_big_for_what_is_left_leaves_the_session_its_submit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

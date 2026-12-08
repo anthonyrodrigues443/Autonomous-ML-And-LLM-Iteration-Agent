@@ -115,6 +115,7 @@ def build(
     loop_best: Any = _BY_SCORES,
     baseline_records: int | None = None,
     tuning: dict[str, Any] | None = None,
+    call: dict[str, Any] | None = None,
 ) -> str:
     """Render the whole record. Pure, so it is testable without a run.
 
@@ -125,6 +126,7 @@ def build(
     only number here a user should put in a sentence. `serving` is the winner's
     serving profile, what it costs a month to run at the request rate, with its basis.
     `tuning` is what the run spent calling the model under test, never the harness.
+    `call` is the settings every call to it was sent with (`CallSettings.as_dict()`).
     """
     entries: list[dict[str, Any]] = [
         {
@@ -178,6 +180,8 @@ def build(
         "direction": direction,
         "model_under_test": model_under_test,
     }
+    if call is not None:
+        document["call"] = dict(call)
     if final_score is not None:
         document["best_score_on_full_holdout"] = round(float(final_score["score"]), 4)
         document["full_holdout_records"] = int(final_score["n"])

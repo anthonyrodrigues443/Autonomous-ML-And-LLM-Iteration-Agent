@@ -42,11 +42,22 @@ def test_run_help_says_what_the_tuning_budget_counts() -> None:
     said = " ".join("".join(c for c in result.output if c not in "│╭╰─╮╯").split())
     assert "--tuning-budget" in said
     assert (
-        "Dollars this run may spend calling the model under test: the baseline, every sample "
-        "and submit, and the winner's re-score, not the harness."
+        "Dollars this run may spend calling the model under test: the probe, the baseline, "
+        "every rank and submit, and the winner's re-score, not the harness."
     ) in said
     assert 'a run on a terminal waits for "tuning $N" to raise it' in said
     assert "A paid API whose price page lists the model only." in said
+
+
+def test_run_help_says_what_the_settings_of_the_model_under_test_are() -> None:
+    result = CliRunner(env={"COLUMNS": "1000"}).invoke(app, ["run", "--help"])
+    assert result.exit_code == 0
+    said = " ".join("".join(c for c in result.output if c not in "│╭╰─╮╯").split())
+    assert (
+        "Prompt runs only: the most the model under test may write for one record, its "
+        "thinking included. Default 64 for a label or a number, 512 for free text."
+    ) in said
+    assert "none | low | medium | high | xhigh | max. Only none" in said
 
 
 def test_setup_saves_local_defaults(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

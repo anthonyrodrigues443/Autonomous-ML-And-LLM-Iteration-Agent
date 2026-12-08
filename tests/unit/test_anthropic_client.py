@@ -150,6 +150,38 @@ def test_a_model_that_cannot_be_forced_or_stop_thinking_is_asked_nothing_it_refu
     assert not {"thinking", "temperature", "extra_body"} & set(params)
 
 
+@pytest.mark.parametrize("model", claude_models.RUNS)
+def test_a_prompt_runs_own_settings_send_claude_no_temperature(
+    monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    """The settings a run resolves for each Claude it calls, through the runtime to this
+    client: no temperature in any form, Haiku 4.5 included, whose rules take one."""
+    from iterate.core import call_settings, prompt_runtime
+    from iterate.core.prompting import Prompt
+
+    settings = call_settings.resolve(
+        call_settings.AskedSettings(),
+        call_settings.rules_for_run("anthropic", model),
+        default_cap=64,
+        think_cap=call_settings.THINK_CAP,
+    )
+    client, sent = _client(monkeypatch, model, _reply(_tool_use("ironic")))
+
+    answers = prompt_runtime.ask(
+        Prompt(system="Say whether the tweet is ironic.", user_template="{input}"),
+        [{"text": "love waiting 3 hours at the dentist"}],
+        client_factory=lambda: client,
+        columns=["text"],
+        labels=["ironic", "not ironic"],
+        settings=settings,
+    )
+
+    assert answers == ["ironic"]
+    (params,) = sent
+    assert not {"temperature", "extra_body"} & set(params)
+    assert params["max_tokens"] == 64
+
+
 def test_a_prompt_run_calls_only_the_families_it_knows_can_answer_in_64_tokens() -> None:
     assert claude_models.RUNS == (
         "claude-haiku-4-5",
