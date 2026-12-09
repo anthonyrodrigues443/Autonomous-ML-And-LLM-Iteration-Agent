@@ -6,7 +6,7 @@ no SDK.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
@@ -14,7 +14,9 @@ if TYPE_CHECKING:
     from datetime import date
 
 EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
-THINK_CAP = 1024
+# The room for a label or a number, and for free text, where the model calls the answer
+# tool itself and so may think or write before it calls it.
+THINK_CAP = 512
 THINK_CAP_FREE_TEXT = 2048
 ThinkingOff = Literal["not_needed", "disabled", "between_tools", "cannot"]
 
@@ -182,7 +184,9 @@ def resolve(
     thinks at the lowest effort it takes where it cannot. Thinking off forces the answer
     tool, except with between_tools, which thinks between tool calls and so takes no
     forced tool. A model that thinks first is asked with tool_choice auto and a strict
-    answer tool, and given ``think_cap`` tokens unless the flag gives a cap.
+    answer tool. Every shape with tool_choice auto is given ``think_cap`` tokens unless
+    the flag gives a cap, since the model may write before it calls the tool; a forced
+    tool gets ``default_cap``.
     """
     effort = asked.effort
     temperature = 0.0 if rules.takes_temperature else None
@@ -219,7 +223,7 @@ def resolve(
         )
     between = rules.thinking_off == "between_tools"
     return CallSettings(
-        max_tokens=_cap(asked, rules, default_cap),
+        max_tokens=_cap(asked, rules, think_cap if between else default_cap),
         temperature=temperature,
         thinking=None if rules.thinking_off == "not_needed" else rules.thinking_off,
         tool="auto" if between else "forced",
@@ -242,6 +246,15 @@ def _thinks_first(
         tool="auto",
         strict=True,
     )
+
+
+def tool_left_to_model(
+    settings: CallSettings, asked: AskedSettings, rules: ModelRules, *, think_cap: int
+) -> CallSettings:
+    """``settings`` with tool_choice auto and a strict answer tool, for a model that does
+    not take the tool forced, and the room every shape with tool_choice auto gets, or
+    SettingsRefused."""
+    return replace(settings, tool="auto", strict=True, max_tokens=_cap(asked, rules, think_cap))
 
 
 def lower_effort_taken(settings: CallSettings, rules: ModelRules | None = None) -> bool:
@@ -287,4 +300,5 @@ __all__ = [
     "lower_effort_taken",
     "resolve",
     "rules_for_run",
+    "tool_left_to_model",
 ]

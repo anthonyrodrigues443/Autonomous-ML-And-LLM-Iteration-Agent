@@ -57,7 +57,8 @@ def test_run_help_says_what_the_settings_of_the_model_under_test_are() -> None:
     assert (
         "Prompt runs only: the most the model under test may write for one record, its "
         "thinking included. Default 64 for a label or a number and 512 for free text, or "
-        "1,024 and 2,048 for a model that thinks first."
+        "512 and 2,048 where the model is left to call the answer tool itself, as a model "
+        "that thinks first is."
     ) in said
     assert (
         "none | low | medium | high | xhigh | max. none turns thinking off and forces the "

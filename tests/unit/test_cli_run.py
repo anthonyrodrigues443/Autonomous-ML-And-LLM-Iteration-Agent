@@ -2169,17 +2169,17 @@ def test_a_harness_that_cannot_run_the_loop_is_refused_before_anything_is_writte
     [
         (
             "claude-opus-5-5",
-            "claude-opus-5-5: tool auto (strict), thinks first at effort low, up to 1,024 "
+            "claude-opus-5-5: tool auto (strict), thinks first at effort low, up to 512 "
             "tokens; rules from the Models API",
         ),
         (
             "claude-fable-5-2",
-            "claude-fable-5-2: tool auto (strict), thinks first at effort low, up to 1,024 "
+            "claude-fable-5-2: tool auto (strict), thinks first at effort low, up to 512 "
             "tokens; rules from the Models API",
         ),
         (
             "claude-sonnet-5-5",
-            "claude-sonnet-5-5: tool auto (strict), thinks only between tool calls, up to 64 "
+            "claude-sonnet-5-5: tool auto (strict), thinks only between tool calls, up to 512 "
             "tokens; rules from the Models API",
         ),
         (
@@ -2338,7 +2338,7 @@ def test_an_effort_a_claude_record_lists_is_taken_with_room_to_think(
     )
     assert result.exit_code == 0, result.output
     assert built["settings"] == CallSettings(
-        max_tokens=1024,
+        max_tokens=512,
         temperature=None,
         effort="high",
         thinking="adaptive",
@@ -2346,7 +2346,7 @@ def test_an_effort_a_claude_record_lists_is_taken_with_room_to_think(
         strict=True,
     )
     assert (
-        "claude-haiku-5-5: tool auto (strict), thinks first at effort high, up to 1,024 tokens"
+        "claude-haiku-5-5: tool auto (strict), thinks first at effort high, up to 512 tokens"
     ) in _said(result)
 
 
@@ -5308,8 +5308,9 @@ def test_a_claude_that_refuses_a_forced_tool_is_asked_auto_from_the_probe_on(
     assert sent[1]["tools"][0]["strict"] is True
     assert sent[1]["tools"][0]["input_schema"]["additionalProperties"] is False
     assert sent[1]["thinking"] == {"type": "disabled"}
+    # With the tool left to it, it gets the room every shape with tool_choice auto gets.
     auto = CallSettings(
-        max_tokens=64, temperature=None, thinking="disabled", tool="auto", strict=True
+        max_tokens=512, temperature=None, thinking="disabled", tool="auto", strict=True
     )
     assert built["settings"] == auto
     meta = json.loads(built["loop"]["target"].meta_json())
@@ -5317,9 +5318,9 @@ def test_a_claude_that_refuses_a_forced_tool_is_asked_auto_from_the_probe_on(
     said = _said(result)
     assert (
         "probe: claude-opus-4-8 does not take a forced answer tool (a 400, not billed), so the "
-        "run asks it with tool_choice auto and a strict answer tool"
+        "run asks it with tool_choice auto and a strict answer tool, up to 512 tokens"
     ) in said
-    assert "probe: 1 call on a training record, 12 tokens out of 64" in said
+    assert "probe: 1 call on a training record, 12 tokens out of 512" in said
     # A kernel reads the settings from meta.json and sends what the probe settled.
     kernel_ask = make_ask(
         columns=["text"],
@@ -5438,10 +5439,10 @@ def test_a_run_again_in_the_same_folder_judges_a_cached_probe_refusal_as_the_fir
     ("model", "effort", "advice"),
     [
         # Low is the lowest it takes, and it cannot turn its thinking off.
-        ("claude-opus-5-5", None, "such as 8192. The probe made 1 call"),
-        ("claude-opus-5-5", "high", "such as 8192, or a lower --target-effort. The probe"),
+        ("claude-opus-5-5", None, "such as 4096. The probe made 1 call"),
+        ("claude-opus-5-5", "high", "such as 4096, or a lower --target-effort. The probe"),
         # At low it can still turn its thinking off with none.
-        ("claude-haiku-5-5", "low", "such as 8192, or a lower --target-effort. The probe"),
+        ("claude-haiku-5-5", "low", "such as 4096, or a lower --target-effort. The probe"),
     ],
 )
 def test_a_claude_probe_that_thinks_until_the_cap_names_the_effort_only_where_it_can_drop(
@@ -5456,7 +5457,7 @@ def test_a_claude_probe_that_thinks_until_the_cap_names_the_effort_only_where_it
     def cut(params: dict[str, Any]) -> Any:
         reply = _claude_says(stop="max_tokens")
         reply.usage = SimpleNamespace(
-            input_tokens=900, output_tokens=1024, output_tokens_details={"thinking_tokens": 1024}
+            input_tokens=900, output_tokens=512, output_tokens_details={"thinking_tokens": 512}
         )
         return reply
 
@@ -5472,10 +5473,40 @@ def test_a_claude_probe_that_thinks_until_the_cap_names_the_effort_only_where_it
     )
     said = _refused_after_probe(result, tmp_path)
     assert (
-        f"probe: anthropic {model} wrote all 1024 tokens an answer is allowed on one training "
+        f"probe: anthropic {model} wrote all 512 tokens an answer is allowed on one training "
         f"record, so its answers would be cut. Pass a larger --target-max-tokens, {advice}"
     ) in said
     assert len(sent) == 1
+
+
+def test_a_claude_probe_that_writes_until_the_cap_with_the_tool_its_own_is_asked_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sonnet 5.5 is left to call the tool and thinks only between tool calls: text before
+    the call that the cap cuts is cut again, so it is not asked again, and it has no lower
+    effort to name."""
+    from types import SimpleNamespace
+
+    def writes(params: dict[str, Any]) -> Any:
+        reply = _claude_says(stop="max_tokens")
+        reply.content = [SimpleNamespace(type="text", text="This comment is")]
+        reply.usage = SimpleNamespace(input_tokens=900, output_tokens=params["max_tokens"])
+        return reply
+
+    sent = _claude_sdk(monkeypatch, writes)
+    result, _ = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        ["--target-backend", "anthropic", "--target-model", "claude-sonnet-5-5"],
+        env={"ANTHROPIC_API_KEY": "sk-ant-env"},
+    )
+    said = _refused_after_probe(result, tmp_path)
+    assert (
+        "probe: anthropic claude-sonnet-5-5 wrote all 512 tokens an answer is allowed on one "
+        "training record, so its answers would be cut. Pass a larger --target-max-tokens, "
+        "such as 4096. The probe made 1 call"
+    ) in said
+    assert [p["max_tokens"] for p in sent] == [512]
 
 
 def test_the_serving_wall_prices_the_starting_prompt_from_the_probes_tokens(

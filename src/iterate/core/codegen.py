@@ -500,7 +500,7 @@ def _fill(prompt, rows):
 def _answers_on(prompt, rows, after=0):
     out, stats = _ask_with_stats(prompt, _pristine_inputs['X_train'].iloc[rows],
                                  strict=False, after=after)
-    # A refusal or a reply cut while thinking is the prompt's to fix, so it is said.
+    # A refusal or a reply cut at the cap is the prompt's to fix, so it is said.
     if stats.refusals or stats.cut:
         print('ask:', stats.summary())
     _held.setdefault(_pid(prompt), {}).update(zip(rows, out))

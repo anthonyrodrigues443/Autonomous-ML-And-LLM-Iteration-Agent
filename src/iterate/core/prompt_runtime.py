@@ -157,7 +157,8 @@ class AskStats:
     # Records the provider's safety check declined, by the category it named. Each is
     # scored unparseable and never asked again.
     refusals: dict[str, int] = field(default_factory=dict)
-    # Records whose reply the model spent thinking until the cap cut it.
+    # Records whose reply the cap cut where the same cap cuts it again: the model thought,
+    # or was left to call the answer tool itself.
     cut: int = 0
     # A lower --target-effort is one the pass's settings can take.
     lower_effort: bool = False
@@ -172,10 +173,7 @@ class AskStats:
             named = ", ".join(f"{n} {c}" for c, n in sorted(self.refusals.items()))
             parts.append(f"{sum(self.refusals.values())} refused by Claude ({named})")
         if self.cut:
-            parts.append(
-                f"{self.cut} cut at the answer cap while thinking "
-                f"({_cut_remedy(self.lower_effort)})"
-            )
+            parts.append(f"{self.cut} cut at the answer cap ({_cut_remedy(self.lower_effort)})")
         said = ", ".join(parts)
         if _REASONING_EXTRACTION in self.refusals:
             said += (
@@ -572,7 +570,7 @@ class _Asked(NamedTuple):
     landed: bool = False
     # The category the provider's safety check named, where it declined the record.
     refusal: str | None = None
-    # The model thought until the cap cut its reply.
+    # The cap cut the reply, and the same cap cuts it again.
     cut: bool = False
 
 
@@ -613,8 +611,9 @@ def _one(
     included: each was billed. With no ``settings`` the request is Day 7's.
 
     A refusal is not asked again: resent, it is refused again, and billed again. Nor is
-    a reply the model spent thinking until the cap cut it, which the same cap cuts again,
-    or a forced answer tool the model does not take (Anthropic's free 400).
+    a reply the cap cut where the model thought or was left to call the answer tool
+    itself, which the same cap cuts again, or a forced answer tool the model does not
+    take (Anthropic's free 400).
     """
     messages = [
         Message(role="system", content=prompt.system),
@@ -680,12 +679,16 @@ def _one(
             return _Asked(
                 answer, prompt_tokens, completion_tokens, None, True, served, served is None, True
             )
-        if reply.finish_reason in _CUT and reply.usage.thinking_tokens:
+        thought = reply.usage.thinking_tokens > 0
+        if reply.finish_reason in _CUT and (
+            thought or (settings is not None and settings.tool == "auto")
+        ):
             return _Asked(
                 UNPARSEABLE,
                 prompt_tokens,
                 completion_tokens,
-                f"the model thought until the {cap}-token cap and its answer was cut: "
+                f"the model {'thought' if thought else 'wrote'} until the {cap}-token cap and "
+                "its answer was cut: "
                 + _cut_remedy(settings is not None and lower_effort_taken(settings)),
                 True,
                 served,

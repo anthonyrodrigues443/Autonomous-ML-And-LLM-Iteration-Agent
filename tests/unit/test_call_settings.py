@@ -84,7 +84,7 @@ def test_as_dict_holds_every_field_and_the_version_in_sorted_order() -> None:
         CallSettings(max_tokens=64),
         CallSettings(max_tokens=512, temperature=None, thinking="disabled"),
         CallSettings(
-            max_tokens=1024,
+            max_tokens=512,
             temperature=None,
             effort="low",
             thinking="adaptive",
@@ -177,7 +177,7 @@ def test_a_temperature_not_sent_adds_only_the_temperature() -> None:
 
 def test_every_field_that_differs_is_added_with_this_requests_value() -> None:
     settings = CallSettings(
-        max_tokens=1024,
+        max_tokens=512,
         temperature=None,
         effort="low",
         thinking="adaptive",
@@ -187,7 +187,7 @@ def test_every_field_that_differs_is_added_with_this_requests_value() -> None:
 
     assert settings.key_fields(CallSettings(max_tokens=64)) == {
         "effort": "low",
-        "max_tokens": 1024,
+        "max_tokens": 512,
         "strict": True,
         "temperature": None,
         "thinking": "adaptive",
@@ -222,7 +222,10 @@ def test_haiku_4_5_leaves_day_7s_cache_since_it_is_no_longer_sent_a_temperature(
 @pytest.mark.parametrize(
     ("model", "changed"),
     [
-        ("claude-sonnet-5-5", {"thinking": "between_tools", "tool": "auto", "strict": True}),
+        (
+            "claude-sonnet-5-5",
+            {"max_tokens": THINK_CAP, "thinking": "between_tools", "tool": "auto", "strict": True},
+        ),
         (
             "claude-opus-5-5",
             {
@@ -405,14 +408,35 @@ def test_no_flags_on_a_claude_that_thinks_turns_thinking_off_and_sends_no_temper
 
 
 def test_a_model_whose_lowest_setting_is_between_tools_gets_it_with_a_strict_auto_tool() -> None:
-    """It thinks between tool calls, so a forced tool is not taken."""
+    """It thinks between tool calls, so a forced tool is not taken, and with the tool its
+    own to call it gets the room a model that thinks first gets."""
     rules = ModelRules(thinking_off="between_tools", takes_temperature=False)
 
     settings = resolve(AskedSettings(), rules, default_cap=64, think_cap=THINK_CAP)
 
     assert settings == CallSettings(
-        max_tokens=64, temperature=None, thinking="between_tools", tool="auto", strict=True
+        max_tokens=THINK_CAP,
+        temperature=None,
+        thinking="between_tools",
+        tool="auto",
+        strict=True,
     )
+
+
+def test_a_between_tools_model_gets_the_free_text_room_on_free_text() -> None:
+    rules = ModelRules(thinking_off="between_tools", takes_temperature=False)
+
+    settings = resolve(AskedSettings(), rules, default_cap=512, think_cap=THINK_CAP_FREE_TEXT)
+
+    assert (settings.max_tokens, settings.tool) == (THINK_CAP_FREE_TEXT, "auto")
+
+
+def test_a_between_tools_model_takes_the_cap_the_flag_gives() -> None:
+    rules = ModelRules(thinking_off="between_tools", takes_temperature=False)
+
+    settings = resolve(AskedSettings(max_tokens=64), rules, default_cap=64, think_cap=THINK_CAP)
+
+    assert (settings.max_tokens, settings.tool) == (64, "auto")
 
 
 def test_a_cap_given_by_flag_is_the_cap() -> None:
@@ -518,7 +542,7 @@ _THINKS_LOW = CallSettings(
         (
             "claude-sonnet-5-5",
             CallSettings(
-                max_tokens=64,
+                max_tokens=THINK_CAP,
                 temperature=None,
                 thinking="between_tools",
                 tool="auto",
@@ -611,6 +635,50 @@ def test_none_on_sonnet_5_5_is_between_tools() -> None:
     ) == _resolved("anthropic", "claude-sonnet-5-5")
 
 
+@pytest.mark.parametrize(("flag", "cap"), [(None, THINK_CAP), (64, 64)])
+def test_a_forced_tool_refused_moves_to_a_strict_auto_tool_with_the_think_cap(
+    flag: int | None, cap: int
+) -> None:
+    from iterate.core.call_settings import tool_left_to_model
+
+    rules = ModelRules(thinking_off="disabled", takes_temperature=False, max_output=128_000)
+    asked = AskedSettings(max_tokens=flag)
+    forced = resolve(asked, rules, default_cap=64, think_cap=THINK_CAP)
+
+    auto = tool_left_to_model(forced, asked, rules, think_cap=THINK_CAP)
+
+    assert forced.tool == "forced"
+    assert auto == dataclasses.replace(forced, tool="auto", strict=True, max_tokens=cap)
+
+
+def test_a_think_cap_over_what_the_model_writes_is_refused_when_the_tool_moves_to_auto() -> None:
+    from iterate.core.call_settings import tool_left_to_model
+
+    rules = ModelRules(thinking_off="disabled", takes_temperature=False, max_output=256)
+    forced = resolve(AskedSettings(), rules, default_cap=64, think_cap=THINK_CAP)
+
+    with pytest.raises(SettingsRefused) as refused:
+        tool_left_to_model(forced, AskedSettings(), rules, think_cap=THINK_CAP)
+
+    assert str(refused.value) == (
+        "an answer allowed 512 tokens is more than the 256 this model writes; "
+        "pass --target-max-tokens 256 or less"
+    )
+
+
+def test_sonnet_5_5_with_no_flags_is_between_tools_auto_strict_at_512() -> None:
+    """It writes before it calls the tool, so it gets the think cap, not the 64 tokens a
+    forced tool gets."""
+    settings = _resolved("anthropic", "claude-sonnet-5-5")
+
+    assert (settings.thinking, settings.tool, settings.strict, settings.max_tokens) == (
+        "between_tools",
+        "auto",
+        True,
+        512,
+    )
+
+
 def test_a_cap_above_what_the_record_says_the_model_writes_is_refused() -> None:
     with pytest.raises(SettingsRefused) as refused:
         _resolved("anthropic", "claude-haiku-4-5", asked=AskedSettings(max_tokens=64_001))
@@ -642,7 +710,7 @@ def test_a_refusal_is_a_value_error_for_the_cli_to_turn_into_a_bad_parameter() -
 
 def test_the_effort_levels_and_the_room_to_think() -> None:
     assert EFFORTS == ("none", "low", "medium", "high", "xhigh", "max")
-    assert (THINK_CAP, THINK_CAP_FREE_TEXT) == (1024, 2048)
+    assert (THINK_CAP, THINK_CAP_FREE_TEXT) == (512, 2048)
 
 
 # ─── what the start line says ────────────────────────────────────────────────
@@ -663,13 +731,13 @@ def test_claude_is_described_with_its_tool_and_no_temperature(model: str) -> Non
 
 def test_a_model_that_thinks_first_is_described_as_the_plan_words_it() -> None:
     assert _resolved("anthropic", "claude-opus-5-5").describe() == (
-        "tool auto (strict), thinks first at effort low, up to 1,024 tokens"
+        "tool auto (strict), thinks first at effort low, up to 512 tokens"
     )
 
 
 def test_between_tools_is_described() -> None:
     assert _resolved("anthropic", "claude-sonnet-5-5").describe() == (
-        "tool auto (strict), thinks only between tool calls, up to 64 tokens"
+        "tool auto (strict), thinks only between tool calls, up to 512 tokens"
     )
 
 
@@ -710,7 +778,7 @@ def test_an_effort_of_none_says_thinking_off_only_with_the_field_that_turns_it_o
 
 def test_a_described_setting_has_no_dash_between_its_words() -> None:
     settings = CallSettings(
-        max_tokens=1024,
+        max_tokens=512,
         temperature=None,
         effort="low",
         thinking="adaptive",

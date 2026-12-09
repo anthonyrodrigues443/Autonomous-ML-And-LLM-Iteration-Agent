@@ -52,7 +52,7 @@ if TYPE_CHECKING:
     from iterate.adapters.data.workspace import Sides
     from iterate.core.agent_loop import TuningTopUp
     from iterate.core.api_prices import NoLivePrice
-    from iterate.core.call_settings import CallSettings, ModelRules
+    from iterate.core.call_settings import AskedSettings, CallSettings, ModelRules
     from iterate.core.interactive import RunController
     from iterate.core.linker import Linker
     from iterate.core.memory import Memory
@@ -891,8 +891,8 @@ def run(
         min=1,
         help="Prompt runs only: the most the model under test may write for one record, "
         "its thinking included. Default 64 for a label or a number and 512 for free text, "
-        "or 1,024 and 2,048 for a model that thinks first. Checked by the probe call "
-        "before the run.",
+        "or 512 and 2,048 where the model is left to call the answer tool itself, as a "
+        "model that thinks first is. Checked by the probe call before the run.",
     ),
     target_effort: str | None = typer.Option(
         None,
@@ -2752,7 +2752,7 @@ def _under_test_line(settled: UnderTest) -> str:
 def _settings_line(asking: _Asking) -> str:
     """How every record is asked: the answer tool, the thinking, the cap, and where the
     rules came from, e.g. 'claude-opus-5-5: tool auto (strict), thinks first at effort
-    low, up to 1,024 tokens; rules from the Models API'."""
+    low, up to 512 tokens; rules from the Models API'."""
     from iterate.llm import factory
 
     claude = factory.wire_of(asking.under_test.name) == "anthropic"
@@ -3210,6 +3210,10 @@ class _Asking:
     default_cap: int
     # What the model takes, which the settings were resolved against.
     rules: ModelRules
+    # What the flags asked, and the room a shape with tool_choice auto gets: what the
+    # settings are resolved from again when the probe finds the forced tool refused.
+    asked: AskedSettings
+    think_cap: int
 
     @property
     def tool(self) -> ToolSpec:
@@ -3303,18 +3307,13 @@ def _settle_asking(
     labels = label_set(dataset, warn=False) if kind == "classification" else None
     numeric = numeric_range(dataset) if kind == "regression" else None
     default_cap = _answer_cap(labels, numeric)
+    think_cap = call_settings.THINK_CAP if labels or numeric else call_settings.THINK_CAP_FREE_TEXT
+    asked = call_settings.AskedSettings(max_tokens=max_tokens, effort=effort)
     try:
         rules = call_settings.rules_for_run(
             factory.provider_name(backend, under_test.base_url), model, card=card
         )
-        settings = call_settings.resolve(
-            call_settings.AskedSettings(max_tokens=max_tokens, effort=effort),
-            rules,
-            default_cap=default_cap,
-            think_cap=(
-                call_settings.THINK_CAP if labels or numeric else call_settings.THINK_CAP_FREE_TEXT
-            ),
-        )
+        settings = call_settings.resolve(asked, rules, default_cap=default_cap, think_cap=think_cap)
     except call_settings.SettingsRefused as exc:
         raise typer.BadParameter(str(exc)) from exc
     prompt = (
@@ -3333,6 +3332,8 @@ def _settle_asking(
         settings=settings,
         default_cap=default_cap,
         rules=rules,
+        asked=asked,
+        think_cap=think_cap,
     )
 
 
@@ -3556,7 +3557,7 @@ def _probe_target(
     settings, so no session sends the forced shape again. A refusal is reported and the
     run goes on, unless it is a reasoning_extraction refusal of the starting prompt."""
     from iterate.core import tuning
-    from iterate.core.call_settings import lower_effort_taken
+    from iterate.core.call_settings import SettingsRefused, lower_effort_taken, tool_left_to_model
     from iterate.core.prompt_runtime import (
         NO_REPLY,
         UNPARSEABLE,
@@ -3606,11 +3607,21 @@ def _probe_target(
         and factory.wire_of(asking.under_test.name) == "anthropic"
         and any(claude_models.forced_tool_refused(error) for error in stats.errors)
     ):
+        try:
+            auto = tool_left_to_model(
+                settings, asking.asked, asking.rules, think_cap=asking.think_cap
+            )
+        except SettingsRefused as exc:
+            _refuse_after_probe(
+                ledger,
+                f"probe: {asking.model} does not take a forced answer tool, and {exc}. "
+                f"{_probe_spend(plan, ledger.totals())[1]}",
+            )
         _dim(
             f"probe: {asking.model} does not take a forced answer tool (a 400, not billed), "
-            "so the run asks it with tool_choice auto and a strict answer tool"
+            "so the run asks it with tool_choice auto and a strict answer tool, up to "
+            f"{auto.max_tokens:,} tokens"
         )
-        auto = dataclasses.replace(settings, tool="auto", strict=True)
         return _probe_target(
             dataclasses.replace(asking, settings=auto),
             sample,

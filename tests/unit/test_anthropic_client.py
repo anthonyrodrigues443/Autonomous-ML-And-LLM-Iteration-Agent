@@ -175,7 +175,7 @@ def test_sonnet_5_5_is_sent_between_tools_with_a_strict_tool_it_calls_itself(
         _reply(_tool_use("ironic")),
         settings=_settings("claude-sonnet-5-5"),
     )
-    client.chat(_ASK, tools=[_TOOL], temperature=0.0, max_tokens=64)
+    client.chat(_ASK, tools=[_TOOL], temperature=0.0, max_tokens=THINK_CAP)
     (params,) = sent
     assert params["thinking"] == {"type": "between_tools"}
     assert params["tool_choice"] == {"type": "auto", "disable_parallel_tool_use": True}
@@ -196,7 +196,7 @@ def test_a_claude_that_cannot_stop_thinking_thinks_first_at_effort_low(
     assert params["output_config"] == {"effort": "low"}
     assert params["tool_choice"] == {"type": "auto", "disable_parallel_tool_use": True}
     assert params["tools"][0]["strict"] is True
-    assert params["max_tokens"] == 1024
+    assert params["max_tokens"] == 512
     assert not {"temperature", "extra_body", "timeout"} & set(params)
 
 
@@ -466,7 +466,7 @@ def test_the_thinking_tokens_are_read_on_whichever_sdk_line_is_installed(
         usage={"input_tokens": 500, "output_tokens": 300, "output_tokens_details": {"thinking_tokens": 250}},
     )
     client, _ = _client(monkeypatch, "claude-opus-5-5", reply)
-    answer = client.chat(_ASK, tools=[_TOOL], max_tokens=1024)
+    answer = client.chat(_ASK, tools=[_TOOL], max_tokens=512)
     assert (answer.usage.completion_tokens, answer.usage.thinking_tokens) == (300, 250)
     assert answer.tool_calls[0].arguments == {"value": "ironic"}
 
@@ -482,7 +482,7 @@ def test_the_thinking_tokens_are_read_as_either_sdk_line_holds_them(
     reply = _reply(_tool_use("ironic"))
     reply.usage.output_tokens_details = details
     client, _ = _client(monkeypatch, "claude-opus-5-5", reply)
-    assert client.chat(_ASK, tools=[_TOOL], max_tokens=1024).usage.thinking_tokens == 250
+    assert client.chat(_ASK, tools=[_TOOL], max_tokens=512).usage.thinking_tokens == 250
 
 
 def test_a_refusal_off_the_wire_names_a_category_the_older_sdk_does_not_type(
@@ -494,7 +494,7 @@ def test_a_refusal_off_the_wire_names_a_category_the_older_sdk_does_not_type(
         usage={"input_tokens": 500, "output_tokens": 3},
     )
     client, _ = _client(monkeypatch, "claude-opus-5-5", reply)
-    answer = client.chat(_ASK, tools=[_TOOL], max_tokens=1024)
+    answer = client.chat(_ASK, tools=[_TOOL], max_tokens=512)
     assert (answer.refusal, answer.usage.thinking_tokens) == ("frontier_llm", 0)
 
 

@@ -2005,12 +2005,15 @@ def test_any_setting_that_is_not_day_7s_files_the_answer_apart() -> None:
 @pytest.mark.parametrize(
     ("model", "filed"),
     [
-        ("claude-sonnet-5-5", {"thinking": "between_tools", "tool": "auto", "strict": True}),
+        (
+            "claude-sonnet-5-5",
+            {"max_tokens": 512, "thinking": "between_tools", "tool": "auto", "strict": True},
+        ),
         (
             "claude-opus-5-5",
             {
                 "effort": "low",
-                "max_tokens": 1024,
+                "max_tokens": 512,
                 "strict": True,
                 "thinking": "adaptive",
                 "tool": "auto",
@@ -2020,7 +2023,7 @@ def test_any_setting_that_is_not_day_7s_files_the_answer_apart() -> None:
             "claude-fable-5-2",
             {
                 "effort": "low",
-                "max_tokens": 1024,
+                "max_tokens": 512,
                 "strict": True,
                 "thinking": "adaptive",
                 "tool": "auto",
@@ -2047,7 +2050,7 @@ def test_a_claude_day_7_never_called_files_its_answers_under_its_own_shape(
 def test_an_effort_level_on_a_claude_day_7_called_files_its_answers_apart(model: str) -> None:
     assert _day8_call("anthropic", None, model, effort="low") == {
         "effort": "low",
-        "max_tokens": 1024,
+        "max_tokens": 512,
         "strict": True,
         "thinking": "adaptive",
         "tool": "auto",
@@ -2301,7 +2304,7 @@ def test_the_session_scorer_is_evaluates_number_higher_always_better(
     assert scorer_for(metric, kind, median=median)(truth, answers) == pytest.approx(sign * expected)
 
 
-# ─── a refusal and a reply cut while thinking (v0.7 Day 8) ──────────────────
+# ─── a refusal and a reply cut at the cap (v0.7 Day 8) ──────────────────────
 
 
 def _refused(category: str | None, *, tokens: tuple[int, int] = (400, 3)) -> ChatResponse:
@@ -2313,7 +2316,7 @@ def _refused(category: str | None, *, tokens: tuple[int, int] = (400, 3)) -> Cha
     )
 
 
-def _cut_while_thinking(cap: int = 1024) -> ChatResponse:
+def _cut_while_thinking(cap: int = 512) -> ChatResponse:
     return ChatResponse(
         model="claude-opus-5-5",
         finish_reason="max_tokens",
@@ -2411,7 +2414,7 @@ def test_a_reply_cut_while_thinking_is_not_asked_again_and_names_what_lifts_it(
     from iterate.core.call_settings import CallSettings
 
     settings = CallSettings(
-        max_tokens=1024,
+        max_tokens=512,
         temperature=None,
         effort=effort,
         thinking="adaptive",
@@ -2435,9 +2438,75 @@ def test_a_reply_cut_while_thinking_is_not_asked_again_and_names_what_lifts_it(
     assert len(client.calls) == 1
     assert stats.cut == 1
     assert stats.errors == [
-        f"the model thought until the 1024-token cap and its answer was cut: {remedy}"
+        f"the model thought until the 512-token cap and its answer was cut: {remedy}"
     ]
-    assert stats.summary().endswith(f"1 cut at the answer cap while thinking ({remedy})")
+    assert stats.summary().endswith(f"1 cut at the answer cap ({remedy})")
+
+
+def _cut_writing(cap: int = 512) -> ChatResponse:
+    """A reply that wrote text up to the cap, with no thinking and no tool call."""
+    return ChatResponse(
+        model="claude-sonnet-5-5",
+        content="This tweet uses a sarcastic tone, since",
+        finish_reason="max_tokens",
+        usage=Usage(prompt_tokens=400, completion_tokens=cap),
+    )
+
+
+def test_a_reply_cut_with_the_tool_left_to_the_model_is_not_asked_again() -> None:
+    """With tool_choice auto the model writes before it calls the tool, and the same cap
+    cuts it again: one call, counted once, and no --target-effort, which between_tools
+    has no lower level of."""
+    from iterate.core.call_settings import CallSettings
+
+    settings = CallSettings(
+        max_tokens=512, temperature=None, thinking="between_tools", tool="auto", strict=True
+    )
+    client = FakeClient([_cut_writing(), _tool_reply("toxic")])
+    stats = AskStats()
+
+    answers = ask(
+        PROMPT,
+        ROWS[:1],
+        client_factory=lambda: client,
+        columns=["text"],
+        labels=LABELS,
+        stats=stats,
+        settings=settings,
+    )
+
+    assert answers == [UNPARSEABLE]
+    assert len(client.calls) == 1
+    assert (stats.cut, stats.unparseable, stats.calls) == (1, 1, 1)
+    assert (stats.prompt_tokens, stats.completion_tokens) == (400, 512)
+    assert stats.errors == [
+        "the model wrote until the 512-token cap and its answer was cut: raise --target-max-tokens"
+    ]
+    assert stats.summary() == (
+        "1 calls, 0 cached, 1 unparseable, 1 cut at the answer cap (raise --target-max-tokens)"
+    )
+
+
+def test_a_reply_cut_with_the_tool_forced_is_asked_again_as_before() -> None:
+    from iterate.core.call_settings import CallSettings
+
+    settings = CallSettings(max_tokens=64, temperature=None, thinking="disabled", tool="forced")
+    client = FakeClient([_cut_writing(64), _tool_reply("toxic")])
+    stats = AskStats()
+
+    answers = ask(
+        PROMPT,
+        ROWS[:1],
+        client_factory=lambda: client,
+        columns=["text"],
+        labels=LABELS,
+        stats=stats,
+        settings=settings,
+    )
+
+    assert answers == ["toxic"]
+    assert len(client.calls) == 2
+    assert (stats.cut, stats.unparseable) == (0, 0)
 
 
 def test_a_refusal_served_from_the_cache_keeps_its_category(tmp_path: Path) -> None:
@@ -2558,7 +2627,7 @@ def test_make_ask_binds_its_settings_into_the_client_it_builds(
 
     monkeypatch.setattr("iterate.llm.factory.build_target_client", build)
     settings = CallSettings(
-        max_tokens=1024, temperature=None, effort="low", thinking="adaptive", tool="auto", strict=True
+        max_tokens=512, temperature=None, effort="low", thinking="adaptive", tool="auto", strict=True
     )
 
     make_ask(
