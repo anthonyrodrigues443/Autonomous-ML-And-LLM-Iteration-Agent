@@ -1313,6 +1313,10 @@ def test_a_pinned_run_prints_what_it_printed_before_but_its_memory_name(
     no list and no target flags gains the hint."""
     import re
 
+    from iterate.adapters.compute import confine
+
+    # The golden text was recorded on a machine with a sandbox; CI's Linux has none.
+    monkeypatch.setattr(confine, "sandbox_available", lambda: True)
     result, _ = _prompt_run(
         tmp_path, monkeypatch, extra, env=env, probe_client=_ProbeClient(model="m")
     )
