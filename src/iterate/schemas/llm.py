@@ -59,6 +59,8 @@ class Usage(BaseModel):
     total_tokens: int = 0
     # What the provider bills these tokens at, against its standard price row.
     rate: float = 1.0
+    # Of completion_tokens, the ones the model spent thinking, where the provider says.
+    thinking_tokens: int = 0
 
 
 class ChatResponse(BaseModel):
@@ -77,6 +79,9 @@ class ChatResponse(BaseModel):
     usage: Usage = Field(default_factory=Usage)
     model: str
     finish_reason: str | None = None
+    # Set when the provider's safety check declined to answer: the category it named
+    # (Claude's stop_details), "uncategorized" when it named none.
+    refusal: str | None = None
 
     @property
     def has_tool_calls(self) -> bool:

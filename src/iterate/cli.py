@@ -11,6 +11,7 @@ don't repeat flags.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import importlib
 import json
 import logging
@@ -44,28 +45,28 @@ from iterate.deliver import saved_model
 # sklearn+pandas import cost on every invocation.
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
     from iterate.adapters.data.images import OutsideDataError
     from iterate.adapters.data.linking import Inventory, LinkedFrames, LinkError
     from iterate.adapters.data.workspace import Sides
     from iterate.core.agent_loop import TuningTopUp
     from iterate.core.api_prices import NoLivePrice
-    from iterate.core.call_settings import CallSettings
+    from iterate.core.call_settings import CallSettings, ModelRules
     from iterate.core.interactive import RunController
     from iterate.core.linker import Linker
     from iterate.core.memory import Memory
     from iterate.core.orchestrator import RunResult
     from iterate.core.prompting import Prompt
-    from iterate.core.serving import Wall
+    from iterate.core.serving import ProbeTokens, Wall
     from iterate.core.spend import SpendLedger
     from iterate.core.tuning import AnswerSize, TuningEstimate
-    from iterate.llm.factory import Provider, UnderTest
+    from iterate.llm.factory import KeyCheck, Provider, UnderTest
     from iterate.schemas.experiment import Candidate, Experiment, ExperimentResult
     from iterate.schemas.link import LinkPlan
     from iterate.schemas.llm import ToolSpec
     from iterate.schemas.monitor import DataReport
-    from iterate.schemas.serving import Host, Prices, ServingProfile
+    from iterate.schemas.serving import Host, Prices, ServingFacts, ServingProfile
     from iterate.targets.model import ModelTarget
 
 app = typer.Typer(
@@ -889,15 +890,19 @@ def run(
         "--target-max-tokens",
         min=1,
         help="Prompt runs only: the most the model under test may write for one record, "
-        "its thinking included. Default 64 for a label or a number, 512 for free text. "
-        "Checked by the probe call before the run.",
+        "its thinking included. Default 64 for a label or a number and 512 for free text, "
+        "or 1,024 and 2,048 for a model that thinks first. Checked by the probe call "
+        "before the run.",
     ),
     target_effort: str | None = typer.Option(
         None,
         "--target-effort",
         help="Prompt runs only: how hard the model under test thinks before it answers: "
-        "none | low | medium | high | xhigh | max. Only none, thinking off where iterate "
-        "can turn it off and the answer tool forced, is taken for now; it is the default.",
+        "none | low | medium | high | xhigh | max. none turns thinking off and forces the "
+        "answer tool where the model allows; any other level lets it think first, at that "
+        "effort. A Claude model takes the levels its Models API record lists; other "
+        "providers take none for now. Default: none, or the lowest level for a model that "
+        "cannot stop thinking.",
     ),
     providers: str | None = typer.Option(
         None,
@@ -1358,8 +1363,10 @@ def run(
             metric=metric,
             max_tokens=target_max_tokens,
             effort=target_effort,
+            card=settled.card,
         )
-        console.print(f"[dim]{escape(_under_test_line(settled, asking.settings))}[/dim]")
+        console.print(f"[dim]{escape(_under_test_line(settled))}[/dim]")
+        _dim(_settings_line(asking))
     wall = _build_wall(
         family=wall_family,
         budget=serving_budget,
@@ -1372,7 +1379,8 @@ def run(
         prompt_chars=wall_prompt_chars,
         api_row=live_price,
     )
-    if wall.budget is not None:
+    # A prompt's baseline is priced once the probe has measured it.
+    if wall.budget is not None and wall_family != "prompt":
         _refuse_over_budget(
             wall,
             family=wall_family,
@@ -1430,6 +1438,17 @@ def run(
         probe = _probe_target(
             asking, sample, cache_path=answer_cache, run=run_token, plan=tuning_plan, ledger=ledger
         )
+        if probe.settings is not None:
+            asking = dataclasses.replace(asking, settings=probe.settings)
+        probed = _probed(probe, asking)
+        wall.facts_of = _facts_of(
+            family=wall_family,
+            n_features=len(dataset.features),
+            provider=wall_provider,
+            model=wall_model,
+            prompt_chars=probed.prompt_chars if probed is not None else wall_prompt_chars,
+            probe=probed,
+        )
         tuning_plan = _tuning_estimate(
             dataset,
             plan=tuning_plan,
@@ -1449,6 +1468,21 @@ def run(
             in_factor=probe.in_factor,
             probe_cost=probe.cost,
         )
+        if wall.budget is not None:
+            try:
+                _refuse_over_budget(
+                    wall,
+                    family=wall_family,
+                    image_size=None,
+                    task_kind=dataset.task,
+                    n_features=len(dataset.features),
+                    provider=wall_provider,
+                    model=wall_model,
+                    prompt_chars=wall_prompt_chars,
+                    probe=probed,
+                )
+            except typer.BadParameter as refused:
+                _refuse_after_probe(ledger, f"{refused.message} {probe.cost}")
 
     # ─── New chapter? Archive the existing db. ─────────────────────────────
     # Any of --fresh, --source, --baseline+--source means "new chapter." Below every
@@ -2494,7 +2528,7 @@ def _model_under_test(
     """The model a prompt run tunes its prompt for: who serves it, where, and with
     whose key. Every refusal a prompt run's model settings can earn before its data is
     read is raised here, before anything is written."""
-    from iterate.llm import factory, reasoning_models
+    from iterate.llm import factory
 
     if compute == "e2b":
         raise typer.BadParameter(
@@ -2600,16 +2634,8 @@ def _model_under_test(
     except (factory.ProviderError, ValueError) as exc:
         raise typer.BadParameter(str(exc)) from exc
     model_named = target_model or model or settings.iterate_model
-    # Before the key is looked at, since no key makes these callable.
-    if (why := reasoning_models.refused(under_test.name, model_named)) is not None:
-        raise typer.BadParameter(why)
     if (why := factory.not_callable(under_test, given_as=given_as, library=False)) is not None:
         raise typer.BadParameter(why)
-    if factory.wire_of(under_test.name) == "anthropic":
-        from iterate.llm.claude_models import refused
-
-        if (why := refused(model_named)) is not None:
-            raise typer.BadParameter(why)
     _refuse_waiting(saved_as, asked, library=False)
     # Installed only once every refusal that needs no library has passed.
     if any(factory.wire_of(n) == "anthropic" for n in (asked, *saved_as)):
@@ -2617,8 +2643,14 @@ def _model_under_test(
     if (why := factory.not_callable(under_test, given_as=given_as)) is not None:
         raise typer.BadParameter(why)
     _refuse_waiting(saved_as, asked, library=True)
-    if (why := factory.refused_key(under_test, model=model_named)) is not None:
-        raise typer.BadParameter(why)
+    checked = factory.check_key(under_test, model=model_named)
+    if checked.refused is not None:
+        raise typer.BadParameter(checked.refused)
+    card = (
+        _claude_card(under_test, model_named, checked)
+        if factory.wire_of(under_test.name) == "anthropic"
+        else None
+    )
     if (
         under_test.name == "ollama"
         and (why := factory.ollama_refusal(under_test, model_named)) is not None
@@ -2630,8 +2662,45 @@ def _model_under_test(
         backend=asked,
         allowed=(under_test, *others),
         listed=allowed,
+        card=card,
     )
     return settled
+
+
+def _claude_card(under_test: Provider, model: str, checked: KeyCheck) -> Mapping[str, Any]:
+    """The Models API record of the Claude model under test, which every rule of its
+    request is read from: a run with none is refused, as a price with no live price is,
+    and so is a model Anthropic has retired. One retiring within 30 days is named."""
+    from iterate.core.call_settings import rules_for_run
+    from iterate.llm import claude_models, factory
+
+    card = checked.card
+    if card is None:
+        where = factory.shown(under_test.base_url) or "Anthropic"
+        because = (
+            f"it could not be read there ({checked.unread})"
+            if checked.unread
+            else f"{where} has no record of {model}"
+        )
+        public = factory.resolve_base_url(under_test.name, None)
+        remedy = (
+            "Run again when it answers"
+            if factory.same_place(under_test.base_url or public, public)
+            else (
+                "A gateway in front of Claude has to pass the Models API through; run again "
+                f"when it answers, or call Claude at {factory.shown(public)}"
+            )
+        )
+        raise typer.BadParameter(
+            f"iterate reads how to call {model} from Anthropic's Models API at {where}, and "
+            f"{because}. {remedy}"
+        )
+    rules = rules_for_run("anthropic", model, card=card)
+    if (gone := claude_models.retired(model, rules)) is not None:
+        raise typer.BadParameter(gone)
+    if (soon := claude_models.retiring(model, rules)) is not None:
+        _dim(soon)
+    return card
 
 
 def _refuse_waiting(saved_as: dict[str, Any], asked: str, *, library: bool) -> None:
@@ -2663,8 +2732,8 @@ def _saved_entries(asked: str, address: str | None) -> dict[str, Any]:
     return dict(userconfig.load_prompt_settings([asked, company]).providers)
 
 
-def _under_test_line(settled: UnderTest, settings: CallSettings | None = None) -> str:
-    """One line that says where every record of a prompt run is sent, and how."""
+def _under_test_line(settled: UnderTest) -> str:
+    """One line that says where every record of a prompt run is sent, and with what key."""
     from iterate.llm import factory
 
     under_test = settled.provider
@@ -2675,10 +2744,21 @@ def _under_test_line(settled: UnderTest, settings: CallSettings | None = None) -
         line += f", key from {under_test.key_from}"
     elif factory.takes_a_key(under_test.name):
         line += f", no key sent (export {factory.TARGET_KEY_ENV} if the server asks for one)"
-    if settings is not None:
-        line += f"; {settings.describe()}"
     if settled.listed is not None:
         line += f"; prompt providers allowed: {', '.join(settled.listed)}"
+    return line
+
+
+def _settings_line(asking: _Asking) -> str:
+    """How every record is asked: the answer tool, the thinking, the cap, and where the
+    rules came from, e.g. 'claude-opus-5-5: tool auto (strict), thinks first at effort
+    low, up to 1,024 tokens; rules from the Models API'."""
+    from iterate.llm import factory
+
+    claude = factory.wire_of(asking.under_test.name) == "anthropic"
+    line = f"{asking.model}: {asking.settings.describe(names_tool=claude)}"
+    if asking.rules.source:
+        line += f"; rules from {asking.rules.source}"
     return line
 
 
@@ -2880,8 +2960,6 @@ def _build_wall(
     """The one price table this run quotes from, with the budget on it when one was given,
     and the reading of a finished experiment that the loop and the end of the run share.
     A prompt run's model is priced only by ``api_row``, read live from its provider."""
-    from functools import partial
-
     from iterate.core import serving
 
     prices = serving.load_prices(clouds, region)
@@ -2891,14 +2969,53 @@ def _build_wall(
         requests_per_hour=requests_per_hour,
         prices=prices,
         budget=budget,
-        facts_of=partial(
-            serving.experiment_facts,
+        facts_of=_facts_of(
             family=family,
             n_features=n_features,
             provider=provider,
             model=model,
             prompt_chars=prompt_chars,
         ),
+    )
+
+
+def _facts_of(
+    *,
+    family: str,
+    n_features: int,
+    provider: str,
+    model: str,
+    prompt_chars: int,
+    probe: ProbeTokens | None = None,
+) -> Callable[[Experiment], ServingFacts]:
+    """How the wall reads a finished experiment, and the end of the run its winner. A
+    prompt that served no measured record is sized from the probe's call."""
+    from functools import partial
+
+    from iterate.core import serving
+
+    return partial(
+        serving.experiment_facts,
+        family=family,
+        n_features=n_features,
+        provider=provider,
+        model=model,
+        prompt_chars=prompt_chars,
+        probe=probe,
+    )
+
+
+def _probed(probe: _Probe, asking: _Asking) -> ProbeTokens | None:
+    """The probe's call as the serving price reads it: its input tokens, and the typical
+    answer it measured, on the starting prompt's text. None when no tokens came back."""
+    from iterate.core.serving import ProbeTokens
+
+    if probe.tokens is None:
+        return None
+    return ProbeTokens(
+        tokens_in=float(probe.tokens[0]),
+        tokens_out=probe.answer.typical,
+        prompt_chars=len(asking.prompt.system) + len(asking.prompt.user_template),
     )
 
 
@@ -2929,11 +3046,13 @@ def _refuse_over_budget(
     provider: str,
     model: str,
     prompt_chars: int,
+    probe: ProbeTokens | None = None,
 ) -> None:
     """The baseline itself is priced before a folder is made: when even that costs more
     than the budget, there is no use training anything, and the run is refused like a
     wrong metric is, with the price, the budget and the cheapest machine that could hold
-    it. The same facts the wall reads after every experiment, so the two agree."""
+    it. The same facts the wall reads after every experiment, so the two agree. A
+    prompt's is priced from the probe's call."""
     from iterate.core import serving
     from iterate.schemas.serving import money
 
@@ -2946,6 +3065,7 @@ def _refuse_over_budget(
         provider=provider,
         model=model,
         prompt_chars=prompt_chars,
+        probe=probe,
     )
     priced = wall.price(facts)
     if priced.usd_per_month is None:
@@ -3063,10 +3183,10 @@ def _per_million(usd: float | None) -> str:
 def _premium_caveat(provider: str, model: str) -> str | None:
     """What a reply can be billed above the list price at, which nothing before the
     first reply says."""
+    from iterate.llm.claude_models import us_only_premium
+
     counted = "the spend counts each reply at the rate it was billed"
-    if provider == "anthropic" and model.startswith(
-        ("claude-haiku-5-5", "claude-sonnet-5", "claude-opus-5")
-    ):
+    if provider == "anthropic" and us_only_premium(model):
         return f"  x1.1 where the Anthropic workspace serves in the US only; {counted}"
     if provider == "openai":
         return f"  up to x2 where the OpenAI project's service tier is Fast; {counted}"
@@ -3088,12 +3208,14 @@ class _Asking:
     settings: CallSettings
     # The cap the labels give: what Day 7 sent, and what a cache key leaves out.
     default_cap: int
+    # What the model takes, which the settings were resolved against.
+    rules: ModelRules
 
     @property
     def tool(self) -> ToolSpec:
         from iterate.core.prompt_runtime import _tool_for
 
-        return _tool_for(self.labels, self.numeric)
+        return _tool_for(self.labels, self.numeric, strict=self.settings.strict)
 
 
 @dataclass(frozen=True)
@@ -3109,11 +3231,16 @@ class _Sample:
 
 @dataclass(frozen=True)
 class _Probe:
-    """What the probe measured, and what it spent, said for a refusal after it."""
+    """What the probe measured, and what it spent, said for a refusal after it.
+    ``settings`` are the ones the run goes on with, where the probe changed them: a
+    model that refused the forced answer tool is asked with tool_choice auto and a
+    strict tool. ``tokens`` are its call's (in, out), where the reply said."""
 
     answer: AnswerSize
     in_factor: float
     cost: str
+    settings: CallSettings | None = None
+    tokens: tuple[int, int] | None = None
 
 
 def _draw_sample(dataset: Any, *, metric: str | None) -> _Sample:
@@ -3159,10 +3286,11 @@ def _settle_asking(
     metric: str | None,
     max_tokens: int | None,
     effort: str | None,
+    card: Mapping[str, Any] | None = None,
 ) -> _Asking:
     """How the run asks its model under test: the starting prompt, the answer tool, and
-    the settings the flags and the model's rules resolve to. Free: a request the model
-    cannot take is refused here."""
+    the settings the flags and the model's rules resolve to, a Claude model's read from
+    its Models API ``card``. Free: a request the model cannot take is refused here."""
     from iterate.core import call_settings
     from iterate.core.prompt_runtime import _answer_cap
     from iterate.core.prompting import baseline_prompt
@@ -3175,8 +3303,10 @@ def _settle_asking(
     labels = label_set(dataset, warn=False) if kind == "classification" else None
     numeric = numeric_range(dataset) if kind == "regression" else None
     default_cap = _answer_cap(labels, numeric)
-    rules = call_settings.rules_for_run(factory.provider_name(backend, under_test.base_url), model)
     try:
+        rules = call_settings.rules_for_run(
+            factory.provider_name(backend, under_test.base_url), model, card=card
+        )
         settings = call_settings.resolve(
             call_settings.AskedSettings(max_tokens=max_tokens, effort=effort),
             rules,
@@ -3202,6 +3332,7 @@ def _settle_asking(
         numeric=numeric,
         settings=settings,
         default_cap=default_cap,
+        rules=rules,
     )
 
 
@@ -3418,8 +3549,14 @@ def _probe_target(
     session's first rank finds it and counted in the run's spend, on every provider. It
     shows the model can answer inside the cap, and measures the call the estimate is
     sized from. Refused, saying what it cost, when it got no usable answer or the
-    answer took the whole cap."""
+    answer took the whole cap.
+
+    A Claude model that answers a forced answer tool with Anthropic's free 400 is asked
+    once more with tool_choice auto and a strict tool, and the run goes on with those
+    settings, so no session sends the forced shape again. A refusal is reported and the
+    run goes on, unless it is a reasoning_extraction refusal of the starting prompt."""
     from iterate.core import tuning
+    from iterate.core.call_settings import lower_effort_taken
     from iterate.core.prompt_runtime import (
         NO_REPLY,
         UNPARSEABLE,
@@ -3427,10 +3564,12 @@ def _probe_target(
         TuningBudgetSpent,
         make_ask,
     )
+    from iterate.llm import claude_models, factory
     from iterate.llm.factory import NO_KEY
 
     who = f"{plan.provider} {plan.model}"
-    cap = asking.settings.max_tokens
+    settings = asking.settings
+    cap = settings.max_tokens
     ask = make_ask(
         columns=asking.columns,
         labels=asking.labels,
@@ -3443,7 +3582,7 @@ def _probe_target(
         max_workers=1,
         scoped=True,
         run=run,
-        settings=asking.settings.as_dict(),
+        settings=settings.as_dict(),
     )
     stats = AskStats()
     try:
@@ -3461,6 +3600,25 @@ def _probe_target(
             ledger,
             f"the probe could not ask {who}: {why}.{_not_called_yet(plan.provider, why)} {cost}",
         )
+    if (
+        answer == UNPARSEABLE
+        and settings.tool == "forced"
+        and factory.wire_of(asking.under_test.name) == "anthropic"
+        and any(claude_models.forced_tool_refused(error) for error in stats.errors)
+    ):
+        _dim(
+            f"probe: {asking.model} does not take a forced answer tool (a 400, not billed), "
+            "so the run asks it with tool_choice auto and a strict answer tool"
+        )
+        auto = dataclasses.replace(settings, tool="auto", strict=True)
+        return _probe_target(
+            dataclasses.replace(asking, settings=auto),
+            sample,
+            cache_path=cache_path,
+            run=run,
+            plan=plan,
+            ledger=ledger,
+        )
     word, cost = _probe_spend(plan, ledger.totals())
     if answer == NO_REPLY:
         why = stats.errors[0] if stats.errors else "no reply"
@@ -3471,14 +3629,30 @@ def _probe_target(
         )
     measured = stats.served_records > 0
     tokens_in, tokens_out = stats.served_prompt_tokens, stats.served_completion_tokens
-    if measured and tokens_out >= cap:
+    if (measured and tokens_out >= cap) or stats.cut:
+        effort = (
+            ", or a lower --target-effort" if lower_effort_taken(settings, asking.rules) else ""
+        )
         _refuse_after_probe(
             ledger,
             f"probe: {who} wrote all {cap} tokens an answer is allowed on one training "
             "record, so its answers would be cut. Pass a larger --target-max-tokens, such as "
-            f"{cap * 8}. {cost}",
+            f"{cap * 8}{effort}. {cost}",
         )
-    if answer == UNPARSEABLE:
+    refused = next(iter(stats.refusals), None)
+    if refused == claude_models.REASONING_EXTRACTION:
+        _refuse_after_probe(
+            ledger,
+            f"probe: Claude refused the starting prompt on one training record "
+            f"({refused}): the prompt reads as asking the model to write out its reasoning. "
+            f"Reword --task or the prompt file to ask for the answer alone. {cost}",
+        )
+    if refused is not None:
+        _dim(
+            f"probe: Claude refused one training record ({refused}); the run goes on, and a "
+            "refused record is scored as a wrong answer and named in each pass's line"
+        )
+    elif answer == UNPARSEABLE:
         why = stats.errors[-1] if stats.errors else "its answer cached at these settings"
         within = (
             f", in {tokens_out} of the {cap} tokens --target-max-tokens allows, so no cap cut it"
@@ -3492,7 +3666,12 @@ def _probe_target(
         )
     text = len(asking.prompt.system) + len(asking.prompt.rendered_for(sample.first, asking.columns))
     if measured:
-        size = tuning.AnswerSize(float(tokens_out), "the probe's reply")
+        # A refusal is short, and says nothing of how long an answer runs.
+        size = (
+            tuning.ASSUMED_ANSWER
+            if refused is not None
+            else tuning.AnswerSize(float(tokens_out), "the probe's reply")
+        )
         in_factor = tuning.in_factor_of(tokens_in, text, asking.tool)
         said = f"{tokens_out:,} tokens out of {cap:,}"
     else:
@@ -3508,7 +3687,13 @@ def _probe_target(
         else f"probe: {calls} call{'' if calls == 1 else 's'} on a training record"
     )
     _dim(f"{head}, {said}, {word}")
-    return _Probe(answer=size, in_factor=in_factor, cost=cost)
+    return _Probe(
+        answer=size,
+        in_factor=in_factor,
+        cost=cost,
+        settings=settings,
+        tokens=(tokens_in, tokens_out) if measured else None,
+    )
 
 
 def _tuning_estimate(
@@ -3528,8 +3713,6 @@ def _tuning_estimate(
     the probe's call and printed, and the refusal of a --tuning-budget that cannot pay
     for the baseline and the first experiment after it, which says what the probe
     cost. A run with no price has no estimate."""
-    import dataclasses
-
     from iterate.core import tuning
     from iterate.core.prompt_runtime import _DEFAULT_WORKERS
     from iterate.llm import factory

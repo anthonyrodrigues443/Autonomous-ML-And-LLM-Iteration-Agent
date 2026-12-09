@@ -28,10 +28,15 @@ def _isolate_user_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Non
 
 @pytest.fixture(autouse=True)
 def _no_key_is_checked_over_the_network(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A prompt run asks its provider for the model list to check the key. No test may
-    reach a provider; one that tests the check passes its own lister."""
+    """A prompt run asks its provider for the model list to check the key, and Claude's
+    Models API for the model's record. No test may reach a provider: Claude answers with
+    the records kept in tests/fixtures; one that tests the check passes its own lister."""
+    from tests.unit.card_fixtures import served
+
     monkeypatch.setattr("iterate.llm.factory._list_models", lambda provider, timeout, model: None)
-    monkeypatch.setattr("iterate.llm.factory._claude_serves", lambda provider, timeout, model: None)
+    monkeypatch.setattr(
+        "iterate.llm.factory._claude_serves", lambda provider, timeout, model: served(model)
+    )
     monkeypatch.setattr("iterate.llm.factory._ollama_models", lambda host, timeout: _EveryModel())
 
 

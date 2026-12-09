@@ -56,9 +56,14 @@ def test_run_help_says_what_the_settings_of_the_model_under_test_are() -> None:
     said = " ".join("".join(c for c in result.output if c not in "│╭╰─╮╯").split())
     assert (
         "Prompt runs only: the most the model under test may write for one record, its "
-        "thinking included. Default 64 for a label or a number, 512 for free text."
+        "thinking included. Default 64 for a label or a number and 512 for free text, or "
+        "1,024 and 2,048 for a model that thinks first."
     ) in said
-    assert "none | low | medium | high | xhigh | max. Only none" in said
+    assert (
+        "none | low | medium | high | xhigh | max. none turns thinking off and forces the "
+        "answer tool where the model allows; any other level lets it think first, at that "
+        "effort. A Claude model takes the levels its Models API record lists"
+    ) in said
 
 
 def test_setup_saves_local_defaults(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

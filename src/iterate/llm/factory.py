@@ -17,15 +17,17 @@ import ipaddress
 import logging
 import os
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
+from iterate.llm.claude_models import Served
 from iterate.llm.ollama_client import OllamaClient
 from iterate.llm.openai_compatible import OpenAICompatibleClient, keep_openais_own_at_home
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
 
+    from iterate.core.call_settings import CallSettings
     from iterate.llm.base import LLMClient
     from iterate.userconfig import SavedProvider
 
@@ -118,6 +120,9 @@ class UnderTest:
     allowed: tuple[Provider, ...] = ()
     # None when no list was saved or given: the run named its one provider itself.
     listed: tuple[str, ...] | None = None
+    # The provider's own record of the model, read by the key check: Anthropic's Models
+    # API card, from which a Claude model's request is built.
+    card: Mapping[str, Any] | None = field(default=None, compare=False, repr=False)
 
 
 def resolve_base_url(name: str, base_url: str | None) -> str | None:
@@ -475,25 +480,42 @@ def not_ready(provider: Provider, *, wire: str | None = None, library: bool = Tr
     return None
 
 
-def refused_key(
+@dataclass(frozen=True)
+class KeyCheck:
+    """What the free key check found: why the run cannot go on, or None; the provider's
+    record of the model, where it keeps one and it was read; and why no list could be
+    read, where none was."""
+
+    refused: str | None = None
+    card: Mapping[str, Any] | None = field(default=None, repr=False)
+    unread: str | None = None
+
+
+# What a lister hands back: the names a model is served under, with the provider's record
+# of it where one was read, or None when no model was asked for.
+Listing = list[str] | Served | None
+
+
+def check_key(
     provider: Provider,
     *,
     model: str | None = None,
     timeout: float = 5.0,
-    lister: Callable[[Provider, float, str | None], list[str] | None] | None = None,
-) -> str | None:
-    """Ask the provider which models it serves this key, which costs nothing, and return
-    why the run cannot go on, or None. Two reasons count: a plain no to the key, and a
-    company that does not serve the model named. A provider that cannot be reached, a
-    key that may chat and may not list models, a list that cannot be read: the run goes
-    on, and the first real call says so."""
+    lister: Callable[[Provider, float, str | None], Listing] | None = None,
+) -> KeyCheck:
+    """Ask the provider which models it serves this key, which costs nothing. Two
+    reasons refuse the run: a plain no to the key, and a company that does not serve
+    the model named. A provider that cannot be reached, a key that may chat and may not
+    list models, a list that cannot be read: the run goes on, and the first real call
+    says so; ``unread`` says why. Anthropic's answer carries the model's record, which a
+    Claude run cannot go on without."""
     if not provider.api_key or provider.name not in _PROVIDERS:
-        return None
+        return KeyCheck()
     ask = lister or _LISTERS.get(_PROVIDERS[provider.name].wire)
     if ask is None:
-        return None
+        return KeyCheck()
     try:
-        served = ask(provider, timeout, model)
+        listing = ask(provider, timeout, model)
     except Exception as exc:
         # Read off the status, not the class: each wire's library has its own classes.
         if getattr(exc, "status_code", None) == 401:
@@ -502,21 +524,35 @@ def refused_key(
                 if provider.key_from == TARGET_KEY_ENV
                 else f"export {TARGET_KEY_ENV} for this run"
             )
-            return (
+            return KeyCheck(
                 f"{_host(provider.base_url) or provider.name} refused the {provider.name} "
                 f"key from {provider.key_from}. Check the key, or {remedy}"
             )
         logger.info("could not check the %s key (%s)", provider.name, type(exc).__name__)
-        return None
+        return KeyCheck(unread=type(exc).__name__)
+    card = listing.card if isinstance(listing, Served) else None
+    served = listing.names if isinstance(listing, Served) else listing
     # A server the user runs, or a gateway, may list its models by other names.
     company = alias_for_base_url(provider.base_url) == provider.name
     if model is None or served is None or not company or model in served:
-        return None
+        return KeyCheck(card=card, unread=None if served is not None else "no list came back")
     shown_names = sorted(served)
-    listing = ", ".join(shown_names) if 0 < len(shown_names) <= 12 else ""
-    return f"{provider.name} does not serve {model} to this key." + (
-        f" It serves: {listing}" if listing else " Check the name in its model list"
+    listing_text = ", ".join(shown_names) if 0 < len(shown_names) <= 12 else ""
+    return KeyCheck(
+        f"{provider.name} does not serve {model} to this key."
+        + (f" It serves: {listing_text}" if listing_text else " Check the name in its model list")
     )
+
+
+def refused_key(
+    provider: Provider,
+    *,
+    model: str | None = None,
+    timeout: float = 5.0,
+    lister: Callable[[Provider, float, str | None], Listing] | None = None,
+) -> str | None:
+    """Why the run cannot go on, by `check_key`, or None."""
+    return check_key(provider, model=model, timeout=timeout, lister=lister).refused
 
 
 def ollama_refusal(
@@ -570,7 +606,7 @@ def _list_models(provider: Provider, timeout: float, model: str | None) -> list[
     return [str(entry.id) for entry in listing]
 
 
-def _claude_serves(provider: Provider, timeout: float, model: str | None) -> list[str] | None:
+def _claude_serves(provider: Provider, timeout: float, model: str | None) -> Served | None:
     from iterate.llm import anthropic_client
 
     return anthropic_client.served(
@@ -579,17 +615,24 @@ def _claude_serves(provider: Provider, timeout: float, model: str | None) -> lis
 
 
 # How each wire says which models it serves. The call is looked up when it is made.
-_LISTERS: dict[str, Callable[[Provider, float, str | None], list[str] | None]] = {
+_LISTERS: dict[str, Callable[[Provider, float, str | None], Listing]] = {
     "openai": lambda provider, timeout, model: _list_models(provider, timeout, model),
     "anthropic": lambda provider, timeout, model: _claude_serves(provider, timeout, model),
 }
 
 
 def build_target_client(
-    backend: str, *, model: str, base_url: str | None, api_key: str | None
+    backend: str,
+    *,
+    model: str,
+    base_url: str | None,
+    api_key: str | None,
+    settings: CallSettings | None = None,
 ) -> LLMClient:
     """The client for the model under test. Its endpoint and its key are always given
-    to it, so it never falls through to the harness's settings."""
+    to it, so it never falls through to the harness's settings. ``settings`` are bound
+    into a Claude client, which builds its request from them; the other clients take
+    the cap and the temperature on each call."""
     if backend == "ollama":
         return build_client(backend, model=model, base_url=base_url, api_key=None)
     if _PROVIDERS.get(backend, _Known("")).wire == "anthropic":
@@ -603,7 +646,10 @@ def build_target_client(
         from iterate.llm.anthropic_client import AnthropicClient
 
         return AnthropicClient(
-            model=model, api_key=found.api_key or "", base_url=found.base_url or ""
+            model=model,
+            api_key=found.api_key or "",
+            base_url=found.base_url or "",
+            settings=settings,
         )
     if base_url is None and is_self_hosted(backend):
         # A run folder from before v0.7 wrote no address for a server the user runs:
@@ -647,6 +693,8 @@ def allowed_names(names: Iterable[str]) -> tuple[str, ...]:
 __all__ = [
     "NO_KEY",
     "TARGET_KEY_ENV",
+    "KeyCheck",
+    "Listing",
     "Provider",
     "ProviderError",
     "UnderTest",
@@ -657,6 +705,7 @@ __all__ = [
     "build_client",
     "build_target_client",
     "cache_scope",
+    "check_key",
     "harness_backends",
     "has_no_api_fees",
     "is_self_hosted",

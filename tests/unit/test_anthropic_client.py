@@ -1,8 +1,10 @@
-"""Claude as the model under test: the request each model family takes, the answer read
-back, the retries, and a client that reads nothing from the environment.
+"""Claude as the model under test: the request each settings shape builds, the answer
+read back, the retries, and a client that reads nothing from the environment.
 
-The SDK is faked at its methods, never at HTTP: the 0.x line runs on httpx and the 1.x
-line CI installs runs on httpx2, and a transport built for one is refused by the other.
+The SDK is faked at its methods: the 0.x line runs on httpx and the 1.x line CI installs
+runs on httpx2, and a transport built for one is refused by the other. The one test at
+HTTP builds its transport from the library the installed SDK runs on. The shapes come
+from the Models API records kept in tests/fixtures.
 """
 
 from __future__ import annotations
@@ -13,11 +15,21 @@ from typing import Any
 
 import pytest
 
+from iterate.core.call_settings import (
+    THINK_CAP,
+    AskedSettings,
+    CallSettings,
+    resolve,
+    rules_for_run,
+)
+from iterate.llm.claude_models import Served
+from iterate.schemas.llm import Message, ToolSpec
+from tests.unit.card_fixtures import card, card_names
+
 anthropic = pytest.importorskip("anthropic")
 
-from iterate.llm import anthropic_client, claude_models  # noqa: E402
+from iterate.llm import anthropic_client  # noqa: E402
 from iterate.llm.anthropic_client import AnthropicClient  # noqa: E402
-from iterate.schemas.llm import Message, ToolSpec  # noqa: E402
 
 pytestmark = pytest.mark.unit
 
@@ -62,10 +74,23 @@ def _tool_use(value: str) -> Any:
     return SimpleNamespace(type="tool_use", id="toolu_1", name="answer", input={"value": value})
 
 
+def _settings(model: str, **asked: Any) -> CallSettings:
+    """What a run resolves for ``model`` from its Models API record and the flags."""
+    return resolve(
+        AskedSettings(**asked),
+        rules_for_run("anthropic", model, card=card(model)),
+        default_cap=64,
+        think_cap=THINK_CAP,
+    )
+
+
 def _client(
-    monkeypatch: pytest.MonkeyPatch, model: str, *replies: Any
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    *replies: Any,
+    settings: CallSettings | None = None,
 ) -> tuple[AnthropicClient, list[dict[str, Any]]]:
-    client = AnthropicClient(model=model, api_key="sk-ant-test-key")
+    client = AnthropicClient(model=model, api_key="sk-ant-test-key", settings=settings)
     sent: list[dict[str, Any]] = []
     queue = list(replies)
 
@@ -95,13 +120,16 @@ def _status(code: int) -> Exception:
     return error
 
 
-# ─── the request each family takes ────────────────────────────────────────────
+# ─── the request each shape builds ────────────────────────────────────────────
 
 
-def test_haiku_4_5_is_forced_to_the_tool_at_temperature_zero(
+def test_haiku_4_5_is_forced_to_the_tool_with_no_thinking_field_and_no_temperature(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    client, sent = _client(monkeypatch, "claude-haiku-4-5", _reply(_tool_use("ironic")))
+    settings = _settings("claude-haiku-4-5")
+    client, sent = _client(
+        monkeypatch, "claude-haiku-4-5", _reply(_tool_use("ironic")), settings=settings
+    )
     client.chat(_ASK, tools=[_TOOL], temperature=0.0, max_tokens=64)
     (params,) = sent
     assert params["model"] == "claude-haiku-4-5"
@@ -117,55 +145,104 @@ def test_haiku_4_5_is_forced_to_the_tool_at_temperature_zero(
         "name": "answer",
         "disable_parallel_tool_use": True,
     }
-    # A named argument is a TypeError on the SDK's 1.x line; extra_body works on both.
-    assert params["extra_body"] == {"temperature": 0.0}
-    assert "temperature" not in params
-    assert "thinking" not in params
+    assert not {"temperature", "extra_body", "thinking", "output_config", "timeout"} & set(params)
     assert params["max_tokens"] == 64
 
 
-@pytest.mark.parametrize("model", ["claude-haiku-5-5", "claude-sonnet-5", "claude-opus-5"])
-def test_a_model_that_rejects_temperature_is_sent_none_and_thinks_no_more(
+@pytest.mark.parametrize(
+    "model", ["claude-haiku-5-5", "claude-sonnet-5", "claude-opus-5", "claude-opus-4-8"]
+)
+def test_a_claude_that_can_turn_thinking_off_is_sent_disabled_and_a_forced_tool(
     monkeypatch: pytest.MonkeyPatch, model: str
 ) -> None:
-    client, sent = _client(monkeypatch, model, _reply(_tool_use("ironic")))
+    client, sent = _client(
+        monkeypatch, model, _reply(_tool_use("ironic")), settings=_settings(model)
+    )
     client.chat(_ASK, tools=[_TOOL], temperature=0.0, max_tokens=64)
     (params,) = sent
-    assert "extra_body" not in params
-    assert "temperature" not in params
     assert params["thinking"] == {"type": "disabled"}
     assert params["tool_choice"]["type"] == "tool"
+    assert "strict" not in params["tools"][0]
+    assert not {"temperature", "extra_body", "output_config"} & set(params)
 
 
-@pytest.mark.parametrize(
-    "model", ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1", "claude-next-9"]
-)
-def test_a_model_that_cannot_be_forced_or_stop_thinking_is_asked_nothing_it_refuses(
-    monkeypatch: pytest.MonkeyPatch, model: str
+def test_sonnet_5_5_is_sent_between_tools_with_a_strict_tool_it_calls_itself(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    client, sent = _client(monkeypatch, model, _reply(_tool_use("ironic")))
+    client, sent = _client(
+        monkeypatch,
+        "claude-sonnet-5-5",
+        _reply(_tool_use("ironic")),
+        settings=_settings("claude-sonnet-5-5"),
+    )
     client.chat(_ASK, tools=[_TOOL], temperature=0.0, max_tokens=64)
     (params,) = sent
+    assert params["thinking"] == {"type": "between_tools"}
     assert params["tool_choice"] == {"type": "auto", "disable_parallel_tool_use": True}
-    assert not {"thinking", "temperature", "extra_body"} & set(params)
+    assert params["tools"][0]["strict"] is True
+    assert not {"temperature", "extra_body", "output_config"} & set(params)
 
 
-@pytest.mark.parametrize("model", claude_models.RUNS)
+@pytest.mark.parametrize("model", ["claude-opus-5-5", "claude-fable-5-1", "claude-fable-5-2"])
+def test_a_claude_that_cannot_stop_thinking_thinks_first_at_effort_low(
+    monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    client, sent = _client(
+        monkeypatch, model, _reply(_tool_use("ironic")), settings=_settings(model)
+    )
+    client.chat(_ASK, tools=[_TOOL], temperature=0.0, max_tokens=THINK_CAP)
+    (params,) = sent
+    assert params["thinking"] == {"type": "adaptive"}
+    assert params["output_config"] == {"effort": "low"}
+    assert params["tool_choice"] == {"type": "auto", "disable_parallel_tool_use": True}
+    assert params["tools"][0]["strict"] is True
+    assert params["max_tokens"] == 1024
+    assert not {"temperature", "extra_body", "timeout"} & set(params)
+
+
+@pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh", "max"])
+def test_an_effort_level_asked_for_is_sent_as_the_effort(
+    monkeypatch: pytest.MonkeyPatch, effort: str
+) -> None:
+    client, sent = _client(
+        monkeypatch,
+        "claude-haiku-5-5",
+        _reply(_tool_use("ironic")),
+        settings=_settings("claude-haiku-5-5", effort=effort),
+    )
+    client.chat(_ASK, tools=[_TOOL], max_tokens=THINK_CAP)
+    (params,) = sent
+    assert (params["thinking"], params["output_config"]) == (
+        {"type": "adaptive"},
+        {"effort": effort},
+    )
+
+
+def test_a_request_given_room_past_the_sdks_own_guard_is_given_the_time_for_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A timeout passed by hand turns the SDK's guard off, so a 64,000-token cap gets
+    the SDK's own allowance: an hour for 128,000 tokens."""
+    settings = _settings("claude-opus-5-5", max_tokens=64_000)
+    client, sent = _client(
+        monkeypatch, "claude-opus-5-5", _reply(_tool_use("ironic")), settings=settings
+    )
+    client.chat(_ASK, tools=[_TOOL], max_tokens=64_000)
+    assert sent[0]["timeout"] == pytest.approx(1800.0)
+
+
+@pytest.mark.parametrize("model", card_names())
 def test_a_prompt_runs_own_settings_send_claude_no_temperature(
     monkeypatch: pytest.MonkeyPatch, model: str
 ) -> None:
     """The settings a run resolves for each Claude it calls, through the runtime to this
-    client: no temperature in any form, Haiku 4.5 included, whose rules take one."""
-    from iterate.core import call_settings, prompt_runtime
+    client: no temperature in any form, and the tool strict where the request is not
+    forced."""
+    from iterate.core import prompt_runtime
     from iterate.core.prompting import Prompt
 
-    settings = call_settings.resolve(
-        call_settings.AskedSettings(),
-        call_settings.rules_for_run("anthropic", model),
-        default_cap=64,
-        think_cap=call_settings.THINK_CAP,
-    )
-    client, sent = _client(monkeypatch, model, _reply(_tool_use("ironic")))
+    settings = _settings(model)
+    client, sent = _client(monkeypatch, model, _reply(_tool_use("ironic")), settings=settings)
 
     answers = prompt_runtime.ask(
         Prompt(system="Say whether the tweet is ironic.", user_template="{input}"),
@@ -179,41 +256,87 @@ def test_a_prompt_runs_own_settings_send_claude_no_temperature(
     assert answers == ["ironic"]
     (params,) = sent
     assert not {"temperature", "extra_body"} & set(params)
-    assert params["max_tokens"] == 64
+    assert params["max_tokens"] == settings.max_tokens
+    schema = params["tools"][0]["input_schema"]
+    if settings.strict:
+        assert params["tools"][0]["strict"] is True
+        assert schema["additionalProperties"] is False
+    else:
+        assert "additionalProperties" not in schema
 
 
-def test_a_prompt_run_calls_only_the_families_it_knows_can_answer_in_64_tokens() -> None:
-    assert claude_models.RUNS == (
-        "claude-haiku-4-5",
-        "claude-haiku-5-5",
-        "claude-sonnet-5",
-        "claude-opus-5",
-    )
-    for model in (
-        "claude-haiku-4-5",
-        "claude-haiku-4-5-20251001",
-        "claude-haiku-5-5",
-        "claude-opus-5",
-    ):
-        assert claude_models.refused(model) is None
-    for model in (
+def test_a_strict_number_tool_says_its_range_in_words_and_holds_no_bounds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from iterate.core import prompt_runtime
+    from iterate.core.prompting import Prompt
+
+    settings = _settings("claude-opus-5-5")
+    client, sent = _client(
+        monkeypatch,
         "claude-opus-5-5",
-        "claude-sonnet-5-5",
-        "claude-fable-5-1",
-        "claude-mythos-preview",
-    ):
-        assert "thinks before it answers" in str(claude_models.refused(model))
-    # Thinking off by default, but what each takes was not checked: asked the wrong
-    # way, every record would fail.
-    for model in ("claude-opus-4-8", "claude-sonnet-4-6", "claude-3-5-haiku-20241022"):
-        assert "not a Claude model iterate knows how to ask yet" in str(
-            claude_models.refused(model)
+        _reply(SimpleNamespace(type="tool_use", id="t", name="answer", input={"value": 9})),
+        settings=settings,
+    )
+
+    answers = prompt_runtime.ask(
+        Prompt(system="Rate it.", user_template="{text}"),
+        [{"text": "fine"}],
+        client_factory=lambda: client,
+        columns=["text"],
+        numeric_range=(1.0, 5.0),
+        settings=settings,
+        retries=0,
+    )
+
+    value = sent[0]["tools"][0]["input_schema"]["properties"]["value"]
+    assert value == {"type": "number", "description": "The value for this record, from 1 to 5."}
+    # The range is still checked on the answer.
+    assert answers == [prompt_runtime.UNPARSEABLE]
+
+
+def test_the_request_on_the_wire_is_the_same_on_either_sdk_line() -> None:
+    """Built through the installed SDK to an HTTP transport of its own library: the
+    fields neither line types (strict, between_tools) still reach the body."""
+    import json
+
+    try:
+        import httpx2 as wire  # type: ignore[import-not-found,unused-ignore]
+    except ImportError:
+        import httpx as wire
+    bodies: list[dict[str, Any]] = []
+
+    def handle(request: Any) -> Any:
+        bodies.append(json.loads(request.content))
+        return wire.Response(
+            200,
+            json={
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-5-5",
+                "content": [{"type": "tool_use", "id": "t", "name": "answer", "input": {"value": "ironic"}}],
+                "stop_reason": "tool_use",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 400, "output_tokens": 30},
+            },
         )
-    assert claude_models.rules_for("claude-opus-5").disable_thinking
-    assert not claude_models.rules_for("claude-opus-5-5").force_tool
-    assert claude_models.rules_for("claude-haiku-4-5-20251001").temperature
-    assert not claude_models.rules_for("claude-haiku-5-5").temperature
-    assert claude_models.rules_for("claude-haiku-5-5").disable_thinking
+
+    client = AnthropicClient(
+        model="claude-sonnet-5-5", api_key="k", settings=_settings("claude-sonnet-5-5")
+    )
+    client._client = anthropic.Anthropic(
+        api_key="k", max_retries=0, http_client=wire.Client(transport=wire.MockTransport(handle))
+    )
+
+    answer = client.chat(_ASK, tools=[_TOOL], max_tokens=64)
+
+    assert answer.tool_calls[0].arguments == {"value": "ironic"}
+    (body,) = bodies
+    assert body["thinking"] == {"type": "between_tools"}
+    assert body["tools"][0]["strict"] is True
+    assert body["tool_choice"] == {"type": "auto", "disable_parallel_tool_use": True}
+    assert "temperature" not in body
 
 
 def test_a_conversation_with_tool_turns_takes_the_messages_api_shape(
@@ -282,9 +405,97 @@ def test_a_refusal_comes_back_as_no_answer_whatever_it_says(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     said = _reply(SimpleNamespace(type="text", text="I won't say if it is ironic"), stop="refusal")
+    said.stop_details = SimpleNamespace(type="refusal", category="frontier_llm", explanation="x")
     client, _ = _client(monkeypatch, "claude-sonnet-5", said)
     answer = client.chat(_ASK, tools=[_TOOL], max_tokens=64)
     assert (answer.tool_calls, answer.content, answer.finish_reason) == ([], None, "refusal")
+    assert answer.refusal == "frontier_llm"
+
+
+@pytest.mark.parametrize(
+    ("details", "named"),
+    [
+        (SimpleNamespace(type="refusal", category=None, explanation=None), "uncategorized"),
+        (None, "uncategorized"),
+        # The 0.x SDK types fewer categories and keeps a stop_details it cannot type as a dict.
+        ({"type": "refusal", "category": "reasoning_extraction"}, "reasoning_extraction"),
+    ],
+)
+def test_a_refusal_names_its_category_or_says_it_named_none(
+    monkeypatch: pytest.MonkeyPatch, details: Any, named: str
+) -> None:
+    said = _reply(stop="refusal")
+    said.stop_details = details
+    client, _ = _client(monkeypatch, "claude-opus-5-5", said)
+    assert client.chat(_ASK, tools=[_TOOL], max_tokens=64).refusal == named
+
+
+def test_an_answer_names_no_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
+    client, _ = _client(monkeypatch, "claude-haiku-5-5", _reply(_tool_use("ironic")))
+    assert client.chat(_ASK, tools=[_TOOL], max_tokens=64).refusal is None
+
+
+def _sdk_message(**fields: Any) -> Any:
+    """A reply as the installed SDK builds it from the API's JSON, unvalidated as it is
+    off the wire."""
+    from anthropic._models import construct_type
+    from anthropic.types import Message as SdkMessage
+
+    body = {
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-opus-5-5",
+        "content": [],
+        "stop_reason": "end_turn",
+        "stop_sequence": None,
+        "usage": {"input_tokens": 500, "output_tokens": 300},
+    }
+    return construct_type(type_=SdkMessage, value={**body, **fields})
+
+
+def test_the_thinking_tokens_are_read_on_whichever_sdk_line_is_installed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reply = _sdk_message(
+        content=[
+            {"type": "thinking", "thinking": "", "signature": "s"},
+            {"type": "tool_use", "id": "toolu_1", "name": "answer", "input": {"value": "ironic"}},
+        ],
+        stop_reason="tool_use",
+        usage={"input_tokens": 500, "output_tokens": 300, "output_tokens_details": {"thinking_tokens": 250}},
+    )
+    client, _ = _client(monkeypatch, "claude-opus-5-5", reply)
+    answer = client.chat(_ASK, tools=[_TOOL], max_tokens=1024)
+    assert (answer.usage.completion_tokens, answer.usage.thinking_tokens) == (300, 250)
+    assert answer.tool_calls[0].arguments == {"value": "ironic"}
+
+
+@pytest.mark.parametrize(
+    "details",
+    [{"thinking_tokens": 250}, SimpleNamespace(thinking_tokens=250)],
+    ids=["dict as the 0.x line keeps it", "typed as the 1.x line builds it"],
+)
+def test_the_thinking_tokens_are_read_as_either_sdk_line_holds_them(
+    monkeypatch: pytest.MonkeyPatch, details: Any
+) -> None:
+    reply = _reply(_tool_use("ironic"))
+    reply.usage.output_tokens_details = details
+    client, _ = _client(monkeypatch, "claude-opus-5-5", reply)
+    assert client.chat(_ASK, tools=[_TOOL], max_tokens=1024).usage.thinking_tokens == 250
+
+
+def test_a_refusal_off_the_wire_names_a_category_the_older_sdk_does_not_type(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reply = _sdk_message(
+        stop_reason="refusal",
+        stop_details={"type": "refusal", "category": "frontier_llm", "explanation": "no"},
+        usage={"input_tokens": 500, "output_tokens": 3},
+    )
+    client, _ = _client(monkeypatch, "claude-opus-5-5", reply)
+    answer = client.chat(_ASK, tools=[_TOOL], max_tokens=1024)
+    assert (answer.refusal, answer.usage.thinking_tokens) == ("frontier_llm", 0)
 
 
 def test_a_reply_cut_off_at_the_cap_is_no_answer(
@@ -467,24 +678,48 @@ def _models_answering(
     monkeypatch.setattr(anthropic_client, "build_sdk_client", built)
 
 
-def test_a_model_served_is_named_with_its_full_id(monkeypatch: pytest.MonkeyPatch) -> None:
-    _models_answering(monkeypatch, SimpleNamespace(id="claude-haiku-4-5-20251001"))
+def _model_info(name: str) -> Any:
+    """The Models API record as the installed SDK builds it off the wire."""
+    from anthropic._models import construct_type
+    from anthropic.types import ModelInfo
+
+    return construct_type(type_=ModelInfo, value=card(name))
+
+
+@pytest.mark.parametrize("name", card_names())
+def test_a_model_served_is_named_with_its_full_id_and_keeps_its_record(
+    monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    from iterate.llm.claude_models import from_card
+
+    _models_answering(monkeypatch, _model_info(name))
     served = anthropic_client.served(
-        "claude-haiku-4-5", base_url="https://api.anthropic.com", api_key="k", timeout=5
+        name, base_url="https://api.anthropic.com", api_key="k", timeout=5
     )
-    assert served == ["claude-haiku-4-5", "claude-haiku-4-5-20251001"]
+    assert served is not None
+    record = card(name)
+    assert record is not None
+    assert served.names == [name, record["id"]]
+    assert served.card is not None
+    assert from_card(served.card) == from_card(record)
+
+
+def test_a_record_the_library_cannot_turn_to_json_is_no_record(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _models_answering(monkeypatch, SimpleNamespace(id="claude-haiku-4-5-20251001"))
+    assert anthropic_client.served(
+        "claude-haiku-4-5", base_url="https://api.anthropic.com", api_key="k", timeout=5
+    ) == Served(["claude-haiku-4-5", "claude-haiku-4-5-20251001"], None)
 
 
 def test_a_model_not_served_is_none_of_the_names(monkeypatch: pytest.MonkeyPatch) -> None:
     missing = anthropic.NotFoundError.__new__(anthropic.NotFoundError)
     missing.status_code = 404
     _models_answering(monkeypatch, missing)
-    assert (
-        anthropic_client.served(
-            "claude-haiku-9", base_url="https://api.anthropic.com", api_key="k", timeout=5
-        )
-        == []
-    )
+    assert anthropic_client.served(
+        "claude-haiku-9", base_url="https://api.anthropic.com", api_key="k", timeout=5
+    ) == Served([], None)
 
 
 def test_an_address_that_lists_nothing_is_not_taken_for_a_model_not_served(
@@ -547,6 +782,17 @@ def test_a_cell_builds_claude_with_the_one_key_it_was_handed(
     assert isinstance(client, AnthropicClient)
     assert client._client.api_key == "sk-ant-handed"
     assert str(client._client.base_url).rstrip("/") == "https://api.anthropic.com"
+
+
+def test_the_factory_binds_the_settings_into_the_claude_client() -> None:
+    from iterate.llm import factory
+
+    settings = _settings("claude-opus-5-5")
+    client = factory.build_target_client(
+        "anthropic", model="claude-opus-5-5", base_url=None, api_key="k", settings=settings
+    )
+    assert isinstance(client, AnthropicClient)
+    assert client._settings == settings
 
 
 def test_claude_with_no_key_is_refused_where_it_is_built() -> None:

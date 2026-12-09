@@ -17,11 +17,11 @@ from iterate.core.tuning import (
     TEMPLATE_TOKENS,
     budget_text,
     call_tokens_in,
+    claude_tokens_in_at_most,
     pass_fits,
     per_call_usd,
     small_money,
 )
-from iterate.llm.claude_models import rules_for
 
 if TYPE_CHECKING:
     from iterate.core.prompt_runtime import AnswerCache
@@ -42,9 +42,6 @@ _TUNING_RUNS_TABLE = (
 )
 # Columns a db made before Day 8 lacks: added when a run opens on it, or a kernel attaches.
 _ADDED_RUN_COLUMNS = (("max_tokens", "INTEGER"), ("in_factor", "REAL"))
-# Claude families whose tokenizer makes more tokens of the same text, as Day 7 sized them.
-_DENSER_TOKENIZER = ("claude-haiku-5-5", "claude-sonnet-5", "claude-opus-5")
-_DENSER_TOKENIZER_FACTOR = 1.3
 _TUNING_SPEND_TABLE = (
     "CREATE TABLE IF NOT EXISTS tuning_spend ("
     "run TEXT NOT NULL, scope TEXT NOT NULL, model TEXT NOT NULL, "
@@ -131,14 +128,14 @@ def _tally_for(run: str) -> _ProcessTally:
         return _TALLIES.setdefault(run, _ProcessTally())
 
 
-def _unmeasured_tokens_in(text_chars: float, tool: ToolSpec, provider: str, model: str) -> float:
-    """A call's input tokens as Day 7 sized them, for a run no probe has measured: the
-    denser tokenizers, and the tool prompt Anthropic adds to every call with a tool."""
+def _unmeasured_tokens_in(text_chars: float, tool: ToolSpec, provider: str) -> float:
+    """A call's input tokens at their most, for a call no probe has measured (the probe's
+    own, or a run Day 7 opened): on Claude, the denser of its tokenizers and a tool
+    prompt above any Anthropic lists, so a worst case is never sized under its price."""
     text = call_tokens_in(text_chars, tool) - TEMPLATE_TOKENS
-    if model.startswith(_DENSER_TOKENIZER):
-        text *= _DENSER_TOKENIZER_FACTOR
-    tool_prompt = rules_for(model).tool_prompt_tokens if provider == "anthropic" else 0
-    return text + TEMPLATE_TOKENS + tool_prompt
+    if provider != "anthropic":
+        return text + TEMPLATE_TOKENS
+    return claude_tokens_in_at_most(text) + TEMPLATE_TOKENS
 
 
 def _add_run_columns(cache: AnswerCache) -> str | None:
@@ -398,7 +395,7 @@ class SpendLedger:
         sized as Day 7 sized it. None when the run has no price. ``model`` is the one
         asked."""
         tokens_in = (
-            _unmeasured_tokens_in(text_chars, tool, self._provider, model)
+            _unmeasured_tokens_in(text_chars, tool, self._provider)
             if self._in_factor is None
             else call_tokens_in(text_chars, tool, in_factor=self._in_factor)
         )

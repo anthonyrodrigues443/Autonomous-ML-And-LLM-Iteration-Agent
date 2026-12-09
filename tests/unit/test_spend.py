@@ -1059,17 +1059,13 @@ def _day_7_db(path: Path, run: str, model: str = MODEL) -> None:
     made.close()
 
 
-def _day_7_worst(text_chars: int, out: int, model: str) -> float:
-    """A call at its worst as Day 7 sized it: Claude's denser tokenizers and the tool
-    prompt Anthropic adds, at no measured factor."""
+def _unmeasured_worst(text_chars: int, out: int) -> float:
+    """A Claude call at its worst with no probe measured: the denser tokenizer and the
+    largest tool prompt, for every Claude model alike, at no measured factor."""
     from iterate.core import tuning
-    from iterate.llm.claude_models import rules_for
 
     text = tuning.call_tokens_in(text_chars, _tool()) - tuning.TEMPLATE_TOKENS
-    denser = (
-        1.3 if model.startswith(("claude-haiku-5-5", "claude-sonnet-5", "claude-opus-5")) else 1.0
-    )
-    tokens_in = text * denser + tuning.TEMPLATE_TOKENS + rules_for(model).tool_prompt_tokens
+    tokens_in = text * 1.35 + tuning.TEMPLATE_TOKENS + 600
     return tuning.per_call_usd(tokens_in, out, 1.0, 5.0)
 
 
@@ -1087,14 +1083,14 @@ def test_a_db_from_day_7_opens_and_gains_the_run_columns_when_a_run_opens(
     assert host.stored
     assert _row(path, run, "max_tokens", "in_factor") == (128, None)
     assert _row(path, earlier, "max_tokens", "in_factor", "cap_usd") == (None, None, 5.0)
-    # A run Day 7 left open is read at Day 7's sizes: the call's own cap, and the tool
-    # prompt no probe measured.
+    # A run Day 7 left open is read at the sizes of a call no probe measured: the call's
+    # own cap, and the tool prompt at its largest.
     day_7 = SpendLedger.attach(AnswerCache(path), earlier)
     assert day_7 is not None
     assert day_7.worst_call_usd(400, _tool(), MODEL, 64) == pytest.approx(
-        _day_7_worst(400, 64, MODEL)
+        _unmeasured_worst(400, 64)
     )
-    assert _day_7_worst(400, 64, MODEL) > _worst(400, 64)
+    assert _unmeasured_worst(400, 64) > _worst(400, 64)
     # The next run on the db finds the columns there.
     assert _open_sized(path, _token(), cap=None, max_tokens=64).stored
 
@@ -1104,7 +1100,7 @@ def test_a_kernel_attaches_to_a_run_day_7_opened_on_a_db_no_day_8_run_has_opened
     tmp_path: Path, model: str
 ) -> None:
     """iterate upgraded while a Day 7 run works: its next kernel reads the run, adding the
-    columns, and sizes a call as Day 7 did."""
+    columns, and sizes a call as one no probe measured, whatever the Claude model."""
     path = tmp_path / "answers.db"
     earlier = _token()
     _day_7_db(path, earlier, model)
@@ -1115,7 +1111,7 @@ def test_a_kernel_attaches_to_a_run_day_7_opened_on_a_db_no_day_8_run_has_opened
     kernel.check(kernel.worst_call_usd(400, _tool(), model, 64))
     assert kernel.cap() == pytest.approx(5.0)
     assert kernel.worst_call_usd(400, _tool(), model, 64) == pytest.approx(
-        _day_7_worst(400, 64, model)
+        _unmeasured_worst(400, 64)
     )
     assert _row(path, earlier, "max_tokens", "in_factor") == (None, None)
 

@@ -1406,12 +1406,9 @@ def test_a_key_saved_for_a_provider_reaches_the_model_under_test(
     assert result.exit_code == 0, result.output
     assert built["kernel"]._target_key == "sk-saved-for-prompts"
     text = " ".join(_plain(result.output).split())
-    # The request's settings come between where the model is called and the list.
-    assert (
-        "key from the saved config; answers in up to 64 tokens, thinking left to the model, "
-        "temperature 0; "
-        "prompt providers allowed: openai"
-    ) in text
+    assert "key from the saved config; prompt providers allowed: openai" in text
+    # The request's settings on a line of their own, under where the model is called.
+    assert "gpt-4o-mini: thinking left to the model, up to 64 tokens, temperature 0" in text
     assert "sk-saved-for-prompts" not in text
 
 
@@ -2168,26 +2165,189 @@ def test_a_harness_that_cannot_run_the_loop_is_refused_before_anything_is_writte
 
 
 @pytest.mark.parametrize(
-    ("model", "said"),
+    ("model", "line"),
     [
-        ("claude-opus-5-5", "thinks before it answers"),
-        ("claude-sonnet-5-5", "thinks before it answers"),
-        ("claude-fable-5-1", "thinks before it answers"),
-        ("claude-opus-4-8", "is not a Claude model iterate knows how to ask yet"),
+        (
+            "claude-opus-5-5",
+            "claude-opus-5-5: tool auto (strict), thinks first at effort low, up to 1,024 "
+            "tokens; rules from the Models API",
+        ),
+        (
+            "claude-fable-5-2",
+            "claude-fable-5-2: tool auto (strict), thinks first at effort low, up to 1,024 "
+            "tokens; rules from the Models API",
+        ),
+        (
+            "claude-sonnet-5-5",
+            "claude-sonnet-5-5: tool auto (strict), thinks only between tool calls, up to 64 "
+            "tokens; rules from the Models API",
+        ),
+        (
+            "claude-opus-4-8",
+            "claude-opus-4-8: tool forced, thinking off, up to 64 tokens; rules from the "
+            "Models API",
+        ),
+        (
+            "claude-haiku-4-5",
+            "claude-haiku-4-5: tool forced, thinking left to the model, up to 64 tokens; rules "
+            "from the Models API",
+        ),
     ],
 )
-def test_a_claude_model_a_prompt_run_cannot_ask_is_refused_up_front(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model: str, said: str
+def test_a_claude_model_is_asked_as_its_models_api_record_allows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model: str, line: str
 ) -> None:
-    result, _ = _prompt_run(
+    """No list names it: the models that think first run, and the start line says how."""
+    result, built = _prompt_run(
         tmp_path,
         monkeypatch,
         ["--target-backend", "anthropic", "--target-model", model],
         env={"ANTHROPIC_API_KEY": "sk-ant-env"},
     )
+    assert result.exit_code == 0, result.output
+    assert line in _said(result)
+    settings = built["settings"]
+    assert json.loads(built["loop"]["target"].meta_json())["target_settings"] == (
+        settings.as_dict()
+    )
+
+
+def test_a_claude_model_with_no_record_read_is_refused_before_anything_is_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unreachable(provider: Any, timeout: float, model: str | None) -> Any:
+        raise ConnectionError("down")
+
+    monkeypatch.setattr("iterate.llm.factory._claude_serves", unreachable)
+    result, built = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        ["--target-backend", "anthropic", "--target-model", "claude-opus-5-5"],
+        env={"ANTHROPIC_API_KEY": "sk-ant-env"},
+    )
     text = _refused(result, tmp_path)
-    assert f"{model} {said}" in text
-    assert "Pick claude-haiku-4-5, claude-haiku-5-5, claude-sonnet-5 or claude-opus-5" in text
+    assert (
+        "iterate reads how to call claude-opus-5-5 from Anthropic's Models API at "
+        "https://api.anthropic.com, and it could not be read there (ConnectionError). Run "
+        "again when it answers"
+    ) in text
+    # It is already Anthropic's own address: no gateway to blame, nowhere else to go.
+    assert "gateway" not in text
+    assert "call Claude at" not in text
+    assert built["probed"] == []
+
+
+def test_a_gateway_that_keeps_no_record_of_the_model_is_refused_with_the_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from iterate.llm.claude_models import Served
+
+    monkeypatch.setattr(
+        "iterate.llm.factory._claude_serves", lambda provider, timeout, model: Served([])
+    )
+    result, _ = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        [
+            *["--target-backend", "anthropic", "--target-model", "haiku"],
+            *["--target-base-url", "https://llm.gateway.test"],
+        ],
+        env={"ANTHROPIC_API_KEY": "sk-ant-env"},
+    )
+    text = _refused(result, tmp_path)
+    assert (
+        "Models API at https://llm.gateway.test, and https://llm.gateway.test has no record of "
+        "haiku. A gateway in front of Claude has to pass the Models API through; run again "
+        "when it answers, or call Claude at https://api.anthropic.com"
+    ) in text
+
+
+def test_a_retired_claude_model_is_refused_and_one_retiring_soon_is_named(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from iterate.llm.claude_models import Served
+    from tests.unit.card_fixtures import with_fields
+
+    def serving(**fields: Any) -> None:
+        record = with_fields("claude-opus-5", **fields)
+        monkeypatch.setattr(
+            "iterate.llm.factory._claude_serves",
+            lambda provider, timeout, model: Served([str(model), record["id"]], record),
+        )
+
+    flags = ["--target-backend", "anthropic", "--target-model", "claude-opus-5"]
+    env = {"ANTHROPIC_API_KEY": "sk-ant-env"}
+    serving(lifecycle="retired")
+    result, _ = _prompt_run(tmp_path, monkeypatch, flags, env=env)
+    assert "Anthropic retired claude-opus-5, as its Models API record says" in _refused(
+        result, tmp_path
+    )
+
+    soon = (datetime.now(UTC) + timedelta(days=10)).date()
+    serving(lifecycle="deprecated", retires_at=f"{soon.isoformat()}T00:00:00Z")
+    result, _ = _prompt_run(tmp_path, monkeypatch, flags, env=env)
+    assert result.exit_code == 0, result.output
+    assert f"Anthropic retires claude-opus-5 on {soon.isoformat()}, in 10 days" in _said(result)
+
+
+@pytest.mark.parametrize(
+    ("model", "effort", "says"),
+    [
+        (
+            "claude-sonnet-4-6",
+            "xhigh",
+            "--target-effort xhigh: this model takes low, medium, high, max or none",
+        ),
+        ("claude-haiku-4-5", "low", "--target-effort low: this model takes no effort level"),
+        (
+            "claude-opus-5-5",
+            "none",
+            "--target-effort none: this model cannot turn its thinking off; the lowest effort "
+            "it takes is low",
+        ),
+    ],
+)
+def test_an_effort_a_claude_record_rules_out_is_refused_before_anything_is_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model: str, effort: str, says: str
+) -> None:
+    result, built = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        ["--target-backend", "anthropic", "--target-model", model, "--target-effort", effort],
+        env={"ANTHROPIC_API_KEY": "sk-ant-env"},
+    )
+    assert says in _refused(result, tmp_path)
+    assert built["probed"] == []
+
+
+def test_an_effort_a_claude_record_lists_is_taken_with_room_to_think(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from iterate.core.call_settings import CallSettings
+
+    result, built = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        [
+            *["--target-backend", "anthropic", "--target-model", "claude-haiku-5-5"],
+            *["--target-effort", "high"],
+        ],
+        env={"ANTHROPIC_API_KEY": "sk-ant-env"},
+    )
+    assert result.exit_code == 0, result.output
+    assert built["settings"] == CallSettings(
+        max_tokens=1024,
+        temperature=None,
+        effort="high",
+        thinking="adaptive",
+        tool="auto",
+        strict=True,
+    )
+    assert (
+        "claude-haiku-5-5: tool auto (strict), thinks first at effort high, up to 1,024 tokens"
+    ) in _said(result)
 
 
 def test_a_claude_model_the_key_is_not_served_is_refused_up_front(
@@ -2962,7 +3122,10 @@ def test_a_prompt_run_whose_starting_prompt_is_over_the_budget_is_refused(
         "the budget, or lower --requests-per-hour"
     ) in text
     assert "cheapest machine" not in text  # an API has no machine floor to quote
-    assert not dot.exists()
+    # Priced once the probe measured the call, so the refusal says what the probe cost,
+    # and only the answer cache it was counted in is there.
+    assert "--requests-per-hour The probe made 1 call." in " ".join(text.split())
+    assert not (dot / "runs").exists()
 
 
 def test_the_prompt_baseline_is_priced_at_the_size_of_the_starting_prompt(
@@ -3410,29 +3573,27 @@ def test_a_budget_under_the_baseline_and_the_rescore_is_refused(
     assert "tuning spend estimate, calls to groq qwen/qwen3.8-27b only" in said
 
 
-@pytest.mark.parametrize(
-    ("backend", "model", "env"),
-    [
-        ("groq", "openai/gpt-oss-20b", _GROQ_KEY),
-        ("groq", "openai/gpt-oss-120b", _GROQ_KEY),
-        ("openai", "gpt-5-mini", {"OPENAI_API_KEY": "sk-test"}),
-        # Named before the key is looked at, since no key makes it callable.
-        ("groq", "openai/gpt-oss-20b", {}),
-    ],
-)
-def test_a_model_that_reasons_past_the_answer_cap_is_refused_as_the_model_under_test(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    backend: str,
-    model: str,
-    env: dict[str, str],
+@pytest.mark.parametrize("model", ["openai/gpt-oss-20b", "openai/gpt-oss-120b"])
+def test_a_model_that_reasons_past_the_answer_cap_is_refused_by_its_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model: str
 ) -> None:
+    """No list names it: its probe writes all 64 tokens reasoning, and the refusal names
+    the flag that gives it room."""
+    client = _ProbeClient(value=None, usage=(180, 64), model=model)
     result, _ = _prompt_run(
-        tmp_path, monkeypatch, ["--target-backend", backend, "--target-model", model], env=env
+        tmp_path,
+        monkeypatch,
+        ["--target-backend", "groq", "--target-model", model],
+        env=_GROQ_KEY,
+        probe_client=client,
     )
-    said = _refused(result, tmp_path)
-    assert f"{backend} {model} reasons before it answers" in said
-    assert "Day 8 makes" in said
+    said = _refused_after_probe(result, tmp_path)
+    assert (
+        f"probe: groq {model} wrote all 64 tokens an answer is allowed on one training record, "
+        "so its answers would be cut. Pass a larger --target-max-tokens, such as 512. The probe "
+        "made 3 calls"
+    ) in said
+    assert "--target-effort" not in said
 
 
 def test_the_estimate_prints_before_a_priced_paid_run(
@@ -4184,7 +4345,11 @@ def test_a_premium_tier_is_named_where_a_reply_can_be_billed_above_the_list(
 ) -> None:
     assert cli_module._premium_caveat("anthropic", "claude-opus-5") is not None
     assert cli_module._premium_caveat("anthropic", "claude-haiku-5-5") is not None
+    # Every Claude from 4.6 on, read off the version: none of these was on a list.
+    assert cli_module._premium_caveat("anthropic", "claude-sonnet-4-6") is not None
+    assert cli_module._premium_caveat("anthropic", "claude-fable-5-2") is not None
     assert cli_module._premium_caveat("anthropic", "claude-haiku-4-5") is None
+    assert cli_module._premium_caveat("anthropic", "claude-haiku-4-5-20251001") is None
     assert cli_module._premium_caveat("groq", "qwen/qwen3.8-27b") is None
     result, _ = _prompt_run(
         tmp_path,
@@ -4572,10 +4737,12 @@ def test_the_settings_flags_reach_the_target_the_line_and_the_record(
     assert built["settings"] == asked
     assert json.loads(built["loop"]["target"].meta_json())["target_settings"] == asked.as_dict()
     assert built["probed"][0][0].settings == asked
+    said = _said(result)
     assert (
         "model under test: groq qwen/qwen3.8-27b at https://api.groq.com/openai/v1, key from "
-        "GROQ_API_KEY; answers in up to 128 tokens, thinking left to the model, temperature 0"
-    ) in _said(result)
+        "GROQ_API_KEY"
+    ) in said
+    assert "qwen/qwen3.8-27b: thinking left to the model, up to 128 tokens, temperature 0" in said
     assert _prompts_yaml(tmp_path)["call"] == asked.as_dict()
 
 
@@ -4641,7 +4808,7 @@ def test_a_cap_over_the_models_own_limit_is_refused_before_anything_is_written(
     monkeypatch.setattr(
         call_settings,
         "rules_for_run",
-        lambda provider, model: call_settings.ModelRules(max_output=100),
+        lambda provider, model, card=None: call_settings.ModelRules(max_output=100),
     )
     result, built = _prompt_run(
         tmp_path, monkeypatch, [*_QWEN, "--target-max-tokens", "200"], env=_GROQ_KEY
@@ -5045,8 +5212,310 @@ def test_claude_is_probed_with_no_temperature(
     assert [(r["temperature"], r["max_tokens"]) for r in client.requests] == [(None, 64)]
     assert built["settings"].temperature is None
     assert (
-        "answers in up to 64 tokens, thinking left to the model, temperature not sent"
+        "claude-haiku-4-5: tool forced, thinking left to the model, up to 64 tokens; rules from "
+        "the Models API"
     ) in _said(result)
+
+
+def _claude_sdk(
+    monkeypatch: pytest.MonkeyPatch, answer: Any
+) -> list[dict[str, Any]]:
+    """Every Claude client the run builds, the probe's and a kernel's, is the real one,
+    with the SDK's create answered by ``answer(params)``. Returns each request sent."""
+    from iterate.llm import factory
+
+    sent: list[dict[str, Any]] = []
+    real = factory.build_target_client
+
+    def build(*args: Any, **kwargs: Any) -> Any:
+        client = real(*args, **kwargs)
+
+        def create(**params: Any) -> Any:
+            sent.append(params)
+            return answer(params)
+
+        monkeypatch.setattr(client._client.messages, "create", create)
+        return client
+
+    monkeypatch.setattr(factory, "build_target_client", build)
+    monkeypatch.setattr(cli_module, "_probe_target", _REAL_PROBE)
+    return sent
+
+
+def _claude_says(value: str = "toxic", *, stop: str = "tool_use", **extra: Any) -> Any:
+    from types import SimpleNamespace
+
+    blocks = (
+        [SimpleNamespace(type="tool_use", id="toolu_1", name="answer", input={"value": value})]
+        if stop == "tool_use"
+        else []
+    )
+    return SimpleNamespace(
+        content=blocks,
+        stop_reason=stop,
+        model="claude-opus-4-8",
+        usage=SimpleNamespace(input_tokens=900, output_tokens=12),
+        **extra,
+    )
+
+
+def _forced_tool_400() -> Exception:
+    """Anthropic's 400 for a forced tool_choice, built as the SDK builds it, on a real
+    HTTP response."""
+    import httpx
+
+    anthropic = pytest.importorskip("anthropic")
+    body = {
+        "type": "error",
+        "error": {
+            "type": "invalid_request_error",
+            "message": 'tool_choice: type "tool" and "any" are not supported for this model.',
+        },
+    }
+    request = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+    return anthropic.BadRequestError(
+        f"Error code: 400 - {body}",
+        response=httpx.Response(400, request=request, json=body),
+        body=body,
+    )
+
+
+def test_a_claude_that_refuses_a_forced_tool_is_asked_auto_from_the_probe_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The record lets it turn thinking off, so the forced tool is tried; its free 400
+    moves the run to tool_choice auto with a strict tool once, in the settings the
+    kernel reads from meta.json, so no session sends the forced shape again."""
+    from iterate.core.call_settings import CallSettings
+    from iterate.core.prompt_runtime import make_ask
+    from iterate.core.prompting import Prompt
+
+    def answer(params: dict[str, Any]) -> Any:
+        if params["tool_choice"]["type"] == "tool":
+            raise _forced_tool_400()
+        return _claude_says()
+
+    sent = _claude_sdk(monkeypatch, answer)
+    result, built = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        [*["--target-backend", "anthropic", "--target-model", "claude-opus-4-8"]],
+        env={"ANTHROPIC_API_KEY": "sk-ant-env"},
+    )
+    assert result.exit_code == 0, result.output
+    # One forced request, never tried again, then the probe's own call.
+    assert [p["tool_choice"]["type"] for p in sent] == ["tool", "auto"]
+    assert sent[1]["tools"][0]["strict"] is True
+    assert sent[1]["tools"][0]["input_schema"]["additionalProperties"] is False
+    assert sent[1]["thinking"] == {"type": "disabled"}
+    auto = CallSettings(
+        max_tokens=64, temperature=None, thinking="disabled", tool="auto", strict=True
+    )
+    assert built["settings"] == auto
+    meta = json.loads(built["loop"]["target"].meta_json())
+    assert meta["target_settings"] == auto.as_dict()
+    said = _said(result)
+    assert (
+        "probe: claude-opus-4-8 does not take a forced answer tool (a 400, not billed), so the "
+        "run asks it with tool_choice auto and a strict answer tool"
+    ) in said
+    assert "probe: 1 call on a training record, 12 tokens out of 64" in said
+    # A kernel reads the settings from meta.json and sends what the probe settled.
+    kernel_ask = make_ask(
+        columns=["text"],
+        labels=meta["labels"],
+        backend="anthropic",
+        model="claude-opus-4-8",
+        base_url=meta.get("target_base_url"),
+        api_key="sk-ant-env",
+        settings=meta["target_settings"],
+    )
+    sent.clear()
+    assert kernel_ask(Prompt(system="s", user_template="{text}"), [{"text": "x"}]) == ["toxic"]
+    (kernel_request,) = sent
+    assert kernel_request["tool_choice"] == {"type": "auto", "disable_parallel_tool_use": True}
+    assert kernel_request["tools"][0]["strict"] is True
+
+
+def test_a_reasoning_extraction_refusal_of_the_starting_prompt_refuses_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    refused = SimpleNamespace(type="refusal", category="reasoning_extraction", explanation="")
+    _claude_sdk(monkeypatch, lambda params: _claude_says(stop="refusal", stop_details=refused))
+    result, _ = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        ["--target-backend", "anthropic", "--target-model", "claude-opus-5-5"],
+        env={"ANTHROPIC_API_KEY": "sk-ant-env"},
+    )
+    said = _refused_after_probe(result, tmp_path)
+    assert (
+        "probe: Claude refused the starting prompt on one training record "
+        "(reasoning_extraction): the prompt reads as asking the model to write out its "
+        "reasoning. Reword --task or the prompt file to ask for the answer alone. The probe "
+        "made 1 call"
+    ) in said
+    assert _spend_rows(tmp_path)
+
+
+@pytest.mark.parametrize("category", ["frontier_llm", None])
+def test_any_other_refusal_at_the_probe_is_reported_and_the_run_goes_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, category: str | None
+) -> None:
+    from types import SimpleNamespace
+
+    refused = SimpleNamespace(type="refusal", category=category, explanation="")
+    sent = _claude_sdk(
+        monkeypatch, lambda params: _claude_says(stop="refusal", stop_details=refused)
+    )
+    result, _ = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        ["--target-backend", "anthropic", "--target-model", "claude-opus-5-5"],
+        env={"ANTHROPIC_API_KEY": "sk-ant-env"},
+    )
+    assert result.exit_code == 0, result.output
+    named = category or "uncategorized"
+    assert (
+        f"probe: Claude refused one training record ({named}); the run goes on, and a refused "
+        "record is scored as a wrong answer and named in each pass's line"
+    ) in _said(result)
+    # Not asked again.
+    assert len(sent) == 1
+
+
+@pytest.mark.parametrize("category", ["frontier_llm", "reasoning_extraction"])
+def test_a_run_again_in_the_same_folder_judges_a_cached_probe_refusal_as_the_first_did(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, category: str
+) -> None:
+    """The probe's record is the same every run, so the second asks nothing: the refusal
+    comes back from the answer cache with its category, not as an answer that cannot be
+    read."""
+    import shutil
+    from types import SimpleNamespace
+
+    refused = SimpleNamespace(type="refusal", category=category, explanation="")
+    sent = _claude_sdk(
+        monkeypatch, lambda params: _claude_says(stop="refusal", stop_details=refused)
+    )
+    flags = ["--target-backend", "anthropic", "--target-model", "claude-opus-5-5"]
+    env = {"ANTHROPIC_API_KEY": "sk-ant-env"}
+    first, _ = _prompt_run(tmp_path, monkeypatch, flags, env=env)
+    kept = tmp_path / "kept.db"
+    shutil.copy(tmp_path / ".iterate" / "prompt-answers.db", kept)
+    clear = shutil.rmtree
+
+    def keep_the_answers(path: Any, *args: Any, **kwargs: Any) -> None:
+        clear(path, *args, **kwargs)
+        if path == tmp_path / ".iterate":
+            path.mkdir()
+            shutil.copy(kept, path / "prompt-answers.db")
+
+    monkeypatch.setattr(shutil, "rmtree", keep_the_answers)
+    sent.clear()
+    second, _ = _prompt_run(tmp_path, monkeypatch, flags, env=env)
+
+    assert sent == []
+    if category == "frontier_llm":
+        assert first.exit_code == second.exit_code == 0, second.output
+        assert "probe: Claude refused one training record (frontier_llm); the run goes on" in (
+            _said(second)
+        )
+    else:
+        said = [" ".join(_plain(r.output).split()) for r in (first, second)]
+        assert first.exit_code == second.exit_code != 0
+        assert all(
+            "probe: Claude refused the starting prompt on one training record "
+            "(reasoning_extraction)" in text
+            for text in said
+        )
+    assert "gave no usable answer" not in _plain(second.output)
+
+
+@pytest.mark.parametrize(
+    ("model", "effort", "advice"),
+    [
+        # Low is the lowest it takes, and it cannot turn its thinking off.
+        ("claude-opus-5-5", None, "such as 8192. The probe made 1 call"),
+        ("claude-opus-5-5", "high", "such as 8192, or a lower --target-effort. The probe"),
+        # At low it can still turn its thinking off with none.
+        ("claude-haiku-5-5", "low", "such as 8192, or a lower --target-effort. The probe"),
+    ],
+)
+def test_a_claude_probe_that_thinks_until_the_cap_names_the_effort_only_where_it_can_drop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    effort: str | None,
+    advice: str,
+) -> None:
+    from types import SimpleNamespace
+
+    def cut(params: dict[str, Any]) -> Any:
+        reply = _claude_says(stop="max_tokens")
+        reply.usage = SimpleNamespace(
+            input_tokens=900, output_tokens=1024, output_tokens_details={"thinking_tokens": 1024}
+        )
+        return reply
+
+    sent = _claude_sdk(monkeypatch, cut)
+    result, _ = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        [
+            *["--target-backend", "anthropic", "--target-model", model],
+            *(["--target-effort", effort] if effort else []),
+        ],
+        env={"ANTHROPIC_API_KEY": "sk-ant-env"},
+    )
+    said = _refused_after_probe(result, tmp_path)
+    assert (
+        f"probe: anthropic {model} wrote all 1024 tokens an answer is allowed on one training "
+        f"record, so its answers would be cut. Pass a larger --target-max-tokens, {advice}"
+    ) in said
+    assert len(sent) == 1
+
+
+def test_the_serving_wall_prices_the_starting_prompt_from_the_probes_tokens(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Checked after the probe, so the refusal holds what the probe measured and says
+    what it cost."""
+    from iterate.core.serving import ProbeTokens
+
+    client = _ProbeClient(usage=(5000, 30), model="gpt-4o-mini")
+    result, _ = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        [
+            *["--target-backend", "openai", "--target-model", "gpt-4o-mini"],
+            *["--serving-budget", "1", "--requests-per-hour", "50000"],
+        ],
+        env={"OPENAI_API_KEY": "sk-test"},
+        probe_client=client,
+    )
+    said = _refused_after_probe(result, tmp_path)
+    prompt, _ = _first_record(tmp_path)
+    probe = ProbeTokens(
+        tokens_in=5000.0,
+        tokens_out=30.0,
+        prompt_chars=len(prompt.system) + len(prompt.user_template),
+    )
+    usd, host = _baseline_price(
+        "prompt", 50000, provider="openai", model="gpt-4o-mini", probe=probe
+    )
+    unmeasured, _ = _baseline_price(
+        "prompt", 50000, provider="openai", model="gpt-4o-mini", prompt_chars=len(prompt.system)
+    )
+    assert usd > unmeasured
+    assert (
+        f"the baseline alone (the starting prompt on gpt-4o-mini) costs about ${usd:,.2f} a "
+        f"month at 50,000 requests an hour on {host}, above your --serving-budget of $1"
+    ) in said
+    assert said.endswith("counted in this run's tuning spend.")
+    assert len(client.requests) == 1
 
 
 # ─── a server you run, and a gateway ─────────────────────────────────────

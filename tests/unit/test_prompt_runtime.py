@@ -1372,10 +1372,16 @@ def test_a_reply_the_db_would_not_take_is_written_when_the_pass_ends(tmp_path: P
         """Lets go of the db once the record's reply has been counted, before the pass
         ends."""
 
-        def put(self, key: str, value: str, tokens: tuple[int, int] | None = None) -> None:
+        def put(
+            self,
+            key: str,
+            value: str,
+            tokens: tuple[int, int] | None = None,
+            refusal: str | None = None,
+        ) -> None:
             if locker.in_transaction:
                 locker.rollback()
-            answers.put(key, value, tokens)
+            answers.put(key, value, tokens, refusal)
 
     ask(
         PROMPT,
@@ -1449,10 +1455,16 @@ def test_a_reply_the_db_would_not_take_on_the_second_ask_is_written_when_it_ends
             return reply
 
     class Released(AnswerCache):
-        def put(self, key: str, value: str, tokens: tuple[int, int] | None = None) -> None:
+        def put(
+            self,
+            key: str,
+            value: str,
+            tokens: tuple[int, int] | None = None,
+            refusal: str | None = None,
+        ) -> None:
             if locker.in_transaction:
                 locker.rollback()
-            super().put(key, value, tokens)
+            super().put(key, value, tokens, refusal)
 
     client = LocksOnTheSecondAsk(
         {
@@ -1935,10 +1947,15 @@ def _day8_call(backend: str, base_url: str | None, model: str, **asked: Any) -> 
     from iterate.core.call_settings import THINK_CAP, AskedSettings, resolve, rules_for_run
     from iterate.core.prompt_runtime import call_key_for
     from iterate.llm import factory
+    from tests.unit.card_fixtures import card
 
     provider = factory.provider_name(backend, base_url)
+    record = card(model) if provider == "anthropic" else None
     settings = resolve(
-        AskedSettings(**asked), rules_for_run(provider, model), default_cap=64, think_cap=THINK_CAP
+        AskedSettings(**asked),
+        rules_for_run(provider, model, card=record),
+        default_cap=64,
+        think_cap=THINK_CAP,
     )
     return call_key_for(settings, provider=provider, model=model, default_cap=64)
 
@@ -1983,6 +2000,58 @@ def test_any_setting_that_is_not_day_7s_files_the_answer_apart() -> None:
         )
         != _DAY7_KEYS[haiku]
     )
+
+
+@pytest.mark.parametrize(
+    ("model", "filed"),
+    [
+        ("claude-sonnet-5-5", {"thinking": "between_tools", "tool": "auto", "strict": True}),
+        (
+            "claude-opus-5-5",
+            {
+                "effort": "low",
+                "max_tokens": 1024,
+                "strict": True,
+                "thinking": "adaptive",
+                "tool": "auto",
+            },
+        ),
+        (
+            "claude-fable-5-2",
+            {
+                "effort": "low",
+                "max_tokens": 1024,
+                "strict": True,
+                "thinking": "adaptive",
+                "tool": "auto",
+            },
+        ),
+    ],
+)
+def test_a_claude_day_7_never_called_files_its_answers_under_its_own_shape(
+    model: str, filed: dict[str, object]
+) -> None:
+    from iterate.core.prompt_runtime import _key
+    from iterate.llm import factory
+
+    call = _day8_call("anthropic", None, model)
+    scope = factory.cache_scope("anthropic", None)
+
+    assert call == filed
+    assert _key(scope, model, PROMPT, _rendered(), call) != _key(
+        scope, model, PROMPT, _rendered(), None
+    )
+
+
+@pytest.mark.parametrize("model", ["claude-haiku-5-5", "claude-sonnet-5", "claude-opus-5"])
+def test_an_effort_level_on_a_claude_day_7_called_files_its_answers_apart(model: str) -> None:
+    assert _day8_call("anthropic", None, model, effort="low") == {
+        "effort": "low",
+        "max_tokens": 1024,
+        "strict": True,
+        "thinking": "adaptive",
+        "tool": "auto",
+    }
 
 
 def test_make_ask_finds_day_7s_answer_at_day_7s_settings_and_asks_again_at_others(
@@ -2230,3 +2299,319 @@ def test_the_session_scorer_is_evaluates_number_higher_always_better(
     sign = 1.0 if direction(metric) == "maximize" else -1.0
 
     assert scorer_for(metric, kind, median=median)(truth, answers) == pytest.approx(sign * expected)
+
+
+# ─── a refusal and a reply cut while thinking (v0.7 Day 8) ──────────────────
+
+
+def _refused(category: str | None, *, tokens: tuple[int, int] = (400, 3)) -> ChatResponse:
+    return ChatResponse(
+        model="claude-opus-5-5",
+        finish_reason="refusal",
+        refusal=category or "uncategorized",
+        usage=Usage(prompt_tokens=tokens[0], completion_tokens=tokens[1]),
+    )
+
+
+def _cut_while_thinking(cap: int = 1024) -> ChatResponse:
+    return ChatResponse(
+        model="claude-opus-5-5",
+        finish_reason="max_tokens",
+        usage=Usage(prompt_tokens=400, completion_tokens=cap, thinking_tokens=cap),
+    )
+
+
+def test_a_refusal_is_not_asked_again_and_names_its_category_in_the_error() -> None:
+    client = FakeClient([_refused("frontier_llm")])
+    stats = AskStats()
+
+    answers = ask(
+        PROMPT, ROWS[:1], client_factory=lambda: client, columns=["text"], labels=LABELS, stats=stats
+    )
+
+    assert answers == [UNPARSEABLE]
+    assert len(client.calls) == 1
+    assert stats.errors == ["Claude refused (frontier_llm)"]
+    assert stats.refusals == {"frontier_llm": 1}
+    assert stats.unparseable == 1
+    # The one try was billed, and counted.
+    assert (stats.prompt_tokens, stats.completion_tokens) == (400, 3)
+
+
+def test_refusals_are_counted_by_category_in_the_pass_line() -> None:
+    replies = {
+        "you are awful": _refused("cyber"),
+        "have a nice day": _refused(None),
+        "third": _refused("cyber"),
+        "fourth": _tool_reply("toxic"),
+    }
+
+    class ByRecord(FakeClient):
+        def chat(self, messages: list[Message], **kwargs: Any) -> ChatResponse:
+            super().chat(messages, **kwargs)
+            return replies[str(messages[-1].content)]
+
+    client = ByRecord([_tool_reply("unused")])
+    stats = AskStats()
+    rows = [*ROWS, {"text": "third"}, {"text": "fourth"}]
+
+    ask(PROMPT, rows, client_factory=lambda: client, columns=["text"], labels=LABELS, stats=stats)
+
+    assert len(client.calls) == 4
+    assert stats.refusals == {"cyber": 2, "uncategorized": 1}
+    assert stats.summary() == (
+        "4 calls, 0 cached, 3 unparseable, 3 refused by Claude (2 cyber, 1 uncategorized)"
+    )
+
+
+def test_a_reasoning_extraction_refusal_tells_the_coder_what_its_prompt_asks() -> None:
+    client = FakeClient([_refused("reasoning_extraction")])
+    stats = AskStats()
+
+    ask(PROMPT, ROWS[:1], client_factory=lambda: client, columns=["text"], labels=LABELS, stats=stats)
+
+    said = stats.summary()
+    assert "1 refused by Claude (1 reasoning_extraction)" in said
+    assert said.endswith(
+        "; reasoning_extraction means the prompt asks the model to write out its reasoning, "
+        "which Claude declines: ask for the answer alone"
+    )
+
+
+def test_a_refusal_is_filed_as_the_models_unusable_answer_and_not_billed_again(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "answers.db"
+    client = FakeClient([_refused("bio")])
+
+    for _ in range(2):
+        ask(
+            PROMPT,
+            ROWS[:1],
+            client_factory=lambda: client,
+            columns=["text"],
+            labels=LABELS,
+            cache=AnswerCache(path),
+        )
+
+    assert len(client.calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("effort", "remedy"),
+    [
+        ("high", "raise --target-max-tokens or lower --target-effort"),
+        # Low is the lowest level a model lists: a kernel names no lower one.
+        ("low", "raise --target-max-tokens"),
+    ],
+)
+def test_a_reply_cut_while_thinking_is_not_asked_again_and_names_what_lifts_it(
+    effort: str, remedy: str
+) -> None:
+    from iterate.core.call_settings import CallSettings
+
+    settings = CallSettings(
+        max_tokens=1024,
+        temperature=None,
+        effort=effort,
+        thinking="adaptive",
+        tool="auto",
+        strict=True,
+    )
+    client = FakeClient([_cut_while_thinking()])
+    stats = AskStats()
+
+    answers = ask(
+        PROMPT,
+        ROWS[:1],
+        client_factory=lambda: client,
+        columns=["text"],
+        labels=LABELS,
+        stats=stats,
+        settings=settings,
+    )
+
+    assert answers == [UNPARSEABLE]
+    assert len(client.calls) == 1
+    assert stats.cut == 1
+    assert stats.errors == [
+        f"the model thought until the 1024-token cap and its answer was cut: {remedy}"
+    ]
+    assert stats.summary().endswith(f"1 cut at the answer cap while thinking ({remedy})")
+
+
+def test_a_refusal_served_from_the_cache_keeps_its_category(tmp_path: Path) -> None:
+    """A pass in a later run names it and keeps the hint, and the probe judges it as it
+    judged it fresh."""
+    path = tmp_path / "answers.db"
+    client = FakeClient([_refused("reasoning_extraction")])
+    ask(
+        PROMPT,
+        ROWS[:1],
+        client_factory=lambda: client,
+        columns=["text"],
+        labels=LABELS,
+        cache=AnswerCache(path),
+    )
+    stats = AskStats()
+
+    answers = ask(
+        PROMPT,
+        ROWS[:1],
+        client_factory=lambda: client,
+        columns=["text"],
+        labels=LABELS,
+        cache=AnswerCache(path),
+        stats=stats,
+    )
+
+    assert answers == [UNPARSEABLE]
+    assert len(client.calls) == 1
+    assert stats.refusals == {"reasoning_extraction": 1}
+    assert stats.summary().startswith(
+        "0 calls, 1 cached, 1 unparseable, 1 refused by Claude (1 reasoning_extraction); "
+        "reasoning_extraction means the prompt asks"
+    )
+
+
+def test_a_reply_cut_with_no_thinking_is_asked_again_as_before() -> None:
+    cut = ChatResponse(
+        model="fake-12b", finish_reason="length", usage=Usage(prompt_tokens=10, completion_tokens=64)
+    )
+    client = FakeClient([cut, _tool_reply("toxic")])
+    stats = AskStats()
+
+    answers = ask(
+        PROMPT, ROWS[:1], client_factory=lambda: client, columns=["text"], labels=LABELS, stats=stats
+    )
+
+    assert answers == ["toxic"]
+    assert (len(client.calls), stats.cut) == (2, 0)
+
+
+def test_a_strict_request_offers_the_closed_answer_tool() -> None:
+    from iterate.core.call_settings import CallSettings
+
+    settings = CallSettings(max_tokens=64, temperature=None, tool="auto", strict=True)
+    client = FakeClient([_tool_reply("toxic")])
+
+    ask(
+        PROMPT,
+        ROWS[:1],
+        client_factory=lambda: client,
+        columns=["text"],
+        labels=LABELS,
+        settings=settings,
+    )
+
+    (tools,) = client.tools_seen
+    assert tools is not None
+    assert tools[0].parameters == {
+        "type": "object",
+        "properties": {
+            "value": {
+                "type": "string",
+                "description": "The answer for this record.",
+                "enum": LABELS,
+            }
+        },
+        "required": ["value"],
+        "additionalProperties": False,
+    }
+
+
+@pytest.mark.parametrize(
+    ("low", "high", "words"),
+    [
+        (1.0, 5.0, "The value for this record, from 1 to 5."),
+        (0.0, None, "The value for this record, 0 or more."),
+        (None, 10.5, "The value for this record, 10.5 or less."),
+        (None, None, "The value for this record."),
+    ],
+)
+def test_a_strict_number_tool_says_its_range_and_drops_the_bounds_a_strict_tool_refuses(
+    low: float | None, high: float | None, words: str
+) -> None:
+    from iterate.core.prompt_runtime import numeric_answer_tool
+
+    strict = numeric_answer_tool(low, high, strict=True).parameters
+    loose = numeric_answer_tool(low, high).parameters
+
+    assert strict["additionalProperties"] is False
+    assert strict["properties"]["value"] == {"type": "number", "description": words}
+    assert "additionalProperties" not in loose
+    if low is not None:
+        assert loose["properties"]["value"]["minimum"] == low
+
+
+def test_make_ask_binds_its_settings_into_the_client_it_builds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from iterate.core.call_settings import CallSettings
+    from iterate.core.prompt_runtime import make_ask
+
+    built: list[dict[str, Any]] = []
+
+    def build(backend: str, **kwargs: Any) -> FakeClient:
+        built.append(kwargs)
+        return FakeClient([_tool_reply("toxic")], model="claude-opus-5-5")
+
+    monkeypatch.setattr("iterate.llm.factory.build_target_client", build)
+    settings = CallSettings(
+        max_tokens=1024, temperature=None, effort="low", thinking="adaptive", tool="auto", strict=True
+    )
+
+    make_ask(
+        columns=["text"],
+        labels=LABELS,
+        backend="anthropic",
+        model="claude-opus-5-5",
+        api_key="k",
+        settings=settings.as_dict(),
+    )(PROMPT, ROWS[:1])
+    make_ask(
+        columns=["text"], labels=LABELS, backend="anthropic", model="claude-opus-5-5", api_key="k"
+    )(PROMPT, ROWS[:1])
+
+    assert [kwargs["settings"] for kwargs in built] == [settings, None]
+
+
+def test_a_forced_tool_the_model_does_not_take_is_tried_once_and_not_cached(
+    tmp_path: Path,
+) -> None:
+    """Anthropic's 400 names the request as sent, so every try gets it; it is not the
+    model's answer, so nothing is filed for it."""
+    import httpx
+
+    anthropic = pytest.importorskip("anthropic")
+    body = {
+        "type": "error",
+        "error": {
+            "type": "invalid_request_error",
+            "message": 'tool_choice: type "tool" and "any" are not supported for this model.',
+        },
+    }
+    request = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+    refused = anthropic.BadRequestError(
+        f"Error code: 400 - {body}",
+        response=httpx.Response(400, request=request, json=body),
+        body=body,
+    )
+    client = FakeClient([refused])
+    stats = AskStats()
+    path = tmp_path / "answers.db"
+
+    answers = ask(
+        PROMPT,
+        ROWS[:1],
+        client_factory=lambda: client,
+        columns=["text"],
+        labels=LABELS,
+        stats=stats,
+        cache=AnswerCache(path),
+    )
+
+    assert answers == [UNPARSEABLE]
+    assert len(client.calls) == 1
+    assert 'tool_choice: type "tool" and "any" are not supported' in stats.errors[0]
+    assert sqlite3.connect(path).execute("SELECT count(*) FROM answers").fetchone() == (0,)
