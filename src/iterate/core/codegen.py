@@ -498,8 +498,11 @@ def _fill(prompt, rows):
                      cached_only=True)
         have.update((p, a) for p, a in zip(todo, found) if a != NO_REPLY)
 def _answers_on(prompt, rows, after=0):
-    out, _ = _ask_with_stats(prompt, _pristine_inputs['X_train'].iloc[rows], strict=False,
-                             after=after)
+    out, stats = _ask_with_stats(prompt, _pristine_inputs['X_train'].iloc[rows],
+                                 strict=False, after=after)
+    # A refusal or a reply cut at the cap is the prompt's to fix, so it is said.
+    if stats.refusals or stats.cut:
+        print('ask:', stats.summary())
     _held.setdefault(_pid(prompt), {}).update(zip(rows, out))
 def _held_on(prompt, size):
     have = _held.get(_pid(prompt), {})

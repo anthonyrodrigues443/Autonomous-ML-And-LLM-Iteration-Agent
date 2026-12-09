@@ -100,29 +100,35 @@ def test_a_prompts_serving_price_says_it_was_read_live() -> None:
     assert serving.profile(facts, 1000, table).prices_as_of == "openai read live 2026-09-30"
 
 
-@pytest.mark.parametrize(
-    ("model", "tool_prompt"),
-    [
-        ("claude-haiku-4-5", 588),
-        ("claude-haiku-4-5-20251001", 588),
-        ("claude-haiku-5-5", 406),
-        ("claude-sonnet-5", 474),
-        ("claude-opus-5", 406),
-    ],
-)
-def test_a_claude_prompt_is_estimated_with_the_tool_prompt_anthropic_adds(
-    model: str, tool_prompt: int
-) -> None:
-    """Measured, the tokens include it; estimated from the prompt's text, a short
-    prompt on Claude would be priced at a fraction of its cost."""
-    facts = serving.baseline_facts("prompt", provider="anthropic", model=model, prompt_chars=400)
-    assert facts.tokens_in == 100 + tool_prompt
+@pytest.mark.parametrize("model", ["claude-haiku-4-5", "claude-opus-5-5", "claude-next-9"])
+def test_a_claude_prompt_is_priced_from_the_probes_call_and_no_list(model: str) -> None:
+    """Measured, the probe's input holds the tool prompt Anthropic adds and the model's
+    own tokenizer, so no shipped count of either is needed."""
+    probe = serving.ProbeTokens(tokens_in=1012.0, tokens_out=30.0, prompt_chars=400)
+
+    facts = serving.baseline_facts("prompt", provider="anthropic", model=model, probe=probe)
+
+    assert (facts.tokens_in, facts.tokens_out, facts.records_measured) == (1012.0, 30.0, 0)
     assert facts.basis == [
-        f"about {100 + tool_prompt} tokens in and 8 out per record, estimated from the prompt "
-        f"text plus the {tool_prompt}-token tool prompt Anthropic adds to every call, because "
-        "nothing is measured before the run"
+        "about 1012 tokens in and 30 out per record, from the probe's call on one training "
+        "record, because no holdout record is measured before the run"
     ]
+
+
+def test_with_no_probe_a_claude_prompt_is_sized_at_its_most_as_the_tuning_spend_is() -> None:
+    """Never under what Anthropic bills: its denser tokenizer, and the tool prompt it adds
+    to every call."""
+    claude = serving.baseline_facts(
+        "prompt", provider="anthropic", model="claude-opus-5-5", prompt_chars=400
+    )
     other = serving.facts_from_prompt(
         None, provider="openai", model="gpt-4o-mini", prompt_chars=400
     )
+
     assert other.tokens_in == 100
+    assert claude.tokens_in == pytest.approx(100 * 1.35 + 600)
+    assert claude.basis == [
+        "about 735 tokens in and 8 out per record, estimated from the prompt text at "
+        "Claude's densest tokenizer, plus up to 600 tokens of the tool prompt Anthropic adds "
+        "to every call, because no holdout record is measured before the run"
+    ]

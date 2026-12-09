@@ -288,6 +288,16 @@ def provider_for(backend: str, base_url: str | None) -> str:
     return provider_name(backend, base_url)
 
 
+@dataclass(frozen=True)
+class ProbeTokens:
+    """The probe's one call on a training record: its tokens in and out, and the
+    characters of the starting prompt (system and template) it was sent."""
+
+    tokens_in: float
+    tokens_out: float
+    prompt_chars: int
+
+
 def facts_from_prompt(
     prompt_json: str | None,
     *,
@@ -295,10 +305,12 @@ def facts_from_prompt(
     model: str,
     prompt_chars: int = 0,
     why_estimated: str = "every holdout answer came from the cache",
+    probe: ProbeTokens | None = None,
 ) -> ServingFacts:
     """A prompt winner, by the model under test and the tokens it served per record.
     ``why_estimated`` says why there are no measured tokens to price, when there are
-    none."""
+    none; the probe's call then sizes it, the prompt's own text added or taken away at
+    4 characters a token, and with no probe the prompt's text alone does."""
     record: dict[str, Any] = {}
     if prompt_json:
         try:
@@ -336,14 +348,38 @@ def facts_from_prompt(
         why_estimated = "the backend reported no token usage"
     elif int(record.get("records_unmetered") or 0):
         why_estimated = "the backend reported no token usage"
-    guess_in = max(1.0, prompt_chars / 4)
+    if probe is not None and (probe.tokens_in or probe.tokens_out):
+        grown = prompt_chars - probe.prompt_chars
+        sized_in = max(1.0, probe.tokens_in + grown / tuning.CHARS_PER_TOKEN)
+        if grown:
+            what = (
+                f"the probe's call on one training record, with the {abs(grown):,} characters "
+                f"the prompt {'gained' if grown > 0 else 'lost'} since at "
+                f"{tuning.CHARS_PER_TOKEN:g} a token"
+            )
+        else:
+            what = "the probe's call on one training record"
+        return ServingFacts(
+            family="prompt",
+            provider=provider,
+            model=model,
+            tokens_in=sized_in,
+            tokens_out=float(probe.tokens_out),
+            records_measured=0,
+            parameters=parameters,
+            basis=[
+                f"about {sized_in:.0f} tokens in and {probe.tokens_out:.0f} out per record, "
+                f"from {what}, because {why_estimated}"
+            ],
+        )
+    guess_in = max(1.0, prompt_chars / tuning.CHARS_PER_TOKEN)
     added = ""
     if provider == "anthropic":
-        from iterate.llm.claude_models import rules_for
-
-        if tool_prompt := rules_for(model).tool_prompt_tokens:
-            guess_in += tool_prompt
-            added = f" plus the {tool_prompt}-token tool prompt Anthropic adds to every call"
+        guess_in = tuning.claude_tokens_in_at_most(guess_in)
+        added = (
+            f" at Claude's densest tokenizer, plus up to {tuning.CLAUDE_TOOL_PROMPT_AT_MOST} "
+            "tokens of the tool prompt Anthropic adds to every call"
+        )
     return ServingFacts(
         family="prompt",
         provider=provider,
@@ -368,10 +404,11 @@ def baseline_facts(
     provider: str = "",
     model: str = "",
     prompt_chars: int = 0,
+    probe: ProbeTokens | None = None,
 ) -> ServingFacts:
     """What the run's own baseline would cost to serve, from what is in hand before the
     run starts: the plain CNN at its size, the default boosting pipeline on the feature
-    count, the starting prompt on the model under test."""
+    count, the starting prompt on the model under test as the probe measured it."""
     if family == "vision":
         return facts_from_recipe({"backbone": "simple_cnn", "image_size": image_size})
     if family == "prompt":
@@ -379,8 +416,9 @@ def baseline_facts(
             None,
             provider=provider,
             model=model,
-            prompt_chars=prompt_chars,
-            why_estimated="nothing is measured before the run",
+            prompt_chars=probe.prompt_chars if probe is not None else prompt_chars,
+            why_estimated="no holdout record is measured before the run",
+            probe=probe,
         )
     estimator = (
         "HistGradientBoostingRegressor"
@@ -398,10 +436,12 @@ def experiment_facts(
     provider: str = "",
     model: str = "",
     prompt_chars: int = 0,
+    probe: ProbeTokens | None = None,
 ) -> ServingFacts:
     """A finished experiment, by what it actually did: the recipe an image session
     submitted, the estimator classes a table session used, the tokens a prompt served per
-    record. The same reading prices the winner at the end of the run."""
+    record, or the probe's where it served none. The same reading prices the winner at
+    the end of the run."""
     changes = experiment.candidate.changes
     if family == "vision":
         recipe = changes.get("recipe")
@@ -413,6 +453,7 @@ def experiment_facts(
             provider=provider,
             model=model,
             prompt_chars=prompt_chars,
+            probe=probe,
         )
     cells = changes.get("cells")
     code = changes.get("code") or (
@@ -852,6 +893,7 @@ __all__ = [
     "STAGE_WIDTHS",
     "THREADS_PER_REQUEST",
     "Priced",
+    "ProbeTokens",
     "Refused",
     "Wall",
     "baseline_facts",

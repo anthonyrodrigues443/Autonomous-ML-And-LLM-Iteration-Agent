@@ -232,6 +232,66 @@ def test_a_company_that_does_not_serve_the_model_named_stops_the_run() -> None:
     assert factory.refused_key(found, lister=lister) is None
 
 
+def test_claudes_key_check_hands_back_the_models_record() -> None:
+    from iterate.llm.claude_models import Served
+    from tests.unit.card_fixtures import card, served
+
+    found = factory.Provider(
+        name="anthropic", base_url="https://api.anthropic.com", api_key="sk-ant-k"
+    )
+
+    checked = factory.check_key(
+        found, model="claude-opus-5-5", lister=lambda provider, timeout, model: served(model)
+    )
+    assert checked == factory.KeyCheck(card=card("claude-opus-5-5"))
+    assert checked.card is not None
+    assert checked.card["id"] == "claude-opus-5-5"
+
+    missing = factory.check_key(
+        found, model="claude-opus-9", lister=lambda provider, timeout, model: Served([])
+    )
+    assert missing.refused == (
+        "anthropic does not serve claude-opus-9 to this key. Check the name in its model list"
+    )
+    assert missing.card is None
+
+
+def test_a_key_check_that_reads_nothing_says_why() -> None:
+    import httpx
+    from openai import APIConnectionError
+
+    request = httpx.Request("GET", "https://api.anthropic.com/v1/models/claude-opus-5-5")
+
+    def unreachable(provider: factory.Provider, timeout: float, model: str | None) -> None:
+        raise APIConnectionError(request=request)
+
+    found = factory.Provider(
+        name="anthropic", base_url="https://api.anthropic.com", api_key="sk-ant-k"
+    )
+    assert factory.check_key(found, model="claude-opus-5-5", lister=unreachable) == (
+        factory.KeyCheck(unread="APIConnectionError")
+    )
+    assert factory.check_key(
+        found, model="claude-opus-5-5", lister=lambda provider, timeout, model: None
+    ) == factory.KeyCheck(unread="no list came back")
+
+
+def test_a_gateway_hands_back_the_record_it_passes_through_under_another_name() -> None:
+    from tests.unit.card_fixtures import served
+
+    gateway = factory.Provider(
+        name="anthropic", base_url="https://llm.gateway.test", api_key="sk-ant-k"
+    )
+    record = served("claude-haiku-5-5")
+    assert record is not None
+
+    checked = factory.check_key(
+        gateway, model="haiku", lister=lambda provider, timeout, model: record
+    )
+
+    assert (checked.refused, checked.card) == (None, record.card)
+
+
 def test_a_provider_that_is_sent_no_key_is_not_asked() -> None:
     def never(provider: factory.Provider, timeout: float, model: str | None) -> None:
         raise AssertionError("asked")

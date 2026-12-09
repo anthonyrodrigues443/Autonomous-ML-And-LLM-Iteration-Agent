@@ -419,6 +419,50 @@ def test_prompt_tokens_are_estimated_from_the_text_when_every_answer_was_cached(
     assert "estimated from the prompt text" in facts.basis[0]
 
 
+@pytest.mark.parametrize(
+    ("system", "tokens_in", "said"),
+    [
+        ("s" * 300, 400.0, "from the probe's call on one training record, because"),
+        ("s" * 700, 500.0, "with the 400 characters the prompt gained since at 4 a token"),
+        ("", 325.0, "with the 300 characters the prompt lost since at 4 a token"),
+    ],
+)
+def test_a_winner_that_served_no_measured_record_is_sized_from_the_probes_call(
+    system: str, tokens_in: float, said: str
+) -> None:
+    """The probe's call sized the starting prompt; a winner served only from the cache
+    adds or drops its own text at 4 characters a token, and keeps the probe's answer."""
+    probe = serving.ProbeTokens(tokens_in=400.0, tokens_out=12.0, prompt_chars=300)
+    record = json.dumps({"system": system, "user_template": "", "records_measured": 0})
+
+    facts = serving.facts_from_prompt(record, provider="openai", model="mini", probe=probe)
+
+    assert (facts.tokens_in, facts.tokens_out, facts.records_measured) == (tokens_in, 12.0, 0)
+    assert said in facts.basis[0]
+    assert facts.basis[0].endswith("because every holdout answer came from the cache")
+
+
+def test_a_winner_measured_on_the_holdout_is_priced_from_that_and_not_the_probe() -> None:
+    probe = serving.ProbeTokens(tokens_in=400.0, tokens_out=12.0, prompt_chars=300)
+    record = json.dumps(
+        {"tokens_in_per_record": 180.5, "tokens_out_per_record": 4, "records_measured": 200}
+    )
+
+    facts = serving.facts_from_prompt(record, provider="openai", model="mini", probe=probe)
+
+    assert (facts.tokens_in, facts.tokens_out) == (180.5, 4.0)
+
+
+def test_a_probe_with_no_tokens_leaves_the_text_estimate() -> None:
+    probe = serving.ProbeTokens(tokens_in=0.0, tokens_out=0.0, prompt_chars=300)
+
+    facts = serving.facts_from_prompt(
+        None, provider="openai", model="mini", prompt_chars=400, probe=probe
+    )
+
+    assert (facts.tokens_in, facts.tokens_out) == (100.0, 8.0)
+
+
 def test_a_local_model_with_no_size_in_its_name_is_unpriced() -> None:
     facts = serving.facts_from_prompt(None, provider="ollama", model="mymodel")
     profile = serving.profile(facts, 1000, _prices())

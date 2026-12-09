@@ -13,6 +13,7 @@ iterate makes none.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 import anthropic
@@ -24,10 +25,12 @@ from tenacity import (
     wait_exponential,
 )
 
-from iterate.llm.claude_models import rules_for
+from iterate.core.call_settings import legacy
+from iterate.llm.claude_models import Served
 from iterate.schemas.llm import ChatResponse, ToolCall, Usage
 
 if TYPE_CHECKING:
+    from iterate.core.call_settings import CallSettings
     from iterate.schemas.llm import Message, ToolSpec
 
 PUBLIC_ADDRESS = "https://api.anthropic.com"
@@ -37,6 +40,10 @@ _BACKOFF = wait_exponential(min=1, max=10)
 _LONGEST_WAIT = 60.0
 # What Anthropic bills a reply served in the US only, on every kind of token.
 _US_ONLY_RATE = 1.1
+# A timeout passed by hand turns off the SDK's own guard on a long request, which allows
+# an hour for 128,000 tokens out: a request is given that long for its cap, or more.
+_SECONDS_PER_TOKEN_OUT = 3600 / 128_000
+_DEFAULT_MAX_TOKENS = 1024
 
 
 def _worth_retrying(exc: BaseException) -> bool:
@@ -92,7 +99,13 @@ def build_sdk_client(
 
 
 class AnthropicClient:
-    """Calls Claude through the Messages API. One request per chat, no streaming."""
+    """Calls Claude through the Messages API. One request per chat, no streaming.
+
+    ``settings`` decide the request: the thinking, the effort, the forced or auto answer
+    tool and whether it is strict. A temperature is never sent. With none, a notebook
+    delivered before Day 8, the request is `legacy`'s: Day 7's, except on Haiku 4.5, which
+    Day 7 sent temperature 0 and no thinking field, and which is now sent thinking
+    disabled at Anthropic's default temperature, its answers filed under Day 7's key."""
 
     def __init__(
         self,
@@ -101,9 +114,11 @@ class AnthropicClient:
         api_key: str,
         base_url: str = PUBLIC_ADDRESS,
         timeout: float = 120.0,
+        settings: CallSettings | None = None,
     ) -> None:
         self._model = model
-        self._rules = rules_for(model)
+        self._settings = settings
+        self._timeout = timeout
         # The SDK's own retries are off: tenacity's 3 tries run inside each of the
         # runtime's 3, and a record left unanswered is asked once more, so a steady 429
         # costs a record 18 requests at most.
@@ -121,30 +136,39 @@ class AnthropicClient:
         temperature: float | None = None,
         max_tokens: int | None = None,
     ) -> ChatResponse:
+        cap = max_tokens if max_tokens is not None else _DEFAULT_MAX_TOKENS
+        shape = self._settings or legacy("anthropic", self._model, cap)
         system = "\n\n".join(m.content or "" for m in messages if m.role == "system")
         params: dict[str, Any] = {
             "model": self._model,
-            "max_tokens": max_tokens if max_tokens is not None else 1024,
+            "max_tokens": cap,
             "messages": [self._to_message(m) for m in messages if m.role != "system"],
         }
         if system:
             params["system"] = system
         if tools:
             params["tools"] = [
-                {"name": t.name, "description": t.description, "input_schema": t.parameters}
+                {
+                    "name": t.name,
+                    "description": t.description,
+                    "input_schema": t.parameters,
+                    **({"strict": True} if shape.strict else {}),
+                }
                 for t in tools
             ]
             # Forced where the model takes it: left to choose, Claude often writes a line
             # before the call, and an answer allowed 64 tokens can end in that line.
             params["tool_choice"] = (
                 {"type": "tool", "name": tools[0].name, "disable_parallel_tool_use": True}
-                if len(tools) == 1 and self._rules.force_tool
+                if len(tools) == 1 and shape.tool == "forced"
                 else {"type": "auto", "disable_parallel_tool_use": True}
             )
-        if self._rules.disable_thinking:
-            params["thinking"] = {"type": "disabled"}
-        if temperature is not None and self._rules.temperature:
-            params["extra_body"] = {"temperature": temperature}
+        if shape.thinking is not None:
+            params["thinking"] = {"type": shape.thinking}
+        if shape.effort not in (None, "none"):
+            params["output_config"] = {"effort": shape.effort}
+        if (needed := cap * _SECONDS_PER_TOKEN_OUT) > self._timeout:
+            params["timeout"] = needed
         return self._to_chat_response(self._create(params))
 
     @retry(
@@ -200,12 +224,18 @@ class AnthropicClient:
         # or a tool call cut off mid-way is not the answer the model was heading to.
         if stop in ("refusal", "max_tokens"):
             calls, text = [], ""
+        refusal = None
+        if stop == "refusal":
+            category = _field(getattr(message, "stop_details", None), "category")
+            refusal = str(category) if category else "uncategorized"
         usage = getattr(message, "usage", None)
         prompt_tokens = sum(
             int(getattr(usage, name, 0) or 0)
             for name in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
         )
         completion_tokens = int(getattr(usage, "output_tokens", 0) or 0)
+        # A typed object on the SDK's 1.x line, a plain dict on the 0.x line.
+        thinking = _field(getattr(usage, "output_tokens_details", None), "thinking_tokens")
         # Where the workspace keeps inference in the US, the reply says so.
         us_only = getattr(usage, "inference_geo", None) == "us"
         return ChatResponse(
@@ -216,16 +246,35 @@ class AnthropicClient:
                 completion_tokens=completion_tokens,
                 total_tokens=prompt_tokens + completion_tokens,
                 rate=_US_ONLY_RATE if us_only else 1.0,
+                thinking_tokens=int(thinking or 0),
             ),
             model=str(getattr(message, "model", None) or self._model),
             finish_reason=str(stop) if stop is not None else None,
+            refusal=refusal,
         )
 
 
-def served(model: str | None, *, base_url: str, api_key: str, timeout: float) -> list[str] | None:
-    """The names this key is served under, as far as one free call tells: the name
-    asked for and its full ID when the model is served, nothing when it is not (404),
-    and None when no model was asked for. A bad key raises, with status 401."""
+def _field(value: object, name: str) -> Any:
+    """A field of a typed SDK object or of the plain dict an older SDK leaves it as."""
+    if isinstance(value, Mapping):
+        return value.get(name)
+    return getattr(value, name, None)
+
+
+def _card(found: object) -> dict[str, Any] | None:
+    """The Models API record as plain JSON values, which both SDK lines give the same."""
+    to_dict = getattr(found, "to_dict", None)
+    if not callable(to_dict):
+        return None
+    card = to_dict(mode="json")
+    return dict(card) if isinstance(card, Mapping) else None
+
+
+def served(model: str | None, *, base_url: str, api_key: str, timeout: float) -> Served | None:
+    """What one free call tells of the model: the names this key is served it under,
+    the name asked for and its full ID, with the Models API record of it; no names and
+    no record when it is not served (404); None when no model was asked for. A bad key
+    raises, with status 401."""
     client = build_sdk_client(base_url=base_url, api_key=api_key, timeout=timeout)
     if model is None:
         client.models.list(limit=1)
@@ -235,8 +284,8 @@ def served(model: str | None, *, base_url: str, api_key: str, timeout: float) ->
     except anthropic.NotFoundError:
         # A 404 names a model not served only where the list itself is found.
         client.models.list(limit=1)
-        return []
-    return [model, str(getattr(found, "id", model))]
+        return Served([])
+    return Served([model, str(getattr(found, "id", model))], _card(found))
 
 
 __all__ = [

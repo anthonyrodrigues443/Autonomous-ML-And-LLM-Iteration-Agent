@@ -69,6 +69,17 @@ ADDED_RULE_CHARS = 800
 CHARS_PER_TOKEN = 4.0
 # The chat template around every call's text.
 TEMPLATE_TOKENS = 10
+# A Claude call no probe has measured is sized for any Claude: its denser tokenizer makes
+# up to 1.35x the tokens of the same text, and the tool prompt Anthropic adds to a call
+# with a tool is at most 588 tokens on the pricing page.
+CLAUDE_TOKENIZER_AT_MOST = 1.35
+CLAUDE_TOOL_PROMPT_AT_MOST = 600
+
+
+def claude_tokens_in_at_most(text_tokens: float) -> float:
+    """A Claude call's input tokens at their most, from its text's tokens at 4
+    characters a token: the denser tokenizer, and the tool prompt Anthropic adds."""
+    return text_tokens * CLAUDE_TOKENIZER_AT_MOST + CLAUDE_TOOL_PROMPT_AT_MOST
 
 
 @dataclass(frozen=True)
@@ -586,6 +597,7 @@ __all__ = [
     "budget_text",
     "cached_count",
     "call_tokens_in",
+    "claude_tokens_in_at_most",
     "estimate",
     "in_factor_of",
     "pass_fits",

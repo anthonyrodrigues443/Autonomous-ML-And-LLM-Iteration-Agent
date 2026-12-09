@@ -1035,6 +1035,8 @@ class _ByPrompt:
             answer = rule(i)
         else:
             answer = _flip(_review_truth(i)) if i % 5 == 0 else _review_truth(i)
+        if isinstance(answer, ChatResponse):
+            return answer
         return ChatResponse(
             model="fake-12b",
             tool_calls=[ToolCall(id="1", name="answer", arguments={"value": answer})],
@@ -2523,6 +2525,54 @@ def test_a_variant_the_provider_never_answers_is_not_ranked(
     with pytest.raises(NoReplyError):
         ns["submit"](silent)
     assert "never ranked" in capsys.readouterr().out
+
+
+def test_a_rank_whose_prompt_claude_refuses_says_so_and_why(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The refusals land in the session's own output, with what the prompt asks that
+    Claude declines, so the coder can rewrite it."""
+    from iterate.schemas.llm import ChatResponse, Usage
+
+    ns, model, _ = _rank_session(tmp_path, monkeypatch)
+
+    def refuses_every_tenth(i: int) -> Any:
+        if i % 10:
+            return _review_truth(i)
+        return ChatResponse(
+            model="fake-12b",
+            finish_reason="refusal",
+            refusal="reasoning_extraction",
+            usage=Usage(prompt_tokens=100, completion_tokens=2),
+        )
+
+    shown = _variant(ns, model, "explain your reasoning step by step", refuses_every_tenth)
+    capsys.readouterr()
+    ns["rank"](shown)
+
+    refused = sum(1 for i in _sample_ids(ns, 100) if not i % 10)
+    # Each refused record was asked once, not retried.
+    refused_asks = [i for i in model.asked_by("explain your reasoning step by step") if not i % 10]
+    assert len(refused_asks) == refused
+    ask_line, score_line = _last(capsys, 2)
+    assert ask_line.startswith("ask: 100 calls, 0 cached, ")
+    assert f"{refused} refused by Claude ({refused} reasoning_extraction)" in ask_line
+    assert ask_line.endswith(
+        "reasoning_extraction means the prompt asks the model to write out its reasoning, "
+        "which Claude declines: ask for the answer alone"
+    )
+    assert score_line.startswith("sample score ")
+
+
+def test_a_rank_with_nothing_refused_prints_no_pass_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ns, _, _ = _rank_session(tmp_path, monkeypatch)
+    capsys.readouterr()
+
+    ns["rank"](ns["BASE"])
+
+    assert not [line for line in capsys.readouterr().out.splitlines() if line.startswith("ask:")]
 
 
 def test_a_metric_lower_is_better_ranks_and_checks_the_lower_error_first(

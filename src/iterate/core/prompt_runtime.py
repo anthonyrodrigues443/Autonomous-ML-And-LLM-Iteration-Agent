@@ -27,6 +27,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, NamedTuple
 
+from iterate.core.call_settings import lower_effort_taken
+from iterate.llm.claude_models import forced_tool_refused
 from iterate.schemas.llm import Message, ToolSpec
 
 if TYPE_CHECKING:
@@ -86,6 +88,10 @@ _DETAIL_CHARS = 120
 
 # The kernel's environment variable holding the token of the run it belongs to.
 TUNING_RUN_ENV = "ITERATE_TUNING_RUN"
+# The refusal category Claude names for a prompt that asks for its reasoning.
+_REASONING_EXTRACTION = "reasoning_extraction"
+# The finish reasons of a reply the answer cap cut off, Claude's and the OpenAI wire's.
+_CUT = ("max_tokens", "length")
 
 
 class NoReplyError(RuntimeError):
@@ -148,6 +154,14 @@ class AskStats:
     retried_completion_tokens: int = 0
     # Answered fresh by a reply that carried no usage: no tokens to measure, not none spent.
     unmetered: int = 0
+    # Records the provider's safety check declined, by the category it named. Each is
+    # scored unparseable and never asked again.
+    refusals: dict[str, int] = field(default_factory=dict)
+    # Records whose reply the cap cut where the same cap cuts it again: the model thought,
+    # or was left to call the answer tool itself.
+    cut: int = 0
+    # A lower --target-effort is one the pass's settings can take.
+    lower_effort: bool = False
 
     def summary(self) -> str:
         parts = [f"{self.calls} calls", f"{self.cached} cached"]
@@ -155,7 +169,22 @@ class AskStats:
             parts.append(f"{self.unparseable} unparseable")
         if self.no_reply:
             parts.append(f"{self.no_reply} not answered by the provider")
-        return ", ".join(parts)
+        if self.refusals:
+            named = ", ".join(f"{n} {c}" for c, n in sorted(self.refusals.items()))
+            parts.append(f"{sum(self.refusals.values())} refused by Claude ({named})")
+        if self.cut:
+            parts.append(f"{self.cut} cut at the answer cap ({_cut_remedy(self.lower_effort)})")
+        said = ", ".join(parts)
+        if _REASONING_EXTRACTION in self.refusals:
+            said += (
+                f"; {_REASONING_EXTRACTION} means the prompt asks the model to write out its "
+                "reasoning, which Claude declines: ask for the answer alone"
+            )
+        return said
+
+
+def _cut_remedy(lower_effort: bool) -> str:
+    return "raise --target-max-tokens" + (" or lower --target-effort" if lower_effort else "")
 
 
 class AnswerCache:
@@ -166,8 +195,9 @@ class AnswerCache:
     become free. Falls back to memory if the path cannot be opened, because a broken
     cache must never stop a run.
 
-    The same file keeps the tokens of the call behind each answer and each run's tuning
-    spend: it is the one file a confined kernel may write outside its folder.
+    The same file keeps the tokens of the call behind each answer, the category of each
+    refusal, and each run's tuning spend: it is the one file a confined kernel may write
+    outside its folder.
     """
 
     def __init__(self, path: Path | str | None) -> None:
@@ -176,11 +206,13 @@ class AnswerCache:
         self._lock = threading.Lock()
         self._memory: dict[str, str] = {}
         self._tokens: dict[str, tuple[int, int]] = {}
+        self._refusals: dict[str, str] = {}
         self._conn: sqlite3.Connection | None = None
         self._path = path
         # Each side table is a feature of its own: one that cannot be made on this db
         # turns off, and the answers are still served.
         self._tokens_ok = False
+        self._refusals_ok = False
         self._warned = False
         if path is None:
             return
@@ -193,6 +225,7 @@ class AnswerCache:
             log.info("answer cache unavailable at %s (%s); using memory only", path, exc)
             return
         self._tokens_ok = self._create(conn, _ANSWER_TOKENS_TABLE)
+        self._refusals_ok = self._create(conn, _ANSWER_REFUSALS_TABLE)
         for statement in SPEND_TABLES:
             self._create(conn, statement)
 
@@ -262,11 +295,39 @@ class AnswerCache:
             self._tokens[key] = (int(row[0]), int(row[1]))
             return self._tokens[key]
 
-    def put(self, key: str, value: str, tokens: tuple[int, int] | None = None) -> None:
+    def refusal(self, key: str) -> str | None:
+        """The category the provider's safety check named when it declined the record
+        whose answer is filed under ``key``, or None where it did not decline it."""
+        with self._lock:
+            if key in self._refusals:
+                return self._refusals[key]
+            if self._conn is None or not self._refusals_ok:
+                return None
+            try:
+                row = self._conn.execute(
+                    "SELECT category FROM answer_refusals WHERE key = ?", (key,)
+                ).fetchone()
+            except sqlite3.Error as exc:
+                log.info("answer cache read failed at %s (%s)", self._path, exc)
+                return None
+            if row is None:
+                return None
+            self._refusals[key] = str(row[0])
+            return self._refusals[key]
+
+    def put(
+        self,
+        key: str,
+        value: str,
+        tokens: tuple[int, int] | None = None,
+        refusal: str | None = None,
+    ) -> None:
         with self._lock:
             self._memory[key] = value
             if tokens is not None:
                 self._tokens[key] = tokens
+            if refusal is not None:
+                self._refusals[key] = refusal
             if self._conn is None:
                 return
             try:
@@ -278,6 +339,11 @@ class AnswerCache:
                         "INSERT OR REPLACE INTO answer_tokens "
                         "(key, prompt_tokens, completion_tokens) VALUES (?, ?, ?)",
                         (key, *tokens),
+                    )
+                if refusal is not None and self._refusals_ok:
+                    self._conn.execute(
+                        "INSERT OR REPLACE INTO answer_refusals (key, category) VALUES (?, ?)",
+                        (key, refusal),
                     )
                 self._conn.commit()
             except sqlite3.Error as exc:
@@ -331,6 +397,13 @@ _ANSWER_TOKENS_TABLE = (
     "key TEXT PRIMARY KEY, prompt_tokens INTEGER NOT NULL, completion_tokens INTEGER NOT NULL"
     ") WITHOUT ROWID"
 )
+# The category of a refused answer, which UNPARSEABLE does not keep, in a table of its
+# own for the same reason.
+_ANSWER_REFUSALS_TABLE = (
+    "CREATE TABLE IF NOT EXISTS answer_refusals ("
+    "key TEXT PRIMARY KEY, category TEXT NOT NULL"
+    ") WITHOUT ROWID"
+)
 
 
 def _key(
@@ -359,7 +432,7 @@ def call_key_for(
         return {}
     from iterate.core.call_settings import legacy
 
-    return settings.key_fields(legacy(provider, model, default_cap))
+    return settings.key_fields(legacy(provider, model, default_cap, like=settings))
 
 
 # A number the model wrote, possibly wrapped in prose: "4", "4.5", "I'd say 3".
@@ -368,23 +441,45 @@ def call_key_for(
 _NUMBER = re.compile(r"(?<![\w.])[-+]?\d+(?:\.\d+)?(?![\w.])")
 
 
-def numeric_answer_tool(low: float | None, high: float | None) -> ToolSpec:
+def numeric_answer_tool(
+    low: float | None, high: float | None, *, strict: bool = False
+) -> ToolSpec:
     """The tool for a NUMERIC target: a number, bounded where bounds are known.
 
     Same idea as the enum. A rating outside the observed range is not something the
     model can express, so the commonest scoring failure — answering 7 on a 1-to-5
     scale — is structurally impossible rather than something to catch afterwards.
+
+    ``strict`` is the schema a strict tool takes: no numeric bounds, which it refuses,
+    so the range is said in words and `coerce_number` still checks it.
     """
     value: dict[str, Any] = {"type": "number", "description": "The value for this record."}
-    if low is not None:
-        value["minimum"] = low
-    if high is not None:
-        value["maximum"] = high
+    if strict:
+        if low is not None or high is not None:
+            value["description"] = f"The value for this record{_range_words(low, high)}."
+    else:
+        if low is not None:
+            value["minimum"] = low
+        if high is not None:
+            value["maximum"] = high
     return ToolSpec(
         name=_ANSWER_TOOL,
         description="Give your answer for this record as a number. Call this exactly once.",
-        parameters={"type": "object", "properties": {"value": value}, "required": ["value"]},
+        parameters=_schema(value, strict=strict),
     )
+
+
+def _range_words(low: float | None, high: float | None) -> str:
+    if low is not None and high is not None:
+        return f", from {low:g} to {high:g}"
+    return f", {low:g} or more" if low is not None else f", {high:g} or less"
+
+
+def _schema(value: dict[str, Any], *, strict: bool) -> dict[str, Any]:
+    schema: dict[str, Any] = {"type": "object", "properties": {"value": value}, "required": ["value"]}
+    if strict:
+        schema["additionalProperties"] = False
+    return schema
 
 
 def coerce_number(text: str | None, low: float | None, high: float | None) -> str:
@@ -407,12 +502,13 @@ def coerce_number(text: str | None, low: float | None, high: float | None) -> st
     return repr(value)
 
 
-def answer_tool(labels: Sequence[str] | None) -> ToolSpec:
+def answer_tool(labels: Sequence[str] | None, *, strict: bool = False) -> ToolSpec:
     """The one tool the model under test may call.
 
     With a known label set the argument is an enum, so an out-of-vocabulary answer is
     not something the model can express. Without one (a free-text target) it is a
-    plain string and parsing does the work instead.
+    plain string and parsing does the work instead. ``strict`` closes the schema, as a
+    strict tool needs.
     """
     value: dict[str, Any] = {"type": "string", "description": "The answer for this record."}
     if labels:
@@ -420,11 +516,7 @@ def answer_tool(labels: Sequence[str] | None) -> ToolSpec:
     return ToolSpec(
         name=_ANSWER_TOOL,
         description="Give your answer for this record. Call this exactly once.",
-        parameters={
-            "type": "object",
-            "properties": {"value": value},
-            "required": ["value"],
-        },
+        parameters=_schema(value, strict=strict),
     )
 
 
@@ -476,6 +568,10 @@ class _Asked(NamedTuple):
     unmetered: bool = False
     # A reply landed: an unusable answer is then the model's own, and kept.
     landed: bool = False
+    # The category the provider's safety check named, where it declined the record.
+    refusal: str | None = None
+    # The cap cut the reply, and the same cap cuts it again.
+    cut: bool = False
 
 
 def _answer_cap(
@@ -485,9 +581,14 @@ def _answer_cap(
 
 
 def _tool_for(
-    labels: Sequence[str] | None, numeric_range: tuple[float | None, float | None] | None
+    labels: Sequence[str] | None,
+    numeric_range: tuple[float | None, float | None] | None,
+    *,
+    strict: bool = False,
 ) -> ToolSpec:
-    return numeric_answer_tool(*numeric_range) if numeric_range else answer_tool(labels)
+    if numeric_range:
+        return numeric_answer_tool(*numeric_range, strict=strict)
+    return answer_tool(labels, strict=strict)
 
 
 def _one(
@@ -508,12 +609,17 @@ def _one(
     ``before_try`` runs before every call, outside the try, so a budget it refuses
     stops the record. ``on_reply`` sees the usage of every reply, unusable ones
     included: each was billed. With no ``settings`` the request is Day 7's.
+
+    A refusal is not asked again: resent, it is refused again, and billed again. Nor is
+    a reply the cap cut where the model thought or was left to call the answer tool
+    itself, which the same cap cuts again, or a forced answer tool the model does not
+    take (Anthropic's free 400).
     """
     messages = [
         Message(role="system", content=prompt.system),
         Message(role="user", content=rendered),
     ]
-    tools = [_tool_for(labels, numeric_range)]
+    tools = [_tool_for(labels, numeric_range, strict=settings is not None and settings.strict)]
     last_error: str | None = None
     replied = False
     prompt_tokens = 0
@@ -537,6 +643,9 @@ def _one(
                 raise ProviderSpendLimit(why) from exc
             last_error = f"{type(exc).__name__}: {exc}"
             replied = replied or _turned_down(exc)
+            if forced_tool_refused(last_error):
+                # The request as sent is what is refused, the same on every try.
+                break
             continue
         replied = landed = True
         if on_reply is not None:
@@ -551,12 +660,41 @@ def _one(
             if reply.usage.prompt_tokens or reply.usage.completion_tokens
             else None
         )
+        if reply.refusal is not None:
+            return _Asked(
+                UNPARSEABLE,
+                prompt_tokens,
+                completion_tokens,
+                f"Claude refused ({reply.refusal})",
+                True,
+                served,
+                served is None,
+                True,
+                refusal=reply.refusal,
+            )
         raw = reply.tool_calls[0].arguments.get("value") if reply.tool_calls else reply.content
         text = None if raw is None else str(raw)
         answer = coerce_number(text, *numeric_range) if numeric_range else coerce(text, labels)
         if answer != UNPARSEABLE:
             return _Asked(
                 answer, prompt_tokens, completion_tokens, None, True, served, served is None, True
+            )
+        thought = reply.usage.thinking_tokens > 0
+        if reply.finish_reason in _CUT and (
+            thought or (settings is not None and settings.tool == "auto")
+        ):
+            return _Asked(
+                UNPARSEABLE,
+                prompt_tokens,
+                completion_tokens,
+                f"the model {'thought' if thought else 'wrote'} until the {cap}-token cap and "
+                "its answer was cut: "
+                + _cut_remedy(settings is not None and lower_effort_taken(settings)),
+                True,
+                served,
+                served is None,
+                True,
+                cut=True,
             )
         last_error = "model did not produce a usable answer"
 
@@ -680,11 +818,12 @@ def ask(
     from iterate.core.prompting import render
 
     counters = stats if stats is not None else AskStats()
+    counters.lower_effort = settings is not None and lower_effort_taken(settings)
     answers: list[str | None] = [None] * len(rows)
     missed: dict[int, str] = {}
     local = threading.local()
     cap = settings.max_tokens if settings is not None else _answer_cap(labels, numeric_range)
-    tool = _tool_for(labels, numeric_range)
+    tool = _tool_for(labels, numeric_range, strict=settings is not None and settings.strict)
     # Set by the first record the provider turns away for the account's spend limit:
     # every record after it stops before its call.
     halted: list[str] = []
@@ -738,6 +877,8 @@ def ask(
                 counters.cached += 1
             if hit == UNPARSEABLE:
                 counters.unparseable += 1
+                if (refused := cache.refusal(key)) is not None:
+                    counters.refusals[refused] = counters.refusals.get(refused, 0) + 1
             if (tokens := cache.tokens(key)) is not None:
                 counters.served_prompt_tokens += tokens[0]
                 counters.served_completion_tokens += tokens[1]
@@ -776,6 +917,9 @@ def ask(
         counters.retried_prompt_tokens += asked.prompt_tokens - served[0]
         counters.retried_completion_tokens += asked.completion_tokens - served[1]
         counters.unmetered += asked.unmetered
+        if asked.refusal is not None:
+            counters.refusals[asked.refusal] = counters.refusals.get(asked.refusal, 0) + 1
+        counters.cut += asked.cut
         if not asked.replied:
             missed[index] = asked.error or "no reply"
             return
@@ -787,7 +931,7 @@ def ask(
         # An unusable answer a reply brought is the model's, and asked again it is billed
         # again. One the provider turned away is not cached.
         if cache is not None and (asked.answer != UNPARSEABLE or asked.landed):
-            cache.put(key, asked.answer, asked.served)
+            cache.put(key, asked.answer, asked.served, asked.refusal)
 
     if rows and ledger is not None:
         # Admitted whole or not started, so the budget does not cut a pass half way.
@@ -951,7 +1095,7 @@ def make_ask(
     notebook run by hand, the evals), nothing is counted or capped.
 
     ``settings`` is `CallSettings.as_dict()`. A notebook delivered before Day 8 passes
-    none and sends Day 7's request.
+    none and sends Day 7's request, except to Claude Haiku 4.5 (`AnthropicClient`).
 
     ``cached_only`` answers from the answer cache alone, NO_REPLY where it has none: no
     call, no key, nothing counted. ``after`` is `ask`'s.
@@ -977,7 +1121,9 @@ def make_ask(
             or (os.environ.get(factory.TARGET_KEY_ENV) or "").strip()
             or factory.own_key_for(factory.provider_name(backend, base_url))
         )
-        return factory.build_target_client(backend, model=model, base_url=base_url, api_key=key)
+        return factory.build_target_client(
+            backend, model=model, base_url=base_url, api_key=key, settings=asked
+        )
 
     def bound(
         prompt: Prompt,
