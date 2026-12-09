@@ -679,6 +679,29 @@ def test_a_pass_served_whole_from_the_cache_needs_no_key(
     assert (again, stats.cached, stats.calls, built) == (["toxic"], 1, 0, [])
 
 
+def test_cached_only_reads_the_cache_and_calls_no_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What a session holds before weighing time: no client is built, no key is looked
+    up, and a record the cache lacks is NO_REPLY."""
+    from iterate.core.prompt_runtime import make_ask
+
+    monkeypatch.setattr(
+        "iterate.llm.factory.build_client",
+        lambda name, **kw: FakeClient([_tool_reply("toxic")], model="llama-70b"),
+    )
+    common = {"columns": ["text"], "labels": LABELS, "backend": "groq", "model": "llama-70b"}
+    path = tmp_path / "answers.db"
+    make_ask(cache_path=path, scoped=True, api_key="gsk", **common)(PROMPT, ROWS[:1])
+    built: list[object] = []
+    monkeypatch.setattr("iterate.llm.factory.build_client", lambda name, **kw: built.append(kw))
+
+    found = make_ask(cache_path=path, scoped=True, **common)(PROMPT, ROWS, cached_only=True)
+
+    assert found == ["toxic", *[NO_REPLY] * (len(ROWS) - 1)]
+    assert built == []
+
+
 def test_a_notebook_from_before_v07_finds_the_answers_it_paid_for(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1462,17 +1485,20 @@ def test_a_calls_worst_case_is_sized_as_the_estimate_sizes_a_call(
     tmp_path: Path, side: str, room: float, sent: int
 ) -> None:
     """On Claude the tool prompt Anthropic adds is most of a call's input, so a cap that
-    pays for the record's text alone does not pay for the call."""
+    pays for the record's text alone does not pay for the call. Day 8: the probe's input
+    factor carries it, and the run's cap sizes the answer, read from the run's row by the
+    kernel as the host has them."""
+    from iterate.core.call_settings import CallSettings
+
     path = tmp_path / "answers.db"
     run = uuid.uuid4().hex
     record = {"text": "you are awful"}
     tokens_in = tuning.call_tokens_in(
         len(PROMPT.system) + len(render(PROMPT.user_template, record, ["text"])),
         answer_tool(LABELS),
-        provider="anthropic",
-        model="claude-haiku-4-5",
+        in_factor=5.0,
     )
-    worst = tuning.per_call_usd(tokens_in, _answer_cap(LABELS, None), 1.0, 5.0)
+    worst = tuning.per_call_usd(tokens_in, 128, 1.0, 5.0)
     host = SpendLedger.open(
         AnswerCache(path),
         run,
@@ -1484,9 +1510,12 @@ def test_a_calls_worst_case_is_sized_as_the_estimate_sizes_a_call(
         budget_usd=worst + room,
         cap_usd=worst + room,
         reserve_usd=0.0,
-        call_usd=1e-9,
+        call_usd=None,
+        max_tokens=128,
     )
+    host.plan(cap=worst + room, reserve=0.0, call_usd=1e-9, pass_calls=1, in_factor=5.0)
     ledger = host if side == "host" else SpendLedger.attach(AnswerCache(path), run)
+    assert ledger is not None
     client = FakeClient([_tool_reply("toxic")], model="claude-haiku-4-5")
 
     def one_pass() -> list[str]:
@@ -1499,6 +1528,7 @@ def test_a_calls_worst_case_is_sized_as_the_estimate_sizes_a_call(
             cache=AnswerCache(path),
             model="claude-haiku-4-5",
             ledger=ledger,
+            settings=CallSettings(max_tokens=128, temperature=None),
         )
 
     if sent:
@@ -1873,3 +1903,330 @@ def test_an_ask_with_no_open_run_counts_and_caps_nothing(
 
     assert closed == no_cache == no_run == ["toxic", "toxic"]
     assert sqlite3.connect(path).execute("SELECT count(*) FROM tuning_spend").fetchone() == (0,)
+
+
+# ─── the call's settings, in the request and in the key (v0.7 Day 8) ─────────
+
+# Filed by main a20e7ee (Day 7) for PROMPT on ROWS[0], scoped, per provider and model.
+_DAY7_KEYS = {
+    ("groq", None, "llama-70b"): (
+        "f145988c993ff5e70f16f8e91bbcda5c1bc77daf89d7ff26cbabecceffd5ab45"
+    ),
+    ("anthropic", None, "claude-haiku-5-5"): (
+        "2ee9fb82e6a98cf819cc900b68af621568a3245e95b59bb125d62a044d296798"
+    ),
+    ("ollama", "http://localhost:11434", "gemma4:12b"): (
+        "0ab2fc296f50a522cdaefb06c0d32299496c83e6bf6685164501bf5b1c3c7f52"
+    ),
+    ("anthropic", None, "claude-haiku-4-5"): (
+        "89ed67eaa019b1f9aec90a81e36c2688b883e2e4fada8233be9f5633a166e788"
+    ),
+}
+_PRE_V07_KEY = "26aec45b8f568c22091e8f3fcea00f98d18f6026b9bba4a74cd35da24a842d6b"
+
+
+def _rendered() -> str:
+    return render(PROMPT.user_template, ROWS[0], ["text"])
+
+
+def _day8_call(backend: str, base_url: str | None, model: str, **asked: Any) -> dict[str, object]:
+    """The run's default settings for this model, resolved as the host resolves them,
+    and what of them its answers are filed under."""
+    from iterate.core.call_settings import THINK_CAP, AskedSettings, resolve, rules_for_run
+    from iterate.core.prompt_runtime import call_key_for
+    from iterate.llm import factory
+
+    provider = factory.provider_name(backend, base_url)
+    settings = resolve(
+        AskedSettings(**asked), rules_for_run(provider, model), default_cap=64, think_cap=THINK_CAP
+    )
+    return call_key_for(settings, provider=provider, model=model, default_cap=64)
+
+
+@pytest.mark.parametrize(("backend", "base_url", "model"), list(_DAY7_KEYS)[:3])
+def test_at_day_7s_settings_an_answer_is_filed_where_day_7_filed_it(
+    backend: str, base_url: str | None, model: str
+) -> None:
+    from iterate.core.prompt_runtime import _key
+    from iterate.llm import factory
+
+    scope = factory.cache_scope(backend, base_url)
+    call = _day8_call(backend, base_url, model)
+
+    assert call == {}
+    assert _key(scope, model, PROMPT, _rendered(), call) == _DAY7_KEYS[backend, base_url, model]
+    assert _key(scope, model, PROMPT, _rendered(), None) == _DAY7_KEYS[backend, base_url, model]
+    # Unscoped, the key is the one before v0.7, settings or none.
+    assert _key("", "llama-70b", PROMPT, _rendered(), {}) == _PRE_V07_KEY
+
+
+def test_any_setting_that_is_not_day_7s_files_the_answer_apart() -> None:
+    """Haiku 4.5 is no longer sent a temperature (call 11), so its answers are sampled
+    and its temperature-0 answers are not reused; a cap of its own is a key of its own."""
+    from iterate.core.prompt_runtime import _key
+    from iterate.llm import factory
+
+    haiku = ("anthropic", None, "claude-haiku-4-5")
+    groq = ("groq", None, "llama-70b")
+    capped = _day8_call(*groq, max_tokens=128)
+    sampled = _day8_call(*haiku)
+
+    assert capped == {"max_tokens": 128}
+    assert sampled == {"temperature": None}
+    assert (
+        _key(factory.cache_scope("groq", None), "llama-70b", PROMPT, _rendered(), capped)
+        != _DAY7_KEYS[groq]
+    )
+    assert (
+        _key(
+            factory.cache_scope("anthropic", None), "claude-haiku-4-5", PROMPT, _rendered(), sampled
+        )
+        != _DAY7_KEYS[haiku]
+    )
+
+
+def test_make_ask_finds_day_7s_answer_at_day_7s_settings_and_asks_again_at_others(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from iterate.core.call_settings import CallSettings
+    from iterate.core.prompt_runtime import make_ask
+
+    path = tmp_path / "answers.db"
+    AnswerCache(path).put(_DAY7_KEYS["groq", None, "llama-70b"], "toxic")
+    client = FakeClient([_tool_reply("not toxic")], model="llama-70b")
+    monkeypatch.setattr("iterate.llm.factory.build_client", lambda name, **kw: client)
+    common = {"columns": ["text"], "labels": LABELS, "backend": "groq", "model": "llama-70b"}
+    same, other = AskStats(), AskStats()
+
+    kept = make_ask(
+        api_key="k", cache_path=path, scoped=True, settings=CallSettings(64).as_dict(), **common
+    )(PROMPT, ROWS[:1], stats=same)
+    asked = make_ask(
+        api_key="k", cache_path=path, scoped=True, settings=CallSettings(128).as_dict(), **common
+    )(PROMPT, ROWS[:1], stats=other)
+
+    assert (kept, same.cached, same.calls) == (["toxic"], 1, 0)
+    assert (asked, other.cached, other.calls) == (["not toxic"], 0, 1)
+    assert client.caps_seen == [128]
+
+
+class _Recording(FakeClient):
+    """Every request as it was sent."""
+
+    def __init__(self, replies: Sequence[Any], *, model: str = "fake-12b") -> None:
+        super().__init__(replies, model=model)
+        self.requests: list[dict[str, Any]] = []
+
+    def chat(
+        self,
+        messages: list[Message],
+        *,
+        tools: list[ToolSpec] | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> ChatResponse:
+        self.requests.append(
+            {
+                "messages": [m.model_dump() for m in messages],
+                "tools": [t.model_dump() for t in tools or []],
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+            }
+        )
+        return super().chat(messages, tools=tools, temperature=temperature, max_tokens=max_tokens)
+
+
+def _day7_request(labels: Sequence[str] | None, cap: int) -> dict[str, Any]:
+    from iterate.schemas.llm import Message
+
+    return {
+        "messages": [
+            Message(role="system", content=PROMPT.system).model_dump(),
+            Message(role="user", content=_rendered()).model_dump(),
+        ],
+        "tools": [answer_tool(labels).model_dump()],
+        "temperature": 0.0,
+        "max_tokens": cap,
+    }
+
+
+@pytest.mark.parametrize(("labels", "cap"), [(LABELS, 64), (None, 512)])
+def test_a_notebook_with_no_settings_sends_day_7s_request(
+    monkeypatch: pytest.MonkeyPatch, labels: list[str] | None, cap: int
+) -> None:
+    from iterate.core.call_settings import CallSettings
+    from iterate.core.prompt_runtime import make_ask
+
+    client = _Recording([_tool_reply("toxic")])
+    monkeypatch.setattr("iterate.llm.factory.build_client", lambda name, **kw: client)
+    common = {"columns": ["text"], "labels": labels, "backend": "ollama", "model": "fake-12b"}
+
+    make_ask(**common)(PROMPT, ROWS[:1])
+    make_ask(**common, settings=CallSettings(cap).as_dict())(PROMPT, ROWS[:1])
+
+    assert client.requests == [_day7_request(labels, cap)] * 2
+
+
+def test_the_settings_reach_every_call_and_its_worst_case(tmp_path: Path) -> None:
+    from iterate.core.call_settings import CallSettings
+
+    client = _Recording([_text_reply("hmm"), _tool_reply("toxic")])
+    ledger = _ledger(tmp_path / "answers.db", cap=1.0)
+    weighed: list[int] = []
+    worst = ledger.worst_call_usd
+
+    def spy(*args: Any, **kwargs: Any) -> float | None:
+        weighed.append(args[3] if len(args) > 3 else kwargs["answer_cap"])
+        return worst(*args, **kwargs)
+
+    ledger.worst_call_usd = spy  # type: ignore[method-assign]
+
+    ask(
+        PROMPT,
+        ROWS[:1],
+        client_factory=lambda: client,
+        columns=["text"],
+        labels=LABELS,
+        ledger=ledger,
+        settings=CallSettings(max_tokens=300, temperature=None),
+    )
+
+    assert [(r["temperature"], r["max_tokens"]) for r in client.requests] == [(None, 300)] * 2
+    assert set(weighed) == {300}
+
+
+def test_an_unusable_answer_the_model_gave_is_cached_and_not_billed_again(
+    tmp_path: Path,
+) -> None:
+    """Call 4: a reply that landed and never became usable is the model's answer to that
+    request. Asked again it would bill again, and on a fixed sample every rank would."""
+    cache = AnswerCache(tmp_path / "answers.db")
+    client = FakeClient([_text_reply("hmm, hard to say")])
+    first, again = AskStats(), AskStats()
+
+    ask(
+        PROMPT,
+        ROWS[:1],
+        client_factory=lambda: client,
+        columns=["text"],
+        labels=LABELS,
+        cache=cache,
+        stats=first,
+    )
+    answers = ask(
+        PROMPT,
+        ROWS[:1],
+        client_factory=lambda: client,
+        columns=["text"],
+        labels=LABELS,
+        cache=cache,
+        stats=again,
+    )
+
+    assert answers == [UNPARSEABLE]
+    assert (first.calls, first.unparseable, len(client.calls)) == (1, 1, 3)
+    assert (again.calls, again.cached, again.unparseable) == (0, 1, 1)
+    # Filed at its last reply, so a resubmit still prices the record.
+    assert (again.served_records, again.served_prompt_tokens) == (1, 10)
+
+
+def test_a_record_the_provider_turned_away_or_never_answered_is_not_cached(
+    tmp_path: Path,
+) -> None:
+    """A 400 for the request as sent is scored wrong but asked again; a transport error
+    is no answer at all."""
+
+    class TurnedDownError(Exception):
+        status_code = 400
+
+    cache = AnswerCache(tmp_path / "answers.db")
+    turned = ByRow({"you are awful": [TurnedDownError("tool_use_failed")] * 3})
+    missed = ByRow({"have a nice day": [RuntimeError("503")] * 6})
+
+    assert ask(
+        PROMPT,
+        ROWS[:1],
+        client_factory=lambda: turned,
+        columns=["text"],
+        labels=LABELS,
+        cache=cache,
+        retries=2,
+    ) == [UNPARSEABLE]
+    with pytest.raises(NoReplyError):
+        ask(
+            PROMPT,
+            ROWS[1:],
+            client_factory=lambda: missed,
+            columns=["text"],
+            labels=LABELS,
+            cache=cache,
+            retries=2,
+        )
+
+    back = ByRow({"you are awful": [_tool_reply("toxic")], "have a nice day": [_tool_reply("x")]})
+    stats = AskStats()
+    ask(
+        PROMPT,
+        ROWS,
+        client_factory=lambda: back,
+        columns=["text"],
+        labels=LABELS,
+        cache=cache,
+        stats=stats,
+    )
+    assert (stats.calls, stats.cached) == (2, 0)
+
+
+def test_a_pass_admission_refuses_says_how_many_calls_it_needed(tmp_path: Path) -> None:
+    ledger = _ledger(tmp_path / "answers.db", cap=0.000001, call_usd=0.001)
+    rows = [{"text": f"comment {i}"} for i in range(20)]
+
+    with pytest.raises(PassTooBig) as refused:
+        ask(
+            PROMPT,
+            rows,
+            client_factory=lambda: FakeClient([_tool_reply("toxic")]),
+            columns=["text"],
+            labels=LABELS,
+            ledger=ledger,
+        )
+
+    assert refused.value.calls == 20
+
+
+@pytest.mark.parametrize(
+    ("metric", "kind", "truth", "answers"),
+    [
+        (
+            "f1",
+            "classification",
+            ["toxic", "not toxic", "toxic", "toxic"],
+            ["toxic", UNPARSEABLE, "not toxic", "toxic"],
+        ),
+        (
+            "f1_macro",
+            "classification",
+            ["a", "b", "c", "a", "b"],
+            ["a", "b", "b", UNPARSEABLE, "b"],
+        ),
+        ("rmse", "regression", [1.0, 2.0, 3.0, 4.0], ["1.5", UNPARSEABLE, "2.0", "4.0"]),
+        ("pearson", "regression", [1.0, 2.0, 3.0, 4.0], ["1.5", "2.5", UNPARSEABLE, "3.0"]),
+    ],
+)
+def test_the_session_scorer_is_evaluates_number_higher_always_better(
+    metric: str, kind: str, truth: list[Any], answers: list[str]
+) -> None:
+    from iterate.core.prompt_runtime import scorer_for
+    from iterate.core.scoring import direction, score
+
+    median = 2.5
+    if kind == "regression":
+        preds = [median if a == UNPARSEABLE else float(a) for a in answers]
+        expected = score("regression", truth, preds, include=(metric,))[metric]
+    else:
+        expected = score("classification", truth, answers, include=(metric,), open_vocabulary=True)[
+            metric
+        ]
+    sign = 1.0 if direction(metric) == "maximize" else -1.0
+
+    assert scorer_for(metric, kind, median=median)(truth, answers) == pytest.approx(sign * expected)

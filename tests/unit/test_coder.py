@@ -402,6 +402,81 @@ def test_identical_cell_is_not_executed_twice(tmp_path: Path) -> None:
     assert "already ran an identical cell" in sent
 
 
+def test_a_cell_whose_best_stopped_for_time_may_run_again(tmp_path: Path) -> None:
+    """best() goes on from the answers it already has, so the same cell sent again does
+    new work: the breaker lets it through, once per stop."""
+    ds = _dataset(tmp_path)
+    stopped = CellResult(
+        f"best: time ran out at 157 records; send the same cell {codegen.GOES_ON}",
+        "",
+        error="TimeoutError: best() stopped at 157 records, before this cell's time limit",
+    )
+    kernel = _CountingKernel(
+        [CellResult("loaded", ""), stopped, CellResult("submitted 8 answers", "")],
+        predictions=b"0\n" * ds.n_test,
+    )
+    cell = "submit(best())"
+    fake = _FakeLLM([_run(cell), _run(cell), _run(cell), _finish(), _finish()])
+    CodingAgent(fake, kernel, metric="f1", max_cells=8).run(  # type: ignore[arg-type]
+        dataset=ds, brief="b", experiment_id="e14b"
+    )
+
+    assert sum(1 for c in kernel.executed if c.endswith(cell)) == 2
+    sent = "\n".join(m.content or "" for m in fake.calls[-1])
+    assert "already ran an identical cell" in sent
+
+
+def test_a_check_that_takes_many_cells_is_not_a_run_of_errors(tmp_path: Path) -> None:
+    """Each stop is progress the cache keeps, so seven in a row do not end the session the
+    way seven errored cells do."""
+    ds = _dataset(tmp_path)
+    stopped = CellResult(
+        f"rank: time ran out at 54 of 1,000 records for BASE; send the same cell {codegen.GOES_ON}",
+        "",
+        error="TimeoutError: rank() stopped at 54 of 1,000 records",
+    )
+    kernel = _CountingKernel(
+        [CellResult("loaded", ""), *[stopped] * 7, CellResult("submitted 8 answers", "")],
+        predictions=b"0\n" * ds.n_test,
+    )
+    cell = "rank(BASE)"
+    fake = _FakeLLM([*[_run(cell)] * 8, _finish(), _finish()])
+    CodingAgent(fake, kernel, metric="f1", max_cells=12).run(  # type: ignore[arg-type]
+        dataset=ds, brief="b", experiment_id="e14c"
+    )
+
+    assert sum(1 for c in kernel.executed if c.endswith(cell)) == 8
+
+
+def test_a_callable_prefix_is_handed_the_kernel_seconds_used_before_each_cell(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from iterate.core import coder as coder_mod
+
+    ticks = iter(float(t) for t in range(0, 100, 5))
+    monkeypatch.setattr(coder_mod.time, "monotonic", lambda: next(ticks))
+    ds = _dataset(tmp_path)
+    kernel = _CountingKernel([CellResult("loaded", "")], predictions=b"0\n" * ds.n_test)
+    fake = _FakeLLM([_run("a = 1"), _run("b = 2"), _finish(), _finish()])
+    CodingAgent(  # type: ignore[arg-type]
+        fake, kernel, metric="f1", max_cells=6, cell_prefix=lambda used: f"# used {used}\n"
+    ).run(dataset=ds, brief="b", experiment_id="e14d")
+
+    agent = [c for c in kernel.executed if c.endswith(("a = 1", "b = 2"))]
+    assert [c.splitlines()[0] for c in agent] == ["# used 0.0", "# used 5.0"]
+
+
+def test_a_prompt_cell_cut_at_its_limit_is_told_its_answers_are_kept() -> None:
+    """A table cell that times out should change approach; a prompt cell's answers are
+    cached as they land, so sending it again goes on from them."""
+    agent = CodingAgent(object(), object(), metric="f1", family="prompt")  # type: ignore[arg-type]
+    said = agent._nudge("timeout_nudge").format(seconds=600)
+
+    assert "LogisticRegression" not in said
+    assert "Every answer that landed is cached" in said
+    assert "again to finish" in said
+
+
 def test_breaker_catches_a_cycle_within_the_window(tmp_path: Path) -> None:
     ds = _dataset(tmp_path)
     kernel = _CountingKernel([CellResult("loaded", "")], predictions=b"0\n" * ds.n_test)
@@ -2044,6 +2119,23 @@ def test_a_submit_whose_predictions_a_cell_removed_is_not_scored_from_the_carrie
     assert out.result.error == f"not scored: {why}"
     assert not any(c.source == "fallback" for c in out.cells)
     assert under_test.calls == 11
+
+
+def test_the_board_a_session_ranked_on_is_kept_with_its_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The live path reads its outputs here, as it reads prompt.json: what the session
+    tried, beside what it submitted."""
+    cells = ("rank(BASE)", "submit(best())")
+
+    out, under_test, _, _ = _budget_session(tmp_path, monkeypatch, cells)
+
+    assert out.result.error is None
+    board = [json.loads(line) for line in out.result.artifacts[codegen.BOARD_JSONL].splitlines()]
+    assert [(row["kind"], row["name"], row["n"], row["score"]) for row in board] == [
+        ("rank", "BASE", 32, 1.0)
+    ]
+    assert under_test.calls == 32 + 8
 
 
 def test_a_sample_too_big_for_what_is_left_leaves_the_session_its_submit(

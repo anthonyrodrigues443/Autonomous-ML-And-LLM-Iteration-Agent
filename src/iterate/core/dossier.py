@@ -18,6 +18,7 @@ from iterate.core import codegen
 # data fact in agent stdout — models print shapes constantly and in one format.
 _SHAPE = re.compile(r"\(\s*\d+\s*,\s*\d+\s*\)")
 _FLOAT = re.compile(r"-?\d+\.\d+")
+_CHECK_LINES = ("best: top 2 checked on ", "submit: checked the top 2 first: ")
 # Words that mark a printed line as an observation about the DATA rather than
 # progress chatter. Matched on the line, not the code, so it reflects what the
 # session actually learned.
@@ -141,22 +142,39 @@ def data_facts_from_cells(cells: list[dict[str, Any]]) -> list[str]:
 
 
 def _val_trail(cells: list[dict[str, Any]]) -> list[float]:
-    """Validation scores the session printed, in order, consecutive repeats dropped."""
+    """Validation scores the session printed, in order, consecutive repeats dropped.
+
+    The score is a line's last number, except on rank()'s "sample score" line and the
+    top-2 check's line, best()'s or submit()'s, whose winner's score comes first. Once the
+    top 2 are checked, the winner's score on those rows is the trail: the sample scores
+    before it are a screen of many prompts, and their best is the one most flattered by luck.
+    """
     trail: list[float] = []
+    checked: list[float] = []
     for cell in cells:
         for raw in (cell.get("stdout") or "").splitlines():
             if raw.startswith(("FIT ", "MODEL ", "SUBMITTED ")):
                 continue  # an image session's own payloads; the val line beside them scores
+            if raw.startswith("rank warning:"):
+                continue  # its numbers are the quoted training row's
+            if raw.startswith(_CHECK_LINES):
+                found = _FLOAT.findall(raw)
+                won = float(found[0]) if found else None
+                if won is not None and (not checked or checked[-1] != won):
+                    checked.append(won)
+                continue
+            if raw.startswith(("best:", "rank:", "submit:")):
+                continue  # a stop or a note: its numbers are records, seconds or dollars
             low = raw.lower()
             if "val" not in low and "score" not in low:
                 continue
             found = _FLOAT.findall(raw)
             if not found:
                 continue
-            value = float(found[-1])
+            value = float(found[0] if raw.startswith("sample score") else found[-1])
             if not trail or trail[-1] != value:
                 trail.append(value)
-    return trail[-8:]
+    return (checked or trail)[-8:]
 
 
 def build(experiment: Any) -> Dossier:

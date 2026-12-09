@@ -234,3 +234,76 @@ def test_validation_scores_are_still_kept_out_of_the_data_facts() -> None:
 
     assert d.data_facts == ["rows 1000"]
     assert d.val_trail == [0.55, 0.61, 0.58]
+
+
+def test_each_rank_line_gives_its_own_sample_score() -> None:
+    cells = [
+        _cell(
+            "sample score 0.7100 for BASE on 100 records; 1st of 1 ranked so far\n"
+            "sample score 0.7400 for v1 on 97 records (3 the provider never answered); 1st "
+            "of 2 ranked so far\n"
+            "sample score: none for v2; the provider answered none of its 100 records, so it "
+            "is not ranked\n"
+            "sample score 0.6000 for v3 on 100 records; 3rd of 3 ranked so far"
+        )
+    ]
+
+    assert dossier.build(_experiment(cells)).val_trail == [0.71, 0.74, 0.6]
+
+
+def test_best_s_check_is_the_trail_once_it_is_printed() -> None:
+    """The winner's score on the rows best() checked, listed first on its line, not the
+    best of the sample scores before it, which luck flatters most."""
+    ranks = "sample score 0.7100 for BASE on 100 records; 1st of 1 ranked so far\n"
+    ranks += "sample score 0.7900 for v1 on 100 records; 1st of 2 ranked so far\n"
+    checked = (
+        "best: the tuning budget stopped the check at 140 records (the tuning budget of $5 "
+        "cannot pay for this pass: 100 calls at about $1.00 each; $4.20 is left)\n"
+        "best: top 2 checked on 140 records: v1 0.7500, BASE 0.7300; v1 wins"
+    )
+    stopped = "best: time ran out at 157 records; send the same cell again to finish, the "
+    stopped += "answers so far are cached"
+
+    assert dossier.build(_experiment([_cell(ranks)])).val_trail == [0.71, 0.79]
+    assert dossier.build(_experiment([_cell(ranks + stopped)])).val_trail == [0.71, 0.79]
+    assert dossier.build(_experiment([_cell(ranks), _cell(checked)])).val_trail == [0.75]
+    tie = "best: top 2 checked on 200 records: BASE 0.7300, v1 0.7300; a tie keeps BASE"
+    assert dossier.build(_experiment([_cell(ranks + tie)])).val_trail == [0.73]
+
+
+def test_a_best_line_other_than_the_check_gives_the_trail_no_number() -> None:
+    """Their numbers are dollars, seconds or records. "re-score" holds "score", so a line
+    naming it once passed a dollar figure off as a validation score."""
+    ranks = "sample score 0.7100 for BASE on 100 records; 1st of 1 ranked so far\n"
+    ranks += "sample score 0.7900 for v1 on 100 records; 1st of 2 ranked so far\n"
+    notes = (
+        "best: BASE could not be ranked (the tuning budget of $2.00 cannot pay for this pass: "
+        "100 calls at about $0.01 each; $1.50 is left, $0.50 more is held for the winner's "
+        "re-score), so the top 2 are of the prompts ranked\n"
+        "best: only v1 is ranked, so this is v1\n"
+        "best: the submit after it needs about 1,500.5 s for 2,000 holdout records at 0.75 s "
+        "a call, more than one cell runs (540 s), so that cell will be cut while it submits\n"
+        "rank: time ran out at 54 of 100 records for v2; send the same cell again to finish, "
+        "the answers so far are cached"
+    )
+
+    assert dossier.build(_experiment([_cell(ranks + notes)])).val_trail == [0.71, 0.79]
+
+
+def test_the_copied_row_warning_gives_the_trail_no_number_from_the_quoted_row() -> None:
+    cells = [
+        _cell(
+            "rank warning: this prompt quotes 1 measured training row(s) word for word, e.g. "
+            "'rated 4.5 out of 5 by the reviewer'; take few-shot examples from EXAMPLES, or "
+            "its sample score stops predicting the holdout\n"
+            "sample score 0.8100 for v1 on 100 records; 1st of 2 ranked so far"
+        )
+    ]
+
+    assert dossier.build(_experiment(cells)).val_trail == [0.81]
+
+
+def test_a_table_sessions_cv_line_still_records_its_mean() -> None:
+    cells = [_cell("CV scores: [0.7812 0.8034 0.8456] mean 0.8101\nval score 0.82")]
+
+    assert dossier.build(_experiment(cells)).val_trail == [0.8101, 0.82]

@@ -223,8 +223,8 @@ def resolve(
         return fallback
 
     reason = validate(proposed.metric, dataset)
-    # `offered` is the image lane's closed list. Tables pass nothing and keep the
-    # proposals they always took.
+    # `offered` is the image and prompt lanes' closed list. Tables pass nothing and keep
+    # the proposals they always took.
     if reason is None and offered is not None and proposed.metric not in offered:
         reason = f"{proposed.metric!r} cannot score these labels on every experiment"
     if reason is not None:

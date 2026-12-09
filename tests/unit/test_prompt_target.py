@@ -505,18 +505,42 @@ def test_the_prompt_ladder_names_moves_that_exist() -> None:
 
     for rung in ("READ THE MISTAKES", "DEFINE THE HARD CASE", "FEW-SHOT", "OUTPUT DISCIPLINE"):
         assert rung in system
-    assert "100 to 150" in system  # sample, do not sweep
+    assert "RANK, DO NOT SWEEP" in system
+    assert "100 to 150" not in system  # the sample is fixed now, not briefed
+    assert "drawn from EXAMPLES" in system
+
+
+def test_both_prompt_ladders_and_the_coder_rank_then_submit_the_best() -> None:
+    """Day 8: every variant is ranked on the fixed SAMPLE, and few-shot comes only from
+    the rows never measured."""
+    from iterate.core.coder import _build_messages as coder_messages
+    from iterate.core.supervisor import _build_messages
+
+    common = {"data_summary": "x", "metric": "pearson", "direction": "maximize"}
+    scoring = _build_messages(**common, score=0.5, history=[], family="prompt")
+    coder = coder_messages(**common, brief="b", preamble_output="o", family="prompt")
+    texts = [m.content or "" for m in (*scoring, *coder)]
+    joined = "\n".join(texts)
+
+    for name in ("rank(", "SAMPLE", "EXAMPLES", "submit(best())", "best()"):
+        assert name in joined, name
+    for old in ("100-200", "100 to 150", "SAME sample", "head(120)"):
+        assert old not in joined, old
 
 
 def test_the_preamble_shows_a_worked_example() -> None:
     """Describing the objects was not enough: the live session called .split() on a
-    Prompt and passed one to re.sub."""
+    Prompt and passed one to re.sub. Since Day 8 the shape is rank each variant on
+    SAMPLE, then submit(best()), which checks the top 2 on more rows."""
     preamble = codegen.prompt_session_preamble()
 
     assert "HOW TO WORK" in preamble
-    assert "ask(BASE, sample)" in preamble
+    for step in ("rank(BASE)", "ask(BASE, SAMPLE)", "rank(better)", "submit(best())"):
+        assert step in preamble, step
+    assert "Few-shot examples come from EXAMPLES" in preamble
     assert "BASE = BASELINE_PROMPT" in preamble  # the alias the example leans on
     assert "is an OBJECT, not a string" in preamble
+    assert "head(120)" not in preamble
 
 
 def test_the_coder_captures_the_submitted_prompt_from_the_kernel() -> None:
@@ -605,6 +629,28 @@ def test_the_prompt_fallback_skips_moves_already_briefed() -> None:
 
     assert result is not None
     assert "define-the-hard-case" not in result[0]
+
+
+def test_the_prompt_fallbacks_few_shot_takes_its_examples_from_the_rows_never_measured() -> None:
+    """A few-shot of measured rows lifts its own sample score: the brief says EXAMPLES,
+    as the ladder and the coder's prompt do."""
+    from iterate.core.supervisor import _prompt_fallback_move
+    from iterate.schemas.experiment import Experiment
+
+    already = Experiment(
+        candidate=Candidate(
+            description="define-the-hard-case: sarcasm", changes={"code": "..."}, rationale="r"
+        ),
+        target="prompt",
+        hypothesis="h",
+    )
+
+    result = _prompt_fallback_move([already])
+
+    assert result is not None
+    assert result[0] == "untried move: few-shot"
+    assert "drawn from EXAMPLES, the training rows never measured" in result[1]
+    assert "TRAINING" not in result[1]
 
 
 def test_the_rebrief_nudge_points_at_the_prompt_ladder() -> None:
@@ -1242,6 +1288,7 @@ def test_every_constructor_field_carries_over_to_the_rescore_target(
     dropped the run's token: the largest pass of a run, uncounted and uncapped."""
     import inspect
 
+    from iterate.core.call_settings import CallSettings
     from iterate.core.prompting import Prompt
 
     given: dict[str, Any] = {
@@ -1256,6 +1303,7 @@ def test_every_constructor_field_carries_over_to_the_rescore_target(
         "cache_path": tmp_path / "answers.db",
         "run": "run-7",
         "max_workers": 3,
+        "settings": CallSettings(max_tokens=128, temperature=None),
     }
     swapped = ("self", "dataset", "starting_prompt")
     fields = [n for n in inspect.signature(PromptTarget.__init__).parameters if n not in swapped]
@@ -1540,6 +1588,7 @@ def _plan(budget: float) -> Any:
         max_iterations=3,
         patience=1,
         workers=_DEFAULT_WORKERS,
+        api_fees=False,
     )
     return _TuningPlan("ollama", "fake-12b", budget=budget, free=False, row=row, estimate=est)
 
@@ -1787,3 +1836,123 @@ def test_the_ceiling_sweep_counts_nothing(
     assert results
     assert built
     assert all(kwargs["run"] is None for kwargs in built)
+
+
+# ─── the call's settings and the board (v0.7 Day 8) ───────────────────────────
+
+
+class _Recorded(ScriptedClient):
+    def __init__(self, answer: str | Exception) -> None:
+        super().__init__(answer)
+        self.sent: list[tuple[float | None, int | None]] = []
+
+    def chat(
+        self,
+        messages: list[Message],
+        *,
+        tools: list[ToolSpec] | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> ChatResponse:
+        self.sent.append((temperature, max_tokens))
+        return super().chat(messages, tools=tools, temperature=temperature, max_tokens=max_tokens)
+
+
+def test_meta_json_carries_the_settings_only_when_the_target_holds_some(
+    dataset: TabularDataset,
+) -> None:
+    from iterate.core.call_settings import CallSettings
+
+    settings = CallSettings(max_tokens=128, temperature=None)
+
+    plain = json.loads(_target(dataset).meta_json())
+    held = json.loads(_target(dataset, settings=settings).meta_json())
+
+    assert "target_settings" not in plain
+    assert held["target_settings"] == settings.as_dict()
+    assert CallSettings.from_dict(held["target_settings"]) == settings
+    assert plain["sample_kind"] == held["sample_kind"] == "classification"
+
+
+def test_a_free_text_answer_is_drawn_as_one_shuffle_not_a_label_per_row(tmp_path: Path) -> None:
+    from iterate.targets.prompt import sample_kind
+
+    lines = ["text,answer"] + [f"row {i},answer number {i}" for i in range(120)]
+    path = tmp_path / "free.csv"
+    path.write_text("\n".join(lines), encoding="utf-8")
+    free = load_csv(path, target="answer", stratify=False)
+
+    assert sample_kind(free, "accuracy") == "free_text"
+    assert json.loads(_target(free).meta_json())["sample_kind"] == "free_text"
+
+
+def test_the_host_pass_sends_the_targets_settings_and_files_under_them(
+    dataset: TabularDataset, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The baseline and the re-score are the host's own passes: the same request, and
+    the same key, as the kernel's."""
+    from iterate.core.call_settings import CallSettings
+    from iterate.core.prompting import Prompt
+
+    db = tmp_path / "answers.db"
+    client = _Recorded("not toxic")
+    monkeypatch.setattr("iterate.llm.factory.build_client", lambda *a, **k: client)
+    settings = CallSettings(max_tokens=128, temperature=None)
+    target = _target(dataset, cache_path=db, settings=settings)
+
+    assert target.baseline().succeeded
+    rescore = target.rescored_on(dataset, Prompt(system="winner", user_template="{text}"))
+    assert rescore.baseline().succeeded
+
+    assert set(client.sent) == {(None, 128)}
+    assert client.calls == 2 * dataset.n_test
+    assert target.uncached_records() == rescore.uncached_records() == 0
+    # Day 7's request is another key: none of these answers are its.
+    assert _target(dataset, cache_path=db).uncached_records() == dataset.n_test
+
+
+def test_a_target_with_no_settings_sends_day_7s_request(
+    dataset: TabularDataset, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = _Recorded("not toxic")
+    monkeypatch.setattr("iterate.llm.factory.build_client", lambda *a, **k: client)
+
+    assert _target(dataset).baseline().succeeded
+    assert set(client.sent) == {(0.0, 64)}
+
+
+def test_answer_keys_with_settings_need_the_runs_default_cap(dataset: TabularDataset) -> None:
+    from iterate.core.call_settings import CallSettings
+    from iterate.targets.prompt import answer_keys
+
+    common: dict[str, Any] = {"backend": "groq", "model": "llama-70b", "base_url": None}
+    prompt = _target(dataset).baseline_prompt
+
+    with pytest.raises(TypeError, match="default_cap"):
+        answer_keys(prompt, ["x"], settings=CallSettings(64), **common)
+    day7 = answer_keys(prompt, ["x"], **common)
+    assert answer_keys(prompt, ["x"], settings=CallSettings(64), default_cap=64, **common) == day7
+    assert answer_keys(prompt, ["x"], settings=CallSettings(65), default_cap=64, **common) != day7
+
+
+def test_the_board_is_a_job_output_kept_like_the_prompt(dataset: TabularDataset) -> None:
+    from iterate.adapters.compute.runner import RunResult
+
+    target = _target(dataset)
+    job = target.build_code_job(Candidate(description="x", changes={"code": "pass"}, rationale="r"))
+    board = b'{"system": "s", "score": 0.8, "verdict": "base"}\n'
+    run_result = RunResult(
+        stdout="",
+        stderr="",
+        exit_code=0,
+        outputs={
+            codegen.PREDICTIONS_CSV: "\n".join(["not toxic"] * dataset.n_test).encode(),
+            codegen.PROMPT_JSON: b'{"system": "s", "user_template": "{text}"}',
+            codegen.BOARD_JSONL: board,
+        },
+    )
+
+    result = target.score_code_job(run_result, "iter-01")
+
+    assert codegen.BOARD_JSONL in job.outputs
+    assert result.artifacts[codegen.BOARD_JSONL] == board.decode()
