@@ -17,6 +17,7 @@ import ipaddress
 import logging
 import os
 from dataclasses import dataclass, field
+from datetime import UTC, date, datetime
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
@@ -491,9 +492,22 @@ class KeyCheck:
     unread: str | None = None
 
 
+@dataclass(frozen=True)
+class Listed:
+    """One model a provider's free list serves this key, with what the list says of it:
+    when it was made, when it shuts down, what it can do (Ollama), and its full record
+    (Anthropic's Models API)."""
+
+    id: str
+    created: datetime | None = None
+    shutdown: date | None = None
+    capabilities: tuple[str, ...] | None = None
+    card: Mapping[str, Any] | None = field(default=None, compare=False, repr=False)
+
+
 # What a lister hands back: the names a model is served under, with the provider's record
 # of it where one was read, or None when no model was asked for.
-Listing = list[str] | Served | None
+Listing = list[str] | list[Listed] | Served | None
 
 
 def check_key(
@@ -531,7 +545,13 @@ def check_key(
         logger.info("could not check the %s key (%s)", provider.name, type(exc).__name__)
         return KeyCheck(unread=type(exc).__name__)
     card = listing.card if isinstance(listing, Served) else None
-    served = listing.names if isinstance(listing, Served) else listing
+    served = (
+        listing.names
+        if isinstance(listing, Served)
+        else None
+        if listing is None
+        else [entry.id if isinstance(entry, Listed) else entry for entry in listing]
+    )
     # A server the user runs, or a gateway, may list its models by other names.
     company = alias_for_base_url(provider.base_url) == provider.name
     if model is None or served is None or not company or model in served:
@@ -584,26 +604,90 @@ def ollama_refusal(
 
 
 def _ollama_models(host: str, timeout: float) -> list[str]:
+    return [
+        name
+        for entry in _ollama_tags(host, timeout)
+        for name in (entry.get("name"), entry.get("model"))
+        if isinstance(name, str) and name
+    ]
+
+
+def _ollama_tags(host: str, timeout: float) -> list[dict[str, Any]]:
     import httpx
 
     response = httpx.get(f"{host.rstrip('/')}/api/tags", timeout=timeout)
     response.raise_for_status()
-    return [
-        str(name)
-        for entry in response.json().get("models", [])
-        for name in (entry.get("name"), entry.get("model"))
-        if name
-    ]
+    models = response.json().get("models", [])
+    return [entry for entry in models if isinstance(entry, dict)]
 
 
-def _list_models(provider: Provider, timeout: float, model: str | None) -> list[str]:
+def _ollama_listed(host: str, timeout: float) -> list[Listed]:
+    """Every model pulled, once each, with what it can do where the server says: an
+    older server sends no capabilities."""
+    found: dict[str, Listed] = {}
+    for entry in _ollama_tags(host, timeout):
+        name = entry.get("name") or entry.get("model")
+        if not isinstance(name, str) or not name:
+            continue
+        said = entry.get("capabilities")
+        capabilities = tuple(str(c) for c in said) if isinstance(said, list) else None
+        named = name if ":" in name else f"{name}:latest"
+        found.setdefault(
+            named,
+            Listed(named, created=_when(entry.get("modified_at")), capabilities=capabilities),
+        )
+    return list(found.values())
+
+
+def _list_models(provider: Provider, timeout: float, model: str | None) -> list[Listed]:
     from openai import OpenAI
 
     client = OpenAI(
         base_url=provider.base_url, api_key=provider.api_key, timeout=timeout, max_retries=0
     )
     listing = keep_openais_own_at_home(client, provider.base_url or "").models.list()
-    return [str(entry.id) for entry in listing]
+    return [_openai_listed(entry) for entry in listing]
+
+
+def _openai_listed(entry: Any) -> Listed:
+    """An OpenAI-wire list row: the shutdown date a newer library types and an older one
+    keeps as an extra field."""
+    extra = getattr(entry, "model_extra", None) or {}
+    shutdown = getattr(entry, "shutdown_date", None) or extra.get("shutdown_date")
+    created = getattr(entry, "created", None)
+    return Listed(
+        str(entry.id),
+        created=_when(created),
+        shutdown=_day(shutdown),
+    )
+
+
+def _when(value: object) -> datetime | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int | float):
+        try:
+            return datetime.fromtimestamp(float(value), UTC)
+        except (OverflowError, OSError, ValueError):
+            return None
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=UTC)
+    if isinstance(value, str) and value.strip():
+        try:
+            read = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return read if read.tzinfo else read.replace(tzinfo=UTC)
+    return None
+
+
+def _day(value: object) -> date | None:
+    if isinstance(value, datetime):
+        return value.astimezone(UTC).date() if value.tzinfo else value.date()
+    if isinstance(value, date):
+        return value
+    when = _when(value) if isinstance(value, str) else None
+    return when.astimezone(UTC).date() if when is not None else None
 
 
 def _claude_serves(provider: Provider, timeout: float, model: str | None) -> Served | None:
@@ -614,11 +698,63 @@ def _claude_serves(provider: Provider, timeout: float, model: str | None) -> Ser
     )
 
 
+def _claude_listed(provider: Provider, timeout: float) -> list[Listed]:
+    from iterate.llm import anthropic_client
+
+    cards = anthropic_client.listed(
+        base_url=provider.base_url or "", api_key=provider.api_key or "", timeout=timeout
+    )
+    return [
+        Listed(str(card["id"]), created=_when(card.get("created_at")), card=card)
+        for card in cards
+        if isinstance(card.get("id"), str)
+    ]
+
+
 # How each wire says which models it serves. The call is looked up when it is made.
 _LISTERS: dict[str, Callable[[Provider, float, str | None], Listing]] = {
     "openai": lambda provider, timeout, model: _list_models(provider, timeout, model),
     "anthropic": lambda provider, timeout, model: _claude_serves(provider, timeout, model),
 }
+# Every model a wire serves a key, with what its list says of each.
+_SERVED: dict[str, Callable[[Provider, float], list[Listed]]] = {
+    "openai": lambda provider, timeout: _list_models(provider, timeout, None),
+    "anthropic": lambda provider, timeout: _claude_listed(provider, timeout),
+    "ollama": lambda provider, timeout: _ollama_listed(provider.base_url or "", timeout),
+}
+
+
+def list_served(provider: Provider, *, timeout: float = 10.0) -> list[Listed]:
+    """Every model the provider serves this key, read free from its own list. A key the
+    provider refuses raises with status 401, as `check_key` reads it."""
+    wire = wire_of(provider.name)
+    lister = _SERVED.get(wire or "")
+    if lister is None:
+        return []
+    return list(lister(provider, timeout) or [])
+
+
+def count_tokens(
+    provider: Provider,
+    model: str,
+    messages: list[Any],
+    *,
+    tools: list[Any],
+    settings: CallSettings,
+    timeout: float = 10.0,
+) -> int:
+    """The input tokens Anthropic would bill one call at ``settings``, counted free."""
+    from iterate.llm import anthropic_client
+
+    return anthropic_client.count_tokens(
+        model,
+        messages,
+        tools=tools,
+        settings=settings,
+        base_url=provider.base_url or "",
+        api_key=provider.api_key or "",
+        timeout=timeout,
+    )
 
 
 def build_target_client(
@@ -682,6 +818,18 @@ def cache_scope(backend: str, base_url: str | None) -> str:
     return f"{provider_name(backend, base_url)}|{where}"
 
 
+def model_id(provider: str, model: str, card: Mapping[str, Any] | None = None) -> str:
+    """One spelling per model, so an alias and the ID it stands for share one history:
+    Claude's full ID from its Models API record, an Ollama name with its tag, and any
+    other provider's name as its list gives it. The same for a name already spelled so."""
+    found = card.get("id") if card is not None else None
+    if isinstance(found, str) and found:
+        return found
+    if wire_of(provider) == "ollama" and ":" not in model:
+        return f"{model}:latest"
+    return model
+
+
 def allowed_names(names: Iterable[str]) -> tuple[str, ...]:
     """A list of provider names checked against the ones iterate knows."""
     cleaned = tuple(dict.fromkeys(n.strip().lower() for n in names if n and n.strip()))
@@ -694,6 +842,7 @@ __all__ = [
     "NO_KEY",
     "TARGET_KEY_ENV",
     "KeyCheck",
+    "Listed",
     "Listing",
     "Provider",
     "ProviderError",
@@ -706,10 +855,13 @@ __all__ = [
     "build_target_client",
     "cache_scope",
     "check_key",
+    "count_tokens",
     "harness_backends",
     "has_no_api_fees",
     "is_self_hosted",
     "known_providers",
+    "list_served",
+    "model_id",
     "not_a_harness",
     "not_callable",
     "not_ready",

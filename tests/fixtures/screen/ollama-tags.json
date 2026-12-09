@@ -1,0 +1,34 @@
+{
+ "models": [
+  {
+   "name": "gemma4:12b",
+   "model": "gemma4:12b",
+   "modified_at": "2026-09-20T10:00:00Z",
+   "capabilities": [
+    "completion",
+    "vision",
+    "audio",
+    "tools",
+    "thinking"
+   ]
+  },
+  {
+   "name": "qwen3:14b",
+   "model": "qwen3:14b",
+   "modified_at": "2026-09-26T10:00:00Z",
+   "capabilities": [
+    "completion",
+    "tools",
+    "thinking"
+   ]
+  },
+  {
+   "name": "nomic-embed-text:latest",
+   "model": "nomic-embed-text:latest",
+   "modified_at": "2026-08-01T10:00:00Z",
+   "capabilities": [
+    "embedding"
+   ]
+  }
+ ]
+}

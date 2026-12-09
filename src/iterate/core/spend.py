@@ -1,9 +1,16 @@
 """One run's spend on the model under test: counted per billed reply in the answer-cache
 db the host and its kernel share, and held under the run's cap.
+
+A run that picks its model calls several before it chooses one. Each has its own price
+row, each reply is priced at its own model's row, and the average call, the dearest
+reply and the room for the calls in flight are each model's own, so a cheap model's
+calls never make a dear one's passes look cheap. `choose` writes the chosen model's
+price onto the run's row, which a kernel reads as before.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import os
 import sqlite3
@@ -40,8 +47,9 @@ _TUNING_RUNS_TABLE = (
     "host_pid INTEGER, opened_at REAL, closed_at REAL, "
     "stopped_code TEXT, stopped_why TEXT, max_tokens INTEGER, in_factor REAL)"
 )
-# Columns a db made before Day 8 lacks: added when a run opens on it, or a kernel attaches.
-_ADDED_RUN_COLUMNS = (("max_tokens", "INTEGER"), ("in_factor", "REAL"))
+# Columns an older db lacks: added when a run opens on it, or a kernel attaches. scope is
+# the chosen model's, written by choose().
+_ADDED_RUN_COLUMNS = (("max_tokens", "INTEGER"), ("in_factor", "REAL"), ("scope", "TEXT"))
 _TUNING_SPEND_TABLE = (
     "CREATE TABLE IF NOT EXISTS tuning_spend ("
     "run TEXT NOT NULL, scope TEXT NOT NULL, model TEXT NOT NULL, "
@@ -49,7 +57,15 @@ _TUNING_SPEND_TABLE = (
     "completion_tokens INTEGER NOT NULL, usd REAL, "
     "PRIMARY KEY (run, scope, model)) WITHOUT ROWID"
 )
-SPEND_TABLES = (_TUNING_RUNS_TABLE, _TUNING_SPEND_TABLE)
+# One price per model a run may call. A model with no row here is priced at the run's.
+_TUNING_PRICES_TABLE = (
+    "CREATE TABLE IF NOT EXISTS tuning_prices ("
+    "run TEXT NOT NULL, scope TEXT NOT NULL, model TEXT NOT NULL, provider TEXT, "
+    "usd_per_1m_in REAL, usd_per_1m_out REAL, prices_read_on TEXT, "
+    "free INTEGER NOT NULL DEFAULT 0, max_tokens INTEGER, in_factor REAL, "
+    "PRIMARY KEY (run, scope, model)) WITHOUT ROWID"
+)
+SPEND_TABLES = (_TUNING_RUNS_TABLE, _TUNING_SPEND_TABLE, _TUNING_PRICES_TABLE)
 # One upsert per (scope, model) row, carrying the billed reply and any this process
 # could not write before, so two processes adding at once lose nothing. A reply with no
 # price adds tokens and no dollars.
@@ -70,6 +86,49 @@ _RUN_STATE = (
 )
 
 
+@dataclass(frozen=True)
+class PriceRow:
+    """One model's price in a run: the cache scope and the model its replies are filed
+    under, its provider, and its live price per million tokens in and out, None with no
+    live price or, where ``free`` says so, no API fees. ``max_tokens`` and ``in_factor``
+    size its call at its worst, the factor once its probe has measured it."""
+
+    scope: str
+    model: str
+    provider: str
+    usd_per_1m_in: float | None
+    usd_per_1m_out: float | None
+    prices_read_on: str | None = None
+    free: bool = False
+    max_tokens: int | None = None
+    in_factor: float | None = None
+
+    @property
+    def priced(self) -> bool:
+        return self.usd_per_1m_in is not None and self.usd_per_1m_out is not None
+
+
+_PRICE_COLUMNS = (
+    "scope, model, provider, usd_per_1m_in, usd_per_1m_out, prices_read_on, free, "
+    "max_tokens, in_factor"
+)
+
+
+def _price_row(found: Any) -> PriceRow:
+    scope, model, provider, usd_in, usd_out, read_on, free, out_cap, factor = found
+    return PriceRow(
+        scope=str(scope),
+        model=str(model),
+        provider=str(provider or ""),
+        usd_per_1m_in=usd_in,
+        usd_per_1m_out=usd_out,
+        prices_read_on=read_on,
+        free=bool(free),
+        max_tokens=out_cap,
+        in_factor=factor,
+    )
+
+
 @dataclass
 class _Unsaved:
     requests: int = 0
@@ -84,9 +143,13 @@ class _ProcessTally:
     process holds for the run, since the host builds one per pass."""
 
     unsaved: dict[tuple[str, str], _Unsaved] = field(default_factory=dict)
-    priciest: float = 0.0
+    # The dearest reply counted here, by (scope, model).
+    priciest: dict[tuple[str, str], float] = field(default_factory=dict)
     workers: int = 0
     stop: tuple[str, str] | None = None
+    # A provider's own spend limit met before the run chooses its model, by cache scope:
+    # it stops that provider's calls, not the other candidates'.
+    scope_stops: dict[str, tuple[str, str]] = field(default_factory=dict)
     # The last dollars read from the db, and what this process wrote since: the count
     # when a read fails.
     last_read: float = 0.0
@@ -130,8 +193,9 @@ def _tally_for(run: str) -> _ProcessTally:
 
 def _unmeasured_tokens_in(text_chars: float, tool: ToolSpec, provider: str) -> float:
     """A call's input tokens at their most, for a call no probe has measured (the probe's
-    own, or a run Day 7 opened): on Claude, the denser of its tokenizers and a tool
-    prompt above any Anthropic lists, so a worst case is never sized under its price."""
+    own, or a run Day 7 opened): on Claude, the denser of its tokenizers and the largest
+    tool prompt Anthropic's pricing page lists, so a worst case is never sized under its
+    price."""
     text = call_tokens_in(text_chars, tool) - TEMPLATE_TOKENS
     if provider != "anthropic":
         return text + TEMPLATE_TOKENS
@@ -152,6 +216,16 @@ def _add_run_columns(cache: AnswerCache) -> str | None:
         if failed is not None and "duplicate column" not in failed:
             return failed
     return None
+
+
+def _rows_of(cache: AnswerCache, run: str) -> dict[tuple[str, str], PriceRow]:
+    """The run's price rows, none in a db made before they were kept."""
+    try:
+        found = cache.read(f"SELECT {_PRICE_COLUMNS} FROM tuning_prices WHERE run = ?", (run,))
+    except sqlite3.Error:
+        return {}
+    rows = [_price_row(row) for row in found]
+    return {(row.scope, row.model): row for row in rows}
 
 
 def _stopped_error(stop: tuple[str, str]) -> TuningBudgetSpent:
@@ -184,6 +258,8 @@ class SpendLedger:
         follow: bool = False,
         max_tokens: int | None = None,
         in_factor: float | None = None,
+        rows: dict[tuple[str, str], PriceRow] | None = None,
+        chosen: tuple[str | None, str | None] = (None, None),
     ) -> None:
         self._cache = cache
         self._run = run
@@ -200,6 +276,9 @@ class SpendLedger:
         self._follow = follow
         self._max_tokens = max_tokens
         self._in_factor = in_factor
+        self._rows = dict(rows or {})
+        # The model the run's row is priced at: one pinned at open, or chosen.
+        self._chosen = chosen
         self._pass_calls = 0
         self._tally = _tally_for(run)
 
@@ -220,13 +299,38 @@ class SpendLedger:
         call_usd: float | None,
         max_tokens: int | None = None,
         in_factor: float | None = None,
+        prices: list[PriceRow] | None = None,
     ) -> SpendLedger:
         """The host's ledger for a run, written where its kernel will find it.
         ``budget_usd`` is the budget as the user typed it, which every message names;
         ``cap_usd`` is the loop's share of it. Opened before the probe, so the cap, the
         room and the average can come later from `plan`. With a cap and nowhere to
-        count, raises: a run that cannot count cannot be capped."""
+        count, raises: a run that cannot count cannot be capped.
+
+        ``prices`` is one row per model a run may call before it chooses one; the run's
+        own row then holds no model and no price until `choose`."""
+        rows = {(row.scope, row.model): row for row in prices or ()}
         failed = _add_run_columns(cache) if cache.opened else None
+        if failed is None and rows:
+            failed = cache.write_many(
+                f"INSERT OR REPLACE INTO tuning_prices (run, {_PRICE_COLUMNS}) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        run,
+                        row.scope,
+                        row.model,
+                        row.provider,
+                        row.usd_per_1m_in,
+                        row.usd_per_1m_out,
+                        row.prices_read_on,
+                        int(row.free),
+                        row.max_tokens,
+                        row.in_factor,
+                    )
+                    for row in rows.values()
+                ],
+            )
         if failed is None:
             failed = cache.write(
                 "INSERT INTO tuning_runs (run, provider, model, usd_per_1m_in, "
@@ -272,6 +376,8 @@ class SpendLedger:
             stored=failed is None,
             max_tokens=max_tokens,
             in_factor=in_factor,
+            rows=rows,
+            chosen=(None, model or None),
         )
         if failed is not None:
             with _TALLIES_LOCK:
@@ -309,6 +415,8 @@ class SpendLedger:
                 stored=False,
                 max_tokens=host._max_tokens,
                 in_factor=host._in_factor,
+                rows=host._rows,
+                chosen=host._chosen,
             )
 
         def refused(why: str) -> SpendLedger:
@@ -328,7 +436,7 @@ class SpendLedger:
         def read() -> list[Any]:
             return cache.read(
                 "SELECT usd_per_1m_in, usd_per_1m_out, cap_usd, reserve_usd, call_usd, "
-                "closed_at, provider, budget_usd, max_tokens, in_factor "
+                "closed_at, provider, budget_usd, max_tokens, in_factor, model, scope "
                 "FROM tuning_runs WHERE run = ?",
                 (run,),
             )
@@ -347,7 +455,20 @@ class SpendLedger:
             return refused(f"cannot be read ({exc})" if cache.opened else "cannot be opened")
         if not rows or rows[0][5] is not None:
             return None
-        usd_in, usd_out, cap, reserve, call_usd, _, provider, budget, out_cap, factor = rows[0]
+        (
+            usd_in,
+            usd_out,
+            cap,
+            reserve,
+            call_usd,
+            _,
+            provider,
+            budget,
+            out_cap,
+            factor,
+            model,
+            scope,
+        ) = rows[0]
         if cap is not None:
             unwritable = cache.write(
                 "UPDATE tuning_runs SET host_pid = host_pid WHERE run = ?", (run,)
@@ -367,6 +488,8 @@ class SpendLedger:
             follow=True,
             max_tokens=out_cap,
             in_factor=factor,
+            rows=_rows_of(cache, run),
+            chosen=(scope, model),
         )
 
     @property
@@ -374,32 +497,68 @@ class SpendLedger:
         return self._run
 
     @property
+    def chosen(self) -> tuple[str | None, str | None]:
+        """The (scope, model) the run's row is priced at: one pinned at open, with no
+        scope, or the one chosen."""
+        return self._chosen
+
+    @property
     def stored(self) -> bool:
         """Whether the run's row is in the db, where another process can find it."""
         return self._stored
 
-    def _usd(
-        self, prompt_tokens: float, completion_tokens: float, rate: float = 1.0
-    ) -> float | None:
-        if self._in is None or self._out is None:
+    def _row(self, scope: str | None, model: str | None) -> PriceRow | None:
+        """The price row of the model asked, by its scope where known."""
+        if model is None:
             return None
-        return per_call_usd(prompt_tokens, completion_tokens, self._in, self._out, rate)
+        if scope is not None:
+            return self._rows.get((scope, model))
+        return next((row for (_, named), row in self._rows.items() if named == model), None)
+
+    def _prices(self, scope: str | None, model: str | None) -> tuple[float | None, float | None]:
+        row = self._row(scope, model)
+        if row is not None:
+            return row.usd_per_1m_in, row.usd_per_1m_out
+        return self._in, self._out
+
+    def _usd(
+        self,
+        prompt_tokens: float,
+        completion_tokens: float,
+        rate: float = 1.0,
+        *,
+        scope: str | None = None,
+        model: str | None = None,
+    ) -> float | None:
+        usd_in, usd_out = self._prices(scope, model)
+        if usd_in is None or usd_out is None:
+            return None
+        return per_call_usd(prompt_tokens, completion_tokens, usd_in, usd_out, rate)
 
     def worst_call_usd(
-        self, text_chars: float, tool: ToolSpec, model: str, answer_cap: int
+        self,
+        text_chars: float,
+        tool: ToolSpec,
+        model: str,
+        answer_cap: int,
+        *,
+        scope: str | None = None,
     ) -> float | None:
         """One call at its worst: ``text_chars`` of prompt and record sized as the
-        estimate sizes a call, at the run's input factor, and the larger of
-        ``answer_cap`` and the run's own cap out, so the host and its kernel size it
-        alike. With no factor measured yet (the probe's own call, or a run Day 7 opened),
-        sized as Day 7 sized it. None when the run has no price. ``model`` is the one
-        asked."""
+        estimate sizes a call, at the input factor of ``model``, the one asked, and the
+        larger of ``answer_cap`` and its own cap out, so the host and its kernel size it
+        alike. With no factor measured yet (a probe's own call, or a run Day 7 opened),
+        sized as Day 7 sized it. None when the model has no price."""
+        row = self._row(scope, model)
+        provider = row.provider if row is not None else self._provider
+        factor = row.in_factor if row is not None else self._in_factor
+        out_cap = row.max_tokens if row is not None else self._max_tokens
         tokens_in = (
-            _unmeasured_tokens_in(text_chars, tool, self._provider)
-            if self._in_factor is None
-            else call_tokens_in(text_chars, tool, in_factor=self._in_factor)
+            _unmeasured_tokens_in(text_chars, tool, provider)
+            if factor is None
+            else call_tokens_in(text_chars, tool, in_factor=factor)
         )
-        return self._usd(tokens_in, max(answer_cap, self._max_tokens or 0))
+        return self._usd(tokens_in, max(answer_cap, out_cap or 0), scope=scope, model=model)
 
     def note_workers(self, workers: int) -> None:
         """A pass about to send up to ``workers`` calls at once in this process."""
@@ -434,16 +593,25 @@ class SpendLedger:
         process, and written with the next write the db takes, since a cap that loses
         spend lets a run past it. A reply that says nothing of its tokens is billed all
         the same, so it is counted at ``worst_usd``."""
-        usd = self._usd(prompt_tokens, completion_tokens, rate)
+        usd = self._usd(prompt_tokens, completion_tokens, rate, scope=scope, model=model)
         if usd is not None and not (prompt_tokens or completion_tokens) and worst_usd is not None:
             usd = worst_usd * rate
-        self._save({(scope, model): _Unsaved(1, prompt_tokens, completion_tokens, usd)}, usd)
+        self._save(
+            {(scope, model): _Unsaved(1, prompt_tokens, completion_tokens, usd)},
+            usd,
+            (scope, model),
+        )
 
     def flush(self) -> None:
         """Writes what this process could not write before, so other processes see it."""
         self._save({})
 
-    def _save(self, fresh: dict[tuple[str, str], _Unsaved], dearest: float | None = None) -> None:
+    def _save(
+        self,
+        fresh: dict[tuple[str, str], _Unsaved],
+        dearest: float | None = None,
+        key: tuple[str, str] | None = None,
+    ) -> None:
         # Under the run's lock, so no read of the run here falls between the take and the
         # commit, and the room ``dearest`` raises is never seen without its dollars.
         cache = self._cache
@@ -473,8 +641,12 @@ class SpendLedger:
                 )
             with _TALLIES_LOCK:
                 tally = self._tally
-                if dearest is not None and dearest > tally.priciest:
-                    tally.priciest = dearest
+                if (
+                    dearest is not None
+                    and key is not None
+                    and dearest > tally.priciest.get(key, 0.0)
+                ):
+                    tally.priciest[key] = dearest
                 if failed is None:
                     tally.saved_since += sum(row.usd or 0.0 for row in batch.values())
                     return
@@ -489,9 +661,25 @@ class SpendLedger:
                 failed,
             )
 
-    def _state(self) -> _Seen:
-        """The stop, if any, the priced dollars so far and the room's measures, in one
-        read under the run's lock."""
+    def _priciest(self, tally: _ProcessTally, scope: str | None, model: str | None) -> float:
+        """The dearest reply of the model asked, by default the run's own: every model's
+        before one is chosen."""
+        if model is None:
+            scope, model = self._chosen
+        if model is None:
+            return max(tally.priciest.values(), default=0.0)
+        return max(
+            (
+                usd
+                for (filed, named), usd in tally.priciest.items()
+                if named == model and (scope is None or filed == scope)
+            ),
+            default=0.0,
+        )
+
+    def _state(self, scope: str | None = None, model: str | None = None) -> _Seen:
+        """The stop, if any, the priced dollars so far and the room's measures for the
+        model asked, in one read under the run's lock."""
         stop: tuple[str, str] | None = None
         read: float | None = None
         with self._tally.lock:
@@ -515,15 +703,22 @@ class SpendLedger:
                 else:
                     read = tally.last_read + tally.saved_since
                 unsaved = sum(kept.usd or 0.0 for kept in tally.unsaved.values())
-                return _Seen(stop or tally.stop, read + unsaved, tally.priciest, tally.workers)
+                scoped = tally.scope_stops.get(scope) if scope is not None else None
+                return _Seen(
+                    stop or tally.stop or scoped,
+                    read + unsaved,
+                    self._priciest(tally, scope, model),
+                    tally.workers,
+                )
 
     def spent(self) -> float:
         """The priced dollars the run has spent so far, by every process."""
         return self._state().spent
 
     def totals(self) -> dict[str, Any]:
-        """Calls, tokens and dollars so far (dollars None when the run has no price),
-        in all and by provider and model."""
+        """Calls, tokens and dollars so far, in all and by provider and model, each row's
+        dollars at its own model's price (None where it has none; in all, None when no
+        row is priced)."""
         rows: dict[tuple[str, str], _Unsaved] = {}
         with self._tally.lock:
             if self._stored:
@@ -543,7 +738,6 @@ class SpendLedger:
             with _TALLIES_LOCK:
                 for where, kept in self._tally.unsaved.items():
                     _add(rows.setdefault(where, _Unsaved()), kept)
-        priced = self._in is not None and self._out is not None
         by_model: list[dict[str, Any]] = [
             {
                 "scope": scope,
@@ -551,17 +745,42 @@ class SpendLedger:
                 "requests": row.requests,
                 "prompt_tokens": row.prompt_tokens,
                 "completion_tokens": row.completion_tokens,
-                "usd": (row.usd or 0.0) if priced else None,
+                "usd": (row.usd or 0.0) if self._is_priced(scope, model) else None,
             }
             for (scope, model), row in sorted(rows.items())
         ]
+        priced = [row["usd"] for row in by_model if row["usd"] is not None]
+        anything = priced or (not by_model and self._is_priced(None, None))
         return {
             "requests": sum(row["requests"] for row in by_model),
             "prompt_tokens": sum(row["prompt_tokens"] for row in by_model),
             "completion_tokens": sum(row["completion_tokens"] for row in by_model),
-            "usd": sum(row["usd"] for row in by_model) if priced else None,
+            "usd": sum(priced) if anything else None,
             "by_model": by_model,
         }
+
+    def _is_free(self, scope: str | None, model: str | None) -> bool:
+        row = self._row(scope, model)
+        return row is not None and row.free
+
+    def _is_priced(self, scope: str | None, model: str | None) -> bool:
+        usd_in, usd_out = self._prices(scope, model)
+        return usd_in is not None and usd_out is not None
+
+    def _of(self, scope: str | None, model: str | None) -> tuple[int, float | None]:
+        """The requests and the priced dollars of the model asked, by default the run's
+        own; every model's before one is chosen."""
+        if model is None:
+            scope, model = self._chosen
+        totals = self.totals()
+        rows = [
+            row
+            for row in totals["by_model"]
+            if model is None or (row["model"] == model and (scope is None or row["scope"] == scope))
+        ]
+        requests = sum(int(row["requests"]) for row in rows)
+        usd = [row["usd"] for row in rows if row["usd"] is not None]
+        return requests, (sum(usd) if usd else None)
 
     def cap(self) -> float | None:
         return self._cap
@@ -658,36 +877,111 @@ class SpendLedger:
         """The calls one more experiment of the loop is weighed at in stop_reason()."""
         self._pass_calls = max(0, calls)
 
-    def dearest_reply_usd(self) -> float:
-        """The dearest reply this process has counted for the run, which the room for
-        the calls in flight is sized by."""
-        return self._state().priciest
+    def dearest_reply_usd(self, scope: str | None = None, model: str | None = None) -> float:
+        """The dearest reply this process has counted for the model asked, by default
+        the run's own, which the room for its calls in flight is sized by."""
+        return self._state(scope, model).priciest
 
-    def average_call_usd(self) -> float | None:
-        """The dollars of one call: measured once any is, else the run's estimate."""
-        totals = self.totals()
-        if totals["requests"] and totals["usd"] is not None:
-            return float(totals["usd"]) / int(totals["requests"])
-        return self._call_usd
+    def average_call_usd(self, scope: str | None = None, model: str | None = None) -> float | None:
+        """The dollars of one call of the model asked, by default the run's own: its own
+        calls' average once any is measured, else the run's estimate for the run's
+        own model."""
+        requests, usd = self._of(scope, model)
+        if requests and usd is not None:
+            return usd / requests
+        own = model is None or model == self._chosen[1]
+        return self._call_usd if own else None
 
-    def admit(self, calls: int, pass_worst: float | None = None, *, after: int = 0) -> None:
-        """Pass admission: a pass of ``calls`` uncached calls is started only when what
-        is left pays for it at the run's average, beside room for the calls in flight,
-        each up to ``pass_worst``, the pass's dearest call, and for the ``after`` calls
-        that must follow it. So the budget never cuts a pass half way unless the average
-        was wrong. A pass refused here raises PassTooBig and stops nothing: a smaller one
-        may fit."""
+    def choose(self, scope: str, model: str) -> None:
+        """The run's row priced at the chosen model's row, before any kernel attaches,
+        so every later attach and every stop reads its price. Under a cap, a db that will
+        not take it ends the run, as `open` does. A scope its provider's spend limit
+        stopped is refused."""
+        with _TALLIES_LOCK:
+            stopped = self._tally.scope_stops.get(scope)
+        if stopped is not None:
+            raise _stopped_error(stopped)
+        row = self._rows[scope, model]
+        self._provider = row.provider
+        self._in, self._out = row.usd_per_1m_in, row.usd_per_1m_out
+        self._max_tokens = row.max_tokens or self._max_tokens
+        self._in_factor = row.in_factor
+        self._chosen = (scope, model)
+        if not self._stored:
+            return
+        failed = self._cache.write(
+            "UPDATE tuning_runs SET provider = ?, model = ?, scope = ?, usd_per_1m_in = ?, "
+            "usd_per_1m_out = ?, prices_read_on = ?, max_tokens = ?, in_factor = ? "
+            "WHERE run = ?",
+            (
+                row.provider,
+                model,
+                scope,
+                row.usd_per_1m_in,
+                row.usd_per_1m_out,
+                row.prices_read_on,
+                self._max_tokens,
+                row.in_factor,
+                self._run,
+            ),
+        )
+        if failed is not None and self._cap is not None:
+            raise TuningBudgetSpent(
+                f"the tuning budget cannot be counted: the answer cache at {self._cache.path} "
+                f"{failed}"
+            )
+        if failed is not None:
+            log.warning("the chosen model's price was not saved: the answer cache %s", failed)
+
+    def measure(
+        self, scope: str, model: str, *, in_factor: float, max_tokens: int | None = None
+    ) -> None:
+        """What a model's probe measured: the input factor its worst call is sized by,
+        and the cap its calls are now sent at."""
+        row = self._rows.get((scope, model))
+        if row is None:
+            return
+        row = dataclasses.replace(row, in_factor=in_factor, max_tokens=max_tokens or row.max_tokens)
+        self._rows[scope, model] = row
+        if not self._stored:
+            return
+        failed = self._cache.write(
+            "UPDATE tuning_prices SET in_factor = ?, max_tokens = ? "
+            "WHERE run = ? AND scope = ? AND model = ?",
+            (row.in_factor, row.max_tokens, self._run, scope, model),
+        )
+        if failed is not None:
+            log.warning("a model's measured call was not saved: the answer cache %s", failed)
+
+    def price_row(self, scope: str, model: str) -> PriceRow | None:
+        return self._rows.get((scope, model))
+
+    def admit(
+        self,
+        calls: int,
+        pass_worst: float | None = None,
+        *,
+        after: int = 0,
+        scope: str | None = None,
+        model: str | None = None,
+    ) -> None:
+        """Pass admission: a pass of ``calls`` uncached calls to ``model`` is started
+        only when what is left pays for it at that model's average, beside room for its
+        calls in flight, each up to ``pass_worst``, the pass's dearest call, and for the
+        ``after`` calls that must follow it. So the budget never cuts a pass half way
+        unless the average was wrong. A pass refused here raises PassTooBig and stops
+        nothing: a smaller one may fit."""
         if calls <= 0:
             return
         if self._refuse is not None:
             raise TuningBudgetSpent(self._refuse)
-        seen = self._state()
+        seen = self._state(scope, model)
         if seen.stop is not None:
             raise _stopped_error(seen.stop)
         if self._cap is None:
             return
         spent = seen.spent
-        each = self.average_call_usd() or 0.0
+        each = self.average_call_usd(scope, model) or 0.0
         standing = self._room(seen)
         room = self._room(seen, pass_worst)
         after = max(after, 0)
@@ -709,17 +1003,33 @@ class SpendLedger:
             fits=max(0, int(free // each) - after) if each > 0 else 0,
         )
 
-    def check(self, worst_call_usd: float | None = None, pass_worst: float | None = None) -> None:
+    def check(
+        self,
+        worst_call_usd: float | None = None,
+        pass_worst: float | None = None,
+        *,
+        scope: str | None = None,
+        model: str | None = None,
+    ) -> None:
         """Before each call: raises when the run is stopped, by any process, or when
         this call at its worst would not fit under the cap beside the calls in flight,
-        each up to ``pass_worst`` or the dearest reply seen."""
+        each up to ``pass_worst`` or the dearest reply of ``model`` seen. A capped call to
+        a model with no price is never sent: nothing could count it."""
         if self._refuse is not None:
             raise TuningBudgetSpent(self._refuse)
-        seen = self._state()
+        seen = self._state(scope, model)
         if seen.stop is not None:
             raise _stopped_error(seen.stop)
         if self._cap is None:
             return
+        if (
+            model is not None
+            and not self._is_priced(scope, model)
+            and not self._is_free(scope, model)
+        ):
+            raise TuningBudgetSpent(
+                f"{model} has no live price in this run, so the tuning budget cannot count it"
+            )
         room = self._room(seen, max(pass_worst or 0.0, worst_call_usd or 0.0))
         if seen.spent + room + (worst_call_usd or 0.0) > self._cap:
             budget, held = self._budget_words()
@@ -730,8 +1040,14 @@ class SpendLedger:
             self.stop(TuningBudgetSpent.code, why)
             raise _stopped_error(self.stopped() or (TuningBudgetSpent.code, why))
 
-    def stop(self, code: str, why: str) -> None:
-        """Stops the run for every process. The first stop is the one kept."""
+    def stop(self, code: str, why: str, *, scope: str | None = None) -> None:
+        """Stops the run for every process. The first stop is the one kept. Given the
+        ``scope`` it was met at before the run chooses its model, it stops that scope
+        alone: the other candidates are still asked, and `choose` refuses that scope."""
+        if scope is not None and not self._chosen[1]:
+            with _TALLIES_LOCK:
+                self._tally.scope_stops.setdefault(scope, (code, why))
+            return
         with _TALLIES_LOCK:
             if self._tally.stop is None:
                 self._tally.stop = (code, why)
@@ -792,4 +1108,4 @@ class SpendLedger:
             log.warning("the tuning spend's run was not closed: the answer cache %s", failed)
 
 
-__all__ = ["SPEND_TABLES", "SpendLedger"]
+__all__ = ["SPEND_TABLES", "PriceRow", "SpendLedger"]

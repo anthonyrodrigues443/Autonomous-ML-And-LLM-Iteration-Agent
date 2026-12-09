@@ -844,13 +844,13 @@ def ask(
     def halt(why: str) -> None:
         halted.append(why)
         if ledger is not None:
-            ledger.stop(ProviderSpendLimit.code, why)
+            ledger.stop(ProviderSpendLimit.code, why, scope=cache_scope)
 
     def guard(worst: float | None) -> None:
         if halted:
             raise ProviderSpendLimit(halted[0])
         if ledger is not None:
-            ledger.check(worst, pass_worst[0])
+            ledger.check(worst, pass_worst[0], scope=cache_scope, model=model_name())
 
     def record(usage: Usage, worst: float | None) -> None:
         if ledger is not None:
@@ -888,7 +888,9 @@ def ask(
         # The record's worst case: its input sized as the estimate sizes a call, and
         # the answer cap out.
         worst = (
-            ledger.worst_call_usd(len(prompt.system) + len(rendered), tool, model_name(), cap)
+            ledger.worst_call_usd(
+                len(prompt.system) + len(rendered), tool, model_name(), cap, scope=cache_scope
+            )
             if ledger is not None
             else None
         )
@@ -944,14 +946,17 @@ def ask(
         ]
         pass_worst[0] = max(
             (
-                ledger.worst_call_usd(len(prompt.system) + len(text), tool, name, cap) or 0.0
+                ledger.worst_call_usd(
+                    len(prompt.system) + len(text), tool, name, cap, scope=cache_scope
+                )
+                or 0.0
                 for text in unasked
             ),
             default=0.0,
         )
         ledger.note_workers(max(1, min(max_workers, len(rows))))
         try:
-            ledger.admit(len(unasked), pass_worst[0], after=after)
+            ledger.admit(len(unasked), pass_worst[0], after=after, scope=cache_scope, model=name)
         except PassTooBig as refused:
             refused.calls = len(unasked)
             raise

@@ -1860,9 +1860,10 @@ def test_claude_allowed_beside_the_model_under_test_is_installed_with_consent(
         "allowed": ["ollama", "anthropic"],
         "providers": {"anthropic": SavedProvider("anthropic", api_key="sk-ant-saved")},
     }
-    result, _ = _prompt_run(tmp_path, monkeypatch, ["--model", "g"], saved=saved)
+    pinned = ["--model", "g", "--target-model", "g"]
+    result, _ = _prompt_run(tmp_path, monkeypatch, pinned, saved=saved)
     assert "(or pass --install)" in _refused(result, tmp_path)
-    result, built = _prompt_run(tmp_path, monkeypatch, ["--model", "g", "--install"], saved=saved)
+    result, built = _prompt_run(tmp_path, monkeypatch, [*pinned, "--install"], saved=saved)
     assert consents == [False, True]
     assert result.exit_code == 0, result.output
     assert built["backend"] == "ollama"
@@ -1929,9 +1930,8 @@ def test_the_harness_key_never_goes_to_the_model_under_test(
 def test_a_provider_the_run_does_not_call_is_not_mended_by_a_flag_of_the_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    result, _ = _prompt_run(
-        tmp_path, monkeypatch, ["--model", "gemma4:12b", "--providers", "ollama,vllm"]
-    )
+    pinned = ["--model", "gemma4:12b", "--target-model", "gemma4:12b"]
+    result, _ = _prompt_run(tmp_path, monkeypatch, [*pinned, "--providers", "ollama,vllm"])
     text = _refused(result, tmp_path)
     assert "not ready: vllm (no base URL saved)" in text
     assert "--target-base-url" not in text

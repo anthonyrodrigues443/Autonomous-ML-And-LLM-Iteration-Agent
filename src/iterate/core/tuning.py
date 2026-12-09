@@ -6,8 +6,10 @@ baseline, the coder's ranks, checks and submits, the inspect sessions and, with
 `--loop-holdout`, the winner's re-score.
 `estimate` sizes them from the rendered records, the probe's measured call and the price
 row before the run starts, `render` says it in plain lines, and `per_call_usd` is the one
-arithmetic the Pricer and the spend counter share. It runs above the archive, so it
-imports nothing heavy and never writes a file.
+arithmetic the Pricer and the spend counter share. A run that picks its model adds the
+screen: each candidate's probe and sample, the top 2's check rows, and the rest of the
+run for the dearest that may be chosen (`ScreenShare`, `screen_whole`, `fit_screen`). It
+runs above the archive, so it imports nothing heavy and never writes a file.
 """
 
 from __future__ import annotations
@@ -71,9 +73,9 @@ CHARS_PER_TOKEN = 4.0
 TEMPLATE_TOKENS = 10
 # A Claude call no probe has measured is sized for any Claude: its denser tokenizer makes
 # up to 1.35x the tokens of the same text, and the tool prompt Anthropic adds to a call
-# with a tool is at most 588 tokens on the pricing page.
+# with a tool is at most 804 tokens on the pricing page (Opus 4.7, a forced tool).
 CLAUDE_TOKENIZER_AT_MOST = 1.35
-CLAUDE_TOOL_PROMPT_AT_MOST = 600
+CLAUDE_TOOL_PROMPT_AT_MOST = 804
 
 
 def claude_tokens_in_at_most(text_tokens: float) -> float:
@@ -90,8 +92,10 @@ class AnswerSize:
     basis: str
 
 
-# For a call the probe could not measure.
+# For a call the probe could not measure, and before any probe one where the model may
+# write before it calls the answer tool.
 ASSUMED_ANSWER = AnswerSize(16.0, "assumed")
+ASSUMED_ANSWER_AUTO = AnswerSize(128.0, "assumed")
 
 _KEYS_PER_QUERY = 500
 
@@ -524,6 +528,77 @@ def render(est: TuningEstimate, budget: float | None) -> list[str]:
     return lines
 
 
+@dataclass(frozen=True)
+class ScreenShare:
+    """One candidate's share of a run that picks its model, at its own call's size: its
+    probe (nothing once sent), the rest of the base sample, the check rows past it that
+    the top 2 are asked, and, were it chosen, the rest of the run: its baseline, its
+    first experiment and room for the calls in flight."""
+
+    name: str
+    probe: float
+    screen: float
+    check: float
+    rest: float
+    free: bool = False
+
+    @property
+    def alone(self) -> float:
+        """What it needs by itself: its probe, its screen, its check and its rest."""
+        return self.probe + self.screen + self.check + self.rest
+
+
+def share_of(
+    est: TuningEstimate, *, name: str, probe_sent: bool = False, free: bool = False
+) -> ScreenShare:
+    """A candidate's share from its own estimate: the screen asks the starting prompt,
+    so every screen call is its low call."""
+    each = est.call[0]
+    return ScreenShare(
+        name=name,
+        probe=0.0 if probe_sent else each,
+        screen=max(est.sample_records - 1, 0) * each,
+        check=max(est.check_records - est.sample_records, 0) * each,
+        rest=max(est.needed - est.spent, 0.0),
+        free=free,
+    )
+
+
+def screen_whole(shares: Sequence[ScreenShare], spent: float = 0.0) -> float:
+    """What a run that picks among ``shares`` needs: what is spent, every probe and
+    screen, the check rows of the two dearest at it, and the dearest rest, since any may
+    be chosen. One candidate is chosen with no screen: its probe and its rest."""
+    if not shares:
+        return spent
+    if len(shares) == 1:
+        return spent + shares[0].probe + shares[0].rest
+    checks = sorted((share.check for share in shares), reverse=True)[:2]
+    return (
+        spent
+        + sum(share.probe + share.screen for share in shares)
+        + sum(checks)
+        + max(share.rest for share in shares)
+    )
+
+
+def fit_screen(
+    shares: Sequence[ScreenShare], budget: float, spent: float = 0.0
+) -> tuple[list[ScreenShare], list[ScreenShare]]:
+    """The candidates ``budget`` carries, and the ones left out: the dearest by what it
+    needs by itself goes first, until every screen and the dearest survivor's rest fit.
+    A free candidate is never left out; a tie leaves out the later one."""
+    kept = list(shares)
+    out: list[ScreenShare] = []
+    while kept and screen_whole(kept, spent) > budget:
+        paid = [share for share in kept if not share.free]
+        if not paid:
+            break
+        dearest = max(reversed(paid), key=lambda share: share.alone)
+        kept.remove(dearest)
+        out.append(dearest)
+    return kept, out
+
+
 def cached_count(cache_path: Path, keys: Sequence[str]) -> int:
     """How many of these records the answer cache already answers, so they cost nothing.
 
@@ -589,20 +664,25 @@ def _about(calls: int) -> str:
 __all__ = [
     "API_SHAPE",
     "ASSUMED_ANSWER",
+    "ASSUMED_ANSWER_AUTO",
     "PROMPT_GROWTH",
     "RECORDED_SHAPE",
     "AnswerSize",
     "ExperimentShape",
+    "ScreenShare",
     "TuningEstimate",
     "budget_text",
     "cached_count",
     "call_tokens_in",
     "claude_tokens_in_at_most",
     "estimate",
+    "fit_screen",
     "in_factor_of",
     "pass_fits",
     "per_call_usd",
     "render",
+    "screen_whole",
     "shape_for",
+    "share_of",
     "small_money",
 ]

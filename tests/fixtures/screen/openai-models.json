@@ -1,0 +1,82 @@
+{
+ "object": "list",
+ "data": [
+  {
+   "id": "gpt-6-luna",
+   "object": "model",
+   "created": 1779062400,
+   "owned_by": "system",
+   "shutdown_date": null
+  },
+  {
+   "id": "gpt-5.4-mini",
+   "object": "model",
+   "created": 1772323200,
+   "owned_by": "system",
+   "shutdown_date": null
+  },
+  {
+   "id": "gpt-5-mini",
+   "object": "model",
+   "created": 1754524800,
+   "owned_by": "system",
+   "shutdown_date": "2026-12-11"
+  },
+  {
+   "id": "gpt-4.1-mini",
+   "object": "model",
+   "created": 1744588800,
+   "owned_by": "system",
+   "shutdown_date": "2027-01-14"
+  },
+  {
+   "id": "gpt-4.1-mini-2025-04-14",
+   "object": "model",
+   "created": 1744588800,
+   "owned_by": "system",
+   "shutdown_date": "2027-01-14"
+  },
+  {
+   "id": "gpt-4.1",
+   "object": "model",
+   "created": 1744588800,
+   "owned_by": "system",
+   "shutdown_date": "2027-01-14"
+  },
+  {
+   "id": "gpt-4o-mini",
+   "object": "model",
+   "created": 1721174400,
+   "owned_by": "system",
+   "shutdown_date": "2027-01-14"
+  },
+  {
+   "id": "gpt-4o",
+   "object": "model",
+   "created": 1715558400,
+   "owned_by": "system",
+   "shutdown_date": "2027-01-14"
+  },
+  {
+   "id": "o3",
+   "object": "model",
+   "created": 1744675200,
+   "owned_by": "system",
+   "shutdown_date": null
+  },
+  {
+   "id": "text-embedding-3-small",
+   "object": "model",
+   "created": 1705948997,
+   "owned_by": "system",
+   "shutdown_date": null
+  },
+  {
+   "id": "whisper-1",
+   "object": "model",
+   "created": 1677532384,
+   "owned_by": "system",
+   "shutdown_date": null
+  }
+ ]
+}
