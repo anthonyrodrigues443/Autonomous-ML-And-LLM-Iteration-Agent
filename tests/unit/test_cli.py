@@ -43,7 +43,8 @@ def test_run_help_says_what_the_tuning_budget_counts() -> None:
     assert "--tuning-budget" in said
     assert (
         "Dollars this run may spend calling the model under test: the probe, the baseline, "
-        "every rank and submit, and the winner's re-score, not the harness."
+        "every rank, check and submit, and the winner's re-score with --loop-holdout, not "
+        "the harness."
     ) in said
     assert 'a run on a terminal waits for "tuning $N" to raise it' in said
     assert "A paid API whose price page lists the model only." in said

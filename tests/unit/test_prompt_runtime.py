@@ -679,6 +679,29 @@ def test_a_pass_served_whole_from_the_cache_needs_no_key(
     assert (again, stats.cached, stats.calls, built) == (["toxic"], 1, 0, [])
 
 
+def test_cached_only_reads_the_cache_and_calls_no_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What a session holds before weighing time: no client is built, no key is looked
+    up, and a record the cache lacks is NO_REPLY."""
+    from iterate.core.prompt_runtime import make_ask
+
+    monkeypatch.setattr(
+        "iterate.llm.factory.build_client",
+        lambda name, **kw: FakeClient([_tool_reply("toxic")], model="llama-70b"),
+    )
+    common = {"columns": ["text"], "labels": LABELS, "backend": "groq", "model": "llama-70b"}
+    path = tmp_path / "answers.db"
+    make_ask(cache_path=path, scoped=True, api_key="gsk", **common)(PROMPT, ROWS[:1])
+    built: list[object] = []
+    monkeypatch.setattr("iterate.llm.factory.build_client", lambda name, **kw: built.append(kw))
+
+    found = make_ask(cache_path=path, scoped=True, **common)(PROMPT, ROWS, cached_only=True)
+
+    assert found == ["toxic", *[NO_REPLY] * (len(ROWS) - 1)]
+    assert built == []
+
+
 def test_a_notebook_from_before_v07_finds_the_answers_it_paid_for(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2190,7 +2213,7 @@ def test_a_pass_admission_refuses_says_how_many_calls_it_needed(tmp_path: Path) 
         ("pearson", "regression", [1.0, 2.0, 3.0, 4.0], ["1.5", "2.5", UNPARSEABLE, "3.0"]),
     ],
 )
-def test_the_close_call_scorer_is_evaluates_number_higher_always_better(
+def test_the_session_scorer_is_evaluates_number_higher_always_better(
     metric: str, kind: str, truth: list[Any], answers: list[str]
 ) -> None:
     from iterate.core.prompt_runtime import scorer_for

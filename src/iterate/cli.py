@@ -915,13 +915,13 @@ def run(
         "as wrong, which produces a confident and meaningless zero.",
     ),
     loop_holdout: int = typer.Option(
-        100,
+        0,
         "--loop-holdout",
         min=0,
-        help="Prompt runs only: how many holdout records each candidate is scored on "
-        "DURING the search. The same records every time, so the comparison stays "
-        "paired; the winner is then re-scored on the whole holdout at the end. 0 uses "
-        "the full holdout throughout (slower, and no more reliable for ranking).",
+        help="Prompt runs only: score every candidate on only this many holdout records "
+        "during the search, the same records every time, and re-score the winner on the "
+        "whole holdout at the end. Leave it out (or pass 0) and every candidate is judged "
+        "on the whole holdout, with no re-score.",
     ),
     average: str | None = typer.Option(
         None,
@@ -1032,7 +1032,8 @@ def run(
         None,
         "--tuning-budget",
         help="Dollars this run may spend calling the model under test: the probe, the "
-        "baseline, every rank and submit, and the winner's re-score, not the harness. When "
+        "baseline, every rank, check and submit, and the winner's re-score with "
+        "--loop-holdout, not the harness. When "
         "what is left cannot pay for another experiment, a run on a terminal waits for "
         '"tuning $N" to raise it, and one with no one to ask ends with its best so far. A '
         "paid API whose price page lists the model only.",
@@ -1474,7 +1475,7 @@ def run(
     data_summary = prepared.profile.render() if prepared is not None else summarize_dataset(dataset)
     if sample is not None:
         # The Supervisor briefs few-shot from EXAMPLES, so it is told when there are none.
-        pool = dataset.n_train - sample.cap
+        pool = dataset.n_train - sample.check
         data_summary += (
             f"\nFew-shot pool: EXAMPLES, {pool:,} training rows that are never measured."
             if pool > 0
@@ -1510,11 +1511,8 @@ def run(
     if is_prompt_run:
         from iterate.adapters.data.tabular import with_smaller_holdout
 
-        # The search runs on a cheap slice of the holdout; the winner is re-scored on
-        # all of it once the loop ends. One model call per record makes the full
-        # holdout too expensive to spend on every candidate — and since every
-        # candidate sees the SAME slice, ranking stays paired and reliable while the
-        # number finally quoted is measured on more data than any intermediate one.
+        # --loop-holdout opts into a slice: every candidate is judged on the same records,
+        # and the winner is re-scored on the whole holdout once the loop ends.
         full_dataset = dataset
         dataset = with_smaller_holdout(dataset, loop_holdout) if loop_holdout else dataset
         if dataset.n_test < full_dataset.n_test:
@@ -1567,7 +1565,7 @@ def run(
         max_iterations=max_iterations,
         patience=patience,
         deadline_seconds=deadline_seconds,
-        tuning=ledger.stop_reason if ledger is not None else None,
+        tuning=_experiment_stop(ledger, tuning_plan) if ledger is not None else None,
     )
 
     mode = "cell-by-cell" if code else "spec"
@@ -1797,13 +1795,9 @@ def run(
                     "extra_inputs": {codegen.META_JSON: family_meta},
                     "floor_cell": codegen.prompt_fallback_baseline(),
                     "family": "prompt",
-                    # A tabular cell is a fit: seconds. A prompt cell is one model
-                    # call per record: minutes. The first live run spent both its
-                    # sessions hitting the 120s cell timeout and never submitted,
-                    # so these are not generosity, they are the unit of work being
-                    # three orders of magnitude slower.
-                    "cell_timeout": 600.0,
-                    "deadline_seconds": 1800.0,
+                    "cell_prefix": codegen.prompt_cell_prefix,
+                    "cell_timeout": codegen.PROMPT_CELL_SECONDS,
+                    "deadline_seconds": codegen.PROMPT_SESSION_SECONDS,
                     "wall_ceiling_seconds": 5400.0,
                 }
             elif prepared is not None:
@@ -1993,9 +1987,11 @@ def run(
             # The loop's thread may still be inside a cell: the money stops first, for
             # its kernel too, and no re-score is sent beside it.
             ledger.stop(_STOPPED_BY_HAND, _STOPPED_BY_HAND_WHY)
-            console.print(
-                f"[dim]final re-score skipped: {_STOPPED_BY_HAND_WHY}; keeping the loop score[/dim]"
-            )
+            if dataset.n_test < full_dataset.n_test:
+                console.print(
+                    f"[dim]final re-score skipped: {_STOPPED_BY_HAND_WHY}; keeping the loop "
+                    "score[/dim]"
+                )
         else:
             final_score = _rescore_winner_on_full_holdout(
                 result,
@@ -3102,10 +3098,11 @@ class _Asking:
 @dataclass(frozen=True)
 class _Sample:
     """The base sample every prompt of a prompt run is ranked on, as its session draws
-    it, the cap a close call extends to, and its first record as the session renders it."""
+    it, the rows best() checks the top 2 on, and its first record as the session renders
+    it."""
 
     size: int
-    cap: int
+    check: int
     first: dict[str, Any]
 
 
@@ -3133,8 +3130,7 @@ def _draw_sample(dataset: Any, *, metric: str | None) -> _Sample:
     free_text = task == "classification" and target_kind(dataset) == "free_text"
     kind = "free_text" if free_text else task
     order = slices.slice_order(truth, kind=kind)
-    cap = slices.cap_for(len(frame))
-    size = slices.base_size(order, truth, kind=kind, cap=cap)
+    size = slices.base_size(order, truth, kind=kind)
     check = slices.check_sample(frame.iloc[order[:size]], frame, target=dataset.target, kind=kind)
     _dim(check.line)
     for warning in check.warnings:
@@ -3148,7 +3144,7 @@ def _draw_sample(dataset: Any, *, metric: str | None) -> _Sample:
     first = frame.drop(columns=[dataset.target]).iloc[order[:1]].to_dict(orient="records")
     if not first:
         raise typer.BadParameter("the training rows are empty, so no prompt can be ranked")
-    return _Sample(size=size, cap=cap, first=first[0])
+    return _Sample(size=size, check=slices.check_size(size, len(frame)), first=first[0])
 
 
 def _settle_asking(
@@ -3292,10 +3288,11 @@ def _plan_tuning_ledger(
     probe_cost: str,
 ) -> None:
     """The estimate's numbers into the run's ledger. The loop's cap is the budget less
-    the re-score's share, held for the winner from the start, and the room for the calls
-    in flight is the estimate's. The run started on what the probe spent and its
-    measured call, which admission weighs the baseline pass with, so the pass is admitted
-    by the test that let the run start. A refusal here says what the probe cost."""
+    the re-score's share (none at the default whole holdout), held for the winner from
+    the start, and the room for the calls in flight is the estimate's. The run started on
+    what the probe spent and its measured call, which admission weighs the baseline pass
+    with, so the pass is admitted by the test that let the run start. A refusal here says
+    what the probe cost."""
     from iterate.core.prompt_runtime import TuningBudgetSpent
 
     est = plan.estimate
@@ -3305,15 +3302,36 @@ def _plan_tuning_ledger(
             reserve=est.in_flight if est is not None else 0.0,
             call_usd=est.call_typ if est is not None else None,
             # Another experiment starts only when what is left pays for a typical one,
-            # ranks and submit together, so pass admission rarely cuts a session; with no
-            # estimate, a pass over the loop slice.
-            pass_calls=est.experiment_calls[1] if est is not None else loop_calls,
+            # ranks, check and submit together, so pass admission rarely cuts a session:
+            # the first at its own size, both of its top 2 checked fresh, and after it a
+            # typical one (`_experiment_stop`). With no estimate, a pass over the slice.
+            pass_calls=est.first_experiment_calls if est is not None else loop_calls,
             in_factor=in_factor,
         )
     except TuningBudgetSpent as exc:
         ledger.close()
         console.print(f"{exc}. {probe_cost}", markup=False, highlight=False)
         raise typer.Exit(1) from exc
+
+
+@dataclass(frozen=True)
+class _ExperimentStop:
+    """The loop's money check after each experiment: from then on another experiment is
+    weighed at a typical one's calls, since the first was weighed at its own larger size
+    and only it checks both of its top 2 fresh."""
+
+    ledger: SpendLedger
+    typical: int | None
+
+    def __call__(self) -> str | None:
+        if self.typical is not None:
+            self.ledger.set_pass_size(self.typical)
+        return self.ledger.stop_reason()
+
+
+def _experiment_stop(ledger: SpendLedger, plan: _TuningPlan | None) -> _ExperimentStop:
+    est = plan.estimate if plan is not None else None
+    return _ExperimentStop(ledger, est.experiment_calls[1] if est is not None else None)
 
 
 def _refuse_after_probe(ledger: SpendLedger, message: str) -> NoReturn:
@@ -3455,7 +3473,7 @@ def _tuning_estimate(
 ) -> _TuningPlan:
     """What a priced prompt run is likely to spend on the model under test, sized from
     the probe's call and printed, and the refusal of a --tuning-budget that cannot pay
-    for the baseline and one typical experiment after it, which says what the probe
+    for the baseline and the first experiment after it, which says what the probe
     cost. A run with no price has no estimate."""
     import dataclasses
 
@@ -3510,7 +3528,7 @@ def _tuning_estimate(
             patience=patience,
             workers=_DEFAULT_WORKERS,
             sample_records=sample.size,
-            cap_records=sample.cap,
+            check_records=sample.check,
             answer=probe.answer,
             in_factor=probe.in_factor,
             spent=spent,
@@ -3527,10 +3545,10 @@ def _tuning_estimate(
         # A budget that pays for the baseline and not one experiment after it would buy a
         # score and stop before anything could beat it.
         fixed = (
-            "the baseline pass, one typical experiment, room for the calls in flight and the "
+            "the baseline pass, the first experiment, room for the calls in flight and the "
             "winner's re-score come"
             if rest_records
-            else "the baseline pass, one typical experiment and room for the calls in flight come"
+            else "the baseline pass, the first experiment and room for the calls in flight come"
         )
         advice = "Raise it"
         if rest_records:
@@ -3539,10 +3557,11 @@ def _tuning_estimate(
             whole = sized(loop_records + rest_records, [])
             if whole.run_fits(budget):
                 advice += (
-                    ", or pass --loop-holdout 0: every candidate is then scored on all "
+                    ", or leave out --loop-holdout: every candidate is then judged on all "
                     f"{whole.baseline_calls:,} holdout records, about "
-                    f"{tuning.small_money(whole.needed)} for the baseline, one experiment and "
-                    "room for the calls in flight, and there is no re-score to hold"
+                    f"{tuning.small_money(whole.needed)} for the baseline, the first "
+                    "experiment and room for the calls in flight, and there is no re-score "
+                    "to hold"
                 )
         _refuse_after_probe(
             ledger,

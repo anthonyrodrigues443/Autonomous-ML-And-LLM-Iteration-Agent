@@ -2,7 +2,8 @@
 
 Not the serving cost (what the winner costs a month to serve) and not the harness's
 own calls: the one-off calls to the model under test during the run, the probe, the
-baseline, the coder's ranks and submits, the inspect sessions and the winner's re-score.
+baseline, the coder's ranks, checks and submits, the inspect sessions and, with
+`--loop-holdout`, the winner's re-score.
 `estimate` sizes them from the rendered records, the probe's measured call and the price
 row before the run starts, `render` says it in plain lines, and `per_call_usd` is the one
 arithmetic the Pricer and the spend counter share. It runs above the archive, so it
@@ -18,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from iterate.core.slices import CAP_MIN, SAMPLE_RECORDS, STEP
+from iterate.core.slices import SAMPLE_RECORDS
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -26,13 +27,14 @@ if TYPE_CHECKING:
     from iterate.schemas.llm import ToolSpec
     from iterate.schemas.serving import Host
 
-# One experiment as a session makes it (low, typical, high): the prompts it ranks, BASE
-# among them, each on the base sample and its close calls' extensions, then its submit
-# calls per record of the loop slice (typical, high).
+# One experiment as a session makes it (low, typical, high): the prompts it ranks on the
+# base sample, BASE among them; the prompts best() asks on the check rows past it, one
+# fresh where the other was checked in an earlier experiment and is cached, both in a
+# run's first experiment, where nothing is cached yet; then its submit calls per holdout
+# record it is judged on (typical, high).
 VARIANTS_PER_EXPERIMENT = (2.3, 3.2, 8.0)
-# Extension steps of slices.STEP records per prompt ranked; the high end takes every one
-# to the cap.
-EXTEND_STEPS_PER_VARIANT = (0.0, 0.83, math.inf)
+PROMOTED_PER_EXPERIMENT = (1.0, 1.0, 2.0)
+PROMOTED_IN_FIRST = 2.0
 SUBMIT_CALLS_PER_RECORD = (1.04, 2.0)
 # An inspect session loads the same preamble, so it can ask too.
 INSPECT_SESSIONS = 2
@@ -126,8 +128,8 @@ class TuningEstimate:
     """What a prompt run is likely to spend on the model under test, before it starts.
 
     Calls are billed requests. The dollar fields (call, call_typ, baseline, experiment,
-    rescore, rescore_reserve, in_flight, spent, room, call_weighed, fixed, whole) are 0.0
-    when `unpriced_because` says why nothing can be priced.
+    first_experiment, rescore, rescore_reserve, in_flight, spent, room, call_weighed,
+    fixed, whole) are 0.0 when `unpriced_because` says why nothing can be priced.
     """
 
     provider: str
@@ -141,12 +143,14 @@ class TuningEstimate:
     tokens_out: tuple[float, float]
     answer_basis: str
     in_factor: float
-    # The base sample every prompt is ranked on, and the cap a close call extends to.
+    # The base sample every prompt is ranked on, and the rows best() checks the top 2 on.
     sample_records: int
-    cap_records: int
+    check_records: int
     baseline_calls: int
     baseline_cached: int
     experiment_calls: tuple[int, int, int]
+    # A typical experiment whose top 2 are both asked on the check rows: the run's first.
+    first_experiment_calls: int
     experiments: tuple[int, int]
     rescore_calls: int
     inspect_calls_high: int
@@ -155,6 +159,7 @@ class TuningEstimate:
     call_typ: float
     baseline: float
     experiment: float
+    first_experiment: float
     rescore: float
     # Held out of the loop's share of a budget: the re-score at the high call.
     rescore_reserve: float
@@ -200,14 +205,14 @@ class TuningEstimate:
     @property
     def needed(self) -> float:
         """What a budget must hold for the run to be worth starting: the fixed part and
-        one typical experiment after it, else the baseline is paid for and the run stops
-        before anything can beat it."""
-        return self.fixed + self.experiment_calls[1] * self.call_weighed
+        the first experiment after it, at the first's size, else the baseline is paid for
+        and the run stops before anything can beat it."""
+        return self.fixed + self.first_experiment_calls * self.call_weighed
 
     def run_fits(self, budget: float) -> bool:
-        """Whether ``budget`` pays for the baseline and one typical experiment, by the
-        same test pass admission applies to the baseline, on what the ledger holds."""
-        calls = self.baseline_uncached + self.experiment_calls[1]
+        """Whether ``budget`` pays for the baseline and the first experiment, by the same
+        test pass admission applies to the baseline, on what the ledger holds."""
+        calls = self.baseline_uncached + self.first_experiment_calls
         return pass_fits(self.spent, self.room, calls, self.call_weighed, self.loop_cap(budget))
 
 
@@ -228,7 +233,7 @@ def estimate(
     patience: int,
     workers: int,
     sample_records: int = SAMPLE_RECORDS,
-    cap_records: int = CAP_MIN,
+    check_records: int = 2 * SAMPLE_RECORDS,
     answer: AnswerSize = ASSUMED_ANSWER,
     in_factor: float = 1.0,
     spent: float = 0.0,
@@ -236,16 +241,18 @@ def estimate(
     dearest_reply: float = 0.0,
 ) -> TuningEstimate:
     """The run's likely spend from what is in hand before it starts: the starting system
-    text, the rendered records of the loop slice, the rest of the holdout and a sample of
-    training rows, the answer tool, the price row, how many calls a pass sends at once,
-    the base sample and its cap (by default those of 200 to 2,000 training rows), the
-    probe's answer size and input factor, and what the run's ledger holds from the probe:
-    the dollars spent, its average call and its dearest reply.
+    text, the rendered holdout records every submit is judged on (the loop slice) and the
+    rest of the holdout (none by default), a sample of training rows, the answer tool, the
+    price row, how many calls a pass sends at once, the base sample and the check rows (by
+    default those of 1,000 training rows or fewer), the probe's answer size and input
+    factor, and what the run's ledger holds from the probe: the dollars spent, its average
+    call and its dearest reply.
 
     The low end is `patience` experiments at the low call count on the starting prompt,
-    with no re-score, since that runs only when a prompt beats the baseline. The high end
-    is `max_iterations` experiments at the high call count on a heavily tuned prompt with
-    every answer at the cap, plus the inspect sessions and the re-score.
+    the first with both of the top 2 checked, and no re-score, since that runs only when a
+    prompt beats the baseline. The high end is `max_iterations` experiments at the high
+    call count on a heavily tuned prompt with every answer at the cap, plus the inspect
+    sessions and the re-score.
     """
     loop = len(loop_records)
     cached = min(max(cached_loop, 0), loop)
@@ -264,11 +271,11 @@ def estimate(
 
     most = max(max_iterations, 0)
     experiments = (min(max(patience, 0), most), most)
-    extendable = max(cap_records - sample_records, 0)
+    promoted = max(check_records - sample_records, 0)
 
-    def ranked(end: int) -> int:
-        extended = min(EXTEND_STEPS_PER_VARIANT[end] * STEP, extendable)
-        return round(VARIANTS_PER_EXPERIMENT[end] * (sample_records + extended))
+    def ranked(end: int, checked: float | None = None) -> int:
+        both = PROMOTED_PER_EXPERIMENT[end] if checked is None else checked
+        return round(VARIANTS_PER_EXPERIMENT[end] * sample_records + both * promoted)
 
     submit_typ = round(SUBMIT_CALLS_PER_RECORD[0] * loop)
     submit_high = round(SUBMIT_CALLS_PER_RECORD[1] * loop)
@@ -277,16 +284,20 @@ def estimate(
         ranked(1) + submit_typ,
         ranked(2) + submit_high,
     )
+    first_low = ranked(0, PROMOTED_IN_FIRST) + submit_typ
+    first_typ = ranked(1, PROMOTED_IN_FIRST) + submit_typ
+    low_run = first_low + (experiments[0] - 1) * per_experiment[0] if experiments[0] else 0
     rescore_calls = len(rest_records)
     inspect_high = INSPECT_SESSIONS * INSPECT_CALLS
     calls = (
-        uncached + experiments[0] * per_experiment[0],
+        uncached + low_run,
         uncached + experiments[1] * per_experiment[2] + inspect_high + rescore_calls,
     )
 
     if row is None and unpriced_because is None:
         unpriced_because = f"no live price for {model} on {provider}"
-    call_typ = baseline = experiment = rescore = reserve = in_flight = room = weighed = held = 0.0
+    call_typ = baseline = experiment = first = rescore = reserve = 0.0
+    in_flight = room = weighed = held = 0.0
     call = whole = (0.0, 0.0)
     if row is not None and unpriced_because is None:
         price_in, price_out = row.usd_per_1m_in or 0.0, row.usd_per_1m_out or 0.0
@@ -302,6 +313,7 @@ def estimate(
         call = (call_low, call_high)
         baseline = uncached * call_low
         experiment = per_experiment[1] * call_typ
+        first = first_typ * call_typ
         rescore = rescore_calls * call_typ
         reserve = rescore_calls * call_high
         # As ask() weighs the baseline pass before its first reply: every worker at the
@@ -318,7 +330,7 @@ def estimate(
         weighed = max(call_typ, measured_call or 0.0)
         held = spent
         whole = (
-            baseline + experiments[0] * per_experiment[0] * call_low,
+            baseline + low_run * call_low,
             uncached * usd(tin_low, out_high)
             + (experiments[1] * per_experiment[2] + inspect_high) * call_high
             + reserve,
@@ -334,10 +346,11 @@ def estimate(
         answer_basis=answer.basis,
         in_factor=in_factor,
         sample_records=sample_records,
-        cap_records=cap_records,
+        check_records=check_records,
         baseline_calls=loop,
         baseline_cached=cached,
         experiment_calls=per_experiment,
+        first_experiment_calls=first_typ,
         experiments=experiments,
         rescore_calls=rescore_calls,
         inspect_calls_high=inspect_high,
@@ -346,6 +359,7 @@ def estimate(
         call_typ=call_typ,
         baseline=baseline,
         experiment=experiment,
+        first_experiment=first,
         rescore=rescore,
         rescore_reserve=reserve,
         workers=workers,
@@ -364,14 +378,17 @@ def render(est: TuningEstimate, budget: float | None) -> list[str]:
     def cost(usd: float) -> str:
         return f", {small_money(usd)}" if est.priced else ""
 
-    basis = f"price read live {est.read_on}" if est.priced else f"no dollars: {est.unpriced_because}"
+    basis = (
+        f"price read live {est.read_on}" if est.priced else f"no dollars: {est.unpriced_because}"
+    )
     loop = est.baseline_calls
     ranked = (
         f"about {round(VARIANTS_PER_EXPERIMENT[1])} prompts ranked on the same "
         f"{est.sample_records:,} training records"
     )
-    if est.cap_records > est.sample_records:
-        ranked += f", close calls extended toward {est.cap_records:,}"
+    checked = est.check_records > est.sample_records
+    if checked:
+        ranked += f", the top 2 checked on {est.check_records:,}"
     lines = [
         f"tuning spend estimate, calls to {est.provider} {est.model} only ({basis}):",
         f"  one answer: about {_tokens(est.tokens_out[0])} ({est.answer_basis}), at most "
@@ -379,8 +396,14 @@ def render(est: TuningEstimate, budget: float | None) -> list[str]:
         f"  baseline: {est.baseline_uncached:,} calls{cost(est.baseline)} "
         f"({est.baseline_cached:,} of {loop:,} already cached)",
         f"  each experiment: about {_about(est.experiment_calls[1])} calls"
-        f"{cost(est.experiment)} ({ranked}, and the submit over the {loop:,}-record slice)",
+        f"{cost(est.experiment)} ({ranked}, and the submit over {loop:,} holdout records)",
     ]
+    if checked:
+        lines.append(
+            f"  the first experiment: about {_about(est.first_experiment_calls)} calls"
+            f"{cost(est.first_experiment)}, since both of its top 2 are checked fresh; later "
+            "ones usually check one, the other cached"
+        )
     if est.rescore_calls:
         lines.append(
             f"  the winner's re-score: {est.rescore_calls:,} calls{cost(est.rescore)}, "
@@ -413,12 +436,22 @@ def render(est: TuningEstimate, budget: float | None) -> list[str]:
     else:
         lines.append(f"  --tuning-budget {budget_text(budget)}: {stops}")
     left = budget - est.fixed
-    if est.whole[0] > budget and left > 0 and est.experiment > 0:
-        covered = math.floor(left / est.experiment)
-        if covered >= 1:
+    first, each = est.first_experiment, est.experiment
+    if est.whole[0] > budget and left > 0 and each > 0:
+        larger = est.first_experiment_calls != est.experiment_calls[1]
+        if left >= first:
+            covered = 1 + math.floor((left - first) / each)
+            if not larger:
+                how = f" at about {small_money(each)} each"
+            elif covered == 1:
+                how = f", the first, at about {small_money(first)}"
+            else:
+                how = (
+                    f", the first at about {small_money(first)} and the rest at about "
+                    f"{small_money(each)} each"
+                )
             lines.append(
-                f"  {budget_text(budget)} covers about {_experiments((covered, covered))} "
-                f"at about {small_money(est.experiment)} each"
+                f"  {budget_text(budget)} covers about {_experiments((covered, covered))}{how}"
             )
         else:
             held = (
@@ -426,9 +459,14 @@ def render(est: TuningEstimate, budget: float | None) -> list[str]:
                 if est.rescore_reserve > 0
                 else "the baseline and room"
             )
+            short = (
+                f"the first experiment at about {small_money(first)}"
+                if larger
+                else f"one experiment at about {small_money(each)}"
+            )
             lines.append(
                 f"  {budget_text(budget)} leaves about {small_money(left)} after {held} for the "
-                f"calls in flight, less than one experiment at about {small_money(est.experiment)}"
+                f"calls in flight, less than {short}"
             )
     return lines
 

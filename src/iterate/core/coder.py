@@ -293,7 +293,7 @@ class CodingAgent:
         floor_cell: str | None = None,
         family: str = "tabular",
         installer: Installer | None = None,
-        cell_prefix: str = codegen.RESET_INPUTS,
+        cell_prefix: str | Callable[[float], str] = codegen.RESET_INPUTS,
         floor_carries_code: bool = True,
         data_summary: str | None = None,
         keep_model: Path | None = None,
@@ -319,7 +319,9 @@ class CodingAgent:
         self._family = family
         # None installs through the kernel itself: an e2b sandbox is disposable.
         self._installer = installer
+        # A callable is handed the kernel seconds the session has used before the cell.
         self._cell_prefix = cell_prefix
+        self._work = 0.0
         # An image floor writes predictions from the labels alone: there is no recipe in
         # the carried code for it to re-run, and re-running one is a fit of minutes.
         self._floor_carries_code = floor_carries_code
@@ -334,6 +336,10 @@ class CodingAgent:
         name LogisticRegression and fitted transformers, which an image cell has not
         got, and a floor model follows what it reads."""
         return str(_PROMPTS.get(f"{self._family}_{key}") or _PROMPTS[key])
+
+    def _prefixed(self, code: str) -> str:
+        prefix = self._cell_prefix
+        return (prefix(self._work) if callable(prefix) else prefix) + code
 
     def _session_preamble(self) -> str:
         return self._preamble if self._preamble is not None else codegen.session_preamble()
@@ -622,6 +628,7 @@ class CodingAgent:
         experiment's. An ``inspect`` session writes no predictions, so every gate
         is skipped."""
         work = 0.0  # kernel-execution seconds spent — the budget the deadline bounds
+        self._work = work
         warned = False
         improve_nudged = False
         lever_nudged = False
@@ -835,7 +842,13 @@ class CodingAgent:
                 # the count intact keeps the timeout breaker able to end the session.
                 if not cell_result.timed_out:
                     consecutive_errors = 0
+            goes_on = codegen.GOES_ON in cell_result.stdout
+            if goes_on and normalized in recent_cells:
+                # rank(), best() and a cut submit go on from the answers already cached, so
+                # the same cell sent again is the next step, not a repeat.
+                recent_cells.remove(normalized)
             work += spent
+            self._work = work
             cells.append(_cell(code, cell_result, "agent", thinking=response.thinking))
             # Per-cell progress: a long local-model session is otherwise silent for
             # minutes. One line per executed cell shows it IS moving — which cell, how
@@ -900,7 +913,7 @@ class CodingAgent:
                     + "\n\n"
                     + obs
                 )
-            elif cell_result.error:
+            elif cell_result.error and not goes_on:
                 consecutive_errors += 1
                 if consecutive_errors >= _MAX_CONSECUTIVE_ERRORS:
                     # A DIFFERENT error each time evades the repeat and same-error
@@ -961,9 +974,7 @@ class CodingAgent:
         self._kernel.run_cell("%reset -f", timeout=self._cell_timeout)
         self._kernel.run_cell(self._session_preamble(), timeout=self._cell_timeout)
         for label, code in candidates:
-            cell_result = self._kernel.run_cell(
-                self._cell_prefix + code, timeout=self._cell_timeout
-            )
+            cell_result = self._kernel.run_cell(self._prefixed(code), timeout=self._cell_timeout)
             cells.append(_cell(code, cell_result, "fallback"))
             if (
                 _validate_predictions(self._kernel.read_output(codegen.PREDICTIONS_CSV), n_test)
@@ -990,7 +1001,7 @@ class CodingAgent:
 
         Each run is prefixed with the family's cell prefix, so the canonical
         X_train/y_train/X_holdout are pristine at the top of every cell."""
-        runnable = self._cell_prefix + code
+        runnable = self._prefixed(code)
         t0 = time.monotonic()
         result = self._kernel.run_cell(runnable, timeout=self._cell_timeout)
         spent = time.monotonic() - t0

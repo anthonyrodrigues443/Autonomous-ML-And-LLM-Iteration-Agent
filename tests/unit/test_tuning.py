@@ -71,7 +71,7 @@ def _irony(**overrides: Any) -> tuning.TuningEstimate:
         "patience": 3,
         "workers": _DEFAULT_WORKERS,
         "sample_records": 100,
-        "cap_records": 200,
+        "check_records": 200,
     }
     return tuning.estimate(**{**given, **overrides})
 
@@ -160,16 +160,18 @@ def test_the_calls_bracket_the_requests_a_recorded_run_made(name: str) -> None:
 
 def test_b220457a_and_the_demo_land_where_the_constants_put_them() -> None:
     """Re-pinned on Day 8 to rank's shape: an experiment ranks 2.3, 3.2 or 8 prompts on
-    the 100-record base sample, none, 0.83 of a step or every step to the cap of 200
-    extended, then submits over the loop slice."""
+    the 100-record base sample, best() asks 1, 1 or 2 of its top 2 on the next 100 rows,
+    both in the run's first experiment, then it submits over the 100 records it is judged
+    on."""
     b220 = _recorded_shape(RECORDED["b220457a"])
     demo = _recorded_shape(RECORDED["demo b2ca624a"])
 
-    assert b220.experiment_calls == (230 + 104, 586 + 104, 1_600 + 200)
-    # 0 uncached baseline records, 6 experiments at the low or the high, plus two
-    # inspect sessions and the 140-record re-score.
-    assert b220.calls == (6 * 334, 6 * 1_800 + 240 + 140)
-    assert demo.calls == (100 + 3 * 334, 100 + 3 * 1_800 + 240 + 140)
+    assert b220.experiment_calls == (230 + 100 + 104, 320 + 100 + 104, 800 + 200 + 200)
+    assert b220.first_experiment_calls == 320 + 200 + 104
+    # 0 uncached baseline records, the first experiment at 534 and the rest at the low,
+    # or every one at the high, plus two inspect sessions and the 140-record re-score.
+    assert b220.calls == (534 + 5 * 434, 6 * 1_200 + 240 + 140)
+    assert demo.calls == (100 + 534 + 2 * 434, 100 + 3 * 1_200 + 240 + 140)
 
 
 @pytest.mark.parametrize("name", list(RECORDED))
@@ -217,10 +219,12 @@ def test_the_dollars_bracket_what_a_recorded_run_would_have_cost(
 def test_the_low_end_leaves_out_the_rescore_that_only_a_winner_triggers() -> None:
     est = _irony(row=_row(1.0, 5.0), provider="anthropic", model="claude-haiku-4-5")
 
+    first = est.experiment_calls[0] + 100
     assert est.rescore_calls == 140
-    assert est.calls[0] == 100 + 3 * est.experiment_calls[0]
+    assert est.calls[0] == 100 + first + 2 * est.experiment_calls[0]
     assert est.calls[1] == 100 + 10 * est.experiment_calls[2] + est.inspect_calls_high + 140
-    assert est.whole[0] == pytest.approx(est.baseline + 3 * est.experiment_calls[0] * est.call[0])
+    low_run = first + 2 * est.experiment_calls[0]
+    assert est.whole[0] == pytest.approx(est.baseline + low_run * est.call[0])
     baseline_at_the_cap = 100 * tuning.per_call_usd(est.tokens_in[0], 64, 1.0, 5.0)
     loop_at_the_high = (10 * est.experiment_calls[2] + est.inspect_calls_high) * est.call[1]
     assert est.whole[1] == pytest.approx(baseline_at_the_cap + loop_at_the_high + 140 * est.call[1])
@@ -255,7 +259,7 @@ def test_the_fixed_part_holds_what_the_probe_spent_and_its_dearer_call() -> None
     assert (est.spent, est.call_weighed) == (dear, dear)
     assert est.room == pytest.approx(max(plain.in_flight, _DEFAULT_WORKERS * dear))
     assert est.fixed == pytest.approx(est.rescore_reserve + dear + est.room + 60 * dear)
-    assert est.needed == pytest.approx(est.fixed + est.experiment_calls[1] * dear)
+    assert est.needed == pytest.approx(est.fixed + est.first_experiment_calls * dear)
     assert est.run_fits(est.needed * (1 + 1e-9))
     assert not est.run_fits(est.needed * (1 - 1e-9))
     assert not est.run_fits(plain.needed * (1 + 1e-9))
@@ -286,32 +290,30 @@ def test_pass_admission_and_the_check_before_a_run_share_one_test() -> None:
 def test_the_experiment_calls_follow_the_loop_slice() -> None:
     est = _irony(loop_records=_records(25), rest_records=_records(35))
 
-    assert est.experiment_calls == (230 + 26, 586 + 26, 1_600 + 50)
+    assert est.experiment_calls == (330 + 26, 420 + 26, 1_000 + 50)
     assert est.baseline_calls == 25
 
 
 @pytest.mark.parametrize(
     ("sample", "cap", "ranked"),
     [
-        # A base sample with no room to grow: nothing is extended.
+        # The sample is the cap: best() decides on the sample and asks nothing more.
         (24, 24, (55, 77, 192)),
-        # 0.83 of a step when there is a full step to the cap.
-        (100, 200, (230, 586, 1_600)),
-        # 0.83 of a step is less than the room left; the high end goes all the way.
-        (100, 500, (230, 586, 4_000)),
-        # Less room than 0.83 of a step: a close call stops at the cap.
-        (130, 150, (299, 480, 1_200)),
+        # One prompt asked on the 100 rows past the sample, two at the high end.
+        (100, 200, (330, 420, 1_000)),
+        (100, 500, (630, 720, 1_600)),
+        (130, 150, (319, 436, 1_080)),
     ],
 )
 def test_the_ranks_follow_the_base_sample_and_its_cap(
     sample: int, cap: int, ranked: tuple[int, int, int]
 ) -> None:
-    est = _irony(sample_records=sample, cap_records=cap)
+    est = _irony(sample_records=sample, check_records=cap)
 
     assert tuple(c - s for c, s in zip(est.experiment_calls, (104, 104, 200), strict=True)) == (
         ranked
     )
-    assert (est.sample_records, est.cap_records) == (sample, cap)
+    assert (est.sample_records, est.check_records) == (sample, cap)
 
 
 def test_the_typical_answer_is_the_probes_and_the_high_end_the_cap() -> None:
@@ -365,7 +367,9 @@ def test_a_haiku_5_5_call_is_priced_at_its_tokens_and_its_live_price() -> None:
     row = live_price_row("anthropic", "claude-haiku-5-5")
     est = _irony(provider="anthropic", model="claude-haiku-5-5", row=row)
 
-    assert est.call_typ == pytest.approx((est.tokens_in_typ * 0.10 + est.tokens_out[0] * 0.50) / 1e6)
+    assert est.call_typ == pytest.approx(
+        (est.tokens_in_typ * 0.10 + est.tokens_out[0] * 0.50) / 1e6
+    )
 
 
 def test_the_input_counts_the_system_the_record_the_tool_and_the_template() -> None:
@@ -475,10 +479,11 @@ def _printed(**overrides: Any) -> tuning.TuningEstimate:
         answer_basis="the probe's reply",
         in_factor=1.0,
         sample_records=100,
-        cap_records=200,
+        check_records=200,
         baseline_calls=100,
         baseline_cached=0,
         experiment_calls=(529, 604, 1_000),
+        first_experiment_calls=704,
         experiments=(3, 10),
         rescore_calls=140,
         inspect_calls_high=240,
@@ -487,6 +492,7 @@ def _printed(**overrides: Any) -> tuning.TuningEstimate:
         call_typ=0.0007,
         baseline=0.07,
         experiment=0.42,
+        first_experiment=0.49,
         rescore=0.098,
         rescore_reserve=0.17,
         workers=8,
@@ -506,8 +512,10 @@ def test_the_printed_estimate_names_each_term() -> None:
         "  one answer: about 33 tokens (the probe's reply), at most 64",
         "  baseline: 100 calls, $0.07 (0 of 100 already cached)",
         "  each experiment: about 600 calls, $0.42 (about 3 prompts ranked on the same 100 "
-        "training records, close calls extended toward 200, and the submit over the "
-        "100-record slice)",
+        "training records, the top 2 checked on 200, and the submit over 100 holdout "
+        "records)",
+        "  the first experiment: about 700 calls, $0.49, since both of its top 2 are checked "
+        "fresh; later ones usually check one, the other cached",
         "  the winner's re-score: 140 calls, $0.098, only if a prompt beats the baseline",
         "  whole run: about $1.43 to $5.80 (3 to 10 experiments, about 1,700 to 10,000 "
         "calls); only --tuning-budget bounds it",
@@ -528,13 +536,14 @@ def test_the_answer_line_says_where_the_size_comes_from() -> None:
     assert one[1] == "  one answer: about 1 token (the probe's reply), at most 64"
 
 
-def test_a_sample_with_no_room_to_grow_says_no_close_call_is_extended() -> None:
-    lines = tuning.render(_printed(sample_records=24, cap_records=24), None)
+def test_a_sample_that_is_the_cap_says_nothing_of_a_check_on_more_rows() -> None:
+    lines = tuning.render(_printed(sample_records=24, check_records=24), None)
 
     assert lines[3].endswith(
-        "(about 3 prompts ranked on the same 24 training records, and the submit over the "
-        "100-record slice)"
+        "(about 3 prompts ranked on the same 24 training records, and the submit over 100 "
+        "holdout records)"
     )
+    assert not any("first experiment" in line for line in lines)
 
 
 def test_a_budget_says_what_is_held_for_the_rescore() -> None:
@@ -545,26 +554,30 @@ def test_a_budget_says_what_is_held_for_the_rescore() -> None:
         'is left cannot pay for another experiment, a run on a terminal waits for "tuning $N" '
         "and one with no one to ask stops with its best so far"
     )
-    assert len(lines) == 7
+    assert len(lines) == 8
 
 
 def test_a_budget_below_the_low_end_says_how_many_experiments_it_covers() -> None:
+    """The first experiment checks both of its top 2, so it is counted at its own size."""
     assert tuning.render(_printed(), 1.2)[-1] == (
-        "  $1.20 covers about 2 experiments at about $0.42 each"
+        "  $1.20 covers about 2 experiments, the first at about $0.49 and the rest at about "
+        "$0.42 each"
     )
+    assert tuning.render(_printed(), 0.8)[-1] == (
+        "  $0.80 covers about 1 experiment, the first, at about $0.49"
+    )
+    same = _printed(first_experiment_calls=604, first_experiment=0.42)
+    assert tuning.render(same, 0.8)[-1] == "  $0.80 covers about 1 experiment at about $0.42 each"
+
+
+def test_a_budget_under_the_first_experiment_says_what_it_leaves() -> None:
     assert tuning.render(_printed(), 0.7)[-1] == (
-        "  $0.70 covers about 1 experiment at about $0.42 each"
-    )
-
-
-def test_a_budget_under_one_experiment_says_what_it_leaves() -> None:
-    assert tuning.render(_printed(), 0.5)[-1] == (
-        "  $0.50 leaves about $0.25 after the baseline, the re-score and room for the calls in "
-        "flight, less than one experiment at about $0.42"
+        "  $0.70 leaves about $0.45 after the baseline, the re-score and room for the calls in "
+        "flight, less than the first experiment at about $0.49"
     )
     assert tuning.render(_printed(rescore_reserve=0.0, rescore_calls=0, fixed=0.08), 0.3)[-1] == (
         "  $0.30 leaves about $0.22 after the baseline and room for the calls in flight, less "
-        "than one experiment at about $0.42"
+        "than the first experiment at about $0.49"
     )
 
 
@@ -615,7 +628,7 @@ def test_an_unpriced_estimate_prints_calls_and_no_dollars() -> None:
     assert lines[2] == "  baseline: 100 calls (0 of 100 already cached)"
     assert lines[-1] == "  --tuning-budget $5 has nothing to count"
     assert not any("$0" in line or "$1" in line for line in lines[:-1])
-    assert lines[-2] == "  whole run: 3 to 10 experiments, about 1,100 to 18,000 calls"
+    assert lines[-2] == "  whole run: 3 to 10 experiments, about 1,500 to 12,000 calls"
 
 
 def test_the_printed_lines_are_plain_text() -> None:

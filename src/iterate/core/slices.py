@@ -1,9 +1,10 @@
-"""The fixed training sample every prompt variant is ranked on, and the close-call rule.
+"""The fixed training sample every prompt variant is ranked on, and the second chunk the
+top 2 are checked on.
 
 `slice_order` puts the training rows in one seeded order whose every prefix holds each
-label within one record of its share, so the base sample, each extension and the
-few-shot pool are all cuts of it. `close_call` pairs two prompts' answers on the same
-records. Stdlib only: the kernel preamble and the host both import it.
+label within one record of its share, so the base sample, the check rows and the
+few-shot pool are all cuts of it. `close_call` is kept for the replay only: nothing in a
+session decides by it. Stdlib only: the kernel preamble and the host both import it.
 """
 
 from __future__ import annotations
@@ -23,9 +24,7 @@ if TYPE_CHECKING:
 SAMPLE_RECORDS = 100
 STEP = 100
 MIN_PER_LABEL = 5
-CAP_FRACTION = 0.10
-CAP_MIN = 200
-CAP_MAX = 500
+BASE_FRACTION = 0.10
 BOOTSTRAP_DRAWS = 1000
 BAND = 0.90
 DEFAULT_SEED = 42
@@ -39,9 +38,16 @@ Verdict = Literal["worse", "better", "close", "same"]
 _NAN_STRATUM = "nan"
 
 
-def cap_for(n_train: int) -> int:
-    """The most training records one variant is ever asked on."""
-    return min(n_train, min(CAP_MAX, max(CAP_MIN, math.ceil(CAP_FRACTION * n_train))))
+def base_floor(n_train: int) -> int:
+    """The fewest records every prompt is ranked on: SAMPLE_RECORDS or 10% of the
+    training rows, whichever is more, never more than there are."""
+    return min(n_train, max(SAMPLE_RECORDS, math.ceil(BASE_FRACTION * n_train)))
+
+
+def check_size(base: int, n_train: int) -> int:
+    """The rows the top 2 are compared on: the base sample and the next chunk of the
+    same size, never more than there are."""
+    return min(n_train, 2 * base)
 
 
 def _strata(target: Sequence[object], kind: str) -> list[str]:
@@ -114,15 +120,18 @@ def _label_counts(order: Sequence[int], target: Sequence[object], size: int) -> 
     return counts
 
 
-def base_size(order: Sequence[int], target: Sequence[object], *, kind: str, cap: int) -> int:
-    """How many records of `order` every variant is ranked on first.
+def base_size(
+    order: Sequence[int], target: Sequence[object], *, kind: str, floor: int | None = None
+) -> int:
+    """How many records of `order` every variant is ranked on.
 
-    For labels, at least SAMPLE_RECORDS and enough for MIN_PER_LABEL of every label (or
-    all of a smaller label), never more than `cap`.
+    At least `floor` (by default `base_floor` of the rows), and for labels grown until it
+    holds MIN_PER_LABEL of every label (or all of a smaller label). Never more than the
+    rows.
     """
-    limit = min(cap, len(order))
+    least = min(len(order), base_floor(len(order)) if floor is None else floor)
     if kind != "classification":
-        return min(SAMPLE_RECORDS, limit)
+        return least
     totals = _label_counts(order, target, len(order))
     need = {label: min(MIN_PER_LABEL, rows) for label, rows in totals.items()}
     seen = dict.fromkeys(need, 0)
@@ -136,11 +145,7 @@ def base_size(order: Sequence[int], target: Sequence[object], *, kind: str, cap:
         seen[label] += 1
         if seen[label] == need[label]:
             short -= 1
-    return min(limit, max(SAMPLE_RECORDS, size))
-
-
-def next_size(current: int, cap: int) -> int:
-    return min(cap, current + STEP)
+    return max(least, size)
 
 
 def short_labels(
@@ -285,21 +290,19 @@ def close_call(
 
 __all__ = [
     "BAND",
+    "BASE_FRACTION",
     "BOOTSTRAP_DRAWS",
-    "CAP_FRACTION",
-    "CAP_MAX",
-    "CAP_MIN",
     "DEFAULT_SEED",
     "MIN_PER_LABEL",
     "SAMPLE_RECORDS",
     "STEP",
     "SampleCheck",
     "Verdict",
+    "base_floor",
     "base_size",
-    "cap_for",
     "check_sample",
+    "check_size",
     "close_call",
-    "next_size",
     "short_labels",
     "slice_order",
 ]

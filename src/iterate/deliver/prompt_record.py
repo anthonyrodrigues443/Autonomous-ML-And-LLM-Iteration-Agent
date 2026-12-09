@@ -120,10 +120,10 @@ def build(
     """Render the whole record. Pure, so it is testable without a run.
 
     `final_score` is the winner re-measured on the WHOLE holdout after the search
-    ended. The per-version scores come from the cheap slice every candidate was
-    ranked on, which is the right basis for choosing between them and the wrong
-    basis for quoting one. When it is present it leads the file, because it is the
-    only number here a user should put in a sentence. `serving` is the winner's
+    ended, given only with `--loop-holdout`. The per-version scores are on the holdout
+    each candidate was judged on, the whole holdout by default. When it is present it
+    leads the file, because a slice is the right basis for choosing between candidates
+    and the wrong basis for quoting one. `serving` is the winner's
     serving profile, what it costs a month to run at the request rate, with its basis.
     `tuning` is what the run spent calling the model under test, never the harness.
     `call` is the settings every call to it was sent with (`CallSettings.as_dict()`).

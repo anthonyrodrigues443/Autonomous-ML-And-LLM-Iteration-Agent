@@ -887,7 +887,7 @@ def scorer_for(
 ) -> Callable[[Sequence[Any], Sequence[Any]], float]:
     """``score(truth, answers)``: the session's `evaluate` number for ``metric``, negated
     when lower is better, so higher is always better. Only the one metric is computed:
-    a close call scores a thousand resamples."""
+    the replay's close call scores a thousand resamples."""
     import numpy as np
 
     from iterate.core.scoring import PANEL, REGISTRY, Inputs, direction, resolve_average
@@ -951,6 +951,9 @@ def make_ask(
 
     ``settings`` is `CallSettings.as_dict()`. A notebook delivered before Day 8 passes
     none and sends Day 7's request.
+
+    ``cached_only`` answers from the answer cache alone, NO_REPLY where it has none: no
+    call, no key, nothing counted.
     """
     from iterate.core.call_settings import CallSettings
     from iterate.core.spend import SpendLedger
@@ -981,7 +984,16 @@ def make_ask(
         *,
         stats: AskStats | None = None,
         strict: bool = True,
+        cached_only: bool = False,
     ) -> list[str]:
+        if cached_only:
+            from iterate.core.prompting import render
+
+            keys = (
+                _key(scope, model, prompt, render(prompt.user_template, row, columns), filed)
+                for row in rows
+            )
+            return [cache.get(key) or NO_REPLY for key in keys]
         return ask(
             prompt,
             rows,

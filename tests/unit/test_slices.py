@@ -21,11 +21,11 @@ from iterate.core.slices import (
     BOOTSTRAP_DRAWS,
     MIN_PER_LABEL,
     SAMPLE_RECORDS,
+    base_floor,
     base_size,
-    cap_for,
     check_sample,
+    check_size,
     close_call,
-    next_size,
     short_labels,
     slice_order,
 )
@@ -187,35 +187,46 @@ def test_free_text_is_one_seeded_shuffle() -> None:
 
 def test_no_rows_give_an_empty_order() -> None:
     assert slice_order([], kind="classification") == []
-    assert base_size([], [], kind="classification", cap=cap_for(0)) == 0
+    assert base_size([], [], kind="classification") == 0
+    assert check_size(0, 0) == 0
 
 
 # ── the sizes ────────────────────────────────────────────────────────────────
 
 
 @pytest.mark.parametrize(
-    ("n_train", "cap"),
-    [(30, 30), (150, 150), (960, 200), (2_000, 200), (3_000, 300), (10_000, 500), (100_000, 500)],
+    ("n_train", "base", "check"),
+    [
+        (30, 30, 30),
+        (150, 100, 150),
+        (960, 100, 200),
+        (1_000, 100, 200),
+        (1_200, 120, 240),
+        (3_000, 300, 600),
+        (10_000, 1_000, 2_000),
+        (100_000, 10_000, 20_000),
+    ],
 )
-def test_cap_for(n_train: int, cap: int) -> None:
-    assert cap_for(n_train) == cap
+def test_the_base_is_100_or_10_percent_and_the_check_twice_that(
+    n_train: int, base: int, check: int
+) -> None:
+    """No ceiling past the training rows: the estimate shows what a big set costs."""
+    labels = _labels({"yes": n_train // 2, "no": n_train - n_train // 2})
+    order = slice_order(labels, kind="classification")
 
-
-def test_next_size_steps_by_100_and_stops_at_the_cap() -> None:
-    assert next_size(100, 500) == 200
-    assert next_size(200, 250) == 250
-    assert next_size(250, 250) == 250
+    assert base_floor(n_train) == base
+    assert base_size(order, labels, kind="classification") == base
+    assert check_size(base, n_train) == check
 
 
 def test_base_size_grows_until_every_label_holds_five() -> None:
     labels = _labels({"rare": 30, "b": 485, "c": 485})
     order = slice_order(labels, kind="classification")
-    cap = cap_for(len(labels))
 
-    size = base_size(order, labels, kind="classification", cap=cap)
+    size = base_size(order, labels, kind="classification")
 
     assert _held(order, labels, SAMPLE_RECORDS)["rare"] < MIN_PER_LABEL
-    assert SAMPLE_RECORDS < size <= cap
+    assert SAMPLE_RECORDS < size < len(labels)
     assert _held(order, labels, size)["rare"] == MIN_PER_LABEL
     assert _held(order, labels, size - 1)["rare"] == MIN_PER_LABEL - 1
     assert short_labels(order, labels, size, kind="classification") == []
@@ -225,42 +236,49 @@ def test_base_size_is_100_when_100_already_hold_five_of_every_label() -> None:
     labels = _labels({"irony": 288, "not": 672})
     order = slice_order(labels, kind="classification")
 
-    assert base_size(order, labels, kind="classification", cap=cap_for(960)) == SAMPLE_RECORDS
+    assert base_size(order, labels, kind="classification") == SAMPLE_RECORDS
 
 
-def test_base_size_stops_at_the_cap_and_short_labels_name_the_rest() -> None:
+def test_base_size_has_no_ceiling_but_the_rows() -> None:
+    """A label of 3 in 1,000 has its last row deep in the order: the sample grows to it."""
     labels = _labels({"rare": 10, "tiny": 3, "b": 490, "c": 497})
     order = slice_order(labels, kind="classification")
-    cap = cap_for(len(labels))
 
-    size = base_size(order, labels, kind="classification", cap=cap)
+    size = base_size(order, labels, kind="classification")
 
-    assert size == cap == 200
-    assert short_labels(order, labels, size, kind="classification") == ["rare", "tiny"]
+    assert size > 900
+    assert _held(order, labels, size)["tiny"] == 3
+    assert _held(order, labels, size - 1)["tiny"] == 2
+    assert short_labels(order, labels, size, kind="classification") == []
+
+
+def test_short_labels_name_the_labels_a_smaller_cut_holds_too_few_of() -> None:
+    labels = _labels({"rare": 10, "tiny": 3, "b": 490, "c": 497})
+    order = slice_order(labels, kind="classification")
+
+    assert short_labels(order, labels, 100, kind="classification") == ["rare", "tiny"]
 
 
 def test_a_label_with_fewer_than_five_rows_needs_all_of_them() -> None:
     labels = _labels({"tiny": 3, "b": 70, "c": 77})
     order = slice_order(labels, kind="classification")
 
-    size = base_size(order, labels, kind="classification", cap=cap_for(150))
+    size = base_size(order, labels, kind="classification")
 
     assert _held(order, labels, size)["tiny"] == 3
     assert short_labels(order, labels, size, kind="classification") == []
 
 
-def test_150_labels_use_the_cap_and_name_the_labels_under_five() -> None:
+def test_150_labels_grow_the_sample_until_each_holds_five() -> None:
     labels = _labels({f"intent{i:03d}": 10 + (i * 37) % 120 for i in range(150)})
     order = slice_order(labels, kind="classification")
-    cap = cap_for(len(labels))
 
-    size = base_size(order, labels, kind="classification", cap=cap)
-    short = short_labels(order, labels, size, kind="classification")
+    size = base_size(order, labels, kind="classification")
 
     held = _held(order, labels, size)
-    assert size == cap == 500
-    assert short == sorted(label for label in set(labels) if held[label] < MIN_PER_LABEL)
-    assert 0 < len(short) < 150
+    assert base_floor(len(labels)) < size < len(labels)
+    assert min(held.values()) == MIN_PER_LABEL
+    assert short_labels(order, labels, size, kind="classification") == []
 
 
 def test_fewer_rows_than_the_sample_use_them_all() -> None:
@@ -268,18 +286,20 @@ def test_fewer_rows_than_the_sample_use_them_all() -> None:
     order = slice_order(labels, kind="classification")
     numbers = [float(i) for i in range(40)]
 
-    assert cap_for(30) == 30
-    assert base_size(order, labels, kind="classification", cap=cap_for(30)) == 30
+    assert base_floor(30) == 30
+    assert base_size(order, labels, kind="classification") == 30
     assert sorted(order) == list(range(30))
     regression = slice_order(numbers, kind="regression")
-    assert base_size(regression, numbers, kind="regression", cap=cap_for(40)) == 40
+    assert base_size(regression, numbers, kind="regression") == 40
 
 
 def test_regression_and_free_text_take_100_and_name_no_labels() -> None:
     numbers = [float(i) for i in range(1000)]
     order = slice_order(numbers, kind="regression")
 
-    assert base_size(order, numbers, kind="regression", cap=cap_for(1000)) == SAMPLE_RECORDS
+    assert base_size(order, numbers, kind="regression") == SAMPLE_RECORDS
+    assert base_size(order, numbers, kind="regression", floor=40) == 40
+    assert base_size(order, numbers, kind="free_text") == SAMPLE_RECORDS
     assert short_labels(order, numbers, 100, kind="regression") == []
 
 
@@ -313,7 +333,7 @@ def test_the_drawn_sample_keeps_the_label_shares() -> None:
     train = _train()
     labels = train["label"].tolist()
     order = slice_order(labels, kind="classification")
-    size = base_size(order, labels, kind="classification", cap=cap_for(len(train)))
+    size = base_size(order, labels, kind="classification")
 
     check = check_sample(train.iloc[order[:size]], train, target="label", kind="classification")
 

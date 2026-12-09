@@ -111,9 +111,9 @@ def test_a_minimized_metric_ranks_on_its_negative() -> None:
 def test_sizes_at_full_scale_are_the_shipped_ones() -> None:
     sizes = rs.Sizes.at(1.0, 960)
     assert (sizes.base, sizes.step, sizes.cap, sizes.per_label, sizes.screen) == (
-        slices.SAMPLE_RECORDS,
+        slices.base_floor(960),
         slices.STEP,
-        slices.cap_for(960),
+        slices.check_size(slices.base_floor(960), 960),
         slices.MIN_PER_LABEL,
         rs.SCREEN_RECORDS,
     )
@@ -137,15 +137,14 @@ def test_base_size_at_the_shipped_floor_is_slices_base_size() -> None:
         weights = [rng.random() ** 3 for _ in labels]
         target = rng.choices(labels, weights=weights, k=rng.choice([30, 150, 960]))
         order = slices.slice_order(target, kind="classification", seed=rng.randrange(99))
-        cap = slices.cap_for(len(target))
         assert rs.base_size(
             order,
             target,
             kind="classification",
-            cap=cap,
-            floor=slices.SAMPLE_RECORDS,
+            cap=len(target),
+            floor=slices.base_floor(len(target)),
             per_label=slices.MIN_PER_LABEL,
-        ) == slices.base_size(order, target, kind="classification", cap=cap)
+        ) == slices.base_size(order, target, kind="classification")
 
 
 # ─── the methods ────────────────────────────────────────────────────────
@@ -271,6 +270,73 @@ def test_the_screen_promotes_the_top_two_to_the_base_sample() -> None:
     assert calls == 4 * 25 + 2 * 75
 
 
+def test_top2_promotes_the_top_two_on_the_base_sample_and_the_cap_decides() -> None:
+    truth: list[object] = ["yes", "no"] * 100
+    order = slices.slice_order(list(truth), kind="classification")
+    sample = set(order[:100])
+    # Right on every base-sample record, wrong past it: first on the sample, last at the cap.
+    sample_only = [str(t) if i in sample else _flip(str(t)) for i, t in enumerate(truth)]
+    answers = [_right_on(truth, 0.6, 1), sample_only, _right_on(truth, 0.85, 2)]
+    answers.append(_right_on(truth, 0.5, 3))
+    session = _session(truth, answers)
+    score = rs.scorer("f1", "classification")
+    pick, calls = rs.pick_top2(session, order, 100, 200, score)
+    assert (pick, calls) == (2, 4 * 100 + 2 * 100)
+    assert rs.pick_balanced(session, order, 100, score)[0] == 1
+    assert rs.pick_today(session, list(range(200)), score)[0] == 2
+
+
+def test_top2_with_one_variant_promotes_base_and_that_variant() -> None:
+    truth: list[object] = ["yes", "no"] * 100
+    order = slices.slice_order(list(truth), kind="classification")
+    session = _session(truth, [_right_on(truth, 0.6, 1), _right_on(truth, 0.9, 2)])
+    pick, calls = rs.pick_top2(session, order, 100, 200, rs.scorer("f1", "classification"))
+    assert (pick, calls) == (1, 2 * 200)
+
+
+def test_top2_hands_a_tie_at_the_cap_to_the_earlier_variant() -> None:
+    truth: list[object] = ["yes", "no"] * 100
+    base = _right_on(truth, 0.7, 1)
+    order = slices.slice_order(list(truth), kind="classification")
+    # One "yes" fixed on the base sample and one "yes" broken past it: ahead on the
+    # sample, the same f1 on all 200.
+    near = list(base)
+    fixed = next(i for i in order[:100] if truth[i] == "yes" and base[i] != "yes")
+    broken = next(i for i in order[100:] if truth[i] == "yes" and base[i] == "yes")
+    near[fixed], near[broken] = "yes", "no"
+    session = _session(truth, [base, near, _right_on(truth, 0.3, 2)])
+    score = rs.scorer("f1", "classification")
+    assert score(truth, near) == score(truth, base)
+    assert rs.pick_balanced(session, order, 100, score)[0] == 1
+    assert rs.pick_top2(session, order, 100, 200, score) == (0, 3 * 100 + 2 * 100)
+    assert rs.pick_top2(session, order, 100, 200, score, tie_to_base_rank=True)[0] == 1
+
+
+def test_top2_with_no_rows_past_the_base_sample_is_todays_pick() -> None:
+    truth: list[object] = ["yes", "no"] * 30
+    answers = [_right_on(truth, share, seed) for seed, share in enumerate((0.6, 0.6, 0.8, 0.8))]
+    session = _session(truth, answers)
+    order = slices.slice_order(list(truth), kind="classification")
+    score = rs.scorer("f1", "classification")
+    assert rs.pick_top2(session, order, 60, 60, score) == (
+        rs.pick_today(session, list(range(60)), score)[0],
+        4 * 60,
+    )
+
+
+def test_top2_buys_base_once_per_run() -> None:
+    def entry(run: str, promoted: list[int]) -> dict[str, Any]:
+        full = {"base_rows": 100, "cap": 200, "top2_promoted": promoted}
+        return {
+            "source": "s",
+            "run": run,
+            "full_size": full | {"calls_per_experiment": {"top2": 525}},
+        }
+
+    entries = [entry("r1", [1, 0]), entry("r1", [2, 0]), entry("r1", [2, 1]), entry("r2", [0, 3])]
+    assert rs.top2_base_once(entries) == [525, 525 - 100 - 100, 525 - 100, 525]
+
+
 def test_judge_reports_every_method_and_the_runs_own_draw() -> None:
     truth: list[object] = ["yes", "no"] * 50
     answers = [_right_on(truth, share, seed) for seed, share in enumerate((0.6, 0.65, 0.9))]
@@ -285,8 +351,24 @@ def test_judge_reports_every_method_and_the_runs_own_draw() -> None:
     assert result["gaps"]["b"] == result["gate"]["gap"]
     assert result["ranking_calls_in_replay"]["balanced"] == 3 * result["b_base_rows"]
     assert 0.0 <= result["b_ahead_extension"]["extended_share"] <= 1.0
+    # The base sample is the whole ranking half: top 2 promoted ranks as today does.
+    assert result["ranking_calls_in_replay"]["top2"] == 3 * result["b_base_rows"]
+    assert result["top2"]["promoted_share"] == pytest.approx(0.0)
+    assert result["gaps"]["top2"] == pytest.approx(0.0)
     again = rs.judge(_session(truth, answers), splits=12, scale=0.5)
     assert again == result
+
+
+def test_judge_promotes_the_top_two_to_the_scaled_cap() -> None:
+    truth: list[object] = ["yes", "no"] * 100
+    answers = [_right_on(truth, share, seed) for seed, share in enumerate((0.6, 0.65, 0.9))]
+    result = rs.judge(_session(truth, answers), splits=8, scale=0.5)
+    assert result["ranking_rows"] == 100
+    assert result["b_base_rows"] == 50
+    assert result["top2"]["cap_rows"] == 100
+    assert result["top2"]["promoted_share"] == pytest.approx(1.0)
+    assert result["ranking_calls_in_replay"]["top2"] == 3 * 50 + 2 * 50
+    assert 0.0 <= result["top2"]["tie_rule_differs_share"] <= 1.0
 
 
 def test_full_size_counts_calls_at_the_shipped_sizes() -> None:
@@ -302,6 +384,21 @@ def test_full_size_counts_calls_at_the_shipped_sizes() -> None:
     assert calls["b"] == calls["b_point"] == calls["b_ahead"] == 3 * 100 + 25
     assert calls["balanced"] == 3 * 100 + 25
     assert full["b_ahead_extended_share"] == pytest.approx(0.0)
+    # BASE and the third tie on the sample; BASE is the earlier, so it goes up.
+    assert full["top2_promoted"] == [1, 0]
+    assert calls["top2"] == 3 * 100 + 2 * (200 - 100) + 25
+
+
+def test_full_size_holds_the_base_to_the_sessions_rows_and_checks_twice_it() -> None:
+    """3,672 training rows give a floor of 368, past the 150 rows the session measured:
+    the base is those 150 and the check twice that, as today's count is on those rows."""
+    truth: list[object] = ["yes", "no"] * 75
+    answers = [_right_on(truth, share, seed) for seed, share in enumerate((0.5, 0.75, 0.95))]
+    full = rs.full_size(_session(truth, answers, n_train=3672))
+    assert (full["base_rows"], full["cap"]) == (150, 300)
+    assert full["top2_promoted"] == [2, 1]
+    calls = full["calls_per_experiment"]
+    assert calls["top2"] == 3 * 150 + 2 * 150 + 25
 
 
 def test_full_size_extends_only_a_leading_variant_when_ahead() -> None:
@@ -581,6 +678,10 @@ def test_the_replay_rebuilds_three_variants_with_no_client_and_no_call(
     # 40 rows: the base sample is all of them.
     assert full_calls["balanced"] == 3 * 40 + 16
     assert {"b_point", "b_ahead"} <= set(full_calls)
+    # 64 training rows: the cap is all of them, 24 past the base sample for the top 2.
+    assert entry["full_size"]["cap"] == 64
+    assert full_calls["top2"] == 3 * 40 + 2 * 24 + 16
+    assert len(entry["full_size"]["top2_promoted"]) == 2
     for scale in ("0.5", "1.0"):
         judged = entry["by_scale"][scale]
         assert judged["ranking_rows"] == 20
@@ -598,13 +699,20 @@ def test_the_replay_rebuilds_three_variants_with_no_client_and_no_call(
             "worst_gap": 0.0,
             "mean_gap": 0.0,
         }
-        for rule in ("balanced", "b_ahead"):
+        for rule in ("balanced", "b_ahead", "top2"):
             assert gates[rule]["within"] + len(gates[rule]["failed"]) == 1
             assert gates[rule]["worst_gap"] == judged["gaps"][rule]
         assert 0.0 <= gates["b_ahead"]["extended_share"] <= 1.0
+        # 20 ranking rows and a base sample of all of them: nothing to promote past it.
+        assert judged["ranking_calls_in_replay"]["top2"] == 3 * 20
+        assert judged["top2"]["promoted_share"] == pytest.approx(0.0)
+        assert gates["top2"]["pass"]
+        assert gates["top2"]["worst_gap"] == pytest.approx(0.0)
     assert results["imbalanced"] == {"found": False, "datasets": []}
     assert results["overall"]["sessions"] == 1
     assert results["overall"]["calls_per_experiment"]["today_recorded"] == 120 + 16
+    # One experiment in the run: BASE is bought in it.
+    assert results["overall"]["top2_base_once_per_run"] == full_calls["top2"]
     assert set(results["gate"]["0.5"]["point_at_cap"]) == {"within", "worst_gap"}
     json.dumps(results)
     text = rs.summary(results)
@@ -617,11 +725,17 @@ def test_the_replay_rebuilds_three_variants_with_no_client_and_no_call(
         "0.5": 0,
         "1.0": 0,
     }
+    top2_row = next(row for row in table["rules"] if row["rule"] == "top2")
+    assert top2_row["calls_per_experiment"] == full_calls["top2"]
+    assert top2_row["calls_base_once_per_run"] == full_calls["top2"]
+    assert set(table["top2_tie_to_base_rank"]) == {"0.5", "1.0"}
     json.dumps(table)
     page = rs.rules_md(table)
     for label in rs.RULES.values():
         assert label in page
     assert "Challenges extended:" in page
+    assert "With BASE bought once per run" in page
+    assert "top 2 checked mean" in text
 
 
 def test_main_writes_the_results_and_the_summary(

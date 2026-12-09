@@ -531,7 +531,7 @@ def test_both_prompt_ladders_and_the_coder_rank_then_submit_the_best() -> None:
 def test_the_preamble_shows_a_worked_example() -> None:
     """Describing the objects was not enough: the live session called .split() on a
     Prompt and passed one to re.sub. Since Day 8 the shape is rank each variant on
-    SAMPLE, then submit the leader."""
+    SAMPLE, then submit(best()), which checks the top 2 on more rows."""
     preamble = codegen.prompt_session_preamble()
 
     assert "HOW TO WORK" in preamble

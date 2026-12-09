@@ -369,6 +369,8 @@ class PromptTarget:
             "max_workers": self._max_workers,
             "baseline_prompt": self._baseline_prompt.as_dict(),
             "sample_kind": sample_kind(self._dataset, self._metric),
+            "cell_timeout": codegen.PROMPT_CELL_SECONDS,
+            "session_seconds": codegen.PROMPT_SESSION_SECONDS,
         }
         if self._settings is not None:
             payload["target_settings"] = self._settings.as_dict()

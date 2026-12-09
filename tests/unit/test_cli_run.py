@@ -1125,9 +1125,11 @@ def test_a_table_run_and_a_prompt_run_hand_the_coder_no_network_slot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """`keep_model` is the image family's alone: without it the coder never asks the
-    kernel for a network, so these two families run exactly as they did."""
+    kernel for a network, so these two families run exactly as they did. A prompt cell
+    is stamped when it begins, so best() can stop before the limit meta.json names."""
     import tempfile
 
+    from iterate.core import codegen
     from iterate.core import coder as coder_module
 
     real, built = coder_module.CodingAgent, []
@@ -1157,6 +1159,12 @@ def test_a_table_run_and_a_prompt_run_hand_the_coder_no_network_slot(
         assert "keep_model" not in kw
         assert captured["coder"]._keep_model is None
     assert built[0]["family"] == "prompt"
+    assert built[0]["cell_prefix"] is codegen.prompt_cell_prefix
+    assert built[0]["cell_timeout"] == codegen.PROMPT_CELL_SECONDS
+    assert built[0]["deadline_seconds"] == codegen.PROMPT_SESSION_SECONDS
+    meta = json.loads(built[0]["extra_inputs"][codegen.META_JSON])
+    assert meta["cell_timeout"] == codegen.PROMPT_CELL_SECONDS
+    assert meta["session_seconds"] == codegen.PROMPT_SESSION_SECONDS
 
 
 # ─── two sets of model settings: the harness and the model under test (v0.7 Day 5) ───
@@ -3393,7 +3401,7 @@ def test_a_budget_under_the_baseline_and_the_rescore_is_refused(
     )
     said = _refused_after_probe(result, tmp_path)
     assert (
-        "the baseline pass, one typical experiment, room for the calls in flight and the "
+        "the baseline pass, the first experiment, room for the calls in flight and the "
         "winner's re-score come to about $"
     ) in said
     # Refused after the probe, so it says what the probe cost.
@@ -3523,7 +3531,7 @@ def test_one_run_token_reaches_the_target_the_kernel_the_terminator_and_the_loop
     assert loop["tuning_stop"].__self__.run == token
     stops = [t for t in loop["terminator"]._terminators if isinstance(t, TuningBudget)]
     assert len(stops) == 1
-    assert stops[0]._stop_reason.__self__.run == token
+    assert stops[0]._stop_reason.ledger.run == token
 
     row = _row(tmp_path, token)
     assert (row["provider"], row["model"]) == ("groq", "qwen/qwen3.8-27b")
@@ -3956,8 +3964,9 @@ def _closed(cache_path: Path, run: str) -> bool:
 def test_a_budget_the_run_starts_on_pays_for_its_baseline_and_one_experiment(
     tmp_path: Path,
 ) -> None:
-    """The refusal before the run asks for the fixed part and one typical experiment by
-    pass admission's own test, so a run never pays for a baseline it cannot try to beat:
+    """The refusal before the run asks for the fixed part and the first experiment, at
+    its own size with both of its top 2 checked, by pass admission's own test, so a run
+    never pays for a baseline it cannot try to beat:
     a hair under is refused above the archive with the run's spend closed, a budget the
     baseline alone fits is refused too, and a hair over starts and its baseline is
     admitted."""
@@ -3973,7 +3982,7 @@ def test_a_budget_the_run_starts_on_pays_for_its_baseline_and_one_experiment(
     assert est.fixed == pytest.approx(
         est.rescore_reserve + est.workers * est.call[1] + est.baseline_uncached * est.call_typ
     )
-    assert est.needed == pytest.approx(est.fixed + est.experiment_calls[1] * est.call_typ)
+    assert est.needed == pytest.approx(est.fixed + est.first_experiment_calls * est.call_typ)
 
     with pytest.raises(typer.BadParameter) as under:
         _planned(inputs, budget=est.needed * (1 - 1e-6), run="hair-under")
@@ -3983,7 +3992,7 @@ def test_a_budget_the_run_starts_on_pays_for_its_baseline_and_one_experiment(
     assert est.baseline_fits(est.fixed * (1 + 1e-9))
     with pytest.raises(typer.BadParameter) as short:
         _planned(inputs, budget=est.fixed * (1 + 1e-9))
-    assert "one typical experiment" in str(short.value)
+    assert "the first experiment" in str(short.value)
 
     # Admission at the baseline still applies the ledger's own test.
     under_plan = _planned(inputs, budget=None)
@@ -4065,8 +4074,8 @@ def test_the_whole_holdout_in_the_loop_is_offered_only_where_its_baseline_is_adm
 ) -> None:
     """The re-score's share is dearer per record than the baseline's, so here the whole
     holdout in the loop needs less up front than a slice, though its experiments submit
-    over more records. The advice is priced as --loop-holdout 0 prices it, so a budget it
-    is offered at starts a run whose baseline is admitted."""
+    over more records. The advice is priced as a run with no --loop-holdout prices it, so
+    a budget it is offered at starts a run whose baseline is admitted."""
     import typer
 
     from iterate.core import tuning
@@ -4084,9 +4093,9 @@ def test_the_whole_holdout_in_the_loop_is_offered_only_where_its_baseline_is_adm
     with pytest.raises(typer.BadParameter) as helps:
         _planned(inputs, budget=offered)
     assert (
-        "Raise it, or pass --loop-holdout 0: every candidate is then scored on all 40 holdout "
-        f"records, about {tuning.small_money(whole.needed)} for the baseline, one experiment "
-        "and room for the calls in flight, and there is no re-score to hold"
+        "Raise it, or leave out --loop-holdout: every candidate is then judged on all 40 "
+        f"holdout records, about {tuning.small_money(whole.needed)} for the baseline, the first "
+        "experiment and room for the calls in flight, and there is no re-score to hold"
     ) in str(helps.value)
 
     # A hair under what the whole holdout needs, it is not offered.
@@ -4107,7 +4116,7 @@ def test_a_budget_under_a_baseline_with_no_rescore_says_the_baseline_alone(
     with pytest.raises(typer.BadParameter) as refused:
         _planned(inputs, budget=0.000001)
     assert str(refused.value).startswith(
-        "the baseline pass, one typical experiment and room for the calls in flight come to about $"
+        "the baseline pass, the first experiment and room for the calls in flight come to about $"
     )
     assert str(refused.value).endswith("Raise it. The probe made 1 call.")
 
@@ -4214,7 +4223,7 @@ def test_a_budget_a_hair_under_what_the_run_needs_is_refused_and_one_over_scores
         env=_GROQ_KEY,
     )
     assert (
-        "the baseline pass, one typical experiment, room for the calls in flight and the "
+        "the baseline pass, the first experiment, room for the calls in flight and the "
         "winner's re-score come to about $"
     ) in _refused_after_probe(result, tmp_path)
 
@@ -4346,8 +4355,9 @@ def test_the_loop_reads_the_stored_stop_at_its_baseline_and_weighs_an_experiment
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A baseline that failed for any reason but money reads baseline_failed: only a stop
-    the run holds names it. Once the baseline scored, the stop reason weighs the next
-    experiment before any session; the terminator weighs the rest."""
+    the run holds names it. Once the baseline scored, the stop reason weighs the first
+    experiment at its own size before any session; the terminator weighs the rest at a
+    typical one's."""
     from iterate.core.spend import SpendLedger
     from iterate.core.terminator import TuningBudget
 
@@ -4364,7 +4374,32 @@ def test_the_loop_reads_the_stored_stop_at_its_baseline_and_weighs_an_experiment
     assert check.__func__ is SpendLedger.stop_reason
     assert stored.__self__ is check.__self__
     stops = [t for t in loop["terminator"]._terminators if isinstance(t, TuningBudget)]
-    assert stops[0]._stop_reason.__func__ is SpendLedger.stop_reason
+    after = stops[0]._stop_reason
+    assert after.ledger is check.__self__
+    assert after() is None
+
+
+def test_the_first_experiment_is_weighed_at_its_own_size_and_the_rest_at_a_typical_one(
+    tmp_path: Path,
+) -> None:
+    """160 training rows: both of the first experiment's top 2 are checked on the 60 rows
+    past the sample, so the loop's stop weighs it larger until an experiment has run."""
+    opened: list[Any] = []
+    inputs = _estimate_inputs(tmp_path)
+    plan = _planned(inputs, budget=5.0, opened=opened)
+    (ledger,) = opened
+    est = plan.estimate
+    assert est is not None
+    assert (est.sample_records, est.check_records) == (100, 160)
+    assert est.first_experiment_calls == est.experiment_calls[1] + 60
+
+    cli_module._plan_tuning_ledger(
+        ledger, plan, loop_calls=est.baseline_calls, in_factor=1.0, probe_cost="."
+    )
+    assert ledger._pass_calls == est.first_experiment_calls
+    after = cli_module._experiment_stop(ledger, plan)
+    assert after() is None
+    assert ledger._pass_calls == est.experiment_calls[1]
 
 
 # ─── the settings of the model under test, and the probe (v0.7 Day 8) ────
@@ -4535,7 +4570,7 @@ def test_the_sample_is_drawn_and_checked_before_anything_is_priced(
     assert said.index("sample check:") < said.index("price of qwen/qwen3.8-27b on groq")
     assert said.index("model under test:") < said.index("tuning spend estimate")
     asking, sample = built["probed"][0]
-    assert (sample.size, sample.cap) == (24, 24)
+    assert (sample.size, sample.check) == (24, 24)
     assert asking.prompt == _first_record(tmp_path)[0]
 
 
@@ -5109,6 +5144,63 @@ def test_the_run_rescores_its_winner_into_the_same_spend(
     record = _prompts_yaml(tmp_path)
     assert record["tuning"]["calls"] == 6
     assert record["full_holdout_records"] == 6
+
+
+def test_by_default_every_submit_is_judged_on_the_whole_holdout_and_nothing_is_rescored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no --loop-holdout the winner already has its whole-holdout score, so no re-score
+    is sent, priced or held back from the budget."""
+    result, built = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        [*_QWEN, "--tuning-budget", "5"],
+        env=_GROQ_KEY,
+        winner_prompt={"tokens_in_per_record": 1000, "tokens_out_per_record": 10},
+        answer="toxic",
+    )
+    assert result.exit_code == 0, result.output
+    said = _said(result)
+    assert built["loop"]["target"]._dataset.n_test == 6
+    assert "scoring candidates on" not in said
+    assert "re-score" not in said
+    assert "the submit over 6 holdout records" in said
+    assert built["loop"]["target_calls"] == 0
+    assert _row(tmp_path, built["run"])["cap_usd"] == pytest.approx(5.0)
+    assert "full_holdout_records" not in _prompts_yaml(tmp_path)
+
+
+def test_a_hard_quit_at_the_default_says_nothing_of_a_rescore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _on_a_terminal(monkeypatch)
+
+    def hard_quit(loop: dict[str, Any], result: Any) -> None:
+        loop["controller"].quit_now = True
+
+    result, built = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        [*_QWEN, "--tuning-budget", "5"],
+        env=_GROQ_KEY,
+        on_loop=hard_quit,
+        winner_prompt={"tokens_in_per_record": 1000, "tokens_out_per_record": 10},
+        answer="toxic",
+    )
+    assert result.exit_code == 0, result.output
+    assert "re-score" not in _said(result)
+    assert built["loop"]["target_calls"] == 0
+
+
+def test_the_loop_holdout_help_offers_a_slice_and_no_longer_runs_down_the_whole() -> None:
+    import inspect
+
+    option = inspect.signature(cli_module.run).parameters["loop_holdout"].default
+    assert option.default == 0
+    text = " ".join(_plain(runner.invoke(app, ["run", "--help"]).output).split())
+
+    assert "no more reliable" not in text
+    assert "Leave it out (or pass 0) and every candidate is judged on the whole holdout" in text
 
 
 def _loop_stopped_by_the_budget(spent: Any = None) -> Any:
