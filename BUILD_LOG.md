@@ -549,6 +549,58 @@ The discovery agent is what makes the demo wow. It does:
 
 ## Done
 
+### 2026-12-09 | Sprint 5 Day 8b | Claude read live, and the models that think first
+
+**Task:** the PR 8b half of Day 8, with Tony's approved calls 6 to 12: one `--target-effort`; the defaults; no shipped Claude list; the tool prompt from the probe's bill; the probe everywhere; no temperature to Claude; refusals named. Built on 8a's settings and probe, stacked on #93, then rebased onto main after the squash merge (07e9d7f).
+
+**What it does.**
+- **The request rules come from Anthropic's Models API record.** The key check already fetched it and threw it away. `llm/claude_models.py` now holds no model names.
+- **What the records said on Dec 9:**
+  - Haiku 4.5 has no adaptive thinking and no effort.
+  - Haiku 5.5, Sonnet 5, Opus 5, Opus 4.8 and Sonnet 4.6 take `thinking: disabled`. Sonnet 4.6 takes no xhigh.
+  - Sonnet 5.5 turns thinking off only with `between_tools`.
+  - Opus 5.5, Fable 5.1 and Fable 5.2 cannot turn it off.
+- **Refused before anything is written:** a model with no readable record, or a retired one. One retiring within 30 days gets a warning line.
+- **Request shapes:**
+  - Thinking off forces the answer tool. A forced tool Anthropic refuses with its documented 400 switches the model to `tool_choice auto` with a strict answer tool, at the probe, written into `meta.json`.
+  - A model that thinks first, and Sonnet 5.5's `between_tools`, are asked with the tool left to them, a strict tool and the think room.
+- **`--target-effort` opens for Claude:** any level means adaptive thinking at that effort. Opus 5.5 and Fable run at low by default.
+- **Refusals:** not retried. The category is named, cached, and kept on a re-run. A reply cut at the cap while thinking, or with the tool left to the model, is not asked again.
+- **The probe now decides for every provider.** `llm/reasoning_models.py` is gone.
+- **The serving wall** prices from the probe's tokens, after the probe.
+
+**The think room, measured.** Effort low, 25 balanced tweet_irony records each, through iterate's own client.
+- Opus 5.5 answered in a median of 95 output tokens (90th percentile 136, max 223, thinking max 107).
+- Fable 5.2 answered in a median of 47 (90th 139, max 224, thinking max 177).
+- All 50 answered through the tool.
+
+The room for a label or a number went from the planned 1,024 to 512. Free text stays 2,048, not measured.
+
+**Live, Dec 9.** tweet_irony, gemma4:12b as harness, the whole holdout as judge, every reply's usage logged from host and kernel.
+- **Opus 5.5 probe at $1.** Adaptive thinking at effort low, tool auto, strict, no temperature. It answered in 130 tokens with 0 thinking. The run was refused up front: one experiment is $6.55 to $68.72. Spent $0.0045, ledger = reply.
+- **Sonnet 5.5 at its first default** (between_tools, tool auto, 64 tokens). It wrote all 64 tokens on the probe record three times. The probe refused the run naming `--target-max-tokens 512`, and that finding is the fix above.
+- **Sonnet 5.5 after the fix.**
+  - At $4 the probe answered in 113 of 512 tokens, and the run was refused up front (it needs $4.13).
+  - At $6, one iteration: 1,582 calls, 793,145 tokens in, 164,229 out, $3.23, the ledger equal to the replies.
+  - Every call was `between_tools`, tool auto, strict, 512 tokens, no temperature. Answers had a median of 107 tokens and a max of 244: 1,577 through the tool, 5 in text.
+  - f1 went from 0.819 to 0.838 on the whole holdout. The run stopped by the budget after its experiment ("cannot pay for another experiment of about 1,484 calls").
+  - Serving: about $1,471 a month at 1,000 requests an hour, against $62 for Haiku 5.5 at a similar score.
+- **Spend:** Anthropic about $5.60 in all on Dec 9, of Tony's $15.
+
+**Review.**
+- A skeptic found 6 problems, all fixed with tests that fail without the fix. They were:
+  - a cached probe refusal judged wrong on a re-run;
+  - a pre-Day-8 notebook's Haiku 4.5 request (documented, since a kernel has no record);
+  - the cut hint naming an effort the model cannot lower;
+  - the no-record message on the public address;
+  - the Claude worst-case sizing with no probe tokens;
+  - a stale retirement date.
+- The live Sonnet 5.5 cut gave the think-room fix.
+
+**Not in this PR:** OpenAI and Groq effort, the Responses API and the Fast tier (Day 10); the model screen (Day 9).
+
+**Tests:** 3,821 pass in .venv and 3,774 in the CI-like fresh install (anthropic 1.17, openai 3.66). mypy strict and ruff are clean; `ruff --preview` has no new hits against main.
+
 ### 2026-12-09 | Sprint 5 Day 8a | Every prompt on a balanced sample, the top 2 checked, the settings as data, and a probe call
 
 **Task:** Day 8a of v0.7 (the Tue Dec 8 row, built Dec 8 and 9). From the plan gate of Dec 7 and 8, `plans/v07-day8-readout-2026-12-07.md`; PR #93. Tony approved every recommended call on Dec 8, and set the rest as the build went: (B) every variant scored on 100 label-balanced training records, a close call extended up to 10% of the rows, 200 to 500, and the change judged by the final holdout score at an equal call budget, not by calls saved; then on Dec 9, after the first replay, his own rule in place of B: every variant ranked on the base sample and `best()` checking the top 2 on a second chunk of the same size, the higher score on both chunks winning; the sizes max(100, 10% of the training rows), grown to 5 of every label, the check twice that; no ceiling but the training rows; every candidate judged on the whole holdout, `--loop-holdout` an opt-in slice; one probe call before the baseline on every provider, counted, its tokens sizing the estimate; the call settings as one object, in the cache key only where they differ from Day 7's request, with `--target-max-tokens` and `--target-effort` (`none` only until 8b); temperature never sent to Claude. The live checks then moved three things, below.
