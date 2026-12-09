@@ -6,8 +6,8 @@ and no dollars, and `--tuning-budget` is refused.
 
 A run that picks its model prices every model a provider lists from the same pages,
 each page fetched once and all of them at the same time, and reads what each model's
-own docs page says of it: whether it reasons before it answers, moderates, calls
-tools, or is open to verified organizations only.
+own docs page says of it: whether it is a reasoning model, moderates, calls tools,
+or is open to verified organizations only.
 """
 
 from __future__ import annotations

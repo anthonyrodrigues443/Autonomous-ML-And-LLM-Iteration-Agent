@@ -705,10 +705,20 @@ def _claude_listed(provider: Provider, timeout: float) -> list[Listed]:
         base_url=provider.base_url or "", api_key=provider.api_key or "", timeout=timeout
     )
     return [
-        Listed(str(card["id"]), created=_when(card.get("created_at")), card=card)
+        Listed(str(card["id"]), created=_released(card.get("created_at")), card=card)
         for card in cards
         if isinstance(card.get("id"), str)
     ]
+
+
+# The Models API may set an epoch value when a release date is unknown.
+_FIRST_RELEASE_YEAR = 2000
+
+
+def _released(value: object) -> datetime | None:
+    """A Claude card's release date, None where the card gives none it knows."""
+    when = _when(value)
+    return when if when is not None and when.year >= _FIRST_RELEASE_YEAR else None
 
 
 # How each wire says which models it serves. The call is looked up when it is made.

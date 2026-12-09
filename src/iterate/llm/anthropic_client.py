@@ -156,8 +156,10 @@ class AnthropicClient:
         for free on the model's own tokenizer, the tool prompt it adds included."""
         params = self._request(messages, tools=tools, max_tokens=max_tokens)
         counted = {key: value for key, value in params.items() if key in _COUNTED}
-        found = self._client.messages.count_tokens(**counted)
-        return int(found.input_tokens)
+        return int(self._count(counted).input_tokens)
+
+    def close(self) -> None:
+        self._client.close()
 
     def _request(
         self,
@@ -207,6 +209,15 @@ class AnthropicClient:
     )
     def _create(self, params: dict[str, Any]) -> Any:
         return self._client.messages.create(**params)
+
+    @retry(
+        retry=retry_if_exception(_worth_retrying),
+        stop=stop_after_attempt(3),
+        wait=_wait,
+        reraise=True,
+    )
+    def _count(self, params: dict[str, Any]) -> Any:
+        return self._client.messages.count_tokens(**params)
 
     @staticmethod
     def _to_message(m: Message) -> dict[str, Any]:
@@ -340,7 +351,10 @@ def count_tokens(
     client = AnthropicClient(
         model=model, api_key=api_key, base_url=base_url, timeout=timeout, settings=settings
     )
-    return client.count_tokens(messages, tools=tools, max_tokens=settings.max_tokens)
+    try:
+        return client.count_tokens(messages, tools=tools, max_tokens=settings.max_tokens)
+    finally:
+        client.close()
 
 
 __all__ = [

@@ -93,3 +93,16 @@ def test_the_worst_claude_call_holds_opus_4_7s_tool_prompt() -> None:
     Claude's; a worst case sized under it was sized under its price."""
     assert tuning.CLAUDE_TOOL_PROMPT_AT_MOST >= 804
     assert tuning.claude_tokens_in_at_most(100) == pytest.approx(100 * 1.35 + 804)
+
+
+def test_the_dearest_by_what_it_needs_alone_goes_first_not_by_its_rest() -> None:
+    a = ScreenShare("a", 0.0001, 0.0099, 0.01, 1.0)
+    b = ScreenShare("b", 0.01, 0.99, 1.0, 0.5)
+    assert b.alone > a.alone
+    assert a.rest > b.rest
+    assert [share.name for share in fit_screen([a, b], 1.5)[1]] == ["b"]
+
+
+def test_a_free_candidate_is_never_left_out_whatever_was_spent() -> None:
+    gemma = ScreenShare("gemma", 0.0, 0.0, 0.0, 0.0, free=True)
+    assert fit_screen([gemma], 0.5, spent=0.6) == ([gemma], [])

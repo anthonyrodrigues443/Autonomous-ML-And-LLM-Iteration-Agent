@@ -124,7 +124,7 @@ def test_providers_with_no_target_model_screen_the_models_they_serve(
         in text
     )
     assert (
-        "left out before any call: ollama nomic-embed-text:latest: Ollama says it cannot write text or call a tool"
+        "left out before any probe: ollama nomic-embed-text:latest: Ollama says it cannot write text or call a tool"
         in text
     )
     assert (
@@ -132,6 +132,7 @@ def test_providers_with_no_target_model_screen_the_models_they_serve(
     )
     assert "probe of ollama qwen3:14b: 1 call on a training record" in text
     assert "the screen that picks among them is not built yet; pin one with --target-model" in text
+    assert "The probes made 2 calls, with no API fees." in text
     assert [m for _, m, _ in built["models"].built] == ["gemma4:12b", "qwen3:14b"]
     assert built["loop"].get("target") is None
 
@@ -203,9 +204,69 @@ def test_a_name_no_allowed_provider_serves_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     result, _, _ = _screen(tmp_path, monkeypatch, ["--target-model", "gemma4:12b,llama9", *_OLLAMA])
-    assert "--target-model names llama9, which none of ollama serves this key" in _refused(
-        result, tmp_path
+    assert (
+        "--target-model names llama9, which ollama does not serve this key. Check the names "
+        "in each provider's model list"
+    ) in _refused(result, tmp_path)
+
+
+def test_a_name_meant_for_a_provider_whose_list_was_not_read_is_called_unchecked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result, _, _ = _screen(
+        tmp_path,
+        monkeypatch,
+        [
+            *["--providers", "anthropic,openai", "--tuning-budget", "1"],
+            *["--target-model", "claude-haiku-5-5,gpt-4.1-mini"],
+        ],
+        env={"ANTHROPIC_API_KEY": "sk-ant", "OPENAI_API_KEY": "sk-o"},
+        lists={"broken": ("anthropic",)},
     )
+    text = _refused(result, tmp_path)
+    assert "anthropic left out: its model list could not be read (ConnectError)" in text
+    assert (
+        "--target-model names claude-haiku-5-5, which openai does not serve this key; "
+        "anthropic could not be checked, its model list or price page unread. Run again, or "
+        "check the names in each provider's model list"
+    ) in text
+
+
+def test_names_no_provider_could_be_read_for_are_called_unchecked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result, _, _ = _screen(
+        tmp_path,
+        monkeypatch,
+        [
+            *["--providers", "anthropic", "--tuning-budget", "1"],
+            *["--target-model", "claude-haiku-5-5,claude-opus-5"],
+        ],
+        env={"ANTHROPIC_API_KEY": "sk-ant"},
+        lists={"broken": ("anthropic",)},
+    )
+    assert (
+        "--target-model names claude-haiku-5-5, claude-opus-5, which could not be checked: "
+        "anthropic left out, its model list or price page unread. Run again, or check the "
+        "names in each provider's model list"
+    ) in _refused(result, tmp_path)
+
+
+@pytest.mark.parametrize("named", ["gemma4:12b,", "gemma4:12b, gemma4:12b"])
+def test_one_name_with_commas_pins_that_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, named: str
+) -> None:
+    result, built, text = _screen(tmp_path, monkeypatch, ["--target-model", named, *_OLLAMA])
+    assert result.exit_code == 0, result.output
+    assert "model screen" not in text
+    assert "model under test: ollama gemma4:12b at http://localhost:11434" in text
+    assert built["model"] == "gemma4:12b"
+    assert built["loop"]["target"].name == "prompt ollama/gemma4:12b"
+
+
+def test_commas_and_no_name_are_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    result, _, _ = _screen(tmp_path, monkeypatch, ["--target-model", " , ", *_OLLAMA])
+    assert "--target-model names no model" in _refused(result, tmp_path)
 
 
 def test_a_screen_refuses_one_address_for_every_model(
@@ -317,7 +378,7 @@ def test_the_serving_floor_leaves_out_a_model_for_free(
     text = " ".join(_plain(result.output).split())
     assert result.exit_code == 0, result.output
     assert (
-        "left out before any call: openai gpt-4o: even at its fewest tokens it serves for "
+        "left out before any probe: openai gpt-4o: even at its fewest tokens it serves for "
         "about $32.85 a month at 1,000 requests an hour, above your --serving-budget of $30"
     ) in text
     # The ones left were probed; two then were over at the tokens their probes measured.
@@ -334,6 +395,24 @@ def test_the_serving_floor_leaves_out_a_model_for_free(
         "calls to the model under test and 2 calls, $0.000605, to probe 2 other models before "
         "this one was chosen; $0.000643 of $5 in all"
     ) in text
+
+
+def test_a_serving_budget_alone_leaves_out_a_model_with_no_live_price(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result, _, text = _screen(
+        tmp_path,
+        monkeypatch,
+        [
+            *["--providers", "ollama,anthropic", "--serving-budget", "1000"],
+            *["--target-model", "claude-haiku-5-5,gemma4:12b"],
+        ],
+        env={"ANTHROPIC_API_KEY": "sk-ant"},
+        down=("haiku-5-5",),
+    )
+    assert result.exit_code == 0, result.output
+    assert "anthropic claude-haiku-5-5: no live price (" in text
+    assert "so no budget can count it" in text
 
 
 def test_when_no_model_fits_the_serving_budget_the_run_is_refused_before_any_call(
@@ -364,7 +443,7 @@ def test_the_tuning_budget_leaves_out_the_dearest_first_with_its_figure(
         env={"ANTHROPIC_API_KEY": "sk-ant"},
     )
     assert result.exit_code in (0, 1), result.output
-    assert "left out before any call: anthropic claude-opus-5-5: needs about $" in text
+    assert "left out before any probe: anthropic claude-opus-5-5: needs about $" in text
     assert "and beside the others your --tuning-budget of $0.60 cannot carry it" in text
     assert "claude-opus-5-5" not in [m for _, m, _ in built["models"].built]
 
@@ -411,8 +490,16 @@ def test_a_probe_cut_at_the_cap_is_asked_again_with_room_to_think(
     )
     assert [r["max_tokens"] for r in cut.requests] == [64, 512]
     assert "100 tokens out of 512" in text
-    # Chosen, it is asked at 512 from here on.
+    # Chosen, it is asked at 512 from here on, and its spend is sized at 512.
     assert built["loop"]["target"].settings.max_tokens == 512
+    conn = sqlite3.connect(tmp_path / ".iterate" / "prompt-answers.db")
+    try:
+        priced = conn.execute("SELECT max_tokens FROM tuning_prices").fetchall()
+        run = conn.execute("SELECT max_tokens FROM tuning_runs").fetchall()
+    finally:
+        conn.close()
+    assert priced == [(512,)]
+    assert run == [(512,)]
 
 
 def test_a_cut_probe_with_the_cap_named_is_left_out_not_asked_again(
@@ -449,7 +536,7 @@ def test_every_probe_failing_refuses_the_run_with_what_the_probes_spent(
     assert result.exit_code == 2, result.output
     text = " ".join(_plain(result.output).split())
     assert "no model is left to pick from: ollama nomic-embed-text:latest" in text
-    assert "The probes made 0 calls, with nothing to count." in text
+    assert "The probes made 0 calls, so nothing was spent." in text
     assert not (tmp_path / ".iterate" / "runs").exists()
 
 
@@ -465,7 +552,9 @@ def test_a_paid_probe_that_fails_counts_once_among_the_models_listed(
         models=_Models(**{"deepseek-v4-pro": broken}),
     )
     assert result.exit_code == 0, result.output
-    assert "left out by its probe: deepseek deepseek-v4-pro: probe: deepseek deepseek-v4-pro" in text
+    assert (
+        "left out by its probe: deepseek deepseek-v4-pro: probe: deepseek deepseek-v4-pro" in text
+    )
     assert "chosen: deepseek deepseek-flash, the one model left of 2 listed" in text
     assert built["model"] == "deepseek-flash"
 
@@ -491,11 +580,19 @@ def test_one_providers_spend_limit_leaves_its_models_out_and_the_rest_go_on(
         "was not sent: the provider says this account's spend limit is reached "
         "(HTTP 429: insufficient_quota). The probe spent nothing."
     )
-    assert f"left out by its probe: deepseek deepseek-flash: the probe, one call to deepseek deepseek-flash on a training record, {limit}" in text
+    assert (
+        f"left out by its probe: deepseek deepseek-flash: the probe, one call to deepseek deepseek-flash on a training record, {limit}"
+        in text
+    )
     # DeepSeek's other model is never sent its probe; Ollama's is asked as before.
-    assert f"left out by its probe: deepseek deepseek-v4-pro: the probe, one call to deepseek deepseek-v4-pro on a training record, {limit}" in text
+    assert (
+        f"left out by its probe: deepseek deepseek-v4-pro: the probe, one call to deepseek deepseek-v4-pro on a training record, {limit}"
+        in text
+    )
     assert pro.requests == []
-    assert "probe of ollama gemma4:12b: 1 call on a training record, 33 tokens out of 64, free" in text
+    assert (
+        "probe of ollama gemma4:12b: 1 call on a training record, 33 tokens out of 64, free" in text
+    )
     assert "chosen: ollama gemma4:12b, the one model left of 3 listed" in text
     assert built["model"] == "gemma4:12b"
     # The model chosen does not inherit the other provider's stop.
@@ -535,6 +632,30 @@ def test_the_spend_line_is_the_chosen_models_and_names_what_the_other_probes_spe
     assert kept["tuning"]["counts"] == (
         "calls to the model under test, and the probes of the other models before it was chosen"
     )
+
+
+def test_the_measured_fit_counts_what_the_probes_spent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fits: list[tuple[float, bool]] = []
+    real = cli_module._fit_tuning
+
+    def fit(free: Any, shares: Any, budget: float, **kw: Any) -> None:
+        fits.append((kw.get("spent", 0.0), kw.get("probed", False)))
+        real(free, shares, budget, **kw)
+
+    monkeypatch.setattr(cli_module, "_fit_tuning", fit)
+    result, _, _ = _screen(
+        tmp_path,
+        monkeypatch,
+        ["--providers", "deepseek", "--tuning-budget", "2"],
+        env={"DEEPSEEK_API_KEY": "sk-d"},
+    )
+    _stopped(result, tmp_path)
+    probes = (120 * 0.3 + 33 * 1.2) / 1e6 + (120 * 1.32 + 33 * 3.96) / 1e6
+    assert fits[0] == (0.0, False)
+    assert fits[1][1] is True
+    assert fits[1][0] == pytest.approx(probes)
 
 
 def test_the_interim_stop_shows_each_model_left_and_closes_the_spend(
@@ -710,9 +831,9 @@ def test_a_claude_screen_prunes_older_models_on_what_a_record_costs(
         env={"ANTHROPIC_API_KEY": "sk-ant"},
     )
     text = _stopped(result, tmp_path)
-    assert "left out before any call: anthropic claude-opus-4-7: an older opus model: " in text
+    assert "left out before any probe: anthropic claude-opus-4-7: an older opus model: " in text
     assert (
-        "left out before any call: anthropic claude-haiku-4-5-20251001: an older haiku model: claude-haiku-5-5 costs no more"
+        "left out before any probe: anthropic claude-haiku-4-5-20251001: an older haiku model: claude-haiku-5-5 costs no more"
         in text
     )
     probed = sorted(m for _, m, _ in built["models"].built)
@@ -749,7 +870,7 @@ def test_anthropics_free_count_is_sent_the_probes_record_and_said_before_it(
 
     monkeypatch.setattr(factory, "count_tokens", counting)
     haiku = _ProbeClient(model="claude-haiku-5-5")
-    result, _, text = _screen(
+    result, _, _ = _screen(
         tmp_path,
         monkeypatch,
         [
@@ -759,7 +880,7 @@ def test_anthropics_free_count_is_sent_the_probes_record_and_said_before_it(
         env={"ANTHROPIC_API_KEY": "sk-ant"},
         models=_Models(**{"claude-haiku-5-5": haiku}),
     )
-    assert result.exit_code == 0, result.output
+    text = _stopped(result, tmp_path)
     assert len(sent) == 4
     assert set(sent) == {request["user"] for request in haiku.requests}
     assert all(said_first)
@@ -767,7 +888,76 @@ def test_anthropics_free_count_is_sent_the_probes_record_and_said_before_it(
         "Anthropic's free token count gets 1 training record, the one the probes send, to "
         "price a record on each of 2 Claude models, the label never sent"
     ) in text
-    assert "anthropic, 1 training record to its model and to its free token count" in text
+    assert (
+        "anthropic, 1 training record to each of its 2 models and to its free token count"
+    ) in text
+
+
+def _sized_calls(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """The first size each candidate's share is reckoned at, by model."""
+    sized: dict[str, Any] = {}
+    real = cli_module._sized
+
+    def spy(records: Any, **kw: Any) -> Any:
+        sized.setdefault(kw["plan"].model, kw)
+        return real(records, **kw)
+
+    monkeypatch.setattr(cli_module, "_sized", spy)
+    return sized
+
+
+def test_a_claude_share_is_sized_from_its_count_and_its_request_shape(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from iterate.core import tuning
+
+    _counted(monkeypatch)
+    sized = _sized_calls(monkeypatch)
+    result, _, _ = _screen(
+        tmp_path,
+        monkeypatch,
+        [
+            *["--providers", "anthropic", "--tuning-budget", "50"],
+            *["--target-model", "claude-haiku-5-5,claude-haiku-4-5,claude-sonnet-5-5"],
+        ],
+        env={"ANTHROPIC_API_KEY": "sk-ant"},
+    )
+    _stopped(result, tmp_path)
+    new, old = sized["claude-haiku-5-5"], sized["claude-haiku-4-5-20251001"]
+    # Each counted on its own tokenizer, not both at the densest guess.
+    assert new["in_factor"] != pytest.approx(old["in_factor"])
+    assert new["answer"] == tuning.ASSUMED_ANSWER_CLAUDE_FORCED
+    assert sized["claude-sonnet-5-5"]["answer"] == tuning.ASSUMED_ANSWER_AUTO
+
+
+def test_a_claude_models_price_row_is_sized_from_its_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from iterate.core import spend
+
+    _counted(monkeypatch)
+    opened: list[Any] = []
+    real = spend.SpendLedger.open.__func__  # type: ignore[attr-defined]
+
+    def open_(cls: Any, *a: Any, **kw: Any) -> Any:
+        opened.append(kw.get("prices"))
+        return real(cls, *a, **kw)
+
+    monkeypatch.setattr(spend.SpendLedger, "open", classmethod(open_))
+    result, _, _ = _screen(
+        tmp_path,
+        monkeypatch,
+        [
+            *["--providers", "anthropic", "--tuning-budget", "50"],
+            *["--target-model", "claude-haiku-5-5,claude-haiku-4-5"],
+        ],
+        env={"ANTHROPIC_API_KEY": "sk-ant"},
+    )
+    _stopped(result, tmp_path)
+    rows = {row.model: row.in_factor for row in opened[0]}
+    assert rows["claude-haiku-5-5"] is not None
+    assert rows["claude-haiku-4-5-20251001"] is not None
+    assert rows["claude-haiku-5-5"] != pytest.approx(rows["claude-haiku-4-5-20251001"])
 
 
 def test_claude_models_the_serving_floor_leaves_out_are_never_counted(
@@ -791,7 +981,7 @@ def test_claude_models_the_serving_floor_leaves_out_are_never_counted(
     assert built["models"].built == []
 
 
-def test_a_count_that_fails_keeps_every_claude_model(
+def test_a_count_that_fails_keeps_every_claude_model_and_says_so(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     result, built, _ = _screen(
@@ -799,15 +989,84 @@ def test_a_count_that_fails_keeps_every_claude_model(
         monkeypatch,
         [
             *["--providers", "anthropic", "--tuning-budget", "50"],
-            *["--target-model", "claude-haiku-4-5,claude-haiku-5-5"],
+            *["--serving-budget", "100000"],
         ],
         env={"ANTHROPIC_API_KEY": "sk-ant"},
     )
-    _stopped(result, tmp_path)
-    assert sorted(m for _, m, _ in built["models"].built) == [
-        "claude-haiku-4-5-20251001",
-        "claude-haiku-5-5",
-    ]
+    text = _stopped(result, tmp_path)
+    probed = [m for _, m, _ in built["models"].built]
+    assert {"claude-opus-4-5-20251101", "claude-haiku-4-5-20251001", "claude-opus-5"} <= set(probed)
+    assert "an older" not in text
+    assert (
+        "as their free token counts did not answer, so they were not weighed against the "
+        "other models of their lines"
+    ) in text
+
+
+def test_claude_models_the_run_names_are_counted_and_none_left_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _counted(monkeypatch)
+    result, built, _ = _screen(
+        tmp_path,
+        monkeypatch,
+        [
+            *["--providers", "anthropic", "--tuning-budget", "50"],
+            *["--target-model", "claude-opus-4-6,claude-opus-5"],
+        ],
+        env={"ANTHROPIC_API_KEY": "sk-ant"},
+    )
+    text = _stopped(result, tmp_path)
+    assert sorted(m for _, m, _ in built["models"].built) == ["claude-opus-4-6", "claude-opus-5"]
+    assert "an older opus model" not in text
+    assert "free token count gets 1 training record" in text
+
+
+def test_a_paid_screen_with_no_tuning_budget_is_refused_before_any_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from iterate.llm import factory
+
+    counted: list[str] = []
+    monkeypatch.setattr(
+        factory, "count_tokens", lambda provider, model, *a, **kw: counted.append(model) or 0
+    )
+    result, built, _ = _screen(
+        tmp_path,
+        monkeypatch,
+        ["--providers", "anthropic"],
+        env={"ANTHROPIC_API_KEY": "sk-ant"},
+    )
+    text = _refused(result, tmp_path)
+    assert "a run that picks its model asks each of 17 candidates" in text
+    assert "only --tuning-budget bounds it" in text
+    assert counted == []
+    assert "free token count" not in text
+    assert built["models"].built == []
+
+
+def test_the_count_line_names_only_the_claude_models_it_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from iterate.llm import factory
+
+    counted: list[str] = []
+    monkeypatch.setattr(
+        factory, "count_tokens", lambda provider, model, *a, **kw: counted.append(model) or 0
+    )
+    result, _, _ = _screen(
+        tmp_path,
+        monkeypatch,
+        ["--providers", "anthropic", "--target-model", "claude-haiku-5-5,claude-sonnet-5-5"],
+        env={"ANTHROPIC_API_KEY": "sk-ant"},
+        down=("haiku-5-5", "sonnet-5-5"),
+    )
+    text = _stopped(result, tmp_path)
+    assert counted == []
+    assert "free token count" not in text
+    assert "anthropic claude-haiku-5-5 (not priced)" in text
+    # Billed at no price iterate could read, the probes' calls are not called free.
+    assert "The probes made 2 calls, with no live price to count it." in text
 
 
 def test_settings_a_candidate_refuses_leave_it_out_and_the_rest_go_on(
@@ -824,7 +1083,7 @@ def test_settings_a_candidate_refuses_leave_it_out_and_the_rest_go_on(
     )
     assert result.exit_code == 0, result.output
     assert (
-        "left out before any call: anthropic claude-opus-5-5: --target-effort none: this model "
+        "left out before any probe: anthropic claude-opus-5-5: --target-effort none: this model "
         "cannot turn its thinking off; the lowest effort it takes is low"
     ) in text
     assert built["model"] == "claude-haiku-5-5"
@@ -933,6 +1192,41 @@ def test_a_model_of_the_same_name_on_another_provider_is_another_models_spend() 
     ]
 
 
+def test_a_probes_cost_is_its_own_providers_for_a_model_two_providers_serve(
+    tmp_path: Path,
+) -> None:
+    from iterate.core.prompt_runtime import AnswerCache
+    from iterate.core.spend import PriceRow, SpendLedger
+
+    groq, together = "groq|api.groq.com/openai/v1", "together|api.together.xyz/v1"
+    model = "openai/gpt-oss-20b"
+    ledger = SpendLedger.open(
+        AnswerCache(tmp_path / "a.db"),
+        "r",
+        provider="",
+        model="",
+        usd_per_1m_in=None,
+        usd_per_1m_out=None,
+        prices_read_on=None,
+        budget_usd=1.0,
+        cap_usd=1.0,
+        reserve_usd=0.0,
+        call_usd=None,
+        prices=[
+            PriceRow(groq, model, "groq", 0.075, 0.30),
+            PriceRow(together, model, "together", 0.05, 0.20),
+        ],
+    )
+    try:
+        ledger.record(groq, model, 1000, 100)
+        ledger.record(together, model, 1000, 100)
+        assert cli_module._spend_of(ledger, together, model)[1] == pytest.approx(
+            (1000 * 0.05 + 100 * 0.20) / 1e6
+        )
+    finally:
+        ledger.close()
+
+
 def test_the_measured_fit_names_no_probe_for_a_model_already_probed() -> None:
     from iterate.core import tuning
     from iterate.core.candidates import Candidate, Found
@@ -955,6 +1249,28 @@ def test_the_measured_fit_names_no_probe_for_a_model_already_probed() -> None:
     assert [seat.name for seat in free.seats] == ["deepseek deepseek-flash"]
 
 
+def test_config_says_a_run_that_picks_does_not_read_the_exported_target_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from typer.testing import CliRunner
+
+    from iterate import userconfig
+    from iterate.cli import app
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("ITERATE_TARGET_API_KEY", "sk-the-one-model")
+    runner = CliRunner(env={"COLUMNS": "1000"})
+    unlisted = " ".join(_plain(runner.invoke(app, ["config"]).output).split())
+    assert "the next prompt run sends it as the key of the model under test" in unlisted
+    userconfig.save_user_config({"backend": "ollama"}, allowed=("ollama", "deepseek"), providers={})
+    listed = " ".join(_plain(runner.invoke(app, ["config"]).output).split())
+    assert "the next prompt run sends it" not in listed
+    assert (
+        "a prompt run that pins one model with --target-model sends it as that model's key, "
+        "in place of the ones above; a run that picks its model does not read it"
+    ) in listed
+
+
 def test_setup_and_config_say_a_run_with_no_target_model_sends_records_to_each_provider(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -968,16 +1284,21 @@ def test_setup_and_config_say_a_run_with_no_target_model_sends_records_to_each_p
     assert setup.exit_code == 0, setup.output
     said = " ".join(_plain(setup.output).split())
     assert (
-        "A prompt run sends training records to the providers on this list. With no "
-        "--target-model, --target-backend or address for one model under test, it tries "
-        "every model on them that fits your budgets, so each one's provider gets records; "
-        "--target-model sends them to its own provider only."
+        "A prompt run sends your records, training and holdout, to the provider of the model "
+        "under test, and only a provider on this list can be one. With no --target-model, "
+        "--target-backend or address for one model under test, it tries every model on the "
+        "list that fits your budgets: each one's provider gets training records, and the "
+        "holdout goes only to the model chosen. One --target-model sends them to its own "
+        "provider only; --target-model a,b,c tries those names on every provider here that "
+        "serves one. The harness, --backend, is apart from this list."
     ) in said
     assert "keep ollama on the list" not in said
     saved = (tmp_path / "iterate" / "config.toml").read_text()
     assert (
-        "# prompt runs: the only providers that get records; with no --target-model,\n"
-        "# --target-backend or --target-base-url a run picks its model among theirs"
+        "# prompt runs: the only providers the model under test comes from, so the\n"
+        "# only ones a run that picks sends records to; with no --target-model,\n"
+        "# --target-backend or --target-base-url a run picks its model among theirs.\n"
+        "# The harness (--backend) is apart from this list"
     ) in saved
     config = " ".join(_plain(runner.invoke(app, ["config"]).output).split())
     assert (

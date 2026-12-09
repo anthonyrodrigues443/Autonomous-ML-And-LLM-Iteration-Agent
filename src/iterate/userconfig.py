@@ -198,8 +198,10 @@ def save_user_config(
         names = ", ".join(_quoted(n) for n in _names(listed))
         lines += [
             "",
-            "# prompt runs: the only providers that get records; with no --target-model,",
-            "# --target-backend or --target-base-url a run picks its model among theirs",
+            "# prompt runs: the only providers the model under test comes from, so the",
+            "# only ones a run that picks sends records to; with no --target-model,",
+            "# --target-backend or --target-base-url a run picks its model among theirs.",
+            "# The harness (--backend) is apart from this list",
         ]
         lines += ["[prompt]", f"allowed = [{names}]"]
     for name in sorted(entries):

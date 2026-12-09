@@ -351,3 +351,100 @@ def test_ask_weighs_its_pass_at_the_model_it_asks(tmp_path: Path) -> None:
     # At Sonnet's average the same 20 calls would not have been admitted.
     with pytest.raises(PassTooBig):
         kernel.admit(20, None, scope=CLAUDE, model=SONNET.model)
+
+
+GROQ = "groq|api.groq.com/openai/v1"
+TOGETHER = "together|api.together.xyz/v1"
+
+
+def test_one_model_two_providers_serve_is_priced_at_each_ones_row(tmp_path: Path) -> None:
+    model = "openai/gpt-oss-20b"
+    groq = PriceRow(GROQ, model, "groq", 0.075, 0.30)
+    together = PriceRow(TOGETHER, model, "together", 0.05, 0.20)
+    ledger = _open(tmp_path / "a.db", groq, together)
+    ledger.record(GROQ, model, 1000, 100)
+    ledger.record(TOGETHER, model, 1000, 100)
+    by_scope = {row["scope"]: row["usd"] for row in ledger.totals()["by_model"]}
+    assert by_scope == {
+        GROQ: pytest.approx(_usd(1000, 100, groq)),
+        TOGETHER: pytest.approx(_usd(1000, 100, together)),
+    }
+
+
+def test_choose_prices_the_run_at_the_chosen_model_before_any_call(tmp_path: Path) -> None:
+    ledger = _open(tmp_path / "a.db", HAIKU, MINI)
+    ledger.choose(OPENAI, MINI.model)
+    assert ledger.totals()["usd"] == pytest.approx(0.0)
+
+
+def test_an_unchosen_model_with_no_calls_has_no_average_of_the_runs(tmp_path: Path) -> None:
+    ledger = SpendLedger.open(
+        AnswerCache(tmp_path / "a.db"),
+        uuid.uuid4().hex,
+        provider="",
+        model="",
+        usd_per_1m_in=None,
+        usd_per_1m_out=None,
+        prices_read_on=None,
+        budget_usd=None,
+        cap_usd=None,
+        reserve_usd=0.0,
+        call_usd=0.01,
+        prices=[HAIKU, SONNET],
+    )
+    ledger.choose(CLAUDE, HAIKU.model)
+    assert ledger.average_call_usd(CLAUDE, SONNET.model) is None
+
+
+class _Never:
+    """A client that must not be called."""
+
+    calls = 0
+
+    def __init__(self, *a: Any, **kw: Any) -> None:
+        self.model = "x"
+
+    def chat(self, *a: Any, **kw: Any) -> Any:
+        _Never.calls += 1
+        raise AssertionError("called")
+
+
+def _ask(path: Path, ledger: SpendLedger, *, scope: str, model: str, rows: int) -> Any:
+    from iterate.core.prompt_runtime import ask
+    from iterate.core.prompting import Prompt
+
+    _Never.calls = 0
+    return ask(
+        Prompt(system="s", user_template="{t}"),
+        [{"t": f"r{i}"} for i in range(rows)],
+        client_factory=_Never,
+        columns=["t"],
+        labels=["a", "b"],
+        cache=AnswerCache(path),
+        cache_scope=scope,
+        model=model,
+        ledger=ledger,
+        max_workers=1,
+    )
+
+
+def test_ask_admits_a_pass_at_its_own_models_average_before_one_is_chosen(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "a.db"
+    host = _open(path, HAIKU, SONNET, cap=0.02)
+    for _ in range(2):
+        host.record(CLAUDE, SONNET.model, 1000, 100)
+    for _ in range(40):
+        host.record(CLAUDE, HAIKU.model, 600, 30)
+    with pytest.raises(PassTooBig):
+        _ask(path, host, scope=CLAUDE, model=SONNET.model, rows=20)
+    assert _Never.calls == 0
+
+
+def test_ask_checks_the_price_of_the_model_it_asks(tmp_path: Path) -> None:
+    path = tmp_path / "a.db"
+    ledger = _open(path, HAIKU, PriceRow(OPENAI, "gpt-x", "openai", None, None), cap=1.0)
+    with pytest.raises(TuningBudgetSpent, match="no live price"):
+        _ask(path, ledger, scope=OPENAI, model="gpt-x", rows=1)
+    assert _Never.calls == 0

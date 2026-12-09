@@ -139,10 +139,18 @@ def config() -> None:
         typer.echo(f"saved, used when a run names it: {', '.join(saved.held_back)}")
     elif saved.held_back:
         typer.echo(f"saved but not allowed, never called: {', '.join(saved.held_back)}")
-    if exported := (os.environ.get(factory.TARGET_KEY_ENV) or "").strip():
+    if (exported := (os.environ.get(factory.TARGET_KEY_ENV) or "").strip()) and (
+        saved.allowed is None
+    ):
         typer.echo(
             f"{factory.TARGET_KEY_ENV} is exported ({_mask(exported)}): the next prompt run "
             "sends it as the key of the model under test, in place of the ones above"
+        )
+    elif exported:
+        typer.echo(
+            f"{factory.TARGET_KEY_ENV} is exported ({_mask(exported)}): a prompt run that "
+            "pins one model with --target-model sends it as that model's key, in place of "
+            "the ones above; a run that picks its model does not read it"
         )
     path = userconfig.config_path()
     typer.echo(
@@ -300,11 +308,15 @@ def _ask_prompt_providers(
     saved = {} if fresh else userconfig.load_saved_providers()
     before = None if fresh else userconfig.load_prompt_settings().allowed
     console.print(
-        "\n[dim]A prompt run sends training records to the providers on this list. With no "
+        "\n[dim]A prompt run sends your records, training and holdout, to the provider of "
+        "the model under test, and only a provider on this list can be one. With no "
         "--target-model, --target-backend or address for one model under test, it tries "
-        "every model on them that fits your budgets, so each one's provider gets records; "
-        "--target-model sends them to its own provider only. Any other provider is refused, "
-        "and its key is never read.[/dim]"
+        "every model on the list that fits your budgets: each one's provider gets training "
+        "records, and the holdout goes only to the model chosen. One --target-model sends "
+        "them to its own provider only; --target-model a,b,c tries those names on every "
+        "provider here that serves one. The harness, --backend, is apart from this list. "
+        "Any other provider is refused as the model under test, and its key is never "
+        "read.[/dim]"
     )
     while True:
         answer = str(
@@ -876,21 +888,21 @@ def run(
         None,
         "--target-model",
         help="The model whose prompt is being tuned. Separate from the model DRIVING "
-        "the run (--model). Defaults to --model when the model under test runs where the "
-        "harness does (an Ollama harness, or --target-backend equal to --backend); "
-        "needed otherwise. Several names, comma separated, make the run pick among them "
+        "the run (--model). Several names, comma separated, make the run pick among them "
         "on every allowed provider that serves each. Left out, with no --target-backend or "
         "--target-base-url and a list of allowed providers, the run picks among all their "
-        "models.",
+        "models. With no list in force it defaults to --model when the model under test "
+        "runs where the harness does (an Ollama harness, or --target-backend equal to "
+        "--backend), and is needed otherwise.",
     ),
     target_backend: str | None = typer.Option(
         None,
         "--target-backend",
         help="The provider of the model under test: ollama, openai, groq, together, "
-        "deepseek, anthropic, or a server you run (openai-compatible, vllm). Defaults to "
-        "ollama, whatever runs the loop; on an Ollama harness it is called at the "
-        "harness's address, and it is the harness's own model unless --target-model "
-        "names another.",
+        "deepseek, anthropic, or a server you run (openai-compatible, vllm). With no list "
+        "of allowed providers in force it defaults to ollama, whatever runs the loop; on an "
+        "Ollama harness it is called at the harness's address, and it is the harness's own "
+        "model unless --target-model names another.",
     ),
     target_base_url: str | None = typer.Option(
         None,
@@ -1220,6 +1232,8 @@ def run(
     under_test: Provider | None = None
     under_test_model = ""
     settled: UnderTest | None = None
+    if task is not None and target_model is not None and "," in target_model:
+        target_model = _one_or_several(target_model)
     named_by_flags = any(f is not None for f in (target_model, target_backend, target_base_url))
     screen_names = _screen_names(
         task=task,
@@ -2638,6 +2652,15 @@ def _harness_key(
 _FLOOR_CHARS_PER_TOKEN = 6.0
 
 
+def _one_or_several(target_model: str) -> str:
+    """--target-model with commas: one name once the empty and repeated ones are dropped
+    pins that name, several are kept for the screen."""
+    names = list(dict.fromkeys(n.strip() for n in target_model.split(",") if n.strip()))
+    if not names:
+        raise typer.BadParameter("--target-model names no model")
+    return names[0] if len(names) == 1 else target_model
+
+
 def _screen_names(
     *,
     task: str | None,
@@ -2841,7 +2864,6 @@ def _screen_free(
     record costs, and the tuning budget at its share. Every refusal a run that picks can
     earn before a paid call is made here, and the line naming who gets records ends it."""
     from iterate.core import api_prices, candidates, serving
-    from iterate.core.prompt_runtime import _tool_for
     from iterate.llm import factory
 
     names = ", ".join(p.name for p in screen.providers)
@@ -2858,15 +2880,12 @@ def _screen_free(
             budgeted=budgeted,
             pages=api_prices.Pages(),
         )
-    except candidates.KeyRefused as exc:
+    except candidates.KeyRefusedError as exc:
         raise typer.BadParameter(str(exc)) from exc
     for name, why in found.providers_out.items():
         _dim(f"{name} left out: {why}")
     if found.unmatched:
-        raise typer.BadParameter(
-            f"--target-model names {', '.join(found.unmatched)}, which none of {names} "
-            "serves this key. Check the names in each provider's model list"
-        )
+        _refuse_unmatched(found, screen)
     by_name = {p.name: p for p in screen.providers}
     askings: dict[tuple[str, str], _Asking] = {}
 
@@ -2911,65 +2930,125 @@ def _screen_free(
     free = _FreeScreen(screen, found, seats, wall, records, typical)
     if serving_budget is not None:
         _screen_floor(free)
-    claude = [seat for seat in free.seats if seat.candidate.provider == "anthropic"]
-    if claude:
-        # The probe's own record, so the count sends Anthropic nothing the probes do not.
-        lead = claude[0].asking
-        shape = candidates.RecordShape(
-            system=lead.prompt.system,
-            record=lead.prompt.rendered_for(sample.first, lead.columns),
-            tool=_tool_for(lead.labels, lead.numeric, strict=False),
-        )
-        by_seat = {seat.candidate.model: seat for seat in claude}
 
-        def count(candidate: ModelCandidate, messages: list[Any], tools: list[Any]) -> int:
-            seat = by_seat[candidate.model]
-            return factory.count_tokens(
-                seat.asking.under_test,
-                candidate.model,
-                messages,
-                tools=[seat.asking.tool],
-                settings=seat.asking.settings,
+    def shares() -> dict[str, Any]:
+        return {
+            seat.name: _share(
+                free,
+                seat,
+                sample=sample,
+                cache_path=cache_path,
+                max_iterations=max_iterations,
+                patience=patience,
             )
-
-        _dim(
-            "Anthropic's free token count gets 1 training record, the one the probes send, "
-            f"to price a record on each of {len(claude)} Claude model"
-            f"{'' if len(claude) == 1 else 's'}, the label never sent"
-        )
-        counts = candidates.prune_claude(found, shape, count)
-        kept = {c.model for c in found.kept if c.provider == "anthropic"}
-        free.seats = [
-            seat
             for seat in free.seats
-            if seat.candidate.provider != "anthropic" or seat.candidate.model in kept
-        ]
-        for seat in claude:
-            counted = counts.get(seat.candidate.model)
-            seat.counted_in = counted.tokens_in if counted is not None else None
-    shares = {
-        seat.name: _share(
-            free,
-            seat,
-            sample=sample,
-            cache_path=cache_path,
-            max_iterations=max_iterations,
-            patience=patience,
-        )
+        }
+
+    if tuning_budget is None and any(seat.candidate.paid for seat in free.seats):
+        _refuse_unbounded(list(shares().values()), sample=sample)
+    claude = [
+        seat
         for seat in free.seats
-    }
-    paid = [seat for seat in free.seats if seat.candidate.paid]
-    if paid and tuning_budget is None:
-        _refuse_unbounded([shares[seat.name] for seat in free.seats], sample=sample)
+        if seat.candidate.provider == "anthropic"
+        and (row := seat.candidate.price) is not None
+        and row.usd_per_1m_in is not None
+        and row.usd_per_1m_out is not None
+    ]
+    if claude:
+        _count_claude(free, claude, sample=sample, named=bool(screen.names))
     if tuning_budget is not None:
-        _fit_tuning(free, shares, tuning_budget)
+        _fit_tuning(free, shares(), tuning_budget)
     for line in candidates.grouped(found.left_out):
-        _dim(f"left out before any call: {line}")
+        _dim(f"left out before any probe: {line}")
     if not free.seats:
         _refuse_no_candidate(found)
     _dim(f"candidates ({len(free.seats)}): " + "; ".join(_seat_words(seat) for seat in free.seats))
     _dim(_notice_line(free.seats, each=1, counted=bool(claude)))
     return free
+
+
+def _refuse_unmatched(found: Found, screen: _ScreenFrom) -> NoReturn:
+    """--target-model names a model no provider read serves; a provider whose list or
+    price page could not be read is said to be unchecked, not to lack it."""
+    read = [p.name for p in screen.providers if p.name not in found.providers_out]
+    unread = list(found.providers_out)
+    its = "its" if len(unread) == 1 else "their"
+    if not read:
+        said = (
+            f"which could not be checked: {', '.join(unread)} left out, {its} model list or "
+            "price page unread. Run again, or check"
+        )
+    else:
+        said = (
+            f"which {read[0]} does not serve this key"
+            if len(read) == 1
+            else f"which none of {', '.join(read)} serves this key"
+        )
+        said += (
+            f"; {', '.join(unread)} could not be checked, {its} model list or price page "
+            "unread. Run again, or check"
+            if unread
+            else ". Check"
+        )
+    raise typer.BadParameter(
+        f"--target-model names {', '.join(found.unmatched)}, {said} the names in each "
+        "provider's model list"
+    )
+
+
+def _count_claude(free: _FreeScreen, claude: list[_Seat], *, sample: _Sample, named: bool) -> None:
+    """Anthropic's free count of each priced Claude model's cost a record, sent the
+    probe's own record so it gets nothing the probes do not, and the older models it
+    prices out left out unless the run named its models."""
+    from iterate.core import candidates
+    from iterate.core.prompt_runtime import _tool_for
+    from iterate.llm import factory
+
+    lead = claude[0].asking
+    shape = candidates.RecordShape(
+        system=lead.prompt.system,
+        record=lead.prompt.rendered_for(sample.first, lead.columns),
+        tool=_tool_for(lead.labels, lead.numeric, strict=False),
+        typical_chars=len(free.typical) or None,
+    )
+    by_seat = {seat.candidate.model: seat for seat in claude}
+
+    def count(candidate: ModelCandidate, messages: list[Any], tools: list[Any]) -> int:
+        seat = by_seat[candidate.model]
+        return factory.count_tokens(
+            seat.asking.under_test,
+            candidate.model,
+            messages,
+            tools=[seat.asking.tool],
+            settings=seat.asking.settings,
+        )
+
+    _dim(
+        "Anthropic's free token count gets 1 training record, the one the probes send, "
+        f"to price a record on each of {len(claude)} Claude model"
+        f"{'' if len(claude) == 1 else 's'}, the label never sent"
+    )
+    counts = candidates.prune_claude(free.found, shape, count, named=named)
+    kept = {c.model for c in free.found.kept if c.provider == "anthropic"}
+    free.seats = [
+        seat
+        for seat in free.seats
+        if seat.candidate.provider != "anthropic" or seat.candidate.model in kept
+    ]
+    for seat in claude:
+        counted = counts.get(seat.candidate.model)
+        seat.counted_in = counted.tokens_in if counted is not None else None
+    uncounted = [seat.candidate.model for seat in claude if seat.counted_in is None]
+    if len(uncounted) == 1 and not named:
+        _dim(
+            f"anthropic {uncounted[0]}: kept, as its free token count did not answer, so it "
+            "was not weighed against the other models of its line"
+        )
+    elif uncounted and not named:
+        _dim(
+            f"anthropic {', '.join(uncounted)}: kept, as their free token counts did not "
+            "answer, so they were not weighed against the other models of their lines"
+        )
 
 
 def _seat_words(seat: _Seat) -> str:
@@ -3086,7 +3165,7 @@ def _share(
 ) -> Any:
     """A candidate's share of the run, before any call: its call sized from Anthropic's
     free count where one was made, else at its densest for Claude and at the characters
-    for the rest, and its answer at a typical size for its request shape."""
+    for the rest, and its answer at a typical size for its request shape and provider."""
     from iterate.core import tuning
 
     candidate = seat.candidate
@@ -3105,7 +3184,12 @@ def _share(
         in_factor = (tuning.claude_tokens_in_at_most(words) + tuning.TEMPLATE_TOKENS) / guess
     else:
         in_factor = 1.0
-    answer = tuning.ASSUMED_ANSWER_AUTO if asking.settings.tool == "auto" else tuning.ASSUMED_ANSWER
+    if asking.settings.tool == "auto":
+        answer = tuning.ASSUMED_ANSWER_AUTO
+    elif candidate.provider == "anthropic":
+        answer = tuning.ASSUMED_ANSWER_CLAUDE_FORCED
+    else:
+        answer = tuning.ASSUMED_ANSWER
     est = _sized(
         free.records,
         asking=asking,
@@ -3199,7 +3283,7 @@ def _screen_paid(
 
     _ignore_run_folder(Path(get_settings().iterate_runs_dir))
     run = uuid.uuid4().hex
-    ledger = _open_screen_ledger(cache_path, run, free.seats, budget=tuning_budget)
+    ledger = _open_screen_ledger(cache_path, run, free.seats, sample=sample, budget=tuning_budget)
     ctx.call_on_close(ledger.close)
     counted = (
         f", counted under --tuning-budget {tuning.budget_text(tuning_budget)}"
@@ -3211,7 +3295,8 @@ def _screen_paid(
         f"{'' if len(free.seats) == 1 else 's'} on a training record{counted}"
     )
     before = len(free.found.left_out)
-    for seat in list(free.seats):
+    probed = list(free.seats)
+    for seat in probed:
         verdict = _probe_seat(seat, sample, cache_path=cache_path, run=run, ledger=ledger)
         if (
             verdict.cut
@@ -3258,13 +3343,17 @@ def _screen_paid(
         _dim(f"left out by its probe: {line}")
     totals = ledger.totals()
     usd = totals["usd"]
+    if not totals["requests"]:
+        said = ", so nothing was spent."
+    elif usd is not None:
+        said = f", {tuning.small_money(float(usd))} counted in this run's tuning spend."
+    elif all(seat.candidate.free for seat in probed):
+        said = ", with no API fees."
+    else:
+        said = ", with no live price to count it."
     spent = (
         f"The probes made {totals['requests']:,} call{'' if totals['requests'] == 1 else 's'}"
-        + (
-            f", {tuning.small_money(float(usd))} counted in this run's tuning spend."
-            if usd is not None
-            else ", with nothing to count."
-        )
+        + said
     )
     if not free.seats:
         ledger.close()
@@ -3312,12 +3401,23 @@ def _probe_seat(
 
 
 def _open_screen_ledger(
-    cache_path: Path, run: str, seats: list[_Seat], *, budget: float | None
+    cache_path: Path, run: str, seats: list[_Seat], *, sample: _Sample, budget: float | None
 ) -> SpendLedger:
     """The run's spend ledger with one price row for every model it may call: its live
-    price, or no API fees. The run's own row holds no model until one is chosen."""
+    price, or no API fees, and a Claude model's call sized from its free count where one
+    was made. The run's own row holds no model until one is chosen."""
+    from iterate.core import tuning
     from iterate.core.prompt_runtime import AnswerCache, TuningBudgetSpent
     from iterate.core.spend import PriceRow, SpendLedger
+
+    def counted(seat: _Seat) -> float | None:
+        if seat.counted_in is None:
+            return None
+        asking = seat.asking
+        chars = len(asking.prompt.system) + len(
+            asking.prompt.rendered_for(sample.first, asking.columns)
+        )
+        return tuning.in_factor_of(seat.counted_in, chars, asking.tool)
 
     rows = [
         PriceRow(
@@ -3329,6 +3429,7 @@ def _open_screen_ledger(
             prices_read_on=row.read_on if row is not None else None,
             free=seat.candidate.free,
             max_tokens=seat.asking.settings.max_tokens,
+            in_factor=counted(seat),
         )
         for seat in seats
         for row in [None if seat.candidate.free else seat.candidate.price]

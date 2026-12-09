@@ -97,12 +97,9 @@ def test_a_deprecated_claude_keeps_its_date_and_one_retiring_soon_is_left_out(
     assert _why(later, "claude-opus-4-5-20251101") == (
         "retires 2027-01-22, within 30 days; name it in --target-model to try it"
     )
-    # Past its date and still deprecated, it is overdue, not retired: its lifecycle says
-    # when it is.
+    # On its date, still deprecated, it is left out as a pinned run refuses it.
     overdue = _found(monkeypatch, "anthropic", today=date(2027, 1, 22))
-    assert _why(overdue, "claude-opus-4-5-20251101") == (
-        "retirement overdue since 2027-01-22; name it in --target-model to try it"
-    )
+    assert _why(overdue, "claude-opus-4-5-20251101") == "retired on 2027-01-22"
 
 
 def _claude_listed(**card: Any) -> Any:
@@ -123,18 +120,28 @@ def _claude_listed(**card: Any) -> Any:
     return listing
 
 
-def test_an_overdue_claude_that_the_run_names_is_kept_with_a_flag(
+def test_a_claude_past_its_date_is_left_out_named_or_not_as_a_pinned_run_refuses_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from iterate.llm import claude_models
+
     fx.serve_pages(monkeypatch)
-    found = candidates.list_candidates(
-        [_provider("anthropic")],
-        named=["claude-opus-4-5"],
-        today=date(2027, 1, 23),
-        lister=_claude_listed(),
+    for named in (["claude-opus-4-5"], None):
+        found = candidates.list_candidates(
+            [_provider("anthropic")],
+            named=named,
+            today=date(2027, 1, 23),
+            lister=_claude_listed(),
+        )
+        assert "claude-opus-4-5-20251101" not in _kept(found)
+        assert _why(found, "claude-opus-4-5-20251101") == "retired on 2027-01-22"
+    card = next(c for c in fx.claude_cards() if c["id"] == "claude-opus-4-5-20251101")
+    assert card["lifecycle"] == "deprecated"
+    refused = claude_models.retired(
+        "claude-opus-4-5-20251101", claude_models.from_card(card), today=date(2027, 1, 23)
     )
-    assert _kept(found) == ["claude-opus-4-5-20251101"]
-    assert found.kept[0].flags == ("retirement overdue since 2027-01-22",)
+    assert refused is not None
+    assert refused.startswith("Anthropic retired claude-opus-4-5-20251101 on 2027-01-22")
 
 
 def test_a_claude_card_that_says_retired_is_left_out_even_when_named(
@@ -180,8 +187,8 @@ def test_openais_models_that_reason_wait_for_a_later_version(
     found = _found(monkeypatch, "openai")
     for name in ("gpt-6-luna", "gpt-5.4-mini", "o3"):
         assert _why(found, name) == (
-            "reasons before it answers: iterate calls OpenAI's models that reason from a "
-            "later version"
+            "a reasoning model (its page lists reasoning tokens): iterate calls OpenAI's "
+            "reasoning models from a later version"
         )
 
 
@@ -293,6 +300,22 @@ def test_a_model_with_no_live_price_is_left_out_under_a_budget_and_flagged_with_
     assert _why(budgeted, "claude-haiku-5-5").endswith("so no budget can count it")
 
 
+def test_a_row_at_0_on_one_side_only_is_priced() -> None:
+    from iterate.schemas.serving import Host
+
+    row = Host(
+        cloud="together",
+        name="m",
+        kind="api",
+        usd_per_1m_in=0.0,
+        usd_per_1m_out=1.0,
+        source="x",
+        read_on="2026-12-09",
+    )
+    kept = candidates._priced(candidates.Candidate("together", "m", price=row), budgeted=True)
+    assert kept.left_out_because is None
+
+
 def test_a_one_page_provider_whose_page_does_not_answer_is_left_out_whole(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -313,11 +336,50 @@ def test_a_provider_whose_list_cannot_be_read_is_left_out_and_the_rest_go_on(
 def test_a_key_a_provider_refuses_refuses_the_run_naming_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    with pytest.raises(candidates.KeyRefused) as refused:
+    with pytest.raises(candidates.KeyRefusedError) as refused:
         _found(monkeypatch, "deepseek", "openai", refused=("openai",))
     assert str(refused.value).startswith(
         "https://api.openai.com/v1 refused the openai key from the saved config"
     )
+
+
+def test_a_key_together_refuses_refuses_the_run_though_its_list_is_its_page(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with pytest.raises(candidates.KeyRefusedError, match="refused the together key"):
+        _found(monkeypatch, "together", refused=("together",))
+    assert _kept(_found(monkeypatch, "together", broken=("together",)))
+
+
+def test_a_key_refused_where_none_was_saved_says_none_was(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fx.serve_pages(monkeypatch)
+    fx.serve_lists(monkeypatch, refused=("vllm",))
+    with pytest.raises(candidates.KeyRefusedError) as refused:
+        candidates.list_candidates(
+            [_provider("vllm", None, "http://127.0.0.1:8000/v1")], today=DAY_9
+        )
+    assert str(refused.value) == (
+        "http://127.0.0.1:8000/v1 asks for a key and none is saved for vllm: save one with "
+        "`iterate setup`, or pass --providers without it"
+    )
+
+
+def test_an_ollama_that_does_not_answer_says_to_start_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    def down(host: str, timeout: float) -> Any:
+        raise httpx.ConnectError("refused", request=httpx.Request("GET", f"{host}/api/tags"))
+
+    monkeypatch.setattr("iterate.llm.factory._ollama_tags", down)
+    found = candidates.list_candidates([_provider("ollama")], today=DAY_9)
+    assert found.providers_out == {
+        "ollama": "no Ollama server answers at http://localhost:11434 (ConnectError): start "
+        "it with `ollama serve`"
+    }
 
 
 def test_each_lister_is_handed_its_own_providers_key(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -448,41 +510,54 @@ def _settled(monkeypatch: pytest.MonkeyPatch, **lists: Any) -> candidates.Found:
     return found
 
 
-_SIX = [
+_KEPT = [
     "claude-fable-5-2",
     "claude-haiku-5-5",
     "claude-sonnet-5-5",
     "claude-opus-5-5",
     "claude-opus-5",
     "claude-sonnet-5",
+    "claude-opus-4-6",
 ]
 
 
-def test_on_short_records_the_claude_models_a_key_is_served_become_six(
+def test_on_short_records_the_14_claude_models_a_key_is_served_become_7(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Anthropic's counts of Dec 9 on the tweet_irony probe's record. Opus 4.6 costs more
+    than Opus 5 at the starting prompt and less once the prompt has grown as tuning grows
+    it: Opus 5's call 1.8x its start."""
     found = _settled(monkeypatch, without=("claude-mythos",))
     assert len(found.kept) == 14
-    candidates.prune_claude(found, _shape("short"), fx.counter("short"))
-    assert _kept(found) == _SIX
+    costs = candidates.prune_claude(found, _shape("short"), fx.counter("short"))
+    assert _kept(found) == _KEPT
+    opus_5, opus_46 = costs["claude-opus-5"], costs["claude-opus-4-6"]
+    assert opus_5.start < opus_46.start
+    grown = opus_5.growth_chars
+    assert opus_5.start_tokens + opus_5.density * grown == pytest.approx(1.8 * 593)
+    assert opus_5.usd(grown) > opus_46.usd(grown) * (1 + candidates.TIE)
 
 
-def test_with_mythos_listed_its_newest_stays_as_a_seventh_flagged(
+def test_with_mythos_listed_its_newest_stays_beside_them(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """No Mythos card or count was read: the fixtures give Mythos Fable's record and
+    counts under a line of its own."""
     found = _settled(monkeypatch)
     assert len(found.kept) == 17
     candidates.prune_claude(found, _shape("short"), fx.counter("short"))
-    assert sorted(_kept(found)) == sorted([*_SIX, "claude-mythos-5-2"])
-    assert len(found.left_out) == 10
+    assert sorted(_kept(found)) == sorted([*_KEPT, "claude-mythos-5-2"])
+    assert len(found.left_out) == 9
 
 
 def test_on_long_records_opus_4_6s_older_tokenizer_keeps_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     found = _settled(monkeypatch, without=("claude-mythos",))
-    candidates.prune_claude(found, _shape("long"), fx.counter("long"))
-    assert sorted(_kept(found)) == sorted([*_SIX, "claude-opus-4-6"])
+    costs = candidates.prune_claude(found, _shape("long"), fx.counter("long"))
+    assert sorted(_kept(found)) == sorted(_KEPT)
+    # Cheaper than Opus 5 a record even at the starting prompt.
+    assert costs["claude-opus-4-6"].start < costs["claude-opus-5"].start
 
 
 def test_a_pruned_model_is_named_with_the_newer_one_and_both_costs(
@@ -508,12 +583,15 @@ def test_a_model_whose_count_fails_is_kept(monkeypatch: pytest.MonkeyPatch) -> N
 
 
 def test_a_newer_model_within_3_percent_wins_the_tie(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Opus 4.8 and Opus 5 cost within a percent of each other a record."""
+    """On long records Opus 4.6 counts a token more than Opus 4.5 at the same price."""
     found = _settled(monkeypatch, without=("claude-mythos",))
-    costs = candidates.prune_claude(found, _shape("short"), fx.counter("short"))
-    older, newer = costs["claude-opus-4-8"], costs["claude-opus-5"]
-    assert abs(newer.start - older.start) / older.start < candidates.TIE
-    assert "claude-opus-4-8" not in _kept(found)
+    costs = candidates.prune_claude(found, _shape("long"), fx.counter("long"))
+    older, newer = costs["claude-opus-4-5-20251101"], costs["claude-opus-4-6"]
+    assert older.start < newer.start <= older.start * (1 + candidates.TIE)
+    assert _why(found, "claude-opus-4-5-20251101") == (
+        "an older opus model: claude-opus-4-6 costs about the same a record on your data "
+        "(0.1% more at most), and a newer model wins a tie within 3%"
+    )
 
 
 def _opus(model: str, day: int, usd_in: float) -> candidates.Candidate:
@@ -561,9 +639,125 @@ def test_a_tie_is_won_only_by_a_newer_model_still_kept() -> None:
 
     candidates.prune_claude(found, shape, count)
     assert _kept(found) == ["opus-c", "opus-a"]
-    assert _why(found, "opus-b").startswith(
-        "an older opus model: opus-c costs within 3% of it a record on your data"
+    assert _why(found, "opus-b") == (
+        "an older opus model: opus-c costs about the same a record on your data (2.8% more "
+        "at most), and a newer model wins a tie within 3%"
     )
+
+
+def _two(
+    *, older: tuple[int, float], newer: tuple[int, float], usd_out: float = 1.0
+) -> tuple[candidates.Found, Any]:
+    """An older and a newer model of one line at $1 a million tokens in, each counted at
+    its own tool prompt and characters a token."""
+    from dataclasses import replace
+
+    rules = {"opus-old": older, "opus-new": newer}
+    old, new = _opus("opus-old", 1, 1.0), _opus("opus-new", 2, 1.0)
+    priced = [
+        replace(c, price=c.price.model_copy(update={"usd_per_1m_out": usd_out}))
+        for c in (new, old)
+        if c.price is not None
+    ]
+    sent: list[str] = []
+
+    def count(c: Any, messages: list[Any], tools: list[Any]) -> int:
+        sent.append(messages[1].content)
+        tool_prompt, density = rules[c.model]
+        return tool_prompt + round(density * sum(len(m.content) for m in messages))
+
+    count.sent = sent  # type: ignore[attr-defined]
+    return candidates.Found(kept=priced), count
+
+
+def test_the_prune_prices_a_typical_record_and_sends_only_the_probes() -> None:
+    """A newer model with a smaller tool prompt and a denser tokenizer is cheaper on the
+    probe's short record and dearer on a long typical one."""
+    shape = candidates.RecordShape(system="s" * 100, record="r" * 50, tool=_TOOL)
+    found, count = _two(older=(200, 0.25), newer=(100, 0.4))
+    candidates.prune_claude(found, shape, count)
+    assert _kept(found) == ["opus-new"]
+
+    found, count = _two(older=(200, 0.25), newer=(100, 0.4))
+    typical = candidates.RecordShape(**{**shape.__dict__, "typical_chars": 2000})
+    costs = candidates.prune_claude(found, typical, count)
+    assert _kept(found) == ["opus-new", "opus-old"]
+    assert set(count.sent) == {"r" * 50}
+    # The raw count stays the probe record's; the price is the typical record's.
+    assert costs["opus-old"].tokens_in == 200 + round(0.25 * 150)
+    assert costs["opus-old"].start_tokens == pytest.approx(238 + 0.25 * 1950, abs=1)
+
+
+def test_a_newer_model_cheaper_only_at_the_start_leaves_no_older_one_out() -> None:
+    shape = candidates.RecordShape(system="s" * 100, record="r" * 50, tool=_TOOL)
+    found, count = _two(older=(200, 0.2), newer=(100, 0.5), usd_out=0.0)
+    costs = candidates.prune_claude(found, shape, count)
+    old, new = costs["opus-old"], costs["opus-new"]
+    assert new.start < old.start
+    assert new.usd(new.growth_chars) > old.usd(new.growth_chars) * (1 + candidates.TIE)
+    assert _kept(found) == ["opus-new", "opus-old"]
+
+
+def test_a_cheaper_newer_model_asked_another_way_leaves_no_older_one_out() -> None:
+    from dataclasses import replace
+
+    older = _opus("opus-old", 1, 2.0)
+    newer = _opus("opus-new", 2, 1.0)
+    assert newer.settings is not None
+    newer = replace(newer, settings=replace(newer.settings, thinking="adaptive"))
+    assert candidates.thinking_class(newer) != candidates.thinking_class(older)
+    found = candidates.Found(kept=[newer, older])
+    shape = candidates.RecordShape(system="s" * 400, record="r" * 100, tool=_TOOL)
+    candidates.prune_claude(found, shape, lambda c, m, t: len(m[0].content) // 4 + 25)
+    assert _kept(found) == ["opus-new", "opus-old"]
+
+
+def test_the_answer_is_sized_on_the_models_own_tokenizer() -> None:
+    from dataclasses import replace
+
+    model = _opus("opus-a", 1, 1.0)
+    assert model.price is not None
+    model = replace(model, price=model.price.model_copy(update={"usd_per_1m_out": 10.0}))
+    shape = candidates.RecordShape(system="s" * 100, record="r" * 50, tool=_TOOL)
+    cost = candidates.per_record(model, shape, lambda c, m, t: len(m[0].content) // 2 + 10)
+    assert cost is not None
+    assert cost.density == pytest.approx(0.5)
+    assert cost.start == pytest.approx(
+        (cost.tokens_in * 1 + candidates.ANSWER_CHARS_FORCED * 0.5 * 10) / 1e6
+    )
+
+
+def test_a_run_that_named_its_models_counts_them_and_leaves_none_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    found = _settled(monkeypatch, without=("claude-mythos",))
+    costs = candidates.prune_claude(found, _shape("short"), fx.counter("short"), named=True)
+    assert len(found.kept) == 14
+    assert len(costs) == 14
+
+
+def test_a_claude_with_no_release_date_is_never_left_out_as_older(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The Models API may give an epoch date for a release date it does not know."""
+    from dataclasses import replace
+
+    epoch = factory._released("1970-01-01T00:00:00Z")
+    assert epoch is None
+    listed = [
+        replace(row, created=epoch) if row.id == "claude-opus-4-8" else row
+        for row in fx.listed("anthropic", without=("claude-mythos",))
+    ]
+    fx.serve_pages(monkeypatch)
+    found = candidates.list_candidates(
+        [_provider("anthropic")], today=DAY_9, lister=lambda p, wait: listed
+    )
+    candidates.settle(
+        found, lambda c: resolve(AskedSettings(), c.rules, default_cap=64, think_cap=512)
+    )
+    candidates.prune_claude(found, _shape("short"), fx.counter("short"))
+    assert "claude-opus-4-8" in _kept(found)
+    assert not any("claude-opus-4-8 costs" in (c.left_out_because or "") for c in found.left_out)
 
 
 def test_a_model_is_pruned_only_against_its_own_line_and_request_shape(

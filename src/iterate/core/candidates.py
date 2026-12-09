@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 from iterate.core import api_prices
 from iterate.core.call_settings import ModelRules, SettingsRefused, rules_for_run
+from iterate.core.tuning import PROMPT_GROWTH, small_money
 from iterate.llm import claude_models, factory
 from iterate.schemas.llm import Message
 
@@ -30,8 +31,9 @@ if TYPE_CHECKING:
 RETIRING_SOON = timedelta(days=30)
 # A newer model within this much of an older one's cost per record still wins the tie.
 TIE = 0.03
-# A session call's input over the starting prompt's at the high end, as tuning grew it.
-GROWN = 1.8
+# The second count's text: the call's characters grown this much with the system's own
+# words, enough added text to read the tokenizer's density on it.
+READ_GROWTH = 1.8
 # A typical answer's characters, sized on each model's own tokenizer: a forced answer
 # tool's call, and a reply where the model may write before it calls the tool.
 ANSWER_CHARS_FORCED = 100.0
@@ -40,11 +42,11 @@ _CHARS_PER_TOKEN = 4.0
 _COUNTERS = 8
 
 
-class KeyRefused(ValueError):  # noqa: N818
+class KeyRefusedError(ValueError):
     """A provider refused the key it was given (401): the run is refused, naming it."""
 
 
-class _ProviderOut(Exception):  # noqa: N818
+class _ProviderOutError(Exception):
     """Every model of one provider is left out, for the one reason given."""
 
 
@@ -123,7 +125,7 @@ def list_candidates(
     providers' order and each provider's own list order. ``named`` narrows them to those
     names, a model so named keeps a retirement within 30 days with a flag; ``budgeted``
     leaves out a model with no live price, which with no budget is kept and flagged.
-    Raises KeyRefused for a key a provider refuses."""
+    Raises KeyRefusedError for a key a provider refuses."""
     day = today or datetime.now(UTC).date()
     read = pages or api_prices.Pages()
     listing = lister or (lambda provider, wait: factory.list_served(provider, timeout=wait))
@@ -134,21 +136,14 @@ def list_candidates(
         try:
             served = listing(provider, timeout)
         except Exception as exc:
-            if getattr(exc, "status_code", None) == 401:
-                raise KeyRefused(
-                    f"{factory.shown(provider.base_url) or provider.name} refused the "
-                    f"{provider.name} key from {provider.key_from or 'the saved config'}. "
-                    "Check the key, or pass --providers without it"
-                ) from exc
+            why = _unlisted(provider, exc)
             if provider.name != "together":
-                found.providers_out[provider.name] = (
-                    f"its model list could not be read ({type(exc).__name__})"
-                )
+                found.providers_out[provider.name] = why
                 continue
             served = []
         try:
             models = _classify(provider, served, read)
-        except _ProviderOut as out:
+        except _ProviderOutError as out:
             found.providers_out[provider.name] = str(out)
             continue
         if wanted is not None:
@@ -169,6 +164,29 @@ def list_candidates(
     if wanted is not None:
         found.unmatched = [n for n in wanted if n not in matched]
     return found
+
+
+def _unlisted(provider: factory.Provider, exc: Exception) -> str:
+    """Why a provider's list could not be read; raises KeyRefusedError for a refused key."""
+    where = factory.shown(provider.base_url)
+    if getattr(exc, "status_code", None) == 401:
+        if not provider.api_key:
+            raise KeyRefusedError(
+                f"{where or provider.name} asks for a key and none is saved for "
+                f"{provider.name}: save one with `iterate setup`, or pass --providers "
+                "without it"
+            ) from exc
+        raise KeyRefusedError(
+            f"{where or provider.name} refused the {provider.name} key from "
+            f"{provider.key_from or 'the saved config'}. Check the key, or pass --providers "
+            "without it"
+        ) from exc
+    if factory.wire_of(provider.name) == "ollama":
+        return (
+            f"no Ollama server answers at {where} ({type(exc).__name__}): start it with "
+            "`ollama serve`"
+        )
+    return f"its model list could not be read ({type(exc).__name__})"
 
 
 def _named(candidate: Candidate, names: Sequence[str]) -> list[str]:
@@ -261,7 +279,7 @@ def _joined(name: str, served: list[factory.Listed], pages: api_prices.Pages) ->
     try:
         pages.get(api_prices.PAGES[name])
     except api_prices.NoLivePrice as exc:
-        raise _ProviderOut(
+        raise _ProviderOutError(
             f"its price page could not be read ({exc}), so its chat models cannot be told "
             "apart or priced"
         ) from exc
@@ -327,8 +345,8 @@ def _page_checks(name: str, candidate: Candidate, page: api_prices.ModelPage) ->
         return candidate.leave_out("a content moderation model, not one that answers a task")
     if name == "openai" and page.reasons_first:
         return candidate.leave_out(
-            "reasons before it answers: iterate calls OpenAI's models that reason from a "
-            "later version"
+            "a reasoning model (its page lists reasoning tokens): iterate calls OpenAI's "
+            "reasoning models from a later version"
         )
     if page.chat_completions is False:
         return candidate.leave_out("not served on Chat Completions, which iterate calls")
@@ -343,7 +361,7 @@ def _together(pages: api_prices.Pages) -> list[Candidate]:
     try:
         rows = api_prices.together_chat(pages.get(api_prices.PAGES["together"]))
     except api_prices.NoLivePrice as exc:
-        raise _ProviderOut(
+        raise _ProviderOutError(
             f"its model page could not be read ({exc}), and its page is its list"
         ) from exc
     prices = api_prices.read_all("together", [row.model for row in rows], pages=pages)
@@ -372,28 +390,27 @@ def _with_price(candidate: Candidate, priced: Host | api_prices.NoLivePrice) -> 
 
 
 def _lifecycle(candidate: Candidate, day: date, *, named: bool) -> Candidate:
-    """A retired model is left out. One retiring within 30 days is left out unless the
-    run named it, and then flagged. A Claude card says retired in its lifecycle alone: a
-    past date on a deprecated one is a retirement overdue, held as one within 30 days."""
+    """A retired model is left out, a Claude one by the rule a pinned run refuses it by.
+    One retiring within 30 days is left out unless the run named it, and then flagged."""
     if candidate.left_out_because is not None:
         return candidate
     rules = candidate.rules
     when = rules.retires_at
     claude = candidate.provider == "anthropic"
     word = "retires" if claude else "shuts down"
-    past = when is not None and when <= day
-    if rules.lifecycle == "retired" or (past and not claude):
+    gone = (
+        claude_models.retired(candidate.model, rules, today=day) is not None
+        if claude
+        else rules.lifecycle == "retired" or (when is not None and when <= day)
+    )
+    if gone:
         on = f" on {when.isoformat()}" if when is not None else ""
         return candidate.leave_out(f"{'retired' if claude else 'shut down'}{on}")
     if when is not None and when - day <= RETIRING_SOON:
-        said = (
-            f"retirement overdue since {when.isoformat()}"
-            if past
-            else f"{word} {when.isoformat()}, within 30 days"
-        )
+        said = f"{word} {when.isoformat()}"
         if named:
-            return candidate.flag(said.removesuffix(", within 30 days"))
-        return candidate.leave_out(f"{said}; name it in --target-model to try it")
+            return candidate.flag(said)
+        return candidate.leave_out(f"{said}, within 30 days; name it in --target-model to try it")
     if rules.lifecycle == "deprecated" or when is not None:
         candidate = candidate.flag(f"{word} {when.isoformat()}" if when else "deprecated")
     return candidate
@@ -431,21 +448,42 @@ def settle(found: Found, settings: Callable[[Candidate], CallSettings]) -> None:
 @dataclass(frozen=True)
 class RecordShape:
     """The probe's request: the starting system text, the probe's record as the model
-    is sent it, and the answer tool."""
+    is sent it, and the answer tool; and the characters of a typical record, which the
+    counts are priced at, the probe's own record when None."""
 
     system: str
     record: str
     tool: ToolSpec
+    typical_chars: int | None = None
 
 
 @dataclass(frozen=True)
 class PerRecord:
-    """What one record costs a model, from its free token count: at the starting prompt
-    and at the prompt grown as tuning grows it."""
+    """What one record costs a model, from its free token count: its input tokens on the
+    probe's record as counted, and on a typical record; the tokens a character its own
+    tokenizer made of added text; a typical answer's tokens; and its price."""
 
-    start: float
-    grown: float
     tokens_in: int
+    start_tokens: float
+    density: float
+    out_tokens: float
+    usd_per_1m_in: float
+    usd_per_1m_out: float
+
+    def usd(self, added_chars: float = 0.0) -> float:
+        """A typical record's cost at the starting prompt with ``added_chars`` more."""
+        tokens = self.start_tokens + self.density * added_chars
+        return (tokens * self.usd_per_1m_in + self.out_tokens * self.usd_per_1m_out) / 1e6
+
+    @property
+    def start(self) -> float:
+        return self.usd()
+
+    @property
+    def growth_chars(self) -> float:
+        """The text tuning adds to the starting prompt, read on this model: what takes
+        its call to `PROMPT_GROWTH`'s high figure times its start."""
+        return (PROMPT_GROWTH[1] - 1) * self.start_tokens / self.density
 
 
 def thinking_class(candidate: Candidate) -> tuple[str, str]:
@@ -463,37 +501,41 @@ def per_record(
     shape: RecordShape,
     count: Callable[[Candidate, list[Message], list[ToolSpec]], int],
 ) -> PerRecord | None:
-    """A record's cost on ``candidate``: its counted input at the starting prompt and at
-    the prompt grown 1.8x, and a typical answer at the density its own tokenizer showed
-    on the text the growth added. None when a count fails or the model has no price."""
+    """A record's cost on ``candidate`` from two counts: the starting prompt, and the
+    system text grown with its own words, which gives the density its tokenizer reads
+    added text at. That density takes the count to a typical record and sizes a typical
+    answer. None when a count fails or the model has no price."""
     row = candidate.price
     if row is None or row.usd_per_1m_in is None or row.usd_per_1m_out is None:
         return None
-    grown_system = _grown(shape.system, shape.record)
+    wider = _wider(shape.system, shape.record)
     try:
         start = count(candidate, _messages(shape.system, shape.record), [shape.tool])
-        grown = count(candidate, _messages(grown_system, shape.record), [shape.tool])
+        more = count(candidate, _messages(wider, shape.record), [shape.tool])
     except Exception:
         return None
-    added = len(grown_system) - len(shape.system)
-    density = (grown - start) / added if added > 0 and grown > start else 1 / _CHARS_PER_TOKEN
+    added = len(wider) - len(shape.system)
+    density = (more - start) / added if added > 0 and more > start else 1 / _CHARS_PER_TOKEN
+    typical = len(shape.record) if shape.typical_chars is None else shape.typical_chars
     auto = candidate.settings is not None and candidate.settings.tool == "auto"
-    out = (ANSWER_CHARS_AUTO if auto else ANSWER_CHARS_FORCED) * density
-
-    def usd(tokens_in: float) -> float:
-        return (tokens_in * (row.usd_per_1m_in or 0.0) + out * (row.usd_per_1m_out or 0.0)) / 1e6
-
-    return PerRecord(start=usd(start), grown=usd(grown), tokens_in=start)
+    return PerRecord(
+        tokens_in=start,
+        start_tokens=max(start + density * (typical - len(shape.record)), 1.0),
+        density=density,
+        out_tokens=(ANSWER_CHARS_AUTO if auto else ANSWER_CHARS_FORCED) * density,
+        usd_per_1m_in=row.usd_per_1m_in,
+        usd_per_1m_out=row.usd_per_1m_out,
+    )
 
 
 def _messages(system: str, record: str) -> list[Message]:
     return [Message(role="system", content=system), Message(role="user", content=record)]
 
 
-def _grown(system: str, record: str) -> str:
-    """The system text grown until the call's text is 1.8x the starting one's, with
-    more of its own words so the tokenizer reads it alike."""
-    target = math.ceil(GROWN * (len(system) + len(record))) - len(record)
+def _wider(system: str, record: str) -> str:
+    """The system text grown until the call's text is `READ_GROWTH` times the starting
+    one's, with more of its own words so the tokenizer reads it alike."""
+    target = math.ceil(READ_GROWTH * (len(system) + len(record))) - len(record)
     if not system or target <= len(system):
         return system
     more = target - len(system)
@@ -505,12 +547,16 @@ def prune_claude(
     found: Found,
     shape: RecordShape,
     count: Callable[[Candidate, list[Message], list[ToolSpec]], int],
+    *,
+    named: bool = False,
 ) -> dict[str, PerRecord]:
-    """Leaves out each Claude model a newer one of the same line and the same request
-    shape costs no more per record than, at the starting prompt and the grown one, a
-    newer within 3% winning the tie. Only a newer model still kept leaves one out, so a
-    tie never chains past 3%. A model whose count failed is kept. Counts are made at the
-    same time; returns each one counted."""
+    """Counts every kept Claude model's cost a record, the counts made at the same time,
+    and returns each one counted. Unless the run ``named`` its models, which keeps every
+    one, leaves out each a newer model of the same line and request shape costs no more
+    than a typical record, at the starting prompt and at the prompt grown until the
+    newer one's call is `PROMPT_GROWTH`'s high figure times its start; a newer within 3%
+    wins the tie. Only a newer model still kept leaves one out, so a tie never chains
+    past 3%. A model whose count failed is kept."""
     claude = [c for c in found.kept if c.provider == "anthropic"]
     with ThreadPoolExecutor(max_workers=max(1, min(_COUNTERS, len(claude)))) as pool:
         costs = dict(
@@ -520,6 +566,12 @@ def prune_claude(
                 strict=True,
             )
         )
+    if not named:
+        _prune(found, claude, costs)
+    return {model: cost for model, cost in costs.items() if cost is not None}
+
+
+def _prune(found: Found, claude: list[Candidate], costs: Mapping[str, PerRecord | None]) -> None:
     dated = sorted(
         (c for c in claude if c.created is not None),
         key=lambda c: c.created or datetime.min.replace(tzinfo=UTC),
@@ -541,22 +593,31 @@ def prune_claude(
                 or not any(c is newer for c in found.kept)
             ):
                 continue
-            if theirs.start <= mine.start * (1 + TIE) and theirs.grown <= mine.grown * (1 + TIE):
-                dearer = theirs.start > mine.start or theirs.grown > mine.grown
-                costs_it = "costs within 3% of it" if dearer else "costs no more"
-                found.drop(
-                    older,
-                    f"an older {older.line} model: {newer.model} {costs_it} a record on "
-                    f"your data (about {_usd(theirs.start)} against {_usd(mine.start)} for "
-                    "1,000 records)",
-                )
+            grown = theirs.growth_chars
+            if min(mine.start, mine.usd(grown)) <= 0:
+                continue
+            ratio = max(theirs.start / mine.start, theirs.usd(grown) / mine.usd(grown))
+            if ratio <= 1 + TIE:
+                found.drop(older, _pruned_by(older, newer, theirs, mine, ratio))
                 break
-    return {model: cost for model, cost in costs.items() if cost is not None}
+
+
+def _pruned_by(
+    older: Candidate, newer: Candidate, theirs: PerRecord, mine: PerRecord, ratio: float
+) -> str:
+    if ratio > 1:
+        return (
+            f"an older {older.line} model: {newer.model} costs about the same a record on "
+            f"your data ({(ratio - 1) * 100:.1f}% more at most), and a newer model wins a "
+            "tie within 3%"
+        )
+    return (
+        f"an older {older.line} model: {newer.model} costs no more a record on your data "
+        f"(about {_usd(theirs.start)} against {_usd(mine.start)} for 1,000 records)"
+    )
 
 
 def _usd(per_record_usd: float) -> str:
-    from iterate.core.tuning import small_money
-
     return small_money(per_record_usd * 1000)
 
 
@@ -582,12 +643,12 @@ def grouped(left_out: Iterable[Candidate], *, most: int = 4) -> list[str]:
 __all__ = [
     "ANSWER_CHARS_AUTO",
     "ANSWER_CHARS_FORCED",
-    "GROWN",
+    "READ_GROWTH",
     "RETIRING_SOON",
     "TIE",
     "Candidate",
     "Found",
-    "KeyRefused",
+    "KeyRefusedError",
     "PerRecord",
     "RecordShape",
     "grouped",

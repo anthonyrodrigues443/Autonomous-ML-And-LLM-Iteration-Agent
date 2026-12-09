@@ -192,10 +192,9 @@ def _tally_for(run: str) -> _ProcessTally:
 
 
 def _unmeasured_tokens_in(text_chars: float, tool: ToolSpec, provider: str) -> float:
-    """A call's input tokens at their most, for a call no probe has measured (the probe's
-    own, or a run Day 7 opened): on Claude, the denser of its tokenizers and the largest
-    tool prompt Anthropic's pricing page lists, so a worst case is never sized under its
-    price."""
+    """A call's input tokens for a call no probe or count has measured (the probe's own,
+    or a run Day 7 opened): on Claude, `claude_tokens_in_at_most`, its denser tokenizer
+    and the largest tool prompt Anthropic's pricing page lists."""
     text = call_tokens_in(text_chars, tool) - TEMPLATE_TOKENS
     if provider != "anthropic":
         return text + TEMPLATE_TOKENS

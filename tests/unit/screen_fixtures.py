@@ -2,7 +2,8 @@
 listings saved on 2026-12-09 in tests/fixtures/screen, trimmed, served without the
 network. The Claude cards are the Models API's own records from that day, the five a
 truncated save lost the tail of completed from the docs, and Mythos is Fable's record
-under its own ID and line, since no card of it was read."""
+under its own ID and line, since no card of it was read. Claude's token counts are the
+ones Anthropic answered that day, Mythos's again Fable's."""
 
 from __future__ import annotations
 
@@ -135,23 +136,28 @@ def claude_counts() -> dict[str, Any]:
 
 
 def counter(shape: str, *, failing: tuple[str, ...] = ()) -> Any:
-    """Anthropic's free count for the probe's request on the ``shape`` records, as the
-    fixture derives it: the starting prompt, or the prompt grown for tuning."""
+    """Anthropic's free count for the probe's request on the ``shape`` records, as it
+    answered on 2026-12-09: the starting prompt, or the system text grown with its own
+    words. Only the two system texts the counts were recorded on are counted."""
     recorded = claude_counts()
-    system_chars = recorded["shapes"][shape]["system_chars"]
+    sizes = recorded["shapes"][shape]
 
     def count(candidate: Any, messages: list[Any], tools: list[Any]) -> int:
         if candidate.model in failing:
             raise RuntimeError("count_tokens did not answer")
-        start, grown = recorded["counts"][candidate.model][shape]
-        return int(start if len(messages[0].content) == system_chars else grown)
+        start, wider = recorded["counts"][candidate.model][shape]
+        chars = (len(messages[0].content), len(messages[1].content))
+        if chars == (sizes["system_chars"], sizes["record_chars"]):
+            return int(start)
+        assert chars == (sizes["wider_system_chars"], sizes["record_chars"]), chars
+        return int(wider)
 
     return count
 
 
 def any_shape_counter() -> Any:
-    """Anthropic's free count for any request, as the fixture derives it: the call's text
-    at the model's tokenizer, its tool prompt and the template."""
+    """Anthropic's free count for any request, derived: the call's text at 4 characters a
+    token, 1.363x that on the newer tokenizer, the model's tool prompt and the template."""
     models = claude_counts()["models"]
 
     def count(candidate: Any, messages: list[Any], tools: list[Any]) -> int:

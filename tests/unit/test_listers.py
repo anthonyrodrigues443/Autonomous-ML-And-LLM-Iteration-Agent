@@ -177,6 +177,93 @@ def test_claudes_list_is_read_page_after_page_with_every_card(
     assert opus_45.created == datetime(2025, 11, 24, tzinfo=UTC)
 
 
+def test_a_claude_card_with_an_epoch_release_date_is_read_as_no_date(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wire = _wire()
+    cards = [
+        {**card, "created_at": "1970-01-01T00:00:00Z"} if card["id"] == "claude-opus-4-8" else card
+        for card in fx.claude_cards()
+    ]
+
+    def handle(request: Any) -> Any:
+        return wire.Response(
+            200,
+            json={
+                "data": cards,
+                "has_more": False,
+                "first_id": cards[0]["id"],
+                "last_id": cards[-1]["id"],
+            },
+        )
+
+    _claude_answering(monkeypatch, handle)
+    found = {e.id: e.created for e in factory.list_served(_provider("anthropic"))}
+    assert found["claude-opus-4-8"] is None
+    assert found["claude-opus-5"] is not None
+
+
+def _count_once(monkeypatch: pytest.MonkeyPatch, answers: list[int]) -> list[int]:
+    """Claude's free count answered by ``answers`` in turn, each a status: 200 counts 612.
+    Keeps every status sent back."""
+    wire = _wire()
+    sent: list[int] = []
+
+    def handle(request: Any) -> Any:
+        status = answers[len(sent)]
+        sent.append(status)
+        if status == 200:
+            return wire.Response(200, json={"input_tokens": 612})
+        body = {"type": "error", "error": {"type": "overloaded_error", "message": "busy"}}
+        return wire.Response(status, json=body, headers={"retry-after": "0"})
+
+    _claude_answering(monkeypatch, handle)
+    monkeypatch.setattr(factory, "count_tokens", _COUNT_TOKENS)
+    return sent
+
+
+def _count() -> int:
+    card = next(c for c in fx.claude_cards() if c["id"] == "claude-haiku-5-5")
+    settings = resolve(
+        AskedSettings(),
+        rules_for_run("anthropic", "claude-haiku-5-5", card=card),
+        default_cap=64,
+        think_cap=512,
+    )
+    return factory.count_tokens(
+        _provider("anthropic"),
+        "claude-haiku-5-5",
+        [Message(role="system", content="Say if ironic."), Message(role="user", content="a")],
+        tools=[],
+        settings=settings,
+    )
+
+
+def test_claudes_free_count_is_asked_again_when_anthropic_is_busy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent = _count_once(monkeypatch, [529, 429, 200])
+    assert _count() == 612
+    assert sent == [529, 429, 200]
+
+
+def test_claudes_free_count_closes_the_client_it_built(monkeypatch: pytest.MonkeyPatch) -> None:
+    from iterate.llm import anthropic_client
+
+    closed: list[bool] = []
+    real = anthropic_client.AnthropicClient.close
+
+    def close(self: Any) -> None:
+        closed.append(True)
+        real(self)
+
+    monkeypatch.setattr(anthropic_client.AnthropicClient, "close", close)
+    _count_once(monkeypatch, [500, 500, 500])
+    with pytest.raises(Exception, match="busy"):
+        _count()
+    assert closed == [True]
+
+
 def test_claudes_free_count_is_asked_with_the_probes_request(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

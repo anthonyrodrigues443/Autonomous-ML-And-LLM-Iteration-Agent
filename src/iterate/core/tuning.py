@@ -71,9 +71,9 @@ ADDED_RULE_CHARS = 800
 CHARS_PER_TOKEN = 4.0
 # The chat template around every call's text.
 TEMPLATE_TOKENS = 10
-# A Claude call no probe has measured is sized for any Claude: its denser tokenizer makes
-# up to 1.35x the tokens of the same text, and the tool prompt Anthropic adds to a call
-# with a tool is at most 804 tokens on the pricing page (Opus 4.7, a forced tool).
+# A Claude call no probe or count has measured: its denser tokenizer at 1.35x the tokens
+# of the 4-characters-a-token guess, and the largest tool prompt on the pricing page,
+# 804 tokens (Opus 4.7, a forced tool). Dense text such as tweets counts over it.
 CLAUDE_TOKENIZER_AT_MOST = 1.35
 CLAUDE_TOOL_PROMPT_AT_MOST = 804
 
@@ -93,9 +93,10 @@ class AnswerSize:
 
 
 # For a call the probe could not measure, and before any probe one where the model may
-# write before it calls the answer tool.
+# write before it calls the answer tool, and Claude's forced answer tool's call.
 ASSUMED_ANSWER = AnswerSize(16.0, "assumed")
 ASSUMED_ANSWER_AUTO = AnswerSize(128.0, "assumed")
+ASSUMED_ANSWER_CLAUDE_FORCED = AnswerSize(32.0, "assumed")
 
 _KEYS_PER_QUERY = 500
 
@@ -665,6 +666,7 @@ __all__ = [
     "API_SHAPE",
     "ASSUMED_ANSWER",
     "ASSUMED_ANSWER_AUTO",
+    "ASSUMED_ANSWER_CLAUDE_FORCED",
     "PROMPT_GROWTH",
     "RECORDED_SHAPE",
     "AnswerSize",
