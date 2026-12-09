@@ -3606,7 +3606,8 @@ def test_the_loop_weighs_a_typical_experiment_not_one_pass_over_the_slice(
 ) -> None:
     """What is left pays for dozens of passes over the 2-record slice and not quite a
     typical experiment's ranks and submit: the loop stops. The 24 training rows are the
-    sample and its cap, so a typical experiment ranks about 3 prompts on all 24."""
+    sample and its cap, and Groq has API fees, so a typical experiment ranks about 10
+    prompts on all 24 and submits 1.6 times."""
     from iterate.core import tuning
 
     result, built = _prompt_run(
@@ -3617,10 +3618,9 @@ def test_the_loop_weighs_a_typical_experiment_not_one_pass_over_the_slice(
     )
     assert result.exit_code == 0, result.output
     ledger = built["loop"]["tuning_stop"].__self__
-    typical = round(tuning.VARIANTS_PER_EXPERIMENT[1] * 24) + round(
-        tuning.SUBMIT_CALLS_PER_RECORD[0] * 2
-    )
-    assert ledger._pass_calls == typical == 79
+    shape = tuning.API_SHAPE
+    typical = round(shape.ranked[1] * 24) + round(shape.submits[1] * 2)
+    assert ledger._pass_calls == typical == 243
 
     each = ledger.average_call_usd()
     ledger.set_cap(ledger.spent() + ledger.reserve() + (typical - 1) * each)
@@ -4371,11 +4371,12 @@ def test_the_loop_reads_the_stored_stop_at_its_baseline_and_weighs_an_experiment
     loop = built["loop"]
     stored, check = loop["tuning_stop"], loop["tuning_check"]
     assert stored.__func__ is SpendLedger.stopped_code
-    assert check.__func__ is SpendLedger.stop_reason
-    assert stored.__self__ is check.__self__
+    assert check.__func__ is cli_module._ExperimentStop.start
     stops = [t for t in loop["terminator"]._terminators if isinstance(t, TuningBudget)]
     after = stops[0]._stop_reason
-    assert after.ledger is check.__self__
+    assert after is check.__self__
+    assert after.ledger is stored.__self__
+    assert check() is None
     assert after() is None
 
 
@@ -4400,6 +4401,97 @@ def test_the_first_experiment_is_weighed_at_its_own_size_and_the_rest_at_a_typic
     after = cli_module._experiment_stop(ledger, plan)
     assert after() is None
     assert ledger._pass_calls == est.experiment_calls[1]
+
+
+def _experiments_run(tmp_path: Path, calls: list[int], budget: float = 5.0) -> tuple[Any, Any]:
+    """A planned run's stop, started once its 10-record baseline is counted, then called
+    after experiments that made ``calls`` each, as the loop calls it."""
+    from iterate.llm import factory
+
+    tmp_path.mkdir(exist_ok=True)
+    opened: list[Any] = []
+    inputs = _estimate_inputs(tmp_path)
+    plan = _planned(inputs, budget=budget, opened=opened)
+    (ledger,) = opened
+    est = plan.estimate
+    cli_module._plan_tuning_ledger(
+        ledger, plan, loop_calls=est.baseline_calls, in_factor=1.0, probe_cost="."
+    )
+    scope = factory.cache_scope(inputs["backend"], inputs["under_test"].base_url)
+
+    def made(n: int) -> None:
+        for _ in range(n):
+            ledger.record(scope, inputs["model"], 10, 1)
+
+    made(est.baseline_calls)
+    stop = cli_module._experiment_stop(ledger, plan)
+    assert stop.start() is None
+    for n in calls:
+        made(n)
+        stop()
+    return stop, ledger
+
+
+def test_a_first_experiment_dearer_than_the_estimate_makes_the_stop_weigh_its_size(
+    tmp_path: Path,
+) -> None:
+    """The first experiment made 2.5 times a typical one's calls: the next is weighed at
+    what it really made, and the stop names that size."""
+    stop, ledger = _experiments_run(tmp_path, [])
+    typical = stop.typical
+    assert typical is not None
+    stop, ledger = _experiments_run(tmp_path / "x", [round(2.5 * typical)])
+
+    assert stop.measured() == round(2.5 * typical)
+    assert ledger._pass_calls == round(2.5 * typical)
+    each = ledger.average_call_usd()
+    ledger.set_cap(ledger.spent() + ledger.reserve() + (round(2.5 * typical) - 1) * each)
+
+    assert stop() == "tuning_budget"
+    assert f"another experiment of about {round(2.5 * typical):,} calls" in ledger.stopped()[1]
+
+
+def test_the_stop_weighs_the_average_of_the_experiments_that_made_a_call(
+    tmp_path: Path,
+) -> None:
+    """An iteration that asked the model nothing (a brief the Supervisor never sent) is
+    not an experiment: the average is over the two that made calls."""
+    stop, _ = _experiments_run(tmp_path, [])
+    typical = stop.typical
+    assert typical is not None
+    big = 3 * typical
+
+    stop, ledger = _experiments_run(tmp_path / "x", [big, 0, typical])
+
+    assert stop.measured() == round((big + typical) / 2)
+    assert ledger._pass_calls == round((big + typical) / 2)
+
+
+def test_experiments_that_grow_weigh_the_next_at_the_last_ones_size(tmp_path: Path) -> None:
+    """1.0, 2.5 and 2.5 times a typical one: the average after the second is 1.75 times,
+    below what the second really made; shrinking ones keep the average."""
+    stop, _ = _experiments_run(tmp_path, [])
+    typical = stop.typical
+    assert typical is not None
+    big = round(2.5 * typical)
+
+    stop, ledger = _experiments_run(tmp_path / "x", [typical, big])
+
+    assert stop.measured() == round((typical + big) / 2)
+    assert ledger._pass_calls == big
+
+    stop, ledger = _experiments_run(tmp_path / "y", [big, big, typical])
+
+    assert ledger._pass_calls == stop.measured() == round((2 * big + typical) / 3)
+
+
+def test_experiments_cheaper_than_the_estimate_never_weigh_less_than_a_typical_one(
+    tmp_path: Path,
+) -> None:
+    stop, ledger = _experiments_run(tmp_path, [5, 7])
+
+    assert stop.measured() == 6
+    assert ledger._pass_calls == stop.typical
 
 
 # ─── the settings of the model under test, and the probe (v0.7 Day 8) ────
@@ -4816,6 +4908,98 @@ def test_a_probe_the_provider_never_answers_refuses_the_run(
     assert _spend_rows(tmp_path) == []
 
 
+@pytest.mark.parametrize(
+    ("field", "message", "code"),
+    [
+        (
+            "max_tokens",
+            "Unsupported parameter: 'max_tokens' is not supported with this model. Use "
+            "'max_completion_tokens' instead.",
+            "unsupported_parameter",
+        ),
+        (
+            "temperature",
+            "Unsupported value: 'temperature' does not support 0 with this model. Only the "
+            "default (1) value is supported.",
+            "unsupported_value",
+        ),
+    ],
+)
+def test_a_probe_refused_for_a_setting_iterate_sends_says_the_model_is_not_called_yet(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str, message: str, code: str
+) -> None:
+    """OpenAI's 400 for a reasoning model, as gpt-6-luna gave it live on 2026-12-09: the
+    provider's words are kept and one plain sentence says what it means."""
+    import httpx
+
+    openai = pytest.importorskip("openai")
+    error = {"message": message, "type": "invalid_request_error", "param": field, "code": code}
+    request = httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
+    client = _ProbeClient(
+        error=openai.BadRequestError(
+            f"Error code: 400 - {{'error': {error}}}",
+            response=httpx.Response(400, request=request),
+            body=error,
+        )
+    )
+    result, _ = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        ["--target-backend", "openai", "--target-model", "gpt-6-luna"],
+        env={"OPENAI_API_KEY": "sk-test"},
+        probe_client=client,
+    )
+    said = _refused_after_probe(result, tmp_path)
+    assert message in said
+    assert (
+        f"). iterate does not call this model yet: it refuses the {field} setting iterate "
+        "sends. OpenAI's reasoning models come in a later release. The probe spent nothing."
+    ) in said
+    assert "Day" not in said
+    assert _spend_rows(tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    "why",
+    [
+        "RateLimitError: Error code: 429 - Unsupported parameter: 'max_tokens' (quota 400 tokens)",
+        "BadRequestError: Error code: 400 - {'error': {'message': \"Unsupported parameter: "
+        "'reasoning_effort' is not supported with this model.\"}}",
+        "BadRequestError: Error code: 400 - Unrecognized request argument supplied: "
+        "max_completion_tokens",
+    ],
+)
+def test_the_not_called_yet_line_is_only_for_a_400_on_a_setting_iterate_sends(why: str) -> None:
+    assert cli_module._not_called_yet("openai", why) == ""
+
+
+def test_a_probe_refused_for_another_reason_adds_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+
+    openai = pytest.importorskip("openai")
+    error = {"message": "Invalid 'messages[0].content'.", "type": "invalid_request_error"}
+    request = httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
+    client = _ProbeClient(
+        error=openai.BadRequestError(
+            f"Error code: 400 - {{'error': {error}}}",
+            response=httpx.Response(400, request=request),
+            body=error,
+        )
+    )
+    result, _ = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        ["--target-backend", "openai", "--target-model", "gpt-6-luna"],
+        env={"OPENAI_API_KEY": "sk-test"},
+        probe_client=client,
+    )
+    said = _refused_after_probe(result, tmp_path)
+    assert "Invalid 'messages[0].content'." in said
+    assert "does not call this model yet" not in said
+
+
 def test_a_budget_under_one_call_refuses_the_probe_before_it_is_sent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -5164,7 +5348,7 @@ def test_by_default_every_submit_is_judged_on_the_whole_holdout_and_nothing_is_r
     assert built["loop"]["target"]._dataset.n_test == 6
     assert "scoring candidates on" not in said
     assert "re-score" not in said
-    assert "the submit over 6 holdout records" in said
+    assert "about 1.6 submits over 6 holdout records" in said
     assert built["loop"]["target_calls"] == 0
     assert _row(tmp_path, built["run"])["cap_usd"] == pytest.approx(5.0)
     assert "full_holdout_records" not in _prompts_yaml(tmp_path)

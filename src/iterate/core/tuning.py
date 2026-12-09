@@ -27,22 +27,45 @@ if TYPE_CHECKING:
     from iterate.schemas.llm import ToolSpec
     from iterate.schemas.serving import Host
 
-# One experiment as a session makes it (low, typical, high): the prompts it ranks on the
-# base sample, BASE among them; the prompts best() asks on the check rows past it, one
+
+@dataclass(frozen=True)
+class ExperimentShape:
+    """One experiment as a session makes it (low, typical, high): the prompts it ranks on
+    the base sample, BASE among them, and its submit calls per holdout record judged."""
+
+    ranked: tuple[float, float, float]
+    submits: tuple[float, float, float]
+    basis: str
+
+
+# A local 12B's sessions. A run with no API fees has no price and prints no estimate, so
+# only the checks against recorded runs size by this.
+RECORDED_SHAPE = ExperimentShape(
+    ranked=(2.3, 3.2, 8.0),
+    submits=(1.04, 1.04, 2.0),
+    basis="as the recorded sessions on a local 12B ran",
+)
+# Every submit is weighed as a fresh pass, a resubmit the cache answers included.
+API_SHAPE = ExperimentShape(
+    ranked=(8.0, 10.0, 14.0),
+    submits=(1.0, 1.6, 2.0),
+    basis="as sessions on paid APIs ran on 2026-12-09",
+)
+# The prompts best() asks on the check rows past the sample (low, typical, high): one
 # fresh where the other was checked in an earlier experiment and is cached, both in a
-# run's first experiment, where nothing is cached yet; then its submit calls per holdout
-# record it is judged on (typical, high).
-VARIANTS_PER_EXPERIMENT = (2.3, 3.2, 8.0)
+# run's first experiment, where nothing is cached yet.
 PROMOTED_PER_EXPERIMENT = (1.0, 1.0, 2.0)
 PROMOTED_IN_FIRST = 2.0
-SUBMIT_CALLS_PER_RECORD = (1.04, 2.0)
 # An inspect session loads the same preamble, so it can ask too.
 INSPECT_SESSIONS = 2
 INSPECT_CALLS = 120
-# What tuning adds to the starting system text (typical, high): few-shot training rows,
-# and the rules written around them.
-FEW_SHOT_ROWS = (3, 6)
-ADDED_RULE_CHARS = (150, 800)
+# A session call's input over the starting prompt's (typical, high), as tuning grew the
+# prompts of the live sessions.
+PROMPT_GROWTH = (1.2, 1.8)
+# A heavily tuned prompt, which the high end is never under: few-shot training rows and
+# the rules written around them.
+FEW_SHOT_ROWS = 6
+ADDED_RULE_CHARS = 800
 CHARS_PER_TOKEN = 4.0
 # The chat template around every call's text.
 TEMPLATE_TOKENS = 10
@@ -60,6 +83,12 @@ class AnswerSize:
 ASSUMED_ANSWER = AnswerSize(16.0, "assumed")
 
 _KEYS_PER_QUERY = 500
+
+
+def shape_for(*, api_fees: bool) -> ExperimentShape:
+    """A model with API fees answers fast enough for a session to rank about three times
+    the prompts one on a local model does."""
+    return API_SHAPE if api_fees else RECORDED_SHAPE
 
 
 def per_call_usd(
@@ -136,13 +165,14 @@ class TuningEstimate:
     model: str
     read_on: str | None
     unpriced_because: str | None
-    # One call's input: the starting prompt, a heavily tuned one.
+    # One call's input: the starting prompt, and the high end (`estimate`).
     tokens_in: tuple[float, float]
     tokens_in_typ: float
     # One answer: typical, the answer cap.
     tokens_out: tuple[float, float]
     answer_basis: str
     in_factor: float
+    shape: ExperimentShape
     # The base sample every prompt is ranked on, and the rows best() checks the top 2 on.
     sample_records: int
     check_records: int
@@ -232,6 +262,7 @@ def estimate(
     max_iterations: int,
     patience: int,
     workers: int,
+    api_fees: bool,
     sample_records: int = SAMPLE_RECORDS,
     check_records: int = 2 * SAMPLE_RECORDS,
     answer: AnswerSize = ASSUMED_ANSWER,
@@ -246,13 +277,15 @@ def estimate(
     price row, how many calls a pass sends at once, the base sample and the check rows (by
     default those of 1,000 training rows or fewer), the probe's answer size and input
     factor, and what the run's ledger holds from the probe: the dollars spent, its average
-    call and its dearest reply.
+    call and its dearest reply. ``api_fees`` picks the experiment's shape (`shape_for`).
 
     The low end is `patience` experiments at the low call count on the starting prompt,
     the first with both of the top 2 checked, and no re-score, since that runs only when a
-    prompt beats the baseline. The high end is `max_iterations` experiments at the high
-    call count on a heavily tuned prompt with every answer at the cap, plus the inspect
-    sessions and the re-score.
+    prompt beats the baseline. A typical call is the starting prompt grown by
+    `PROMPT_GROWTH`'s typical figure. The high end is `max_iterations` experiments at the
+    high call count, each call the larger of a heavily tuned prompt and the starting one
+    at the high growth, with every answer at the cap, plus the inspect sessions and the
+    re-score.
     """
     loop = len(loop_records)
     cached = min(max(cached_loop, 0), loop)
@@ -265,27 +298,25 @@ def estimate(
         return call_tokens_in(text, tool, in_factor=in_factor)
 
     tin_low = tokens_in(0.0)
-    tin_typ = tokens_in(FEW_SHOT_ROWS[0] * example_chars + ADDED_RULE_CHARS[0])
-    tin_high = tokens_in(FEW_SHOT_ROWS[1] * example_chars + ADDED_RULE_CHARS[1])
+    tin_typ = tin_low * PROMPT_GROWTH[0]
+    tin_high = max(
+        tokens_in(FEW_SHOT_ROWS * example_chars + ADDED_RULE_CHARS), tin_low * PROMPT_GROWTH[1]
+    )
     out_typ, out_high = float(min(answer.typical, answer_cap)), float(answer_cap)
 
     most = max(max_iterations, 0)
     experiments = (min(max(patience, 0), most), most)
     promoted = max(check_records - sample_records, 0)
+    shape = shape_for(api_fees=api_fees)
 
-    def ranked(end: int, checked: float | None = None) -> int:
+    def calls_at(end: int, checked: float | None = None) -> int:
         both = PROMOTED_PER_EXPERIMENT[end] if checked is None else checked
-        return round(VARIANTS_PER_EXPERIMENT[end] * sample_records + both * promoted)
+        ranked = shape.ranked[end] * sample_records + both * promoted
+        return round(ranked) + round(shape.submits[end] * loop)
 
-    submit_typ = round(SUBMIT_CALLS_PER_RECORD[0] * loop)
-    submit_high = round(SUBMIT_CALLS_PER_RECORD[1] * loop)
-    per_experiment = (
-        ranked(0) + submit_typ,
-        ranked(1) + submit_typ,
-        ranked(2) + submit_high,
-    )
-    first_low = ranked(0, PROMOTED_IN_FIRST) + submit_typ
-    first_typ = ranked(1, PROMOTED_IN_FIRST) + submit_typ
+    per_experiment = (calls_at(0), calls_at(1), calls_at(2))
+    first_low = calls_at(0, PROMOTED_IN_FIRST)
+    first_typ = calls_at(1, PROMOTED_IN_FIRST)
     low_run = first_low + (experiments[0] - 1) * per_experiment[0] if experiments[0] else 0
     rescore_calls = len(rest_records)
     inspect_high = INSPECT_SESSIONS * INSPECT_CALLS
@@ -345,6 +376,7 @@ def estimate(
         tokens_out=(out_typ, out_high),
         answer_basis=answer.basis,
         in_factor=in_factor,
+        shape=shape,
         sample_records=sample_records,
         check_records=check_records,
         baseline_calls=loop,
@@ -382,13 +414,19 @@ def render(est: TuningEstimate, budget: float | None) -> list[str]:
         f"price read live {est.read_on}" if est.priced else f"no dollars: {est.unpriced_because}"
     )
     loop = est.baseline_calls
+    shape = est.shape
     ranked = (
-        f"about {round(VARIANTS_PER_EXPERIMENT[1])} prompts ranked on the same "
+        f"about {round(shape.ranked[1])} prompts ranked on the same "
         f"{est.sample_records:,} training records"
     )
     checked = est.check_records > est.sample_records
     if checked:
         ranked += f", the top 2 checked on {est.check_records:,}"
+    submits = (
+        "the submit"
+        if _count(shape.submits[1]) == "1"
+        else f"about {_count(shape.submits[1])} submits"
+    )
     lines = [
         f"tuning spend estimate, calls to {est.provider} {est.model} only ({basis}):",
         f"  one answer: about {_tokens(est.tokens_out[0])} ({est.answer_basis}), at most "
@@ -396,7 +434,9 @@ def render(est: TuningEstimate, budget: float | None) -> list[str]:
         f"  baseline: {est.baseline_uncached:,} calls{cost(est.baseline)} "
         f"({est.baseline_cached:,} of {loop:,} already cached)",
         f"  each experiment: about {_about(est.experiment_calls[1])} calls"
-        f"{cost(est.experiment)} ({ranked}, and the submit over {loop:,} holdout records)",
+        f"{cost(est.experiment)} ({ranked}, and {submits} over {loop:,} holdout records)",
+        f"  an experiment's shape, {shape.basis}: {_span(shape.ranked)} prompts ranked and "
+        f"{_span(shape.submits)} submits",
     ]
     if checked:
         lines.append(
@@ -425,8 +465,10 @@ def render(est: TuningEstimate, budget: float | None) -> list[str]:
     if budget is None:
         return lines
     stops = (
-        "when what is left cannot pay for another experiment, a run on a terminal waits for "
-        '"tuning $N" and one with no one to ask stops with its best so far'
+        "when what is left cannot pay for another experiment (after the first, the largest of a "
+        "typical one, what this run's experiments averaged and what the last one made), a run "
+        'on a terminal waits for "tuning $N" and one with no one to ask stops with its best so '
+        "far"
     )
     if est.rescore_reserve > 0:
         lines.append(
@@ -517,6 +559,15 @@ def _experiments(span: tuple[int, int]) -> str:
     return f"{counted} experiment{'' if (low, high) == (1, 1) else 's'}"
 
 
+def _count(value: float) -> str:
+    return f"{round(value, 1):g}"
+
+
+def _span(ends: tuple[float, float, float]) -> str:
+    low, _, high = (_count(end) for end in ends)
+    return low if low == high else f"{low} to {high}"
+
+
 def _about(calls: int) -> str:
     if calls < 100:
         return f"{calls:,}"
@@ -525,8 +576,12 @@ def _about(calls: int) -> str:
 
 
 __all__ = [
+    "API_SHAPE",
     "ASSUMED_ANSWER",
+    "PROMPT_GROWTH",
+    "RECORDED_SHAPE",
     "AnswerSize",
+    "ExperimentShape",
     "TuningEstimate",
     "budget_text",
     "cached_count",
@@ -536,5 +591,6 @@ __all__ = [
     "pass_fits",
     "per_call_usd",
     "render",
+    "shape_for",
     "small_money",
 ]

@@ -227,7 +227,8 @@ def prompt_session_preamble() -> str:
     the sample, ``best`` checks the top 2 on a second chunk of the same size and returns
     the one with the higher score on the two chunks together, and ``submit`` runs the prompt
     over the holdout and writes predictions and prompt together, so a prompt cannot be
-    submitted apart from the predictions it produced.
+    submitted apart from the predictions it produced. A ranked prompt the check has not
+    picked is checked first, and the winner is submitted.
     """
     return (
         "import os\n"
@@ -293,12 +294,13 @@ def prompt_session_preamble() -> str:
         "kind=_sample_kind)\n"
         "_short = _slices.short_labels(_order, y_train.tolist(), _base_n, kind=_sample_kind)\n"
         f"_BOARD_JSONL = {BOARD_JSONL!r}\n"
-        "def _ask_with_stats(prompt, rows, strict=True):\n"
+        "def _ask_with_stats(prompt, rows, strict=True, after=0):\n"
         "    frame = rows.to_dict(orient='records') if hasattr(rows, 'to_dict') else list(rows)\n"
         "    stats = AskStats()\n"
         "    began = _monotonic()\n"
         "    try:\n"
-        "        out = _ask(prompt, frame, stats=stats, strict=strict)\n"
+        "        more = {'after': after} if after else {}\n"
+        "        out = _ask(prompt, frame, stats=stats, strict=strict, **more)\n"
         # Ahead of NoReplyError, which it is: the pass was stopped for money, not left
         # unanswered, and a cell that goes on would only be refused again. A sample too
         # big for what is left made no call and stopped nothing: a smaller one, or the
@@ -361,6 +363,9 @@ def prompt_session_preamble() -> str:
         "    if isinstance(prompt, Prompt) and _pid(prompt) not in _ranked:\n"
         "        print('note: this prompt was never ranked, so nothing compared it with the "
         "other prompts on SAMPLE; rank(prompt) first, then submit(best())')\n"
+        # Tony's rule: a ranked prompt is submitted only as the winner of the top-2 check.
+        "    elif isinstance(prompt, Prompt) and _won.get('key') != (_top(), _pid(prompt)):\n"
+        "        prompt = _check_top(prompt)\n"
         "    answers, _stats = _ask_with_stats(prompt, X_holdout)\n"
         "    print('ask:', _stats.summary())\n"
         f"    pd.Series(answers).to_csv({PREDICTIONS_CSV!r}, index=False, header=False)\n"
@@ -445,8 +450,10 @@ _WORKED_EXAMPLE = [
 
 # rank() scores one prompt on SAMPLE. best() asks the top 2 by that score on the next rows
 # of the same order, as many again, and returns the one with the higher score on the two
-# chunks together; a tie keeps BASE, or the prompt ranked earlier. Both stop before the cell's time limit and go on from
-# the answers they have when sent again; near the session's end they decide on those.
+# chunks together; a tie keeps BASE, or the prompt ranked earlier. submit() of a ranked
+# prompt runs the same check unless it already picked that prompt for the same top 2. Each
+# stops before the cell's time limit and goes on from the answers it has when sent again;
+# near the session's end they decide on those.
 _RANK_HELPERS = """\
 from math import ceil as _ceil
 _signed_score = _scorer_for(_metric, _task_kind, median=_median)
@@ -454,6 +461,7 @@ _sign = 1.0 if _direction(_metric) == 'maximize' else -1.0
 _held = {}
 _ranked = {}
 _names = {}
+_won = {}
 _texts = [{str(v).strip() for v in row.values() if isinstance(v, str) and len(v.strip()) >= 12}
           for row in X_train.to_dict(orient='records')]
 _rows_with = {}
@@ -489,8 +497,9 @@ def _fill(prompt, rows):
         found = _ask(prompt, _pristine_inputs['X_train'].iloc[todo].to_dict(orient='records'),
                      cached_only=True)
         have.update((p, a) for p, a in zip(todo, found) if a != NO_REPLY)
-def _answers_on(prompt, rows):
-    out, _ = _ask_with_stats(prompt, _pristine_inputs['X_train'].iloc[rows], strict=False)
+def _answers_on(prompt, rows, after=0):
+    out, _ = _ask_with_stats(prompt, _pristine_inputs['X_train'].iloc[rows], strict=False,
+                             after=after)
     _held.setdefault(_pid(prompt), {}).update(zip(rows, out))
 def _held_on(prompt, size):
     have = _held.get(_pid(prompt), {})
@@ -512,8 +521,6 @@ def _rate():
 def _unasked(prompts):
     # The most holdout records a submit of one of these would still ask; the cache
     # answers the rest.
-    if not _cell_limit or _cell_began is None:
-        return 0
     rows = _pristine_inputs['X_holdout'].to_dict(orient='records')
     return max(sum(a == NO_REPLY for a in _ask(p, rows, cached_only=True)) for p in prompts)
 def _room(share_cell, prompts, todo, unasked):
@@ -556,11 +563,14 @@ def _room(share_cell, prompts, todo, unasked):
 def _grow(prompts, target, share_cell=False, submits=()):
     # Every prompt asked on the rows of the order up to target, in order, as far as the
     # time and the budget allow, a record the provider missed once more: the rows all of
-    # them reached, and why it stopped short or None.
+    # them reached, and why it stopped short or None. The check (share_cell) admits each
+    # pass only beside the rest of it and the submit after it, so it never spends the
+    # submit's money.
     for p in prompts:
         _fill(p, _order[:target])
     todo = [(i, q) for i, p in enumerate(_order[:target]) for q in prompts if _missing(q, [p])]
-    unasked = _unasked([*prompts, *submits]) if todo else 0
+    timed = _cell_limit and _cell_began is not None
+    unasked = _unasked([*prompts, *submits]) if todo and (timed or share_cell) else 0
     done = 0
     while done < len(todo):
         fits, why = _room(share_cell, len(prompts), len(todo) - done, unasked)
@@ -568,11 +578,13 @@ def _grow(prompts, target, share_cell=False, submits=()):
         if step <= 0:
             return todo[done][0], why
         chunk = todo[done:done + step]
+        left = len(todo) - done
         try:
             for q in prompts:
                 rows = [_order[i] for i, r in chunk if r is q]
                 if rows:
-                    _answers_on(q, rows)
+                    left -= len(rows)
+                    _answers_on(q, rows, after=left + unasked if share_cell else 0)
         except PassTooBig as _big:
             _big.calls = max(_big.calls or 0, len(todo) - done)
             return todo[done][0], _big
@@ -648,17 +660,31 @@ def rank(prompt):
           f'{_nth(standing.index(name) + 1)} of {len(standing)} ranked so far')
     _post(**row)
     return score
-def _submit_too_long():
+def _submit_too_long(who):
     each = _rate()
     if not _cell_limit or _cell_began is None or each is None:
         return
     records = len(_pristine_inputs['X_holdout'])
     if records * each > 0.9 * _cell_limit:
-        print(f'best: the submit after it needs about {records * each:,.0f} s for {records:,} '
-              f'holdout records at {each:.2f} s a call, more than one cell runs '
+        after = 'it' if who == 'best' else 'the check'
+        print(f'{who}: the submit after {after} needs about {records * each:,.0f} s for '
+              f'{records:,} holdout records at {each:.2f} s a call, more than one cell runs '
               f'({0.9 * _cell_limit:,.0f} s), so that cell will be cut while it submits; send '
               f'the same cell {_GOES_ON}')
-def best():
+def _top():
+    return tuple(_pid(r['prompt']) for r in _standing()[:2])
+def _picked(record):
+    # What the check returned, and for which top 2: a later rank can change the top 2.
+    _won['key'] = (_top(), _pid(record['prompt']))
+    return record['prompt']
+def _submitted(asked, win, *why):
+    said = f"{win['name']} is submitted"
+    if _pid(asked) != _pid(win['prompt']):
+        said += f", not {_ranked[_pid(asked)]['name']}"
+    return ', so '.join([*why, said])
+def _check_top(asked=None):
+    # The top-2 check, for best() and for a submit of a ranked prompt it has not picked.
+    who = 'best' if asked is None else 'submit'
     if not _ranked:
         print('best: nothing is ranked yet, so this is BASE')
         return BASE
@@ -666,41 +692,53 @@ def best():
         try:
             rank(BASE)
         except PassTooBig as _big:
-            print(f'best: BASE could not be ranked ({_big}), so the top 2 are of the prompts '
+            print(f'{who}: BASE could not be ranked ({_big}), so the top 2 are of the prompts '
                   'ranked')
     top = _standing()[:2]
     if len(top) == 1:
-        print(f"best: only {top[0]['name']} is ranked, so this is {top[0]['name']}")
-        return top[0]['prompt']
+        only = top[0]['name']
+        print(f'best: only {only} is ranked, so this is {only}' if asked is None else
+              'submit: ' + _submitted(asked, top[0], f'only {only} is ranked'))
+        return _picked(top[0])
     keeper, other = sorted(top, key=lambda r: r['order'])
-    _submit_too_long()
+    _submit_too_long(who)
     size, why = _grow([r['prompt'] for r in top], _check_n, share_cell=True)
     if why == 'cell':
-        print(f'best: time ran out at {size} records; send the same cell {_GOES_ON}')
-        raise TimeoutError(f"best() stopped at {size} records, before this cell's time limit; "
+        what = '' if asked is None else 'checking the top 2 '
+        print(f'{who}: time ran out {what}at {size} records; send the same cell {_GOES_ON}')
+        raise TimeoutError(f"{who}() stopped at {size} records, before this cell's time limit; "
                            'send the same cell again')
     stopped = None
     if isinstance(why, PassTooBig):
         stopped = 'tuning budget'
-        print(f'best: the tuning budget stopped the check at {size} records ({why})')
+        print(f'{who}: the tuning budget stopped the check at {size} records, so the submit '
+              f'keeps what is left ({why})')
     elif why:
         stopped = 'time'
-        print(f'best: {_CUT[why]}, so the top 2 are compared on the records both have')
+        print(f'{who}: {_CUT[why]}, so the top 2 are compared on the records both have')
     (kept, theirs), n = _paired(_held_on(keeper['prompt'], size), _held_on(other['prompt'], size))
     if not n:
-        print(f"best: no record has an answer from both {keeper['name']} and {other['name']}, "
-              f"so {keeper['name']} stays")
-        return keeper['prompt']
+        none = f"no record has an answer from both {keeper['name']} and {other['name']}"
+        print(f"best: {none}, so {keeper['name']} stays" if asked is None else
+              'submit: ' + _submitted(asked, keeper, none))
+        return _picked(keeper)
     ahead = _sign * theirs > _sign * kept
     win, lose = (other, keeper) if ahead else (keeper, other)
     won, lost = (theirs, kept) if ahead else (kept, theirs)
-    how = f"{win['name']} wins" if won != lost else f"a tie keeps {win['name']}"
-    print(f"best: top 2 checked on {n} records: {win['name']} {won:.4f}, {lose['name']} "
-          f"{lost:.4f}; {how}")
+    scores = f"{win['name']} {won:.4f}, {lose['name']} {lost:.4f}"
+    tie = [f"a tie keeps {win['name']}"] if won == lost else []
+    if asked is None:
+        how = tie[0] if tie else f"{win['name']} wins"
+        print(f'best: top 2 checked on {n} records: {scores}; {how}')
+    else:
+        print(f'submit: checked the top 2 first: {scores} on {n} records; '
+              + _submitted(asked, win, *tie))
     _post(kind='best', name=win['name'], system=win['prompt'].system,
           user_template=win['prompt'].user_template, score=won, n=n,
           runner_up=lose['name'], runner_up_score=lost, stopped=stopped)
-    return win['prompt']
+    return _picked(win)
+def best():
+    return _check_top()
 _restored = _restore()
 """
 

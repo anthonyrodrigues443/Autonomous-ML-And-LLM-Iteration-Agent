@@ -8,6 +8,7 @@ scaled by the probe's measured factor and a typical answer is the probe's own.
 from __future__ import annotations
 
 import dataclasses
+import inspect
 import json
 import sqlite3
 import subprocess
@@ -72,6 +73,7 @@ def _irony(**overrides: Any) -> tuning.TuningEstimate:
         "workers": _DEFAULT_WORKERS,
         "sample_records": 100,
         "check_records": 200,
+        "api_fees": False,
     }
     return tuning.estimate(**{**given, **overrides})
 
@@ -211,6 +213,172 @@ def test_the_dollars_bracket_what_a_recorded_run_would_have_cost(
     paid = tuning.per_call_usd(tokens_in, run["tokens_out"], usd_in, usd_out)
 
     assert est.whole[0] <= paid <= est.whole[1]
+
+
+# The ledger's requests of each live tweet_irony run on 2026-12-09 (960 training rows, the
+# whole 240-record holdout judged, nothing cached), less the probe, with its experiments.
+LIVE = {
+    "openai gpt-4.1-mini": (True, 2, 3_560 - 1),
+    "anthropic claude-haiku-5-5": (True, 2, 2_920 - 1),
+    "anthropic claude-haiku-4-5": (True, 1, 1_921 - 1),
+    "ollama gemma4:12b": (False, 1, 988 - 1),
+}
+
+
+def _live(api_fees: bool, experiments: int) -> tuning.TuningEstimate:
+    return _irony(
+        loop_records=_records(240),
+        rest_records=[],
+        max_iterations=experiments,
+        patience=3,
+        api_fees=api_fees,
+    )
+
+
+@pytest.mark.parametrize("name", list(LIVE))
+def test_the_calls_bracket_the_requests_a_live_run_made(name: str) -> None:
+    api_fees, experiments, requests = LIVE[name]
+    est = _live(api_fees, experiments)
+
+    assert est.shape == (tuning.API_SHAPE if api_fees else tuning.RECORDED_SHAPE)
+    assert est.calls[0] <= requests <= est.calls[1]
+
+
+def test_the_recorded_shape_put_a_paid_live_run_past_its_high_end() -> None:
+    """gpt-4.1-mini's sessions ranked 9 and 14 prompts and submitted 1 and 2 times: the
+    shape a local 12B made put the run's 3,559 calls above its 3,440 high."""
+    recorded = _live(False, 2)
+
+    assert recorded.calls[1] == 240 + 2 * (800 + 200 + 480) + 240 < LIVE["openai gpt-4.1-mini"][2]
+
+
+def test_a_model_with_api_fees_ranks_8_to_14_prompts_and_submits_1_to_2_times() -> None:
+    est = _irony(api_fees=True)
+
+    assert est.experiment_calls == (800 + 100 + 100, 1_000 + 100 + 160, 1_400 + 200 + 200)
+    assert est.first_experiment_calls == 1_000 + 200 + 160
+    assert _irony().experiment_calls == (230 + 100 + 104, 320 + 100 + 104, 800 + 200 + 200)
+    assert tuning.shape_for(api_fees=True) is tuning.API_SHAPE
+    assert tuning.shape_for(api_fees=False) is tuning.RECORDED_SHAPE
+
+
+def test_the_estimate_has_no_default_shape() -> None:
+    """A run with no API fees prints no estimate, so a caller that left the shape out
+    would silently get one about three times too small."""
+    given = inspect.signature(tuning.estimate).parameters["api_fees"]
+
+    assert given.default is inspect.Parameter.empty
+    assert given.kind is inspect.Parameter.KEYWORD_ONLY
+
+
+def test_the_estimate_names_the_shape_it_is_sized_from() -> None:
+    paid = tuning.render(_irony(api_fees=True, row=_row(1.0, 5.0)), None)
+    free = tuning.render(_irony(), None)
+
+    assert paid[4] == (
+        "  an experiment's shape, as sessions on paid APIs ran on 2026-12-09: 8 to 14 prompts "
+        "ranked and 1 to 2 submits"
+    )
+    assert "about 10 prompts ranked" in paid[3]
+    assert "and about 1.6 submits over 100 holdout records" in paid[3]
+    assert free[4] == (
+        "  an experiment's shape, as the recorded sessions on a local 12B ran: 2.3 to 8 prompts "
+        "ranked and 1 to 2 submits"
+    )
+    assert "about 3 prompts ranked" in free[3]
+    assert "and the submit over 100 holdout records" in free[3]
+
+
+LIVE_SYSTEM = prompting.baseline_prompt("decide whether this tweet is ironic", LABELS).system
+# The base sample's first record, the one each live run's probe asked.
+LIVE_PROBE_CHARS = 98
+# Each paid live run of LIVE as its estimate saw it, the probe's billed tokens in and out
+# and the price per million in and out, then what it made past the probe: the ledger's
+# dollars, and its session calls' mean and largest input tokens.
+LIVE_PAID = {
+    "openai gpt-4.1-mini": ((112, 14), (0.4, 1.6), 0.25759, (127, 190)),
+    "anthropic claude-haiku-5-5": ((594, 32), (0.1, 0.5), 0.27035, (779, 1_058)),
+    "anthropic claude-haiku-4-5": ((732, 25), (1.0, 5.0), 1.85788, (857, 993)),
+}
+
+
+def _live_paid(name: str) -> tuning.TuningEstimate:
+    (probe_in, probe_out), (usd_in, usd_out), _, _ = LIVE_PAID[name]
+    provider, model = name.split(" ")
+    probe = tuning.per_call_usd(probe_in, probe_out, usd_in, usd_out)
+    return _irony(
+        provider=provider,
+        model=model,
+        row=_row(usd_in, usd_out, cloud=provider, name=model),
+        system=LIVE_SYSTEM,
+        loop_records=_records(240),
+        rest_records=[],
+        max_iterations=LIVE[name][1],
+        api_fees=True,
+        answer=tuning.AnswerSize(float(probe_out), "the probe's reply"),
+        in_factor=tuning.in_factor_of(
+            probe_in, len(LIVE_SYSTEM) + LIVE_PROBE_CHARS, answer_tool(LABELS)
+        ),
+        spent=probe,
+        measured_call=probe,
+        dearest_reply=probe,
+    )
+
+
+@pytest.mark.parametrize("name", list(LIVE_PAID))
+def test_a_paid_live_run_sits_inside_its_estimate(name: str) -> None:
+    """The requests, the dollars and the session calls' input of each paid live run fall
+    between the estimate's ends, and a typical run (the baseline, the first experiment and
+    typical ones after it) lands within 10% of the dollars it made, where sizing the
+    typical call as a tuned prompt put it 29 to 46% above."""
+    _, experiments, requests = LIVE[name]
+    paid, (mean_in, most_in) = LIVE_PAID[name][2:]
+    est = _live_paid(name)
+    typical = est.baseline + est.first_experiment + (experiments - 1) * est.experiment
+
+    assert est.calls[0] <= requests <= est.calls[1]
+    assert est.whole[0] <= paid <= est.whole[1]
+    assert est.tokens_in[0] <= mean_in <= most_in <= est.tokens_in[1]
+    assert est.tokens_in_typ == pytest.approx(mean_in, rel=0.15)
+    assert typical == pytest.approx(paid, rel=0.10)
+
+
+def test_the_haiku_4_5_run_that_two_dollars_paid_for_is_admitted_at_two() -> None:
+    """Its baseline and one experiment cost $1.86 live, stopped by the cap; a typical call
+    sized as a tuned prompt said it needed about $2.65 and refused it. At $1, which its
+    first experiment alone outspent, it is still refused, as it was live."""
+    est = _live_paid("anthropic claude-haiku-4-5")
+    paid = LIVE_PAID["anthropic claude-haiku-4-5"][2]
+
+    assert est.needed == pytest.approx(1.78, abs=0.005)
+    assert est.run_fits(2.0)
+    assert not est.run_fits(1.0)
+    assert 1.0 < paid < 2.0
+
+
+def test_a_typical_call_is_the_starting_prompt_grown_as_live_sessions_grew_it() -> None:
+    """Session calls' input over the probe's, on the four live runs of 2026-12-09: medians
+    1.13 to 1.28 (1.17 over all 8,424 calls), at most 1.78."""
+    est = _irony(row=_row(1.0, 5.0), in_factor=2.0)
+
+    assert tuning.PROMPT_GROWTH == (1.2, 1.8)
+    assert est.tokens_in_typ == pytest.approx(est.tokens_in[0] * 1.2)
+    assert est.call_typ == pytest.approx(
+        tuning.per_call_usd(est.tokens_in[0] * 1.2, est.tokens_out[0], 1.0, 5.0)
+    )
+
+
+def test_the_high_end_is_never_under_the_most_a_live_session_grew_a_prompt() -> None:
+    """A long starting prompt grows past what six examples and 800 characters of rules
+    add to it, so the high end takes the measured growth there."""
+    tool = answer_tool(LABELS)
+    short = _irony(system="s" * 40, tool=tool)
+    long = _irony(system="s" * 12_000, tool=tool)
+    tuned = tuning.call_tokens_in(12_000 + 6 * 77 + 800 + 77, tool)
+
+    assert short.tokens_in[1] > short.tokens_in[0] * 1.8
+    assert tuned < long.tokens_in[0] * 1.8
+    assert long.tokens_in[1] == pytest.approx(long.tokens_in[0] * 1.8)
 
 
 # ─── the terms ───────────────────────────────────────────────────────────
@@ -384,8 +552,8 @@ def test_the_input_counts_the_system_the_record_the_tool_and_the_template() -> N
     tool_chars = _tool_chars(tool)
 
     assert est.tokens_in[0] == pytest.approx((40 + 80 + tool_chars) / 4 + 10)
-    added_typ, added_high = 3 * 80 + 150, 6 * 80 + 800
-    assert est.tokens_in_typ == pytest.approx((40 + added_typ + 80 + tool_chars) / 4 + 10)
+    assert est.tokens_in_typ == pytest.approx(est.tokens_in[0] * 1.2)
+    added_high = 6 * 80 + 800
     assert est.tokens_in[1] == pytest.approx((40 + added_high + 80 + tool_chars) / 4 + 10)
 
 
@@ -478,6 +646,7 @@ def _printed(**overrides: Any) -> tuning.TuningEstimate:
         tokens_out=(33.0, 64.0),
         answer_basis="the probe's reply",
         in_factor=1.0,
+        shape=tuning.API_SHAPE,
         sample_records=100,
         check_records=200,
         baseline_calls=100,
@@ -511,9 +680,11 @@ def test_the_printed_estimate_names_each_term() -> None:
         "tuning spend estimate, calls to anthropic claude-haiku-4-5 only (price read live 2026-09-30):",
         "  one answer: about 33 tokens (the probe's reply), at most 64",
         "  baseline: 100 calls, $0.07 (0 of 100 already cached)",
-        "  each experiment: about 600 calls, $0.42 (about 3 prompts ranked on the same 100 "
-        "training records, the top 2 checked on 200, and the submit over 100 holdout "
+        "  each experiment: about 600 calls, $0.42 (about 10 prompts ranked on the same 100 "
+        "training records, the top 2 checked on 200, and about 1.6 submits over 100 holdout "
         "records)",
+        "  an experiment's shape, as sessions on paid APIs ran on 2026-12-09: 8 to 14 prompts "
+        "ranked and 1 to 2 submits",
         "  the first experiment: about 700 calls, $0.49, since both of its top 2 are checked "
         "fresh; later ones usually check one, the other cached",
         "  the winner's re-score: 140 calls, $0.098, only if a prompt beats the baseline",
@@ -540,8 +711,8 @@ def test_a_sample_that_is_the_cap_says_nothing_of_a_check_on_more_rows() -> None
     lines = tuning.render(_printed(sample_records=24, check_records=24), None)
 
     assert lines[3].endswith(
-        "(about 3 prompts ranked on the same 24 training records, and the submit over 100 "
-        "holdout records)"
+        "(about 10 prompts ranked on the same 24 training records, and about 1.6 submits over "
+        "100 holdout records)"
     )
     assert not any("first experiment" in line for line in lines)
 
@@ -551,10 +722,11 @@ def test_a_budget_says_what_is_held_for_the_rescore() -> None:
 
     assert lines[-1] == (
         "  --tuning-budget $5: about $0.17 of it is held for the winner's re-score; when what "
-        'is left cannot pay for another experiment, a run on a terminal waits for "tuning $N" '
-        "and one with no one to ask stops with its best so far"
+        "is left cannot pay for another experiment (after the first, the largest of a typical "
+        "one, what this run's experiments averaged and what the last one made), a run on a "
+        'terminal waits for "tuning $N" and one with no one to ask stops with its best so far'
     )
-    assert len(lines) == 8
+    assert len(lines) == 9
 
 
 def test_a_budget_below_the_low_end_says_how_many_experiments_it_covers() -> None:
@@ -605,8 +777,10 @@ def test_no_rescore_is_printed_when_the_loop_scores_the_full_holdout() -> None:
 
     assert not any("re-score" in line for line in lines)
     assert lines[-1] == (
-        "  --tuning-budget $5: when what is left cannot pay for another experiment, a run on a "
-        'terminal waits for "tuning $N" and one with no one to ask stops with its best so far'
+        "  --tuning-budget $5: when what is left cannot pay for another experiment (after the "
+        "first, the largest of a typical one, what this run's experiments averaged and what the "
+        'last one made), a run on a terminal waits for "tuning $N" and one with no one to ask '
+        "stops with its best so far"
     )
 
 
@@ -646,7 +820,7 @@ def test_an_estimate_prints_end_to_end() -> None:
     assert lines[0].endswith("(price read live 2026-09-30):")
     assert lines[1] == "  one answer: about 16 tokens (assumed), at most 64"
     assert lines[2].startswith("  baseline: 100 calls, $0.0187")
-    assert lines[-1].startswith("  $0.20 leaves about $0.0618 after the baseline")
+    assert lines[-1].startswith("  $0.20 leaves about $0.0691 after the baseline")
 
 
 # ─── what the cache already holds ────────────────────────────────────────

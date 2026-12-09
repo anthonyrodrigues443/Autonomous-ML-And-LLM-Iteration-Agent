@@ -1588,6 +1588,7 @@ def _plan(budget: float) -> Any:
         max_iterations=3,
         patience=1,
         workers=_DEFAULT_WORKERS,
+        api_fees=False,
     )
     return _TuningPlan("ollama", "fake-12b", budget=budget, free=False, row=row, estimate=est)
 

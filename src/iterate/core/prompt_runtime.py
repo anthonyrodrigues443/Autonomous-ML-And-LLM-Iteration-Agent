@@ -657,6 +657,7 @@ def ask(
     ledger: SpendLedger | None = None,
     settings: CallSettings | None = None,
     call_key: Mapping[str, object] | None = None,
+    after: int = 0,
 ) -> list[str]:
     """Run `prompt` over every record and return one answer per record, in order.
 
@@ -666,11 +667,11 @@ def ask(
     ``settings`` are the request's, Day 7's with none; ``call_key`` is what of them
     each answer is filed under (`call_key_for`).
 
-    With a ``ledger``, a pass whose uncached records the tuning budget cannot pay for
-    is refused before any call, every billed reply is counted, and a call that would
-    not fit under the cap is never sent: TuningBudgetSpent leaves the pass, which is
-    not scored. A provider's own spend limit (ProviderSpendLimit) leaves it the same
-    way, ledger or none.
+    With a ``ledger``, a pass whose uncached records the tuning budget cannot pay for,
+    beside the ``after`` calls that must follow it, is refused before any call, every
+    billed reply is counted, and a call that would not fit under the cap is never sent:
+    TuningBudgetSpent leaves the pass, which is not scored. A provider's own spend limit
+    (ProviderSpendLimit) leaves it the same way, ledger or none.
 
     A fresh client per worker thread: the backends are HTTP clients that were never
     promised to be thread-safe, and one shared connection quietly serialising the
@@ -806,7 +807,7 @@ def ask(
         )
         ledger.note_workers(max(1, min(max_workers, len(rows))))
         try:
-            ledger.admit(len(unasked), pass_worst[0])
+            ledger.admit(len(unasked), pass_worst[0], after=after)
         except PassTooBig as refused:
             refused.calls = len(unasked)
             raise
@@ -953,7 +954,7 @@ def make_ask(
     none and sends Day 7's request.
 
     ``cached_only`` answers from the answer cache alone, NO_REPLY where it has none: no
-    call, no key, nothing counted.
+    call, no key, nothing counted. ``after`` is `ask`'s.
     """
     from iterate.core.call_settings import CallSettings
     from iterate.core.spend import SpendLedger
@@ -985,6 +986,7 @@ def make_ask(
         stats: AskStats | None = None,
         strict: bool = True,
         cached_only: bool = False,
+        after: int = 0,
     ) -> list[str]:
         if cached_only:
             from iterate.core.prompting import render
@@ -1010,6 +1012,7 @@ def make_ask(
             ledger=ledger,
             settings=asked,
             call_key=filed,
+            after=after,
         )
 
     return bound

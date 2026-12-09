@@ -476,6 +476,20 @@ def test_pass_admission_weighs_the_pass_at_the_runs_estimate(tmp_path: Path) -> 
     assert ledger.stopped() is None
 
 
+def test_pass_admission_weighs_the_calls_that_must_follow_the_pass(tmp_path: Path) -> None:
+    ledger = _open(tmp_path / "answers.db", cap=0.10, call_usd=0.001)
+
+    ledger.admit(60, after=40)
+    with pytest.raises(PassTooBig) as raised:
+        ledger.admit(60, after=41)
+
+    assert str(raised.value) == (
+        "the tuning budget of $0.10 cannot pay for this pass: "
+        "60 calls and 41 more after it at about $0.001 each; $0.10 is left"
+    )
+    assert raised.value.fits == 59
+
+
 def test_pass_admission_uses_the_measured_average_once_calls_are_counted(tmp_path: Path) -> None:
     ledger = _open(tmp_path / "answers.db", cap=0.05, call_usd=0.00001)
     for _ in range(4):

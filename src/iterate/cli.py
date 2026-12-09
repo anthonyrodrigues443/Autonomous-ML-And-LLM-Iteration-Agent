@@ -1561,11 +1561,12 @@ def run(
     # its Memory on the thread that will actually use it.
 
     # ─── Terminator ────────────────────────────────────────────────────────
+    experiment_stop = _experiment_stop(ledger, tuning_plan) if ledger is not None else None
     terminator = default_terminator(
         max_iterations=max_iterations,
         patience=patience,
         deadline_seconds=deadline_seconds,
-        tuning=_experiment_stop(ledger, tuning_plan) if ledger is not None else None,
+        tuning=experiment_stop,
     )
 
     mode = "cell-by-cell" if code else "spec"
@@ -1887,7 +1888,7 @@ def run(
                 family=role_family,
                 wall=wall,
                 tuning_stop=ledger.stopped_code if ledger is not None else None,
-                tuning_check=ledger.stop_reason if ledger is not None else None,
+                tuning_check=experiment_stop.start if experiment_stop is not None else None,
                 tuning_top_up=_tuning_top_up(ledger),
             )
 
@@ -3301,10 +3302,11 @@ def _plan_tuning_ledger(
             cap=est.loop_cap(plan.budget) if plan.budget is not None and est is not None else None,
             reserve=est.in_flight if est is not None else 0.0,
             call_usd=est.call_typ if est is not None else None,
-            # Another experiment starts only when what is left pays for a typical one,
+            # Another experiment starts only when what is left pays for a whole one,
             # ranks, check and submit together, so pass admission rarely cuts a session:
-            # the first at its own size, both of its top 2 checked fresh, and after it a
-            # typical one (`_experiment_stop`). With no estimate, a pass over the slice.
+            # the first at its own size, both of its top 2 checked fresh, and after it the
+            # run's own average or its last, never under a typical one (`_experiment_stop`).
+            # With no estimate, a pass over the slice.
             pass_calls=est.first_experiment_calls if est is not None else loop_calls,
             in_factor=in_factor,
         )
@@ -3314,18 +3316,42 @@ def _plan_tuning_ledger(
         raise typer.Exit(1) from exc
 
 
-@dataclass(frozen=True)
 class _ExperimentStop:
-    """The loop's money check after each experiment: from then on another experiment is
-    weighed at a typical one's calls, since the first was weighed at its own larger size
-    and only it checks both of its top 2 fresh."""
+    """The loop's money check. `start`, once the baseline has scored, weighs the first
+    experiment at the size the plan set. Called after each experiment, it weighs the next
+    at the largest of a typical one's calls, what this run's experiments averaged (the
+    ledger's requests since `start` over the experiments that made a call) and what the
+    last of them made, so experiments that grow are not weighed behind."""
 
-    ledger: SpendLedger
-    typical: int | None
+    def __init__(self, ledger: SpendLedger, typical: int | None) -> None:
+        self.ledger = ledger
+        self.typical = typical
+        self._began: int | None = None
+        self._seen = 0
+        self._experiments = 0
+        self._last = 0
+
+    def _requests(self) -> int:
+        return int(self.ledger.totals()["requests"])
+
+    def start(self) -> str | None:
+        self._began = self._seen = self._requests()
+        return self.ledger.stop_reason()
+
+    def measured(self) -> int | None:
+        """The calls this run's experiments averaged so far, or None before one made a
+        call."""
+        if self._began is None or not self._experiments:
+            return None
+        return round((self._seen - self._began) / self._experiments)
 
     def __call__(self) -> str | None:
+        if self._began is not None and (now := self._requests()) > self._seen:
+            self._last = now - self._seen
+            self._seen = now
+            self._experiments += 1
         if self.typical is not None:
-            self.ledger.set_pass_size(self.typical)
+            self.ledger.set_pass_size(max(self.typical, self.measured() or 0, self._last))
         return self.ledger.stop_reason()
 
 
@@ -3355,6 +3381,28 @@ def _probe_spend(plan: _TuningPlan, totals: dict[str, Any]) -> tuple[str, str]:
         return "no live price", f"{made}, with no live price to count it."
     usd = small_money(float(totals["usd"]))
     return usd, f"{made}, {usd} counted in this run's tuning spend."
+
+
+# A 400 naming a request field the model does not take: OpenAI's reasoning models refuse
+# max_tokens and a temperature of 0 this way.
+_REFUSED_FIELD = re.compile(
+    r"(?:Unsupported parameter|Unsupported value|Unrecognized request argument supplied):? "
+    r"'?(max_tokens|temperature)\b"
+)
+
+
+def _not_called_yet(provider: str, why: str) -> str:
+    """A sentence for a probe the provider refused for a setting iterate sends, or ""."""
+    found = _REFUSED_FIELD.search(why) if "Error code: 400 " in why else None
+    if found is None:
+        return ""
+    said = (
+        f" iterate does not call this model yet: it refuses the {found.group(1)} setting "
+        "iterate sends."
+    )
+    if provider == "openai":
+        said += " OpenAI's reasoning models come in a later release."
+    return said
 
 
 def _probe_target(
@@ -3408,14 +3456,18 @@ def _probe_target(
         )
     except Exception as exc:
         cost = _probe_spend(plan, ledger.totals())[1]
+        why = f"{type(exc).__name__}: {exc}"
         _refuse_after_probe(
-            ledger, f"the probe could not ask {who}: {type(exc).__name__}: {exc}. {cost}"
+            ledger,
+            f"the probe could not ask {who}: {why}.{_not_called_yet(plan.provider, why)} {cost}",
         )
     word, cost = _probe_spend(plan, ledger.totals())
     if answer == NO_REPLY:
         why = stats.errors[0] if stats.errors else "no reply"
         _refuse_after_probe(
-            ledger, f"probe: {who} did not answer one training record, asked twice ({why}). {cost}"
+            ledger,
+            f"probe: {who} did not answer one training record, asked twice ({why})."
+            f"{_not_called_yet(plan.provider, why)} {cost}",
         )
     measured = stats.served_records > 0
     tokens_in, tokens_out = stats.served_prompt_tokens, stats.served_completion_tokens
@@ -3435,7 +3487,8 @@ def _probe_target(
         )
         _refuse_after_probe(
             ledger,
-            f"probe: {who} gave no usable answer on one training record ({why}){within}. {cost}",
+            f"probe: {who} gave no usable answer on one training record ({why}){within}."
+            f"{_not_called_yet(plan.provider, why)} {cost}",
         )
     text = len(asking.prompt.system) + len(asking.prompt.rendered_for(sample.first, asking.columns))
     if measured:
@@ -3479,6 +3532,7 @@ def _tuning_estimate(
 
     from iterate.core import tuning
     from iterate.core.prompt_runtime import _DEFAULT_WORKERS
+    from iterate.llm import factory
     from iterate.targets.prompt import answer_keys
 
     row, budget = plan.row, plan.budget
@@ -3534,6 +3588,7 @@ def _tuning_estimate(
             spent=spent,
             measured_call=measured,
             dearest_reply=dearest,
+            api_fees=not plan.free and not factory.is_self_hosted(plan.provider),
         )
 
     est = sized(loop_records, rest_records)

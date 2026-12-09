@@ -1453,8 +1453,9 @@ def test_a_check_the_budget_cannot_pay_compares_the_top_2_on_the_rows_both_got(
     stopped, line = _last(capsys, 2)
     assert len(model.asked) == 200
     assert stopped.startswith(
-        "best: the tuning budget stopped the check at 100 records (the tuning budget of $280 "
-        "cannot pay for this pass: 100 calls"
+        "best: the tuning budget stopped the check at 100 records, so the submit keeps what is "
+        "left (the tuning budget of $280 cannot pay for this pass: 100 calls and 120 more after "
+        "it at about $1.00 each"
     )
     assert line == "best: top 2 checked on 100 records: v1 1.0000, BASE 0.8100; v1 wins"
     assert not (folder / codegen.TUNING_BUDGET_TXT).exists()
@@ -1954,6 +1955,21 @@ def test_the_check_is_the_score_the_critic_reads(
     assert dossier.data_facts_from_cells([ranked, checked]) == []
 
 
+def test_the_check_a_submit_runs_is_the_score_the_critic_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from iterate.core import dossier
+
+    ns, model, _ = _rank_session(tmp_path, monkeypatch)
+    early, _steady = _first_on_the_sample_only(ns, model)
+    ranked = {"stdout": capsys.readouterr().out, "source": "agent", "code": "rank(v)"}
+    ns["submit"](early)
+    submitted = {"stdout": capsys.readouterr().out, "source": "agent", "code": "submit(v1)"}
+
+    assert dossier._val_trail([ranked]) == [pytest.approx(0.81), 1.0, 0.9]
+    assert dossier._val_trail([ranked, submitted]) == [0.95]
+
+
 def test_rank_warns_when_a_prompt_quotes_a_measured_row(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -2104,7 +2120,231 @@ def test_submit_says_when_its_prompt_was_never_ranked(
         "note: this prompt was never ranked, so nothing compared it with the other prompts on "
         "SAMPLE; rank(prompt) first, then submit(best())"
     )
+    assert "submit: checked" not in out
     assert json.loads((folder / codegen.PROMPT_JSON).read_text())["system"] == "never ranked"
+    # The holdout only: a prompt never ranked starts no check.
+    assert model.asked_by("never ranked") == list(range(1000, 1020))
+
+
+def _first_on_the_sample_only(ns: dict[str, Any], model: _ByPrompt) -> tuple[Any, Any]:
+    """v1 is right on the sample and wrong past it; v2 misses 10 sample rows and is right
+    past them: v1 ranks 1st, and the check picks v2."""
+    sample = set(_sample_ids(ns, 100))
+    misses = sorted(sample)[:10]
+    early = _variant(
+        ns,
+        model,
+        "right on the sample only",
+        lambda i: _review_truth(i) if i in sample else _flip(_review_truth(i)),
+    )
+    steady = _variant(
+        ns,
+        model,
+        "right past the sample",
+        lambda i: _flip(_review_truth(i)) if i in misses else _review_truth(i),
+    )
+    for prompt in (ns["BASE"], early, steady):
+        ns["rank"](prompt)
+    return early, steady
+
+
+def test_a_ranked_prompt_that_loses_the_check_is_not_the_one_submitted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Tony's top-2 rule holds when submit() is handed the 1st on the sample directly: the
+    check runs first and its winner is submitted, its answers with it."""
+    ns, model, folder = _rank_session(tmp_path, monkeypatch)
+    early, steady = _first_on_the_sample_only(ns, model)
+    capsys.readouterr()
+
+    answers = ns["submit"](early)
+
+    out = capsys.readouterr().out.splitlines()
+    assert out[0] == (
+        "submit: checked the top 2 first: v2 0.9500, v1 0.5000 on 200 records; v2 is "
+        "submitted, not v1"
+    )
+    assert json.loads((folder / codegen.PROMPT_JSON).read_text())["system"] == steady.system
+    assert answers == [_review_truth(i) for i in range(1000, 1020)]
+    assert not set(model.asked_by(early.system)) & set(range(1000, 1020))
+    assert _board(folder)[-1] == {
+        "kind": "best",
+        "name": "v2",
+        "system": steady.system,
+        "user_template": steady.user_template,
+        "score": pytest.approx(0.95),
+        "n": 200,
+        "runner_up": "v1",
+        "runner_up_score": pytest.approx(0.5),
+        "stopped": None,
+    }
+
+
+def test_the_check_says_so_when_the_prompt_submitted_wins_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ns, model, folder = _rank_session(tmp_path, monkeypatch)
+    winner = _variant(ns, model, "always right", _review_truth)
+    ns["rank"](ns["BASE"])
+    ns["rank"](winner)
+    capsys.readouterr()
+
+    ns["submit"](winner)
+
+    assert capsys.readouterr().out.splitlines()[0] == (
+        f"submit: checked the top 2 first: v1 1.0000, BASE {_base_right(ns, 200):.4f} on 200 "
+        "records; v1 is submitted"
+    )
+    assert json.loads((folder / codegen.PROMPT_JSON).read_text())["system"] == "always right"
+
+
+def test_a_tie_in_the_check_a_submit_runs_keeps_the_prompt_ranked_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ns, model, folder = _rank_session(tmp_path, monkeypatch)
+    first = _variant(ns, model, "right, said one way", _review_truth)
+    second = _variant(ns, model, "right, said another way", _review_truth)
+    for prompt in (ns["BASE"], first, second):
+        ns["rank"](prompt)
+    capsys.readouterr()
+
+    ns["submit"](second)
+
+    assert capsys.readouterr().out.splitlines()[0] == (
+        "submit: checked the top 2 first: v1 1.0000, v2 1.0000 on 200 records; a tie keeps "
+        "v1, so v1 is submitted, not v2"
+    )
+    assert json.loads((folder / codegen.PROMPT_JSON).read_text())["system"] == first.system
+
+
+@pytest.mark.parametrize("cell", ["submit(best())", "W = best()\nsubmit(W)"])
+def test_submitting_the_checks_winner_asks_only_the_holdout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], cell: str
+) -> None:
+    ns, model, folder = _rank_session(tmp_path, monkeypatch)
+    _early, steady = _first_on_the_sample_only(ns, model)
+    ns["best"]()
+    asked = len(model.asked)
+    capsys.readouterr()
+
+    exec(cell, ns)
+
+    out = capsys.readouterr().out
+    assert "submit: checked" not in out
+    assert out.count("best: top 2 checked on 200 records") == cell.count("best()")
+    assert model.asked[asked:] == [(steady.system, i) for i in range(1000, 1020)]
+    assert json.loads((folder / codegen.PROMPT_JSON).read_text())["system"] == steady.system
+    # The same prompt rebuilt from its text is the same winner.
+    from iterate.core.prompting import Prompt
+
+    again = Prompt(system=steady.system, user_template=steady.user_template)
+    ns["submit"](again)
+    assert len(model.asked) == asked + 20
+    assert "submit: checked" not in capsys.readouterr().out
+
+
+def test_a_rank_after_best_that_moves_the_top_2_makes_the_submit_check_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ns, model, folder = _rank_session(tmp_path, monkeypatch)
+    loser = _variant(ns, model, "always wrong", lambda i: _flip(_review_truth(i)))
+    ns["rank"](ns["BASE"])
+    ns["rank"](loser)
+    picked = ns["best"]()
+    assert picked == ns["BASE"]
+    newer = _variant(ns, model, "always right", _review_truth)
+    ns["rank"](newer)
+    capsys.readouterr()
+
+    ns["submit"](picked)
+
+    assert capsys.readouterr().out.splitlines()[0] == (
+        f"submit: checked the top 2 first: v2 1.0000, BASE {_base_right(ns, 200):.4f} on 200 "
+        "records; v2 is submitted, not BASE"
+    )
+    assert json.loads((folder / codegen.PROMPT_JSON).read_text())["system"] == "always right"
+
+
+def test_a_submit_whose_check_stops_for_time_goes_on_when_sent_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """best()'s numbers: 85 calls in the first 150 s cell, then the other 115 and the
+    20-record submit of the winner in the next. No record is asked twice."""
+    ns, model, folder = _rank_session(tmp_path, monkeypatch, cell_seconds=150.0)
+    model.seconds = 1.0
+    base = ns["BASE"].system
+    winner = _variant(ns, model, "always right", _review_truth)
+    ns["rank"](ns["BASE"])
+    ns["rank"](winner)
+    ns["_cell_began"] = model.ticks
+
+    with pytest.raises(TimeoutError, match=r"submit\(\) stopped at 142 records, .*same cell again"):
+        ns["submit"](ns["BASE"])
+
+    assert _last(capsys) == [
+        "submit: time ran out checking the top 2 at 142 records; send the same cell again to "
+        "finish, the answers so far are cached"
+    ]
+    assert model.ticks - ns["_cell_began"] == 85
+    assert not (folder / codegen.PROMPT_JSON).exists()
+
+    spent, _ = _sent_until_done(ns, model, "submit(BASE)")
+
+    assert spent == [115 + 20.0]
+    for system in (base, "always right"):
+        trained = [i for i in model.asked_by(system) if i < 1000]
+        assert sorted(trained) == sorted(_sample_ids(ns, 200)), system
+    assert model.asked_by("always right")[200:] == list(range(1000, 1020))
+    assert json.loads((folder / codegen.PROMPT_JSON).read_text())["system"] == "always right"
+    assert any(
+        line.startswith("submit: checked the top 2 first: v1 1.0000, BASE ")
+        and line.endswith("on 200 records; v1 is submitted, not BASE")
+        for line in capsys.readouterr().out.splitlines()
+    )
+
+
+def test_a_submit_ranks_base_first_when_the_session_never_did(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ns, model, folder = _rank_session(tmp_path, monkeypatch)
+    loser = _variant(ns, model, "always wrong", lambda i: _flip(_review_truth(i)))
+    ns["rank"](loser)
+    capsys.readouterr()
+
+    ns["submit"](loser)
+
+    assert capsys.readouterr().out.splitlines()[:2] == [
+        "sample score 0.8100 for BASE on 100 records; 1st of 2 ranked so far",
+        f"submit: checked the top 2 first: BASE {_base_right(ns, 200):.4f}, v1 0.0000 on 200 "
+        "records; BASE is submitted, not v1",
+    ]
+    assert json.loads((folder / codegen.PROMPT_JSON).read_text())["system"] == ns["BASE"].system
+
+
+@pytest.mark.parametrize("cap", [340.0, 380.0, 420.0])
+def test_the_check_a_submit_runs_keeps_the_money_the_submit_needs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], cap: float
+) -> None:
+    """$1 a call, the two ranks paid: the check's 200 calls and the submit's 20 do not fit
+    together, so the check asks nothing past the sample and the submit is scored, as
+    submit(v1) was before it ran the check."""
+    ns, model, folder = _rank_session(tmp_path, monkeypatch, cap=cap)
+    winner = _variant(ns, model, "always right", _review_truth)
+    ns["rank"](ns["BASE"])
+    ns["rank"](winner)
+    capsys.readouterr()
+
+    ns["submit"](winner)
+
+    stopped = capsys.readouterr().out.splitlines()[0]
+    assert len(model.asked) == 200 + 20
+    assert stopped.startswith(
+        "submit: the tuning budget stopped the check at 100 records, so the submit keeps what "
+        f"is left (the tuning budget of ${cap:.0f} cannot pay for this pass: 100 calls and 120 "
+        "more after it at about $1.00 each"
+    )
+    assert json.loads((folder / codegen.PROMPT_JSON).read_text())["system"] == "always right"
+    assert not (folder / codegen.TUNING_BUDGET_TXT).exists()
 
 
 def test_rank_refuses_a_string_with_how_to_build_a_prompt(

@@ -673,12 +673,13 @@ class SpendLedger:
             return float(totals["usd"]) / int(totals["requests"])
         return self._call_usd
 
-    def admit(self, calls: int, pass_worst: float | None = None) -> None:
+    def admit(self, calls: int, pass_worst: float | None = None, *, after: int = 0) -> None:
         """Pass admission: a pass of ``calls`` uncached calls is started only when what
         is left pays for it at the run's average, beside room for the calls in flight,
-        each up to ``pass_worst``, the pass's dearest call. So the budget never cuts a
-        pass half way unless the average was wrong. A pass refused here raises
-        PassTooBig and stops nothing: a smaller one may fit."""
+        each up to ``pass_worst``, the pass's dearest call, and for the ``after`` calls
+        that must follow it. So the budget never cuts a pass half way unless the average
+        was wrong. A pass refused here raises PassTooBig and stops nothing: a smaller one
+        may fit."""
         if calls <= 0:
             return
         if self._refuse is not None:
@@ -692,7 +693,8 @@ class SpendLedger:
         each = self.average_call_usd() or 0.0
         standing = self._room(seen)
         room = self._room(seen, pass_worst)
-        if pass_fits(spent, room, calls, each, self._cap):
+        after = max(after, 0)
+        if pass_fits(spent, room, calls + after, each, self._cap):
             return
         free = max(0.0, self._cap - spent - room)
         budget, held = self._budget_words()
@@ -703,10 +705,11 @@ class SpendLedger:
                 f"{small_money(pass_worst or 0.0)} each"
             )
         left = max(0.0, self._cap - spent - (0.0 if dear else room))
+        more = f" and {after:,} more after it" if after else ""
         raise PassTooBig(
-            f"the tuning budget of {budget} cannot pay for this pass: {calls:,} calls at "
+            f"the tuning budget of {budget} cannot pay for this pass: {calls:,} calls{more} at "
             f"about {small_money(each)} each{dear}; {small_money(left)} is left{held}",
-            fits=int(free // each) if each > 0 else 0,
+            fits=max(0, int(free // each) - after) if each > 0 else 0,
         )
 
     def check(self, worst_call_usd: float | None = None, pass_worst: float | None = None) -> None:
