@@ -1065,7 +1065,7 @@ def _unmeasured_worst(text_chars: int, out: int) -> float:
     from iterate.core import tuning
 
     text = tuning.call_tokens_in(text_chars, _tool()) - tuning.TEMPLATE_TOKENS
-    tokens_in = text * 1.35 + tuning.TEMPLATE_TOKENS + 600
+    tokens_in = text * 1.35 + tuning.TEMPLATE_TOKENS + 804
     return tuning.per_call_usd(tokens_in, out, 1.0, 5.0)
 
 

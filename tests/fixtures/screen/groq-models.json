@@ -1,0 +1,61 @@
+{
+ "object": "list",
+ "data": [
+  {
+   "id": "openai/gpt-oss-120b",
+   "object": "model",
+   "created": 1754000000,
+   "owned_by": "Groq",
+   "active": true,
+   "context_window": 131072
+  },
+  {
+   "id": "openai/gpt-oss-20b",
+   "object": "model",
+   "created": 1754000000,
+   "owned_by": "Groq",
+   "active": true,
+   "context_window": 131072
+  },
+  {
+   "id": "qwen/qwen3.8-27b",
+   "object": "model",
+   "created": 1754000000,
+   "owned_by": "Groq",
+   "active": true,
+   "context_window": 131072
+  },
+  {
+   "id": "openai/gpt-oss-safeguard-20b",
+   "object": "model",
+   "created": 1754000000,
+   "owned_by": "Groq",
+   "active": true,
+   "context_window": 131072
+  },
+  {
+   "id": "meta-llama/llama-prompt-guard-2-86m",
+   "object": "model",
+   "created": 1754000000,
+   "owned_by": "Groq",
+   "active": true,
+   "context_window": 131072
+  },
+  {
+   "id": "llama-3.3-70b-versatile",
+   "object": "model",
+   "created": 1754000000,
+   "owned_by": "Groq",
+   "active": true,
+   "context_window": 131072
+  },
+  {
+   "id": "whisper-large-v3",
+   "object": "model",
+   "created": 1754000000,
+   "owned_by": "Groq",
+   "active": true,
+   "context_window": 131072
+  }
+ ]
+}

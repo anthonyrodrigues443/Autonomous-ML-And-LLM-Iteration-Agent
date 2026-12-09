@@ -44,6 +44,10 @@ _US_ONLY_RATE = 1.1
 # an hour for 128,000 tokens out: a request is given that long for its cap, or more.
 _SECONDS_PER_TOKEN_OUT = 3600 / 128_000
 _DEFAULT_MAX_TOKENS = 1024
+# What of a request the free token count takes.
+_COUNTED = frozenset(
+    ("model", "messages", "system", "tools", "tool_choice", "thinking", "output_config")
+)
 
 
 def _worth_retrying(exc: BaseException) -> bool:
@@ -136,6 +140,34 @@ class AnthropicClient:
         temperature: float | None = None,
         max_tokens: int | None = None,
     ) -> ChatResponse:
+        params = self._request(messages, tools=tools, max_tokens=max_tokens)
+        if (needed := params["max_tokens"] * _SECONDS_PER_TOKEN_OUT) > self._timeout:
+            params["timeout"] = needed
+        return self._to_chat_response(self._create(params))
+
+    def count_tokens(
+        self,
+        messages: list[Message],
+        *,
+        tools: list[ToolSpec] | None = None,
+        max_tokens: int | None = None,
+    ) -> int:
+        """The input tokens `chat` would send for these messages, counted by Anthropic
+        for free on the model's own tokenizer, the tool prompt it adds included."""
+        params = self._request(messages, tools=tools, max_tokens=max_tokens)
+        counted = {key: value for key, value in params.items() if key in _COUNTED}
+        return int(self._count(counted).input_tokens)
+
+    def close(self) -> None:
+        self._client.close()
+
+    def _request(
+        self,
+        messages: list[Message],
+        *,
+        tools: list[ToolSpec] | None,
+        max_tokens: int | None,
+    ) -> dict[str, Any]:
         cap = max_tokens if max_tokens is not None else _DEFAULT_MAX_TOKENS
         shape = self._settings or legacy("anthropic", self._model, cap)
         system = "\n\n".join(m.content or "" for m in messages if m.role == "system")
@@ -167,9 +199,7 @@ class AnthropicClient:
             params["thinking"] = {"type": shape.thinking}
         if shape.effort not in (None, "none"):
             params["output_config"] = {"effort": shape.effort}
-        if (needed := cap * _SECONDS_PER_TOKEN_OUT) > self._timeout:
-            params["timeout"] = needed
-        return self._to_chat_response(self._create(params))
+        return params
 
     @retry(
         retry=retry_if_exception(_worth_retrying),
@@ -179,6 +209,15 @@ class AnthropicClient:
     )
     def _create(self, params: dict[str, Any]) -> Any:
         return self._client.messages.create(**params)
+
+    @retry(
+        retry=retry_if_exception(_worth_retrying),
+        stop=stop_after_attempt(3),
+        wait=_wait,
+        reraise=True,
+    )
+    def _count(self, params: dict[str, Any]) -> Any:
+        return self._client.messages.count_tokens(**params)
 
     @staticmethod
     def _to_message(m: Message) -> dict[str, Any]:
@@ -288,10 +327,42 @@ def served(model: str | None, *, base_url: str, api_key: str, timeout: float) ->
     return Served([model, str(getattr(found, "id", model))], _card(found))
 
 
+def listed(*, base_url: str, api_key: str, timeout: float) -> list[dict[str, Any]]:
+    """Every model the Models API lists for this key, active and deprecated, each with
+    its full record, read page after page in one free call each. A bad key raises, with
+    status 401."""
+    client = build_sdk_client(base_url=base_url, api_key=api_key, timeout=timeout)
+    return [card for found in client.models.list(limit=1000) if (card := _card(found)) is not None]
+
+
+def count_tokens(
+    model: str,
+    messages: list[Message],
+    *,
+    tools: list[ToolSpec] | None,
+    settings: CallSettings,
+    base_url: str,
+    api_key: str,
+    timeout: float = 10.0,
+) -> int:
+    """The input tokens one call at ``settings`` would be billed for, counted free on
+    the model's own tokenizer: the system text, the tools and the tool prompt Anthropic
+    adds for them, the tool choice, the thinking and the effort."""
+    client = AnthropicClient(
+        model=model, api_key=api_key, base_url=base_url, timeout=timeout, settings=settings
+    )
+    try:
+        return client.count_tokens(messages, tools=tools, max_tokens=settings.max_tokens)
+    finally:
+        client.close()
+
+
 __all__ = [
     "PUBLIC_ADDRESS",
     "AnthropicClient",
     "build_sdk_client",
+    "count_tokens",
     "keep_the_environment_out",
+    "listed",
     "served",
 ]

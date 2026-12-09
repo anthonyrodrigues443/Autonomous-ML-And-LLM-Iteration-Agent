@@ -38,6 +38,13 @@ def _no_key_is_checked_over_the_network(monkeypatch: pytest.MonkeyPatch) -> None
         "iterate.llm.factory._claude_serves", lambda provider, timeout, model: served(model)
     )
     monkeypatch.setattr("iterate.llm.factory._ollama_models", lambda host, timeout: _EveryModel())
+    monkeypatch.setattr("iterate.llm.factory._ollama_tags", lambda host, timeout: [])
+    monkeypatch.setattr("iterate.llm.factory._claude_listed", lambda provider, timeout: [])
+
+    def counted_nowhere(*args: object, **kwargs: object) -> int:
+        raise RuntimeError("no test counts tokens at Anthropic")
+
+    monkeypatch.setattr("iterate.llm.factory.count_tokens", counted_nowhere)
 
 
 class _EveryModel(list[str]):
@@ -51,9 +58,14 @@ class _EveryModel(list[str]):
 def _no_price_page_is_fetched(monkeypatch: pytest.MonkeyPatch) -> None:
     """A prompt run reads its model's price from the provider's page. No test may reach
     one; the parsers are tested on pages passed to them."""
+    from iterate.core.api_prices import PageUnreadable
     from tests.unit.price_fixtures import live_price_row
 
     monkeypatch.setattr("iterate.core.api_prices.read", live_price_row)
+    monkeypatch.setattr(
+        "iterate.core.api_prices._read_page",
+        lambda url, client: PageUnreadable(f"no test reads {url}"),
+    )
 
 
 @pytest.fixture(autouse=True)

@@ -1,0 +1,262 @@
+{
+ "how": "Anthropic's free count_tokens answers, recorded on 2026-12-09 from the screen's own requests (each model asked as the probe asks it: the answer tool forced and thinking off, or the tool left to the model with the thinking its card allows): the starting prompt and the system text grown with its own words to 1.8x the call's characters, on the tweet_irony probe's record ('short') and on a record of 40 of its tweets joined ('long'). The models list each model's tokenizer and tool prompt from Anthropic's pricing page.",
+ "derived": {
+  "claude-mythos-5": "no Mythos model is served to the recording key, so no count of one was made: Fable 5.2's counts, as the fixtures give Mythos Fable's card",
+  "claude-mythos-5-1": "as claude-mythos-5",
+  "claude-mythos-5-2": "as claude-mythos-5"
+ },
+ "models": {
+  "claude-haiku-5-5": {
+   "new_tokenizer": true,
+   "tool_prompt": 406
+  },
+  "claude-haiku-4-5-20251001": {
+   "new_tokenizer": false,
+   "tool_prompt": 588
+  },
+  "claude-sonnet-5": {
+   "new_tokenizer": true,
+   "tool_prompt": 474
+  },
+  "claude-sonnet-5-5": {
+   "new_tokenizer": true,
+   "tool_prompt": 286
+  },
+  "claude-sonnet-4-6": {
+   "new_tokenizer": false,
+   "tool_prompt": 589
+  },
+  "claude-opus-5-5": {
+   "new_tokenizer": true,
+   "tool_prompt": 286
+  },
+  "claude-opus-5": {
+   "new_tokenizer": true,
+   "tool_prompt": 406
+  },
+  "claude-opus-4-8": {
+   "new_tokenizer": true,
+   "tool_prompt": 410
+  },
+  "claude-opus-4-7": {
+   "new_tokenizer": true,
+   "tool_prompt": 804
+  },
+  "claude-opus-4-6": {
+   "new_tokenizer": false,
+   "tool_prompt": 589
+  },
+  "claude-opus-4-5-20251101": {
+   "new_tokenizer": false,
+   "tool_prompt": 588
+  },
+  "claude-fable-5-2": {
+   "new_tokenizer": true,
+   "tool_prompt": 286
+  },
+  "claude-fable-5-1": {
+   "new_tokenizer": true,
+   "tool_prompt": 286
+  },
+  "claude-fable-5": {
+   "new_tokenizer": true,
+   "tool_prompt": 286
+  },
+  "claude-mythos-5-2": {
+   "new_tokenizer": true,
+   "tool_prompt": 286
+  },
+  "claude-mythos-5-1": {
+   "new_tokenizer": true,
+   "tool_prompt": 286
+  },
+  "claude-mythos-5": {
+   "new_tokenizer": true,
+   "tool_prompt": 286
+  }
+ },
+ "shapes": {
+  "short": {
+   "system_chars": 83,
+   "record_chars": 98,
+   "wider_system_chars": 228
+  },
+  "long": {
+   "system_chars": 83,
+   "record_chars": 3044,
+   "wider_system_chars": 2585
+  }
+ },
+ "counts": {
+  "claude-haiku-5-5": {
+   "short": [
+    594,
+    648
+   ],
+   "long": [
+    1704,
+    2645
+   ]
+  },
+  "claude-haiku-4-5-20251001": {
+   "short": [
+    732,
+    766
+   ],
+   "long": [
+    1560,
+    2177
+   ]
+  },
+  "claude-sonnet-5": {
+   "short": [
+    661,
+    715
+   ],
+   "long": [
+    1771,
+    2712
+   ]
+  },
+  "claude-sonnet-5-5": {
+   "short": [
+    477,
+    531
+   ],
+   "long": [
+    1587,
+    2528
+   ]
+  },
+  "claude-sonnet-4-6": {
+   "short": [
+    733,
+    767
+   ],
+   "long": [
+    1561,
+    2178
+   ]
+  },
+  "claude-opus-5-5": {
+   "short": [
+    478,
+    532
+   ],
+   "long": [
+    1588,
+    2529
+   ]
+  },
+  "claude-opus-5": {
+   "short": [
+    593,
+    647
+   ],
+   "long": [
+    1703,
+    2644
+   ]
+  },
+  "claude-opus-4-8": {
+   "short": [
+    597,
+    651
+   ],
+   "long": [
+    1707,
+    2648
+   ]
+  },
+  "claude-opus-4-7": {
+   "short": [
+    996,
+    1050
+   ],
+   "long": [
+    2106,
+    3047
+   ]
+  },
+  "claude-opus-4-6": {
+   "short": [
+    733,
+    767
+   ],
+   "long": [
+    1561,
+    2178
+   ]
+  },
+  "claude-opus-4-5-20251101": {
+   "short": [
+    732,
+    766
+   ],
+   "long": [
+    1560,
+    2177
+   ]
+  },
+  "claude-fable-5-2": {
+   "short": [
+    478,
+    532
+   ],
+   "long": [
+    1588,
+    2529
+   ]
+  },
+  "claude-fable-5-1": {
+   "short": [
+    478,
+    532
+   ],
+   "long": [
+    1588,
+    2529
+   ]
+  },
+  "claude-fable-5": {
+   "short": [
+    480,
+    534
+   ],
+   "long": [
+    1590,
+    2531
+   ]
+  },
+  "claude-mythos-5-2": {
+   "short": [
+    478,
+    532
+   ],
+   "long": [
+    1588,
+    2529
+   ]
+  },
+  "claude-mythos-5-1": {
+   "short": [
+    478,
+    532
+   ],
+   "long": [
+    1588,
+    2529
+   ]
+  },
+  "claude-mythos-5": {
+   "short": [
+    478,
+    532
+   ],
+   "long": [
+    1588,
+    2529
+   ]
+  }
+ }
+}
