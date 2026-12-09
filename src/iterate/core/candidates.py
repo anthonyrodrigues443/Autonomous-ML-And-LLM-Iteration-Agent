@@ -120,12 +120,14 @@ def list_candidates(
     pages: api_prices.Pages | None = None,
     timeout: float = 10.0,
     lister: Callable[[factory.Provider, float], list[factory.Listed]] | None = None,
+    alone: bool = False,
 ) -> Found:
     """Every chat model the providers serve their keys, priced and checked, in the
     providers' order and each provider's own list order. ``named`` narrows them to those
     names, a model so named keeps a retirement within 30 days with a flag; ``budgeted``
     leaves out a model with no live price, which with no budget is kept and flagged.
-    Raises KeyRefusedError for a key a provider refuses."""
+    ``alone`` for the one provider --target-backend names, whose key may be the exported
+    target key. Raises KeyRefusedError for a key a provider refuses."""
     day = today or datetime.now(UTC).date()
     read = pages or api_prices.Pages()
     listing = lister or (lambda provider, wait: factory.list_served(provider, timeout=wait))
@@ -136,7 +138,7 @@ def list_candidates(
         try:
             served = listing(provider, timeout)
         except Exception as exc:
-            why = _unlisted(provider, exc)
+            why = _unlisted(provider, exc, alone=alone)
             if provider.name != "together":
                 found.providers_out[provider.name] = why
                 continue
@@ -166,20 +168,24 @@ def list_candidates(
     return found
 
 
-def _unlisted(provider: factory.Provider, exc: Exception) -> str:
+def _unlisted(provider: factory.Provider, exc: Exception, *, alone: bool = False) -> str:
     """Why a provider's list could not be read; raises KeyRefusedError for a refused key."""
     where = factory.shown(provider.base_url)
     if getattr(exc, "status_code", None) == 401:
         if not provider.api_key:
             raise KeyRefusedError(
                 f"{where or provider.name} asks for a key and none is saved for "
-                f"{provider.name}: save one with `iterate setup`, or pass --providers "
-                "without it"
+                f"{provider.name}: save one with `iterate setup`, or "
+                + (
+                    f"export {factory.TARGET_KEY_ENV} for this run"
+                    if alone
+                    else "pass --providers without it"
+                )
             ) from exc
         raise KeyRefusedError(
             f"{where or provider.name} refused the {provider.name} key from "
-            f"{provider.key_from or 'the saved config'}. Check the key, or pass --providers "
-            "without it"
+            f"{provider.key_from or 'the saved config'}. Check the key, or "
+            + (factory.other_key(provider) if alone else "pass --providers without it")
         ) from exc
     if factory.wire_of(provider.name) == "ollama":
         return (

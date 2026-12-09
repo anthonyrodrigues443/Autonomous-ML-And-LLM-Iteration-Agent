@@ -30,9 +30,11 @@ class _Models:
     def __init__(self, **clients: Any) -> None:
         self.clients = clients
         self.built: list[tuple[str, str, str | None]] = []
+        self.at: list[str | None] = []
 
     def __call__(self, backend: str, *, model: str, api_key: str | None, **kw: Any) -> Any:
         self.built.append((backend, model, api_key))
+        self.at.append(kw.get("base_url"))
         return self.clients.get(model) or _ProbeClient(model=model)
 
 
@@ -280,6 +282,529 @@ def test_a_screen_refuses_one_address_for_every_model(
     assert "--target-base-url names where one model under test is served" in _refused(
         result, tmp_path
     )
+
+
+# ─── --target-backend with no --target-model: one provider's models ─────────
+
+
+def test_target_backend_alone_picks_among_its_models_with_no_list_saved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Before, it ran the harness's own model; now each local model is probed first."""
+    where: list[str] = []
+    result, built, text = _screen(
+        tmp_path,
+        monkeypatch,
+        ["--model", "gemma4:12b", "--target-backend", "ollama"],
+        lists={"where": where},
+    )
+    _stopped(result, tmp_path)
+    assert (
+        "model screen: iterate picks the model among the models ollama serves at "
+        "http://localhost:11434 (from --target-backend ollama)"
+    ) in text
+    assert where == ["ollama http://localhost:11434"]
+    assert [m for _, m, _ in built["models"].built] == ["gemma4:12b", "qwen3:14b"]
+    assert (
+        "records go to 1 provider before the model is chosen: ollama, 1 training record to "
+        "each of its 2 models, the label never sent. The holdout goes only to the model "
+        "chosen. Pin one with --target-model"
+    ) in text
+    assert "narrow with --providers" not in text
+    assert "to let iterate pick the model" not in text
+    assert "the screen that picks among them is not built yet" in text
+
+
+def test_target_backend_alone_narrows_a_saved_list_to_its_one_provider(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked: list[str] = []
+    result, built, text = _screen(
+        tmp_path,
+        monkeypatch,
+        ["--target-backend", "deepseek", "--tuning-budget", "2"],
+        env={"DEEPSEEK_API_KEY": "sk-d", "GROQ_API_KEY": "gsk-g"},
+        saved={"allowed": ["ollama", "groq", "deepseek"]},
+        lists={"asked": asked, "without": ("deepseek-v4-pro",)},
+    )
+    assert result.exit_code == 0, result.output
+    assert "model screen: iterate picks the model among the models deepseek serves at " in text
+    # Only the provider named is listed, probed or sent records; the others on the list
+    # are never called.
+    assert asked == ["deepseek:sk-d"]
+    assert [m for _, m, _ in built["models"].built] == ["deepseek-flash"]
+    assert "records go to 1 provider before the model is chosen: deepseek," in text
+    assert "chosen: deepseek deepseek-flash, the one model left of 1 listed" in text
+    assert (
+        "model under test: deepseek deepseek-flash at https://api.deepseek.com/v1, key from "
+        "DEEPSEEK_API_KEY; prompt providers allowed: ollama, groq, deepseek"
+    ) in text
+    assert built["loop"]["target"].name == "prompt deepseek/deepseek-flash"
+
+
+def test_target_backend_alone_with_providers_narrows_them_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    where: list[str] = []
+    result, _, text = _screen(
+        tmp_path,
+        monkeypatch,
+        ["--providers", "deepseek,ollama", "--target-backend", "ollama"],
+        env={"DEEPSEEK_API_KEY": "sk-d"},
+        lists={"where": where},
+    )
+    _stopped(result, tmp_path)
+    assert where == ["ollama http://localhost:11434"]
+    assert "(from --target-backend ollama)" in text
+
+
+def test_target_backend_outside_the_saved_list_is_refused_as_a_pinned_run_is(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked: list[str] = []
+    refusal = (
+        "the model under test is served by groq, which is not among the prompt providers you "
+        "allow (ollama). Pass --providers groq for this run, or allow it with `iterate setup`"
+    )
+    for extra in ([], ["--target-model", "llama-3.3-70b-versatile"]):
+        result, built, _ = _screen(
+            tmp_path,
+            monkeypatch,
+            ["--target-backend", "groq", *extra],
+            env={"GROQ_API_KEY": "gsk-g"},
+            saved={"allowed": ["ollama"]},
+            lists={"asked": asked},
+        )
+        assert refusal in _refused(result, tmp_path)
+        assert built["models"].built == []
+    assert asked == []
+
+
+def test_target_backend_alone_on_a_paid_provider_with_no_tuning_budget_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The run that once needed --target-model now picks among groq's models, and a paid
+    screen needs its cap before any call."""
+    result, built, _ = _screen(
+        tmp_path,
+        monkeypatch,
+        ["--model", "gemma4:12b", "--target-backend", "groq"],
+        env={"GROQ_API_KEY": "gsk-g", "ITERATE_MODEL": "model-from-the-environment"},
+    )
+    text = _refused(result, tmp_path)
+    assert "a run that picks its model asks each of " in text
+    assert "among them paid models of groq: about $" in text
+    assert (
+        "and only --tuning-budget bounds it. Pass --tuning-budget, or pin one model with "
+        "--target-model"
+    ) in text
+    assert "allow only free providers" not in text
+    assert built["models"].built == []
+
+
+def test_target_backend_anthropic_alone_with_no_tuning_budget_is_refused_before_any_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from iterate.llm import factory
+
+    counted: list[str] = []
+    monkeypatch.setattr(
+        factory, "count_tokens", lambda provider, model, *a, **kw: counted.append(model) or 0
+    )
+    result, built, _ = _screen(
+        tmp_path,
+        monkeypatch,
+        ["--target-backend", "anthropic"],
+        env={"ANTHROPIC_API_KEY": "sk-ant"},
+    )
+    text = _refused(result, tmp_path)
+    assert "a run that picks its model asks each of 17 candidates" in text
+    assert counted == []
+    assert "free token count" not in text
+    assert built["models"].built == []
+
+
+def test_target_backend_alone_never_takes_the_harness_model_or_its_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result, built, text = _screen(
+        tmp_path,
+        monkeypatch,
+        [
+            *["--backend", "groq", "--api-key", "gsk-the-harness-key"],
+            *["--target-backend", "groq", "--tuning-budget", "5"],
+        ],
+        env={"GROQ_API_KEY": "gsk-own", "ITERATE_MODEL": "model-from-the-environment"},
+    )
+    _stopped(result, tmp_path)
+    assert "model screen: iterate picks the model among the models groq serves at " in text
+    built_with = built["models"].built
+    assert built_with
+    assert {key for _, _, key in built_with} == {"gsk-own"}
+    assert "model-from-the-environment" not in [m for _, m, _ in built_with]
+    assert "gsk-the-harness-key" not in result.output
+
+
+def test_target_backend_with_no_key_is_refused_as_a_pinned_run_is(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked: list[str] = []
+    result, _, _ = _screen(
+        tmp_path,
+        monkeypatch,
+        ["--target-backend", "groq", "--tuning-budget", "1"],
+        lists={"asked": asked},
+    )
+    assert "groq has no key: save one with `iterate setup` or set GROQ_API_KEY" in _refused(
+        result, tmp_path
+    )
+    assert asked == []
+
+
+def test_a_narrowed_claude_screen_with_no_key_installs_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reason no library mends refuses the run before the install is asked for."""
+    import sys
+
+    from iterate.adapters.compute import deps
+
+    monkeypatch.setitem(sys.modules, "anthropic", None)
+    asked: list[bool] = []
+    monkeypatch.setattr(
+        deps, "ensure_anthropic", lambda *, consent, **kw: asked.append(consent) or "no"
+    )
+    result, _, _ = _screen(tmp_path, monkeypatch, ["--target-backend", "anthropic", "--install"])
+    assert "anthropic has no key: save one with `iterate setup` or set ANTHROPIC_API_KEY" in (
+        _refused(result, tmp_path)
+    )
+    assert asked == []
+
+
+def test_target_backend_on_the_harnesss_own_ollama_does_not_take_its_address(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    flags = ["--backend", "ollama", "--base-url", "http://gpu-box:11434", "--model", "g"]
+    result, _, _ = _screen(tmp_path, monkeypatch, [*flags, "--target-backend", "ollama"])
+    assert "Pass --target-base-url http://gpu-box:11434, or drop --target-backend" in _refused(
+        result, tmp_path
+    )
+
+
+def test_target_backend_alone_lists_at_the_address_saved_for_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Nothing is taken from the harness, so a harness address is no reason to refuse."""
+    from iterate.userconfig import SavedProvider
+
+    where: list[str] = []
+    result, _, text = _screen(
+        tmp_path,
+        monkeypatch,
+        [
+            *["--backend", "ollama", "--base-url", "http://gpu-box:11434", "--model", "g"],
+            *["--target-backend", "ollama"],
+        ],
+        saved={
+            "allowed": None,
+            "providers": {"ollama": SavedProvider("ollama", base_url="http://under-test:11434")},
+        },
+        lists={"where": where},
+    )
+    _stopped(result, tmp_path)
+    assert where == ["ollama http://under-test:11434"]
+    assert "among the models ollama serves at http://under-test:11434" in text
+
+
+def test_target_backend_with_target_base_url_lists_the_models_served_there(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    where: list[str] = []
+    result, built, text = _screen(
+        tmp_path,
+        monkeypatch,
+        [
+            *["--backend", "ollama", "--base-url", "http://gpu-box:11434", "--model", "g"],
+            *["--target-backend", "ollama", "--target-base-url", "http://gpu-box:11434"],
+        ],
+        lists={"where": where},
+    )
+    _stopped(result, tmp_path)
+    assert where == ["ollama http://gpu-box:11434"]
+    assert (
+        "model screen: iterate picks the model among the models ollama serves at "
+        "http://gpu-box:11434 (from --target-backend ollama)"
+    ) in text
+    assert built["models"].at == ["http://gpu-box:11434", "http://gpu-box:11434"]
+
+
+def test_a_server_you_run_lists_its_models_at_its_address_and_one_left_goes_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    where: list[str] = []
+    result, built, text = _screen(
+        tmp_path,
+        monkeypatch,
+        [
+            *["--target-backend", "openai-compatible"],
+            *["--target-base-url", "http://localhost:8000/v1"],
+        ],
+        lists={"where": where, "served": {"openai-compatible": ("my-llama",)}},
+    )
+    assert result.exit_code == 0, result.output
+    assert where == ["openai-compatible http://localhost:8000/v1"]
+    assert (
+        "model screen: iterate picks the model among the models openai-compatible serves at "
+        "http://localhost:8000/v1 (from --target-backend openai-compatible)"
+    ) in text
+    assert "candidates (1): openai-compatible my-llama (no API fees)" in text
+    assert "chosen: openai-compatible my-llama, the one model left of 1 listed" in text
+    assert built["model"] == "my-llama"
+    assert (built["base_url"], built["api_key"]) == ("http://localhost:8000/v1", "not-needed")
+    assert built["loop"]["target"].name == "prompt openai-compatible/my-llama"
+
+
+def test_target_backend_and_names_narrow_to_that_provider_at_its_address(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    where: list[str] = []
+    result, _, text = _screen(
+        tmp_path,
+        monkeypatch,
+        [
+            *["--target-backend", "ollama", "--target-base-url", "http://gpu-box:11434"],
+            *["--target-model", "gemma4:12b,qwen3:14b"],
+        ],
+        env={"DEEPSEEK_API_KEY": "sk-d"},
+        saved={"allowed": ["deepseek", "ollama"]},
+        lists={"where": where},
+    )
+    _stopped(result, tmp_path)
+    assert where == ["ollama http://gpu-box:11434"]
+    assert "(from --target-backend ollama), narrowed to gemma4:12b, qwen3:14b" in text
+
+
+def test_an_ollama_screen_aimed_at_a_companys_address_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result, _, _ = _screen(
+        tmp_path,
+        monkeypatch,
+        ["--target-backend", "ollama", "--target-base-url", "https://api.openai.com/v1"],
+    )
+    assert (
+        "--target-base-url https://api.openai.com/v1 is openai's address, not an Ollama "
+        "server. Pass --target-backend openai"
+    ) in _refused(result, tmp_path)
+
+
+def test_target_base_url_alone_still_pins_the_harnesss_model_there(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result, built, text = _screen(
+        tmp_path,
+        monkeypatch,
+        ["--model", "gemma4:12b", "--target-base-url", "http://gpu-box:11434"],
+        saved={"allowed": ["ollama"]},
+    )
+    assert result.exit_code == 0, result.output
+    assert "model screen" not in text
+    assert "model under test: ollama gemma4:12b at http://gpu-box:11434" in text
+    assert (built["model"], built["base_url"]) == ("gemma4:12b", "http://gpu-box:11434")
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ["--target-backend", "ollama", "--target-model", "gemma4:12b"],
+        ["--target-backend", "ollama", "--target-model", "gemma4:12b", *_OLLAMA],
+    ],
+)
+def test_target_backend_with_one_target_model_still_pins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra: list[str]
+) -> None:
+    result, built, text = _screen(tmp_path, monkeypatch, ["--model", "g", *extra])
+    assert result.exit_code == 0, result.output
+    assert "model screen" not in text
+    assert "probe: 1 call on a training record, 33 tokens out of 64, free" in text
+    assert built["model"] == "gemma4:12b"
+
+
+def test_names_without_target_backend_are_still_refused_one_address(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result, _, _ = _screen(
+        tmp_path,
+        monkeypatch,
+        [*_OLLAMA, "--target-model", "a,b", "--target-base-url", "http://x:1"],
+    )
+    assert (
+        "Name the provider served there with --target-backend to pick among its models"
+    ) in _refused(result, tmp_path)
+
+
+def test_a_narrowed_screen_with_no_model_left_says_to_name_another_provider(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result, built, _ = _screen(
+        tmp_path,
+        monkeypatch,
+        ["--target-backend", "deepseek", "--tuning-budget", "1", "--serving-budget", "0.01"],
+        env={"DEEPSEEK_API_KEY": "sk-d"},
+    )
+    text = _refused(result, tmp_path)
+    assert "no model is left to pick from: " in text
+    assert "Pin one with --target-model, or name another provider with --target-backend" in text
+    assert "allow another provider with --providers" not in text
+    assert built["models"].built == []
+
+
+@pytest.mark.parametrize(
+    ("flags", "allowed", "picks"),
+    [
+        # --target-backend with no --target-model picks among its provider's models.
+        ({"target_backend": "groq"}, None, ()),
+        ({"target_backend": "groq"}, ["ollama", "groq"], ()),
+        ({"target_backend": "ollama", "target_base_url": "http://gpu-box:11434"}, None, ()),
+        # --target-base-url alone pins, as before.
+        ({"target_base_url": "http://gpu-box:11434"}, None, None),
+        ({"target_base_url": "http://gpu-box:11434"}, ["ollama"], None),
+        # One --target-model pins; several are screened, narrowed by --target-backend.
+        ({"target_model": "m"}, ["ollama"], None),
+        ({"target_model": "m", "target_backend": "groq"}, None, None),
+        ({"target_model": "a,b"}, None, ("a", "b")),
+        ({"target_model": "a,b", "target_backend": "groq"}, ["ollama"], ("a", "b")),
+        # No target flags: a list in force picks, no list keeps today's default.
+        ({}, None, None),
+        ({}, ["ollama"], ()),
+        ({"providers": "ollama"}, None, ()),
+    ],
+)
+def test_the_trigger_matrix(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    flags: dict[str, str],
+    allowed: list[str] | None,
+    picks: tuple[str, ...] | None,
+) -> None:
+    from iterate import userconfig
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    if allowed is not None:
+        userconfig.save_user_config({"backend": "ollama"}, allowed=allowed, providers={})
+    named = {
+        "target_model": None,
+        "target_backend": None,
+        "target_base_url": None,
+        "providers": None,
+        **flags,
+    }
+    assert cli_module._screen_names(task="t", **named) == picks
+    assert cli_module._screen_names(task=None, **named) is None
+
+
+def test_a_server_you_run_that_asks_for_a_key_names_the_target_key_in_a_narrowed_screen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result, _, _ = _screen(
+        tmp_path,
+        monkeypatch,
+        ["--target-backend", "vllm", "--target-base-url", "http://localhost:8000/v1"],
+        lists={"refused": ("vllm",), "served": {"vllm": ("my-llama",)}},
+    )
+    assert (
+        "http://localhost:8000/v1 asks for a key and none is saved for vllm: save one with "
+        "`iterate setup`, or export ITERATE_TARGET_API_KEY for this run"
+    ) in _refused(result, tmp_path)
+
+
+# ─── the exported target key in a screen narrowed to one provider ───────────
+
+
+def test_the_exported_target_key_is_the_named_providers_in_a_narrowed_screen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """As on a pinned run, it beats the provider's own variable, and the run calls no
+    other provider for it to reach."""
+    asked: list[str] = []
+    result, built, text = _screen(
+        tmp_path,
+        monkeypatch,
+        ["--target-backend", "deepseek", "--tuning-budget", "2"],
+        env={
+            "ITERATE_TARGET_API_KEY": "sk-target",
+            "DEEPSEEK_API_KEY": "sk-deep",
+            "GROQ_API_KEY": "gsk-g",
+        },
+        saved={"allowed": ["groq", "deepseek"]},
+        lists={"asked": asked, "without": ("deepseek-v4-pro",)},
+    )
+    assert result.exit_code == 0, result.output
+    assert "exported and not read" not in text
+    assert asked == ["deepseek:sk-target"]
+    assert [key for _, _, key in built["models"].built] == ["sk-target"]
+    assert built["api_key"] == "sk-target"
+    assert "key from ITERATE_TARGET_API_KEY" in text
+    assert "sk-target" not in result.output
+
+
+def test_the_exported_target_key_alone_serves_a_narrowed_screen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run that worked on it before, with no key saved, is not refused for none."""
+    result, built, _ = _screen(
+        tmp_path,
+        monkeypatch,
+        ["--target-backend", "deepseek", "--tuning-budget", "2"],
+        env={"ITERATE_TARGET_API_KEY": "sk-target"},
+        lists={"without": ("deepseek-v4-pro",)},
+    )
+    assert result.exit_code == 0, result.output
+    assert built["api_key"] == "sk-target"
+
+
+def test_a_refused_target_key_in_a_narrowed_screen_says_how_to_use_the_saved_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result, _, _ = _screen(
+        tmp_path,
+        monkeypatch,
+        ["--target-backend", "groq", "--tuning-budget", "1"],
+        env={"ITERATE_TARGET_API_KEY": "gsk-wrong", "GROQ_API_KEY": "gsk-own"},
+        lists={"refused": ("groq",)},
+    )
+    text = _refused(result, tmp_path)
+    assert (
+        "https://api.groq.com/openai/v1 refused the groq key from ITERATE_TARGET_API_KEY. "
+        "Check the key, or unset ITERATE_TARGET_API_KEY to use the key saved for groq"
+    ) in text
+    assert "gsk-wrong" not in text
+
+
+def test_the_exported_target_key_is_still_not_read_when_names_span_providers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked: list[str] = []
+    result, _, text = _screen(
+        tmp_path,
+        monkeypatch,
+        [
+            *["--providers", "deepseek,groq", "--tuning-budget", "1"],
+            *["--target-model", "deepseek-flash,llama-3.3-70b-versatile"],
+        ],
+        env={
+            "ITERATE_TARGET_API_KEY": "the-one-model-key",
+            "DEEPSEEK_API_KEY": "sk-deep",
+            "GROQ_API_KEY": "gsk-g",
+        },
+        lists={"asked": asked},
+    )
+    assert result.exit_code in (0, 1), result.output
+    assert (
+        "ITERATE_TARGET_API_KEY is exported and not read: it is the key of the one provider "
+        "--target-backend names"
+    ) in text
+    assert sorted(asked) == ["deepseek:sk-deep", "groq:gsk-g"]
 
 
 # ─── keys ─────────────────────────────────────────────────────────────────────
@@ -1249,7 +1774,7 @@ def test_the_measured_fit_names_no_probe_for_a_model_already_probed() -> None:
     assert [seat.name for seat in free.seats] == ["deepseek deepseek-flash"]
 
 
-def test_config_says_a_run_that_picks_does_not_read_the_exported_target_key(
+def test_config_says_only_a_run_whose_target_backend_names_its_provider_reads_the_target_key(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from typer.testing import CliRunner
@@ -1266,8 +1791,9 @@ def test_config_says_a_run_that_picks_does_not_read_the_exported_target_key(
     listed = " ".join(_plain(runner.invoke(app, ["config"]).output).split())
     assert "the next prompt run sends it" not in listed
     assert (
-        "a prompt run that pins one model with --target-model sends it as that model's key, "
-        "in place of the ones above; a run that picks its model does not read it"
+        "a prompt run whose --target-backend names its provider sends it as that provider's "
+        "key, in place of the ones above, whether it pins one model or picks among that "
+        "provider's; a run that picks among the providers you allow does not read it"
     ) in listed
 
 
@@ -1288,29 +1814,40 @@ def test_setup_and_config_say_a_run_with_no_target_model_sends_records_to_each_p
         "under test, and only a provider on this list can be one. With no --target-model, "
         "--target-backend or address for one model under test, it tries every model on the "
         "list that fits your budgets: each one's provider gets training records, and the "
-        "holdout goes only to the model chosen. One --target-model sends them to its own "
-        "provider only; --target-model a,b,c tries those names on every provider here that "
-        "serves one. The harness, --backend, is apart from this list."
+        "holdout goes only to the model chosen. --target-backend with no --target-model "
+        "tries that provider's models only, and only it gets records. One --target-model "
+        "sends them to its own provider only; --target-model a,b,c tries those names on "
+        "every provider here that serves one. The harness, --backend, is apart from this "
+        "list."
     ) in said
     assert "keep ollama on the list" not in said
     saved = (tmp_path / "iterate" / "config.toml").read_text()
     assert (
         "# prompt runs: the only providers the model under test comes from, so the\n"
         "# only ones a run that picks sends records to; with no --target-model,\n"
-        "# --target-backend or --target-base-url a run picks its model among theirs.\n"
-        "# The harness (--backend) is apart from this list"
+        "# --target-backend or --target-base-url a run picks its model among theirs,\n"
+        "# and with --target-backend alone among its one provider's. The harness\n"
+        "# (--backend) is apart from this list"
     ) in saved
     config = " ".join(_plain(runner.invoke(app, ["config"]).output).split())
     assert (
         "a prompt run with no --target-model, --target-backend or --target-base-url picks its "
-        "model among these"
+        "model among these, and sends training records to each one with a model to try; "
+        "--target-backend alone picks among its one provider's models"
     ) in config
     helped = " ".join(_plain(runner.invoke(app, ["run", "--help"]).output).split())
     assert (
         "With no --target-model, --target-backend or --target-base-url the run picks its model "
-        "among theirs"
+        "among theirs, and each provider with a model to try gets training records; "
+        "--target-backend narrows the pick to its one provider's models."
     ) in helped
     assert (
-        "Left out, with no --target-backend or --target-base-url and a list of allowed "
-        "providers, the run picks among all their models."
+        "Left out, the run picks its model: among --target-backend's models when it is given, "
+        "else among the models of every allowed provider when a list is in force and "
+        "--target-base-url is not given."
+    ) in helped
+    assert (
+        "With no --target-model the run picks its model among this provider's models only, "
+        "the ones served at --target-base-url when it is given, and only this provider gets "
+        "records; one --target-model pins that model here."
     ) in helped

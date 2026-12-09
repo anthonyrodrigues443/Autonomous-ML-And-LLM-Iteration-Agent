@@ -74,6 +74,21 @@ def test_groqs_list_reads_through_the_same_wire(monkeypatch: pytest.MonkeyPatch)
     ]
 
 
+@pytest.mark.parametrize("openais_key", [None, "sk-users-own-openai-key"])
+def test_a_server_you_run_with_no_key_is_listed_without_openais_key(
+    monkeypatch: pytest.MonkeyPatch, openais_key: str | None
+) -> None:
+    if openais_key is None:
+        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("OPENAI_API_KEY", openais_key)
+    body = {"object": "list", "data": [{"id": "my-llama", "object": "model"}]}
+    asked = _openai_answering(monkeypatch, body)
+    found = factory.list_served(factory.Provider("openai-compatible", "http://127.0.0.1:8000/v1"))
+    assert asked == ["http://127.0.0.1:8000/v1/models Bearer not-needed"]
+    assert [e.id for e in found] == ["my-llama"]
+
+
 def test_the_key_check_still_reads_names_from_a_full_listing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

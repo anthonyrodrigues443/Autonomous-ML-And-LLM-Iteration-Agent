@@ -1555,18 +1555,6 @@ def test_a_prompt_run_on_e2b_is_refused_before_anything_is_written(
     assert "Pass --compute local" in text
 
 
-def test_a_model_under_test_named_apart_needs_its_own_model_name(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    result, _ = _prompt_run(
-        tmp_path,
-        monkeypatch,
-        ["--model", "gemma4:12b", "--target-backend", "groq"],
-        env={"GROQ_API_KEY": "gsk-env"},
-    )
-    assert "--target-backend groq needs --target-model" in _refused(result, tmp_path)
-
-
 @pytest.mark.parametrize(
     ("extra", "said"),
     [
@@ -1941,18 +1929,21 @@ def test_a_provider_the_run_does_not_call_is_not_mended_by_a_flag_of_the_run(
 def test_named_apart_on_the_harnesss_own_backend_it_still_takes_nothing_of_the_harnesss(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The model name is the backend's and carries over. The key and the address are the
-    harness's and do not: by the flag, or saved."""
+    """The key and the address are the harness's and do not carry over: by the flag, or
+    saved."""
     from iterate.userconfig import SavedProvider
 
-    named = ["--backend", "groq", "--model", "llama-3.3-70b", "--target-backend", "groq"]
+    named = [
+        *["--backend", "groq", "--model", "llama-3.3-70b"],
+        *["--target-backend", "groq", "--target-model", "llama-3.3-70b"],
+    ]
     result, _ = _prompt_run(tmp_path, monkeypatch, [*named, "--api-key", "gsk-the-harness-key"])
     assert "groq has no key" in _refused(result, tmp_path)
 
     result, _ = _prompt_run(
         tmp_path,
         monkeypatch,
-        ["--model", "llama-3.3-70b", "--target-backend", "groq"],
+        ["--model", "llama-3.3-70b", "--target-backend", "groq", "--target-model", "llama-3.3-70b"],
         saved={"harness": {"backend": "groq", "api_key": "gsk-saved-harness-key"}},
     )
     assert "groq has no key" in _refused(result, tmp_path)
@@ -1967,25 +1958,15 @@ def test_named_apart_on_the_harnesss_own_backend_it_still_takes_nothing_of_the_h
     assert (built["model"], built["api_key"]) == ("llama-3.3-70b", "gsk-own")
 
 
-def test_named_apart_with_no_model_name_anywhere_it_takes_the_default_the_harness_takes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    result, built = _prompt_run(
-        tmp_path,
-        monkeypatch,
-        ["--backend", "groq", "--target-backend", "groq"],
-        env={"GROQ_API_KEY": "gsk-env", "ITERATE_MODEL": "model-from-the-environment"},
-    )
-    assert result.exit_code == 0, result.output
-    assert built["model"] == "model-from-the-environment"
-
-
 def test_named_apart_it_does_not_follow_the_harness_to_its_address(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Before v0.7 it did, so the run that relied on it is told what to pass, not moved
     to another server without a word."""
-    flags = ["--backend", "ollama", "--base-url", "http://gpu-box:11434", "--model", "gemma4:12b"]
+    flags = [
+        *["--backend", "ollama", "--base-url", "http://gpu-box:11434", "--model", "gemma4:12b"],
+        *["--target-model", "gemma4:12b"],
+    ]
     result, _ = _prompt_run(tmp_path, monkeypatch, [*flags, "--target-backend", "ollama"])
     text = _refused(result, tmp_path)
     assert "Pass --target-base-url http://gpu-box:11434, or drop --target-backend" in text
@@ -2548,7 +2529,7 @@ def test_named_apart_it_is_called_at_the_address_saved_for_it(
         monkeypatch,
         [
             *["--backend", "ollama", "--base-url", "http://gpu-box:11434", "--model", "gemma4:12b"],
-            *["--target-backend", "ollama"],
+            *["--target-backend", "ollama", "--target-model", "gemma4:12b"],
         ],
         saved={
             "allowed": None,

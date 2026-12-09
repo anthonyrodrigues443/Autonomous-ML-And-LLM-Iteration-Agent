@@ -133,7 +133,7 @@ def config() -> None:
         typer.echo(
             "  a prompt run with no --target-model, --target-backend or --target-base-url "
             "picks its model among these, and sends training records to each one with a "
-            "model to try"
+            "model to try; --target-backend alone picks among its one provider's models"
         )
     if saved.held_back and saved.allowed is None:
         typer.echo(f"saved, used when a run names it: {', '.join(saved.held_back)}")
@@ -148,9 +148,10 @@ def config() -> None:
         )
     elif exported:
         typer.echo(
-            f"{factory.TARGET_KEY_ENV} is exported ({_mask(exported)}): a prompt run that "
-            "pins one model with --target-model sends it as that model's key, in place of "
-            "the ones above; a run that picks its model does not read it"
+            f"{factory.TARGET_KEY_ENV} is exported ({_mask(exported)}): a prompt run whose "
+            "--target-backend names its provider sends it as that provider's key, in place "
+            "of the ones above, whether it pins one model or picks among that provider's; a "
+            "run that picks among the providers you allow does not read it"
         )
     path = userconfig.config_path()
     typer.echo(
@@ -312,9 +313,11 @@ def _ask_prompt_providers(
         "the model under test, and only a provider on this list can be one. With no "
         "--target-model, --target-backend or address for one model under test, it tries "
         "every model on the list that fits your budgets: each one's provider gets training "
-        "records, and the holdout goes only to the model chosen. One --target-model sends "
-        "them to its own provider only; --target-model a,b,c tries those names on every "
-        "provider here that serves one. The harness, --backend, is apart from this list. "
+        "records, and the holdout goes only to the model chosen. --target-backend with no "
+        "--target-model tries that provider's models only, and only it gets records. One "
+        "--target-model sends them to its own provider only; --target-model a,b,c tries "
+        "those names on every provider here that serves one. The harness, --backend, is "
+        "apart from this list. "
         "Any other provider is refused as the model under test, and its key is never "
         "read.[/dim]"
     )
@@ -888,21 +891,24 @@ def run(
         None,
         "--target-model",
         help="The model whose prompt is being tuned. Separate from the model DRIVING "
-        "the run (--model). Several names, comma separated, make the run pick among them "
-        "on every allowed provider that serves each. Left out, with no --target-backend or "
-        "--target-base-url and a list of allowed providers, the run picks among all their "
-        "models. With no list in force it defaults to --model when the model under test "
-        "runs where the harness does (an Ollama harness, or --target-backend equal to "
-        "--backend), and is needed otherwise.",
+        "the run (--model). One name pins it. Several, comma separated, make the run pick "
+        "among them on every allowed provider that serves each, or on --target-backend's "
+        "provider alone. Left out, the run picks its model: among --target-backend's "
+        "models when it is given, else among the models of every allowed provider when a "
+        "list is in force and --target-base-url is not given. Otherwise it defaults to "
+        "--model on an Ollama harness, and is needed on any other.",
     ),
     target_backend: str | None = typer.Option(
         None,
         "--target-backend",
         help="The provider of the model under test: ollama, openai, groq, together, "
-        "deepseek, anthropic, or a server you run (openai-compatible, vllm). With no list "
-        "of allowed providers in force it defaults to ollama, whatever runs the loop; on an "
-        "Ollama harness it is called at the harness's address, and it is the harness's own "
-        "model unless --target-model names another.",
+        "deepseek, anthropic, or a server you run (openai-compatible, vllm). With no "
+        "--target-model the run picks its model among this provider's models only, the "
+        "ones served at --target-base-url when it is given, and only this provider gets "
+        "records; one --target-model pins that model here. Left out, with no list of "
+        "allowed providers in force the model under test runs on ollama, whatever runs the "
+        "loop: on an Ollama harness it is called at the harness's address, and it is the "
+        "harness's own model unless --target-model names another.",
     ),
     target_base_url: str | None = typer.Option(
         None,
@@ -936,8 +942,8 @@ def run(
         "comma separated (openai,groq). Replaces the list saved by `iterate setup` for "
         "this run. With no --target-model, --target-backend or --target-base-url the run "
         "picks its model among theirs, and each provider with a model to try gets training "
-        "records. A provider outside the list is never called, and its key is never looked "
-        "up.",
+        "records; --target-backend narrows the pick to its one provider's models. A "
+        "provider outside the list is never called, and its key is never looked up.",
     ),
     allow_free_text: bool = typer.Option(
         False,
@@ -1252,6 +1258,8 @@ def run(
             compute=compute,
             install=install,
             settings=settings,
+            backend=backend,
+            base_url=base_url,
         )
     elif task is not None:
         settled = _model_under_test(
@@ -2669,16 +2677,22 @@ def _screen_names(
     target_base_url: str | None,
     providers: str | None,
 ) -> tuple[str, ...] | None:
-    """The names a prompt run picks its model among, () for every model the allowed
-    providers serve; None for a run that pins one, as every run did before. A run picks
-    with no --target-model and a list of allowed providers in force, saved by `iterate
-    setup` or given with --providers, or with --target-model a,b,c."""
+    """The names a prompt run picks its model among, () for every model the providers
+    serve; None for a run that pins one, as every run did before. A run picks with no
+    --target-model and either --target-backend, which narrows it to that provider's
+    models, or a list of allowed providers in force, saved by `iterate setup` or given
+    with --providers; and with --target-model a,b,c. --target-base-url alone pins, as
+    before."""
     if task is None:
         return None
     names = tuple(dict.fromkeys(n.strip() for n in (target_model or "").split(",") if n.strip()))
     if len(names) > 1:
         return names
-    if target_model is not None or target_backend is not None or target_base_url is not None:
+    if target_model is not None:
+        return None
+    if target_backend is not None:
+        return ()
+    if target_base_url is not None:
         return None
     if providers is not None:
         return ()
@@ -2692,12 +2706,14 @@ def _screen_names(
 @dataclass(frozen=True)
 class _ScreenFrom:
     """The providers a run picks its model among, each with its key in hand, the names
-    --target-model narrows them to, () for none, and the list in force."""
+    --target-model narrows them to, () for none, and the list in force. ``alone`` when
+    --target-backend narrowed the run to its one provider."""
 
     providers: tuple[Provider, ...]
     names: tuple[str, ...]
     listed: tuple[str, ...] | None
     source: str
+    alone: bool = False
 
 
 def _screen_providers(
@@ -2709,11 +2725,16 @@ def _screen_providers(
     compute: str,
     install: bool,
     settings: Any,
+    backend: str = "ollama",
+    base_url: str | None = None,
 ) -> _ScreenFrom:
-    """Every allowed provider a run that picks its model may call, with its saved key or
-    its own variable, never the exported key of one model under test. A provider with no
-    key, or one that is not ready otherwise, is left out with a line; the run is refused
-    only when none is ready. Before the data is read, and free."""
+    """Every provider a run that picks its model may call, with its key in hand. Across
+    the allowed providers, each is called with its saved key or its own variable, never
+    the exported key of one model under test; one with no key, or not ready otherwise,
+    is left out with a line, and the run is refused only when none is ready. Narrowed by
+    --target-backend to one provider, it is resolved and refused as a pinned run's
+    provider is, at --target-base-url where one is given, and the exported key is its
+    own. Before the data is read, and free."""
     from iterate.llm import factory
 
     if compute == "e2b":
@@ -2721,11 +2742,23 @@ def _screen_providers(
             "a prompt run cannot use --compute e2b: its cells call the model under test, "
             "and the sandbox is handed no key for it. Pass --compute local"
         )
+    if target_backend is not None:
+        return _screen_one_provider(
+            names=names,
+            asked=target_backend.strip().lower(),
+            target_base_url=target_base_url,
+            providers=providers,
+            install=install,
+            settings=settings,
+            backend=backend,
+            base_url=base_url,
+        )
     if target_base_url is not None:
         raise typer.BadParameter(
             "--target-base-url names where one model under test is served, and this run "
             "picks among models, each called at its provider's saved or public address. "
-            "Pass one model to --target-model, or save the address with `iterate setup`"
+            "Name the provider served there with --target-backend to pick among its models, "
+            "pass one model to --target-model, or save the address with `iterate setup`"
         )
     try:
         listed = None
@@ -2736,20 +2769,7 @@ def _screen_providers(
                 raise factory.ProviderError(f"--providers {exc}") from exc
         saved = userconfig.load_prompt_settings(listed)
         allowed = factory.allowed_names(saved.allowed) if saved.allowed is not None else None
-        order: tuple[str, ...]
-        if target_backend is not None:
-            asked = target_backend.strip().lower()
-            if asked not in factory.known_providers():
-                raise factory.ProviderError(factory.unknown(asked, flag="--target-backend"))
-            if allowed is not None and asked not in allowed:
-                raise factory.ProviderError(
-                    f"--target-backend {asked} is not among the prompt providers you allow "
-                    f"({', '.join(allowed) or 'none'}). Pass --providers {asked} for this run, "
-                    "or allow it with `iterate setup`"
-                )
-            order = (asked,)
-        else:
-            order = allowed if allowed is not None else ("ollama",)
+        order = allowed if allowed is not None else ("ollama",)
         if not order:
             raise factory.ProviderError(
                 "the list of prompt providers you allow is empty. Allow one with `iterate "
@@ -2763,9 +2783,9 @@ def _screen_providers(
         raise typer.BadParameter(str(exc)) from exc
     if (os.environ.get(factory.TARGET_KEY_ENV) or "").strip():
         _dim(
-            f"{factory.TARGET_KEY_ENV} is exported and not read: it is the key of one model "
-            "under test, and this run picks among several, each called with its provider's "
-            "saved key or its own variable"
+            f"{factory.TARGET_KEY_ENV} is exported and not read: it is the key of the one "
+            "provider --target-backend names, and this run picks among the models of the "
+            "providers you allow, each called with its saved key or its own variable"
         )
     out: dict[str, str] = {
         p.name: why for p in resolved if (why := factory.not_ready(p, library=False))
@@ -2791,11 +2811,59 @@ def _screen_providers(
         source = "from --providers"
     elif allowed is not None:
         source = "saved by iterate setup"
-    elif target_backend is not None:
-        source = "from --target-backend"
     else:
         source = "the default with no list saved"
     return _ScreenFrom(providers=ready, names=names, listed=allowed, source=source)
+
+
+def _screen_one_provider(
+    *,
+    names: tuple[str, ...],
+    asked: str,
+    target_base_url: str | None,
+    providers: str | None,
+    install: bool,
+    settings: Any,
+    backend: str,
+    base_url: str | None,
+) -> _ScreenFrom:
+    """The one provider --target-backend narrows a run that picks to, at --target-base-url
+    where one is given. It is the provider the flags name, as on a pinned run: held to the
+    list in force, never handed the harness's address, and called with the exported
+    target key where there is one, which goes to no other provider since the run calls
+    no other. Refused, not left out, when it cannot be called."""
+    from iterate.llm import factory
+
+    given_as = f"--target-base-url {factory.shown(target_base_url)}" if target_base_url else ""
+    try:
+        flagged = _flagged_provider(
+            asked=asked,
+            target_backend=asked,
+            address=target_base_url,
+            given_as=given_as,
+            backend=backend,
+            base_url=base_url,
+            target_base_url=target_base_url,
+            providers=providers,
+            settings=settings,
+            fix_model="<model>",
+        )
+    except (factory.ProviderError, ValueError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    one = flagged.provider
+    if (why := factory.not_callable(one, given_as=given_as, library=False)) is not None:
+        raise typer.BadParameter(why)
+    if factory.wire_of(asked) == "anthropic":
+        _ensure_anthropic(install)
+    if (why := factory.not_callable(one, given_as=given_as)) is not None:
+        raise typer.BadParameter(why)
+    return _ScreenFrom(
+        providers=(one,),
+        names=names,
+        listed=flagged.allowed,
+        source=f"from --target-backend {asked}",
+        alone=True,
+    )
 
 
 @dataclass
@@ -2868,10 +2936,18 @@ def _screen_free(
 
     names = ", ".join(p.name for p in screen.providers)
     narrowed = f", narrowed to {', '.join(screen.names)}" if screen.names else ""
-    _dim(
-        f"model screen: iterate picks the model among the providers you allow ({names}, "
-        f"{screen.source}){narrowed}"
-    )
+    if screen.alone:
+        one = screen.providers[0]
+        at = f" at {factory.shown(one.base_url)}" if one.base_url else ""
+        _dim(
+            f"model screen: iterate picks the model among the models {one.name} serves{at} "
+            f"({screen.source}){narrowed}"
+        )
+    else:
+        _dim(
+            f"model screen: iterate picks the model among the providers you allow ({names}, "
+            f"{screen.source}){narrowed}"
+        )
     budgeted = serving_budget is not None or tuning_budget is not None
     try:
         found = candidates.list_candidates(
@@ -2879,6 +2955,7 @@ def _screen_free(
             named=screen.names or None,
             budgeted=budgeted,
             pages=api_prices.Pages(),
+            alone=screen.alone,
         )
     except candidates.KeyRefusedError as exc:
         raise typer.BadParameter(str(exc)) from exc
@@ -2916,7 +2993,7 @@ def _screen_free(
         for c in found.kept
     ]
     if not seats:
-        _refuse_no_candidate(found)
+        _refuse_no_candidate(found, alone=screen.alone)
     first = seats[0].asking
     records = _Records.of(dataset, first, in_loop)
     typical = sorted(records.train, key=len)[len(records.train) // 2] if records.train else ""
@@ -2945,7 +3022,7 @@ def _screen_free(
         }
 
     if tuning_budget is None and any(seat.candidate.paid for seat in free.seats):
-        _refuse_unbounded(list(shares().values()), sample=sample)
+        _refuse_unbounded(list(shares().values()), sample=sample, alone=screen.alone)
     claude = [
         seat
         for seat in free.seats
@@ -2961,9 +3038,9 @@ def _screen_free(
     for line in candidates.grouped(found.left_out):
         _dim(f"left out before any probe: {line}")
     if not free.seats:
-        _refuse_no_candidate(found)
+        _refuse_no_candidate(found, alone=screen.alone)
     _dim(f"candidates ({len(free.seats)}): " + "; ".join(_seat_words(seat) for seat in free.seats))
-    _dim(_notice_line(free.seats, each=1, counted=bool(claude)))
+    _dim(_notice_line(free.seats, each=1, counted=bool(claude), alone=screen.alone))
     return free
 
 
@@ -3064,9 +3141,12 @@ def _seat_words(seat: _Seat) -> str:
     return f"{seat.name} ({', '.join([price, *flags])})"
 
 
-def _notice_line(seats: list[_Seat], *, each: int, counted: bool = False) -> str:
+def _notice_line(
+    seats: list[_Seat], *, each: int, counted: bool = False, alone: bool = False
+) -> str:
     """Who receives the run's records before it chooses, and how many each gets.
-    ``counted`` when Anthropic's free token count was sent the probes' record."""
+    ``counted`` when Anthropic's free token count was sent the probes' record; ``alone``
+    when --target-backend narrowed the run to one provider."""
     models: dict[str, int] = {}
     for seat in seats:
         models[seat.candidate.provider] = models.get(seat.candidate.provider, 0) + 1
@@ -3088,11 +3168,12 @@ def _notice_line(seats: list[_Seat], *, each: int, counted: bool = False) -> str
     return (
         f"records go to {len(models)} provider{'' if len(models) == 1 else 's'} before the "
         f"model is chosen: {'; '.join(parts)}, the label never sent. The holdout goes only "
-        "to the model chosen. Pin one with --target-model, or narrow with --providers"
+        "to the model chosen. Pin one with --target-model"
+        + ("" if alone else ", or narrow with --providers")
     )
 
 
-def _refuse_no_candidate(found: Found, spent: str = "") -> NoReturn:
+def _refuse_no_candidate(found: Found, spent: str = "", *, alone: bool = False) -> NoReturn:
     from iterate.core import candidates
 
     reasons = [*(f"{n} ({why})" for n, why in found.providers_out.items())]
@@ -3100,7 +3181,12 @@ def _refuse_no_candidate(found: Found, spent: str = "") -> NoReturn:
     said = "; ".join(reasons) if reasons else "no provider listed a model"
     raise typer.BadParameter(
         f"no model is left to pick from: {said}.{' ' + spent if spent else ''} Pin one with "
-        "--target-model, or allow another provider with --providers"
+        "--target-model, or "
+        + (
+            "name another provider with --target-backend"
+            if alone
+            else "allow another provider with --providers"
+        )
     )
 
 
@@ -3206,7 +3292,7 @@ def _share(
     return tuning.share_of(est, name=seat.name)
 
 
-def _refuse_unbounded(shares: list[Any], *, sample: _Sample) -> NoReturn:
+def _refuse_unbounded(shares: list[Any], *, sample: _Sample, alone: bool = False) -> NoReturn:
     """A run that would pick among paid models with no --tuning-budget, refused with
     what the screen is likely to spend."""
     from iterate.core import tuning
@@ -3219,8 +3305,13 @@ def _refuse_unbounded(shares: list[Any], *, sample: _Sample) -> NoReturn:
         f"{sample.size:,} training records, among them paid models of {', '.join(paid)}: "
         f"about {tuning.small_money(screen)} for the screen and about "
         f"{tuning.small_money(whole)} with the dearest one's baseline and first experiment, "
-        "and only --tuning-budget bounds it. Pass --tuning-budget, pin one model with "
-        "--target-model, or allow only free providers with --providers"
+        "and only --tuning-budget bounds it. Pass --tuning-budget"
+        + (
+            ", or pin one model with --target-model"
+            if alone
+            else ", pin one model with --target-model, or allow only free providers with "
+            "--providers"
+        )
     )
 
 
@@ -3357,7 +3448,7 @@ def _screen_paid(
     )
     if not free.seats:
         ledger.close()
-        _refuse_no_candidate(free.found, spent)
+        _refuse_no_candidate(free.found, spent, alone=free.source.alone)
     if len(free.seats) > 1:
         _interim_stop(free, ledger, spent)
     seat = free.seats[0]
@@ -3602,17 +3693,14 @@ def _model_under_test(
         and backend == "ollama"
         and (target_base_url is None or factory.same_place(target_base_url, harness_address))
     )
+    # With --target-backend and no --target-model the run picks among that provider's
+    # models, so a run here with no --target-model has no --target-backend.
     if target_model is None and asked != backend:
-        if target_backend is None:
-            raise typer.BadParameter(
-                f"the model under test runs on Ollama unless --target-backend names another "
-                f"provider, and the harness's model on {backend} means nothing to Ollama. "
-                "Pass --target-model with an Ollama model, or --target-backend and "
-                "--target-model for the provider your prompt is for"
-            )
         raise typer.BadParameter(
-            f"--target-backend {target_backend} needs --target-model: the harness runs "
-            f"on {backend}, and its model name means nothing to {target_backend}"
+            f"the model under test runs on Ollama unless --target-backend names another "
+            f"provider, and the harness's model on {backend} means nothing to Ollama. "
+            "Pass --target-model with an Ollama model, or --target-backend and "
+            "--target-model for the provider your prompt is for"
         )
     address = target_base_url or (harness_address if own else None)
     given_as = (
@@ -3623,61 +3711,19 @@ def _model_under_test(
         else ""
     )
     try:
-        if asked not in factory.known_providers():
-            raise factory.ProviderError(factory.unknown(asked, flag="--target-backend"))
-        listed = None
-        if providers is not None:
-            try:
-                listed = factory.allowed_names(providers.split(","))
-            except factory.ProviderError as exc:
-                raise factory.ProviderError(f"--providers {exc}") from exc
-        saved = userconfig.load_prompt_settings(listed)
-        allowed = factory.allowed_names(saved.allowed) if saved.allowed is not None else None
-        entries = saved.providers if allowed is not None else _saved_entries(asked, address)
-        named = entries.get(asked)
-        kept = named.base_url if named is not None else None
-        if target_backend == backend and base_url and not (target_base_url or kept):
-            raise factory.ProviderError(
-                "named apart with --target-backend, the model under test does not take the "
-                f"harness's address. Pass --target-base-url {factory.shown(base_url)}, or "
-                "drop --target-backend"
-            )
-        company = factory.provider_name(asked, address or kept)
-        if company != asked and factory.wire_of(company) != factory.wire_of(asked):
-            called = (
-                "not an Ollama server"
-                if asked == "ollama"
-                else f"and iterate calls {company} with its own client, not {asked}'s"
-            )
-            fix = f"--target-backend {company}"
-            if target_backend is None:
-                fix += f" --target-model {target_model or model or '<model>'}"
-            raise factory.ProviderError(
-                f"{given_as or factory.shown(address or kept)} is {company}'s address, "
-                f"{called}. Pass {fix}"
-            )
-        # A name on the list covers a company's address only when that address is the
-        # one saved under the name. Settled before any key of the company is looked up.
-        covered = asked in (allowed or ()) and (
-            company == asked or factory.same_place(address or kept, kept)
+        flagged = _flagged_provider(
+            asked=asked,
+            target_backend=target_backend,
+            address=address,
+            given_as=given_as,
+            backend=backend,
+            base_url=base_url,
+            target_base_url=target_base_url,
+            providers=providers,
+            settings=settings,
+            fix_model=target_model or model or "<model>",
         )
-        if allowed is not None and company not in allowed and not covered:
-            named_one = (
-                ", or --target-backend and --target-model for one you allow"
-                if target_backend is None
-                else ""
-            )
-            raise factory.ProviderError(
-                f"the model under test is served by {company}, which is not among "
-                f"the prompt providers you allow ({', '.join(allowed) or 'none'}). Pass "
-                f"--providers {company} for this run{named_one}, or allow it with "
-                "`iterate setup`"
-            )
-        # The harness key is never handed on: the model under test runs where the
-        # harness does only on Ollama, which takes none.
-        under_test = factory.prompt_provider(
-            asked, base_url=address, saved=entries, settings=settings
-        )
+        under_test, entries, allowed = flagged.provider, flagged.entries, flagged.allowed
         # By the name saved: a server saved at a company's address is still called
         # with the client its name says.
         saved_as = {
@@ -3720,6 +3766,91 @@ def _model_under_test(
         card=card,
     )
     return settled
+
+
+@dataclass(frozen=True)
+class _Flagged:
+    """The one provider a run's flags name, with what was saved for it and the list of
+    allowed providers in force, None for none."""
+
+    provider: Provider
+    entries: dict[str, Any]
+    allowed: tuple[str, ...] | None
+
+
+def _flagged_provider(
+    *,
+    asked: str,
+    target_backend: str | None,
+    address: str | None,
+    given_as: str,
+    backend: str,
+    base_url: str | None,
+    target_base_url: str | None,
+    providers: str | None,
+    settings: Any,
+    fix_model: str,
+) -> _Flagged:
+    """The provider the target flags name, held to the list in force, to the harness's
+    address and to the client its address takes, before any key of another company is
+    looked up. Its key is the exported target key, else the one saved for it, else its
+    own variable. Raises factory.ProviderError."""
+    from iterate.llm import factory
+
+    if asked not in factory.known_providers():
+        raise factory.ProviderError(factory.unknown(asked, flag="--target-backend"))
+    listed = None
+    if providers is not None:
+        try:
+            listed = factory.allowed_names(providers.split(","))
+        except factory.ProviderError as exc:
+            raise factory.ProviderError(f"--providers {exc}") from exc
+    saved = userconfig.load_prompt_settings(listed)
+    allowed = factory.allowed_names(saved.allowed) if saved.allowed is not None else None
+    entries = saved.providers if allowed is not None else _saved_entries(asked, address)
+    named = entries.get(asked)
+    kept = named.base_url if named is not None else None
+    if target_backend == backend and base_url and not (target_base_url or kept):
+        raise factory.ProviderError(
+            "named apart with --target-backend, the model under test does not take the "
+            f"harness's address. Pass --target-base-url {factory.shown(base_url)}, or "
+            "drop --target-backend"
+        )
+    company = factory.provider_name(asked, address or kept)
+    if company != asked and factory.wire_of(company) != factory.wire_of(asked):
+        called = (
+            "not an Ollama server"
+            if asked == "ollama"
+            else f"and iterate calls {company} with its own client, not {asked}'s"
+        )
+        fix = f"--target-backend {company}"
+        if target_backend is None:
+            fix += f" --target-model {fix_model}"
+        raise factory.ProviderError(
+            f"{given_as or factory.shown(address or kept)} is {company}'s address, "
+            f"{called}. Pass {fix}"
+        )
+    # A name on the list covers a company's address only when that address is the
+    # one saved under the name. Settled before any key of the company is looked up.
+    covered = asked in (allowed or ()) and (
+        company == asked or factory.same_place(address or kept, kept)
+    )
+    if allowed is not None and company not in allowed and not covered:
+        named_one = (
+            ", or --target-backend and --target-model for one you allow"
+            if target_backend is None
+            else ""
+        )
+        raise factory.ProviderError(
+            f"the model under test is served by {company}, which is not among "
+            f"the prompt providers you allow ({', '.join(allowed) or 'none'}). Pass "
+            f"--providers {company} for this run{named_one}, or allow it with "
+            "`iterate setup`"
+        )
+    # The harness key is never handed on: the model under test runs where the
+    # harness does only on Ollama, which takes none.
+    under_test = factory.prompt_provider(asked, base_url=address, saved=entries, settings=settings)
+    return _Flagged(under_test, dict(entries), allowed)
 
 
 def _claude_card(under_test: Provider, model: str, checked: KeyCheck) -> Mapping[str, Any]:

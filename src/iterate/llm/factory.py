@@ -533,14 +533,9 @@ def check_key(
     except Exception as exc:
         # Read off the status, not the class: each wire's library has its own classes.
         if getattr(exc, "status_code", None) == 401:
-            remedy = (
-                f"unset {TARGET_KEY_ENV} to use the key saved for {provider.name}"
-                if provider.key_from == TARGET_KEY_ENV
-                else f"export {TARGET_KEY_ENV} for this run"
-            )
             return KeyCheck(
                 f"{_host(provider.base_url) or provider.name} refused the {provider.name} "
-                f"key from {provider.key_from}. Check the key, or {remedy}"
+                f"key from {provider.key_from}. Check the key, or {other_key(provider)}"
             )
         logger.info("could not check the %s key (%s)", provider.name, type(exc).__name__)
         return KeyCheck(unread=type(exc).__name__)
@@ -562,6 +557,13 @@ def check_key(
         f"{provider.name} does not serve {model} to this key."
         + (f" It serves: {listing_text}" if listing_text else " Check the name in its model list")
     )
+
+
+def other_key(provider: Provider) -> str:
+    """How to give the one provider a run's flags name another key for one run."""
+    if provider.key_from == TARGET_KEY_ENV:
+        return f"unset {TARGET_KEY_ENV} to use the key saved for {provider.name}"
+    return f"export {TARGET_KEY_ENV} for this run"
 
 
 def refused_key(
@@ -643,7 +645,10 @@ def _list_models(provider: Provider, timeout: float, model: str | None) -> list[
     from openai import OpenAI
 
     client = OpenAI(
-        base_url=provider.base_url, api_key=provider.api_key, timeout=timeout, max_retries=0
+        base_url=provider.base_url,
+        api_key=provider.api_key or NO_KEY,
+        timeout=timeout,
+        max_retries=0,
     )
     listing = keep_openais_own_at_home(client, provider.base_url or "").models.list()
     return [_openai_listed(entry) for entry in listing]

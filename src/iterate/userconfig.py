@@ -200,8 +200,9 @@ def save_user_config(
             "",
             "# prompt runs: the only providers the model under test comes from, so the",
             "# only ones a run that picks sends records to; with no --target-model,",
-            "# --target-backend or --target-base-url a run picks its model among theirs.",
-            "# The harness (--backend) is apart from this list",
+            "# --target-backend or --target-base-url a run picks its model among theirs,",
+            "# and with --target-backend alone among its one provider's. The harness",
+            "# (--backend) is apart from this list",
         ]
         lines += ["[prompt]", f"allowed = [{names}]"]
     for name in sorted(entries):

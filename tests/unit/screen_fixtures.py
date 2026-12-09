@@ -99,16 +99,21 @@ def serve_lists(
     broken: tuple[str, ...] = (),
     without: tuple[str, ...] = (),
     asked: list[str] | None = None,
+    where: list[str] | None = None,
+    served: dict[str, tuple[str, ...]] | None = None,
 ) -> None:
     """Every provider's list served from the fixtures. A provider in ``refused`` answers
     401, one in ``broken`` cannot be reached; ``asked`` keeps the providers and the keys
-    each was listed with."""
+    each was listed with, ``where`` the provider and the address of each list read, the
+    Ollama host included. ``served`` lists the named models for a server you run."""
     import httpx
     from openai import AuthenticationError
 
     def answer(provider: factory.Provider) -> list[factory.Listed]:
         if asked is not None:
             asked.append(f"{provider.name}:{provider.api_key}")
+        if where is not None:
+            where.append(f"{provider.name} {provider.base_url}")
         if provider.name in refused:
             request = httpx.Request("GET", f"{provider.base_url}/models")
             raise AuthenticationError(
@@ -116,6 +121,8 @@ def serve_lists(
             )
         if provider.name in broken:
             raise httpx.ConnectError("no route", request=httpx.Request("GET", "http://x"))
+        if served is not None and provider.name in served:
+            return [factory.Listed(model) for model in served[provider.name]]
         return listed(provider.name, without=without)
 
     monkeypatch.setattr(
@@ -124,10 +131,16 @@ def serve_lists(
     monkeypatch.setattr(
         "iterate.llm.factory._claude_listed", lambda provider, timeout: answer(provider)
     )
-    monkeypatch.setattr(
-        "iterate.llm.factory._ollama_tags",
-        lambda host, timeout: json.loads((SCREEN / "ollama-tags.json").read_text())["models"],
-    )
+
+    def tags(host: str, timeout: float) -> list[dict[str, Any]]:
+        if where is not None:
+            where.append(f"ollama {host}")
+        loaded: list[dict[str, Any]] = json.loads((SCREEN / "ollama-tags.json").read_text())[
+            "models"
+        ]
+        return loaded
+
+    monkeypatch.setattr("iterate.llm.factory._ollama_tags", tags)
 
 
 def claude_counts() -> dict[str, Any]:
