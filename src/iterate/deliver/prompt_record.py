@@ -116,6 +116,8 @@ def build(
     baseline_records: int | None = None,
     tuning: dict[str, Any] | None = None,
     call: dict[str, Any] | None = None,
+    screen: dict[str, Any] | None = None,
+    baseline_serving: dict[str, Any] | None = None,
 ) -> str:
     """Render the whole record. Pure, so it is testable without a run.
 
@@ -127,6 +129,9 @@ def build(
     serving profile, what it costs a month to run at the request rate, with its basis.
     `tuning` is what the run spent calling the model under test, never the harness.
     `call` is the settings every call to it was sent with (`CallSettings.as_dict()`).
+    `screen` is how a run that picked its model chose it: the leaderboard of the models
+    it screened and the ones it left out. `baseline_serving` is what the starting prompt
+    costs to serve on the model under test, kept on v0 whether or not a prompt beat it.
     """
     entries: list[dict[str, Any]] = [
         {
@@ -140,6 +145,8 @@ def build(
     ]
     if baseline_records is not None:
         entries[0]["records"] = baseline_records
+    if baseline_serving is not None:
+        entries[0]["serving"] = dict(baseline_serving)
     position_of: dict[int, int] = {}
 
     for position, experiment in enumerate(history, start=1):
@@ -197,6 +204,8 @@ def build(
         document["serving"] = serving
     if tuning is not None:
         document["tuning"] = tuning
+    if screen is not None:
+        document["screen"] = screen
     document["versions"] = entries
     body = str(yaml.safe_dump(document, sort_keys=False, allow_unicode=True, width=100))
     return "".join(f"# {line}\n" for line in _HEADER.splitlines()) + "\n" + body

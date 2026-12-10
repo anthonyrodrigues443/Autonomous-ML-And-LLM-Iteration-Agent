@@ -762,6 +762,11 @@ class SpendLedger:
         row = self._row(scope, model)
         return row is not None and row.free
 
+    def _refused_by(self, stop: tuple[str, str], scope: str | None, model: str | None) -> bool:
+        """Whether a stored stop refuses a call to ``model``. A spent tuning budget never
+        refuses a call that costs nothing; any other stop refuses every call."""
+        return stop[0] != TuningBudgetSpent.code or not self._is_free(scope, model)
+
     def _is_priced(self, scope: str | None, model: str | None) -> bool:
         usd_in, usd_out = self._prices(scope, model)
         return usd_in is not None and usd_out is not None
@@ -975,9 +980,9 @@ class SpendLedger:
         if self._refuse is not None:
             raise TuningBudgetSpent(self._refuse)
         seen = self._state(scope, model)
-        if seen.stop is not None:
+        if seen.stop is not None and self._refused_by(seen.stop, scope, model):
             raise _stopped_error(seen.stop)
-        if self._cap is None:
+        if self._cap is None or self._is_free(scope, model):
             return
         spent = seen.spent
         each = self.average_call_usd(scope, model) or 0.0
@@ -1017,9 +1022,9 @@ class SpendLedger:
         if self._refuse is not None:
             raise TuningBudgetSpent(self._refuse)
         seen = self._state(scope, model)
-        if seen.stop is not None:
+        if seen.stop is not None and self._refused_by(seen.stop, scope, model):
             raise _stopped_error(seen.stop)
-        if self._cap is None:
+        if self._cap is None or self._is_free(scope, model):
             return
         if (
             model is not None
