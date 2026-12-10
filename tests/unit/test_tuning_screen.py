@@ -122,47 +122,52 @@ def test_the_worst_claude_call_holds_opus_4_7s_tool_prompt() -> None:
     """Opus 4.7's forced tool prompt is 804 tokens on the pricing page, above any other
     Claude's; a worst case sized under it was sized under its price."""
     assert tuning.CLAUDE_TOOL_PROMPT_AT_MOST >= 804
-    assert tuning.claude_tokens_in_at_most(100) == pytest.approx(100 * 1.5 + 804)
+    assert tuning.claude_tokens_in_at_most(100) == pytest.approx(100 * 1.5 + 804 + 50)
 
 
-def _opus_4_7_guess(shape: str) -> float:
-    """The worst Claude call iterate sizes before any count, for the request Anthropic
-    counted on Opus 4.7 on 2026-12-09: its system text and record, and the answer tool
-    for tweet_irony's two labels."""
-    import json
-
+def _claude_guess(system_chars: int, record_chars: int) -> float:
+    """The worst Claude call iterate sizes before any count, for a request of this
+    system text and record with the answer tool for tweet_irony's two labels."""
     from iterate.core.prompt_runtime import _tool_for
-    from tests.unit.screen_fixtures import SCREEN
 
-    sizes = json.loads((SCREEN / "claude-counts.json").read_text())["shapes"][shape]
     tool = _tool_for(["ironic", "not ironic"], None, strict=False)
-    words = tuning.call_tokens_in(sizes["system_chars"] + sizes["record_chars"], tool)
+    words = tuning.call_tokens_in(system_chars + record_chars, tool)
     return tuning.claude_tokens_in_at_most(words - tuning.TEMPLATE_TOKENS) + tuning.TEMPLATE_TOKENS
 
 
-def test_the_claude_tokenizer_figure_against_the_recorded_opus_4_7_counts() -> None:
-    """Tony's call 3a, 1.35 to 1.5, on Anthropic's own counts of Opus 4.7, the model with
-    the largest tool prompt. Words added to the system text count 1.49 tokens to the
-    4-character guess on a tweet and 1.504 on a long record, so 1.5 holds the tweet's
-    words. The whole call rises from 952 to 968 tokens on a tweet and from 1,947 to 2,072
-    on a long record, still under the 996 and 2,106 counted: the tool's schema and the
-    record's punctuation count denser than words."""
+def test_the_worst_claude_guess_holds_every_count_anthropic_returned() -> None:
+    """Tony's calls on 2026-12-10: the factor stays 1.5, which holds the words (added
+    system text counts 1.49 tokens to the 4-character guess on a tweet and 1.504 on a
+    long record), and the guess gains Anthropic's framing of a tool call, which the
+    10-token template left out. Every count recorded on 2026-12-09 and 2026-12-10, on
+    every Claude model, at the starting and the grown prompt, is at or under it."""
     import json
 
     from tests.unit.screen_fixtures import SCREEN
 
     recorded = json.loads((SCREEN / "claude-counts.json").read_text())
-    counts = recorded["counts"]["claude-opus-4-7"]
-    assert counts == {"short": [996, 1050], "long": [2106, 3047]}
-    for shape, density in (("short", 1.49), ("long", 1.504)):
-        sizes = recorded["shapes"][shape]
-        grown = (sizes["wider_system_chars"] - sizes["system_chars"]) / tuning.CHARS_PER_TOKEN
-        assert (counts[shape][1] - counts[shape][0]) / grown == pytest.approx(density, abs=5e-4)
-    assert tuning.CLAUDE_TOKENIZER_AT_MOST >= 1.49
-    assert _opus_4_7_guess("short") == pytest.approx(967.8, abs=0.1)
-    assert _opus_4_7_guess("long") == pytest.approx(2072.5, abs=0.1)
-    assert _opus_4_7_guess("short") < counts["short"][0]
-    assert _opus_4_7_guess("long") < counts["long"][0]
+    checked = 0
+    for shape, sizes in recorded["shapes"].items():
+        for at, system in enumerate((sizes["system_chars"], sizes["wider_system_chars"])):
+            guess = _claude_guess(system, sizes["record_chars"])
+            for model, counts in recorded["counts"].items():
+                if shape in counts:
+                    assert counts[shape][at] <= guess, (model, shape, at, guess)
+                    checked += 1
+    assert checked >= 4 * 14
+    opus_4_7 = recorded["counts"]["claude-opus-4-7"]
+    assert opus_4_7 == {"short": [996, 1050], "long": [2106, 3047]}
+    assert _claude_guess(83, 98) == pytest.approx(1017.8, abs=0.1)
+    assert _claude_guess(83, 3044) == pytest.approx(2122.5, abs=0.1)
+
+
+def test_without_the_framing_the_guess_falls_under_opus_4_7s_counts() -> None:
+    """The framing is what was missing: at 1.5 with the template alone, the guess was
+    968 and 2,072 against 996 and 2,106 counted."""
+    framing = tuning.CLAUDE_FRAMING_AT_MOST
+    assert _claude_guess(83, 98) - framing < 996
+    assert _claude_guess(83, 3044) - framing < 2106
+    assert tuning.CLAUDE_TOKENIZER_AT_MOST == 1.5
 
 
 def test_the_dearest_by_what_it_needs_alone_goes_first_not_by_its_rest() -> None:

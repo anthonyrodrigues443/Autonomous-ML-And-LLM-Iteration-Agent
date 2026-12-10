@@ -25,6 +25,7 @@ from iterate.core.prompt_runtime import (
     NO_REPLY,
     UNPARSEABLE,
     AskStats,
+    PassTooBig,
     ProviderSpendLimit,
     TuningBudgetSpent,
 )
@@ -147,9 +148,12 @@ def run(
     ``score`` is higher-is-better and ``sign`` turns it into the metric as it reads.
 
     A provider's spend limit leaves out every model under its cache scope and the screen
-    goes on. When the tuning budget runs out, ``more_money`` is asked with why, and a
-    True asks the pass again; with none, or a False, the screen chooses among the models
-    already screened. ``on_pass`` is told of each pass, "first" or "check", as it ends.
+    goes on. A model whose first pass what is left of the tuning budget cannot pay for is
+    left out alone, and the models after it are still screened. When the tuning budget
+    runs out, ``more_money`` is asked with why, and a True asks the pass again; with
+    none, or a False, the screen chooses among the models already screened, and still
+    checks the top 2 when neither costs anything. ``on_pass`` is told of each pass,
+    "first" or "check", as it ends.
     The top 2 are fixed by the base rows: no third model is asked the check rows. When
     no record was answered by every model, the one that left the most unanswered is left
     out until one is. One entrant is chosen with nothing asked. KeyboardInterrupt is not
@@ -168,6 +172,7 @@ def run(
 
     def ask(index: int, lo: int, hi: int) -> bool:
         """Asks one model rows[lo:hi]; True when the whole pass was asked."""
+        first_pass = lo == 0
         entrant = entrants[index]
         while True:
             stats = AskStats()
@@ -179,6 +184,9 @@ def run(
                         leave_out(j, f"its provider's spend limit stopped the screen ({exc})")
                 return False
             except TuningBudgetSpent as exc:
+                if first_pass and isinstance(exc, PassTooBig):
+                    leave_out(index, f"{exc}; the screen goes on without it")
+                    return False
                 if more_money is not None and more_money(str(exc)):
                     continue
                 stopped.append(str(exc))
@@ -247,14 +255,17 @@ def run(
         return (-value if math.isfinite(value) else math.inf, serving(i), i)
 
     top = sorted(live, key=first_key)[:2]
-    if len(top) == 2 and check > base and not stopped:
+    # A spent tuning budget never refuses a free call, and checking one of the two alone
+    # would compare them on different rows.
+    both_free = all(entrants[i].free for i in top)
+    if len(top) == 2 and check > base and (not stopped or both_free):
         for i in top:
             if standings[i].left_out is not None:
                 continue
             standings[i].checked = ask(i, base, check)
             if on_pass is not None:
                 on_pass(standings[i], "check")
-            if stopped:
+            if stopped and not both_free:
                 break
 
     if any(standings[i].left_out is not None for i in live):

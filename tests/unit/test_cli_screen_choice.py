@@ -1077,9 +1077,11 @@ def test_a_head_to_head_that_decides_the_choice_is_said_with_no_check_rows(
     )
 
 
-def test_money_out_before_the_check_never_says_both_chunks(
+def test_money_out_still_checks_the_top_2_when_both_are_free(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Tony's call on 2026-12-10: the money runs out on the paid model, and the two free
+    models at the top are still checked, since that costs nothing."""
     gemma, qwen = _Reader("gemma4:12b"), _Reader("qwen3:14b", wrong=(3, 6))
     flash = _Reader("deepseek-flash", later=(14000, 33))
     result, _, text = _run(
@@ -1094,17 +1096,48 @@ def test_money_out_before_the_check_never_says_both_chunks(
         rows=150,
     )
     _screened(result, tmp_path)
-    assert gemma.calls == qwen.calls == 100
+    assert gemma.calls == qwen.calls == 120
+    assert "the tuning budget ran out during the screen" in text
+    assert "top-2 check, f1 over both chunks on the 120 records both answered" in text
+    assert (
+        "chosen: ollama gemma4:12b, 1.0000 on the first 100 records and 1.0000 over both chunks"
+    ) in text
+    ranked = _yaml(tmp_path)["screen"]["ranked"]
+    assert [row["records_compared_both"] for row in ranked] == [120, 120]
+
+
+def test_money_out_before_the_check_never_says_both_chunks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One of the top 2 is paid, so the money running out on the third skips the check.
+    How much the third spends before the stop depends on its calls in flight, so what is
+    left may or may not carry the better of the two: either choice line says the models
+    were screened before the money ran out."""
+    gemma = _Reader("gemma4:12b", wrong=(3, 6))
+    flash = _Reader("deepseek-flash")
+    pro = _Reader("deepseek-v4-pro", later=(14000, 33))
+    result, _, text = _run(
+        tmp_path,
+        monkeypatch,
+        [
+            *["--providers", "ollama,deepseek", "--tuning-budget", "0.5"],
+            *["--target-model", "gemma4:12b,deepseek-flash,deepseek-v4-pro"],
+        ],
+        env=_DEEPSEEK,
+        models=_Models(**{"gemma4:12b": gemma, "deepseek-flash": flash, "deepseek-v4-pro": pro}),
+        rows=150,
+    )
+    _screened(result, tmp_path)
+    assert gemma.calls == flash.calls == 100
+    assert 0 < pro.calls < 100
+    assert "the tuning budget ran out during the screen" in text
     assert "top-2 check" not in text
     assert "both chunks" not in text
-    assert "chosen: ollama gemma4:12b, 1.0000 on the first 100 records; runner-up" in text
-    assert (
-        "Chosen on score among the models screened before the tuning budget ran out: cost "
-        "only breaks a tie"
-    ) in text
+    assert ("of the models screened before it ran out" in text) or (
+        "among the models screened before the tuning budget ran out" in text
+    )
     kept = _yaml(tmp_path)["screen"]
-    rule = kept["rule"]
-    assert "the top 2 were to be asked 20 more, but the tuning budget ran out first" in rule
+    assert "the top 2 were to be asked 20 more, but the tuning budget ran out first" in kept["rule"]
     assert [row["score_both_chunks"] for row in kept["ranked"]] == [None, None]
     assert [row["records_compared_both"] for row in kept["ranked"]] == [None, None]
 

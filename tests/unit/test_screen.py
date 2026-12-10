@@ -425,7 +425,7 @@ def _broke(
 def test_money_out_with_no_one_to_ask_chooses_among_the_models_already_screened() -> None:
     a, b = (
         _Model(_wrong_on(0)),
-        _Model(_right, fails=lambda i: PassTooBig("no money") if i == 0 else None),
+        _Model(_right, fails=lambda i: TuningBudgetSpent("no money") if i == 0 else None),
     )
     c = _Model(_right)
     out = _run([_entrant("a", a), _entrant("b", b), _entrant("c", c)])
@@ -435,6 +435,74 @@ def test_money_out_with_no_one_to_ask_chooses_among_the_models_already_screened(
     assert c.asked == []
     assert out.stopped == "no money"
     assert _chosen(out) == "a"
+
+
+def test_a_first_pass_the_budget_cannot_pay_for_leaves_that_model_out_alone() -> None:
+    """Tony's call on 2026-12-10: a dear model whose screen does not fit what is left is
+    left out, and a cheaper model after it is still screened; nobody is asked for more."""
+    dear = _Model(
+        _right,
+        fails=lambda i: (
+            PassTooBig("the tuning budget of $1 cannot pay for this pass") if i == 0 else None
+        ),
+    )
+    cheap, after = _Model(_wrong_on(0)), _Model(_wrong_on(0, 1))
+    asked: list[str] = []
+    out = _run(
+        [_entrant("cheap", cheap), _entrant("dear", dear), _entrant("after", after)],
+        more_money=lambda why: asked.append(why) or False,
+    )
+    left = {s.name: s.left_out for s in out.left_out}
+    assert left == {
+        "dear": "the tuning budget of $1 cannot pay for this pass; the screen goes on without it"
+    }
+    assert sorted(after.asked) == list(range(20))
+    assert dear.asked == []
+    assert asked == []
+    assert out.stopped is None
+    assert out.top2 == ("cheap", "after")
+    assert out.checked is True
+
+
+def test_a_check_pass_the_budget_cannot_pay_for_still_ends_the_screen() -> None:
+    a = _Model(_wrong_on(12, 13, 14), fails=lambda i: PassTooBig("no money") if i == 10 else None)
+    b = _Model(_wrong_on(3))
+    out = _run([_entrant("b", b), _entrant("a", a)])
+    assert not out.left_out
+    assert out.stopped == "no money"
+
+
+def test_money_out_still_checks_the_top_2_when_both_are_free() -> None:
+    """Tony's call on 2026-12-10: checking costs nothing for two local models, so the
+    money running out does not cut their check."""
+    one, two = _Model(_right), _Model(_wrong_on(0))
+    broke = _Model(_right, fails=lambda i: TuningBudgetSpent("no money") if i == 0 else None)
+    out = _run(
+        [
+            _entrant("paid", broke),
+            screen.Entrant("one", "local", one, serving_usd=10.0, free=True),
+            screen.Entrant("two", "local", two, serving_usd=10.0, free=True),
+        ]
+    )
+    assert out.stopped == "no money"
+    assert sorted(one.asked) == sorted(two.asked) == list(range(20))
+    assert out.checked is True
+    assert out.top2 == ("one", "two")
+
+
+def test_money_out_skips_the_check_when_one_of_the_top_2_is_paid() -> None:
+    local, paid = _Model(_right), _Model(_wrong_on(0))
+    broke = _Model(_right, fails=lambda i: TuningBudgetSpent("no money") if i == 0 else None)
+    out = _run(
+        [
+            screen.Entrant("local", "local", local, serving_usd=10.0, free=True),
+            _entrant("paid", paid),
+            _entrant("broke", broke),
+        ]
+    )
+    assert out.stopped == "no money"
+    assert sorted(local.asked) == sorted(paid.asked) == list(range(10))
+    assert out.checked is False
 
 
 def test_money_out_on_a_terminal_asks_and_a_raise_asks_the_pass_again() -> None:
@@ -504,7 +572,7 @@ def test_the_top_2_are_checked_only_when_both_were_asked_the_check_rows() -> Non
 
 def test_money_out_in_the_first_pass_compares_the_top_2_head_to_head_unchecked() -> None:
     a, b = _Model(_right), _Model(_wrong_on(4))
-    c = _Model(_right, fails=lambda i: PassTooBig("no money") if i == 0 else None)
+    c = _Model(_right, fails=lambda i: TuningBudgetSpent("no money") if i == 0 else None)
     out = _run([_entrant("a", a), _entrant("b", b), _entrant("c", c)])
     by = {s.name: s for s in out.standings}
     assert out.stopped == "no money"

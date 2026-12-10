@@ -73,17 +73,21 @@ CHARS_PER_TOKEN = 4.0
 # The chat template around every call's text.
 TEMPLATE_TOKENS = 10
 # A Claude call no probe or count has measured: its denser tokenizer at 1.5x the tokens
-# of the 4-characters-a-token guess, and the largest tool prompt on the pricing page,
-# 804 tokens (Opus 4.7, a forced tool). Not a strict bound on a whole call: its fixed
-# part, the tool's schema and the template, can count above it.
+# of the 4-characters-a-token guess, the largest tool prompt on the pricing page, 804
+# tokens (Opus 4.7, a forced tool), and Anthropic's framing of a tool call, which counts
+# above the template every call is given.
 CLAUDE_TOKENIZER_AT_MOST = 1.5
 CLAUDE_TOOL_PROMPT_AT_MOST = 804
+CLAUDE_FRAMING_AT_MOST = 50
 
 
 def claude_tokens_in_at_most(text_tokens: float) -> float:
     """A Claude call's input tokens at their most, from its text's tokens at 4
-    characters a token: the denser tokenizer, and the tool prompt Anthropic adds."""
-    return text_tokens * CLAUDE_TOKENIZER_AT_MOST + CLAUDE_TOOL_PROMPT_AT_MOST
+    characters a token: the denser tokenizer, the tool prompt Anthropic adds, and its
+    framing of the call."""
+    return (
+        text_tokens * CLAUDE_TOKENIZER_AT_MOST + CLAUDE_TOOL_PROMPT_AT_MOST + CLAUDE_FRAMING_AT_MOST
+    )
 
 
 @dataclass(frozen=True)

@@ -1060,12 +1060,13 @@ def _day_7_db(path: Path, run: str, model: str = MODEL) -> None:
 
 
 def _unmeasured_worst(text_chars: int, out: int) -> float:
-    """A Claude call at its worst with no probe measured: the denser tokenizer and the
-    largest tool prompt, for every Claude model alike, at no measured factor."""
+    """A Claude call at its worst with no probe measured: the denser tokenizer, the
+    largest tool prompt and Anthropic's framing of the call, for every Claude model
+    alike, at no measured factor."""
     from iterate.core import tuning
 
     text = tuning.call_tokens_in(text_chars, _tool()) - tuning.TEMPLATE_TOKENS
-    tokens_in = text * 1.5 + tuning.TEMPLATE_TOKENS + 804
+    tokens_in = text * 1.5 + tuning.TEMPLATE_TOKENS + 804 + 50
     return tuning.per_call_usd(tokens_in, out, 1.0, 5.0)
 
 

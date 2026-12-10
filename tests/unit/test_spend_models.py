@@ -94,6 +94,31 @@ def test_a_free_model_counts_its_calls_and_no_dollars_beside_a_paid_one(tmp_path
     assert totals["usd"] == pytest.approx(_usd(600, 30, HAIKU))
 
 
+def test_a_spent_tuning_budget_never_refuses_a_free_call(tmp_path: Path) -> None:
+    """A free model's call costs nothing, so the money running out does not refuse it,
+    at the call or at the pass; a paid model's is refused."""
+    ledger = _open(tmp_path / "a.db", GEMMA, HAIKU, cap=1.0)
+    # Replies landing after the stop can take the spend past the cap.
+    ledger.record(CLAUDE, HAIKU.model, 12_000_000, 0)
+    assert ledger.spent() > 1.0
+    ledger.stop(TuningBudgetSpent.code, "the tuning budget of $1 cannot pay for another call")
+    ledger.check(0.0, scope=LOCAL, model=GEMMA.model)
+    ledger.admit(100, scope=LOCAL, model=GEMMA.model)
+    with pytest.raises(TuningBudgetSpent):
+        ledger.check(0.001, scope=CLAUDE, model=HAIKU.model)
+    with pytest.raises(TuningBudgetSpent):
+        ledger.admit(100, scope=CLAUDE, model=HAIKU.model)
+
+
+def test_a_stop_by_hand_refuses_a_free_call_too(tmp_path: Path) -> None:
+    ledger = _open(tmp_path / "a.db", GEMMA, cap=1.0)
+    ledger.stop("stopped_by_user", "stopped by hand")
+    with pytest.raises(TuningBudgetSpent):
+        ledger.check(0.0, scope=LOCAL, model=GEMMA.model)
+    with pytest.raises(TuningBudgetSpent):
+        ledger.admit(100, scope=LOCAL, model=GEMMA.model)
+
+
 def test_a_run_of_free_models_only_counts_no_dollars(tmp_path: Path) -> None:
     ledger = _open(tmp_path / "a.db", GEMMA)
     ledger.record(LOCAL, GEMMA.model, 500, 20)

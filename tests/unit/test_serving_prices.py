@@ -116,8 +116,8 @@ def test_a_claude_prompt_is_priced_from_the_probes_call_and_no_list(model: str) 
 
 
 def test_with_no_probe_a_claude_prompt_is_sized_at_its_most_as_the_tuning_spend_is() -> None:
-    """Never under what Anthropic bills: its denser tokenizer, and the tool prompt it adds
-    to every call."""
+    """Never under what Anthropic bills: its denser tokenizer, the tool prompt it adds to
+    every call, and its framing of the call."""
     claude = serving.baseline_facts(
         "prompt", provider="anthropic", model="claude-opus-5-5", prompt_chars=400
     )
@@ -126,9 +126,9 @@ def test_with_no_probe_a_claude_prompt_is_sized_at_its_most_as_the_tuning_spend_
     )
 
     assert other.tokens_in == 100
-    assert claude.tokens_in == pytest.approx(100 * 1.5 + 804)
+    assert claude.tokens_in == pytest.approx(100 * 1.5 + 804 + 50)
     assert claude.basis == [
-        "about 954 tokens in and 8 out per record, estimated from the prompt text at "
+        "about 1004 tokens in and 8 out per record, estimated from the prompt text at "
         "Claude's densest tokenizer, plus up to 804 tokens of the tool prompt Anthropic adds "
         "to every call, because no holdout record is measured before the run"
     ]
