@@ -1267,7 +1267,7 @@ def _spent_over(ledger: Any, usd: float, calls: int) -> None:
     from iterate.core.spend import _RECORD_SPEND
 
     written = ledger._cache.write(
-        _RECORD_SPEND, (ledger.run, "ollama|", "fake-12b", calls, round(usd * 1e6), 0, usd)
+        _RECORD_SPEND, (ledger.run, "ollama|", "fake-12b", calls, round(usd * 1e6), 0, usd, 0)
     )
     assert written is None
 

@@ -48,7 +48,7 @@ def test_every_record_kept_gives_the_rules_its_table_row_says(
     assert from_card(record) == ModelRules(
         efforts=efforts,
         thinking_off=thinking_off,  # type: ignore[arg-type]
-        takes_temperature=False,
+        temperature="never",
         max_output=max_output,
         source="the Models API",
         levels_known=True,

@@ -29,6 +29,11 @@ def _client() -> OpenAICompatibleClient:
     return OpenAICompatibleClient(model="test-model")
 
 
+def _openai_client() -> OpenAICompatibleClient:
+    """OpenAI's model under test, whose replies' tier names are priced."""
+    return OpenAICompatibleClient(model="test-model", provider="openai")
+
+
 def _completion(
     *,
     content: str | None = None,
@@ -206,7 +211,15 @@ def test_chat_defaults_usage_to_zero_when_absent(monkeypatch: pytest.MonkeyPatch
 
 @pytest.mark.parametrize(
     ("tier", "rate"),
-    [("priority", 2.0), ("fast", 2.0), ("default", 1.0), ("flex", 1.0), (None, 1.0)],
+    [
+        ("priority", 2.5),
+        ("fast", 2.5),
+        ("default", 1.0),
+        ("flex", 0.5),
+        ("ultrafast", 6.0),
+        ("scale", 6.0),
+        (None, 1.0),
+    ],
 )
 def test_a_reply_served_on_the_fast_tier_is_counted_at_its_premium(
     monkeypatch: pytest.MonkeyPatch, tier: str | None, rate: float
@@ -234,7 +247,7 @@ def test_a_reply_served_on_the_fast_tier_is_counted_at_its_premium(
             "usage": {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6},
         },
     )
-    client = _client()
+    client = _openai_client()
     _patch_create(monkeypatch, client, completion)
 
     usage = client.chat([Message(role="user", content="hi")]).usage
@@ -267,12 +280,12 @@ def test_a_fast_tier_reply_with_no_usage_still_says_its_rate(
             ],
         },
     )
-    client = _client()
+    client = _openai_client()
     _patch_create(monkeypatch, client, completion)
 
     usage = client.chat([Message(role="user", content="hi")]).usage
 
-    assert (usage.prompt_tokens, usage.completion_tokens, usage.rate) == (0, 0, 2.0)
+    assert (usage.prompt_tokens, usage.completion_tokens, usage.rate) == (0, 0, 2.5)
 
 
 def _rate_limited(type_: str, code: str | None) -> RateLimitError:

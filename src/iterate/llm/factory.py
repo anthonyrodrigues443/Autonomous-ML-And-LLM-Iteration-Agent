@@ -16,14 +16,21 @@ import importlib.util
 import ipaddress
 import logging
 import os
-from dataclasses import dataclass, field
+import re
+from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from datetime import UTC, date, datetime
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
+from iterate.core.call_settings import EFFORTS, Thinks
 from iterate.llm.claude_models import Served
 from iterate.llm.ollama_client import OllamaClient
-from iterate.llm.openai_compatible import OpenAICompatibleClient, keep_openais_own_at_home
+from iterate.llm.openai_compatible import (
+    OpenAICompatibleClient,
+    field,
+    keep_openais_own_at_home,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
@@ -99,7 +106,7 @@ class Provider:
 
     name: str
     base_url: str | None = None
-    api_key: str | None = field(default=None, repr=False)
+    api_key: str | None = dataclass_field(default=None, repr=False)
     # Where the key was found, in words a person can act on. Never the key.
     key_from: str = ""
 
@@ -123,7 +130,9 @@ class UnderTest:
     listed: tuple[str, ...] | None = None
     # The provider's own record of the model, read by the key check: Anthropic's Models
     # API card, from which a Claude model's request is built.
-    card: Mapping[str, Any] | None = field(default=None, compare=False, repr=False)
+    card: Mapping[str, Any] | None = dataclass_field(default=None, compare=False, repr=False)
+    # How the model thinks, where the key check's list says (DeepSeek's).
+    thinks: Thinks | None = dataclass_field(default=None, compare=False, repr=False)
 
 
 def resolve_base_url(name: str, base_url: str | None) -> str | None:
@@ -159,6 +168,8 @@ def build_client(
     base_url: str | None = None,
     api_key: str | None = None,
     think: bool = False,
+    settings: CallSettings | None = None,
+    provider: str | None = None,
 ) -> LLMClient:
     """Build an `LLMClient` for a named backend.
 
@@ -170,9 +181,12 @@ def build_client(
     Any of `model`/`base_url`/`api_key` left ``None`` falls through to the client's
     own defaults (which read the central `Settings` / `.env`). API-key validation
     is the CLI layer's job — this factory just dispatches.
+
+    ``settings`` and ``provider`` are the model under test's, which its client builds
+    each request from.
     """
     if name == "ollama":
-        return OllamaClient(host=base_url, model=model, think=think)
+        return OllamaClient(host=base_url, model=model, think=think, settings=settings)
     if name in _OPENAI_COMPATIBLE_ALIASES:
         if think:
             logger.warning(
@@ -180,7 +194,11 @@ def build_client(
                 name,
             )
         return OpenAICompatibleClient(
-            base_url=resolve_base_url(name, base_url), model=model, api_key=api_key
+            base_url=resolve_base_url(name, base_url),
+            model=model,
+            api_key=api_key,
+            provider=provider,
+            settings=settings,
         )
     if name in _PROVIDERS:
         raise UnknownBackendError(not_a_harness(name))
@@ -488,8 +506,10 @@ class KeyCheck:
     read, where none was."""
 
     refused: str | None = None
-    card: Mapping[str, Any] | None = field(default=None, repr=False)
+    card: Mapping[str, Any] | None = dataclass_field(default=None, repr=False)
     unread: str | None = None
+    # How the model thinks, where the list says (DeepSeek's).
+    thinks: Thinks | None = dataclass_field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -502,7 +522,9 @@ class Listed:
     created: datetime | None = None
     shutdown: date | None = None
     capabilities: tuple[str, ...] | None = None
-    card: Mapping[str, Any] | None = field(default=None, compare=False, repr=False)
+    card: Mapping[str, Any] | None = dataclass_field(default=None, compare=False, repr=False)
+    # How the model thinks, where the list says: DeepSeek's levels, Ollama's /api/show.
+    thinks: Thinks | None = dataclass_field(default=None, compare=False, repr=False)
 
 
 # What a lister hands back: the names a model is served under, with the provider's record
@@ -540,6 +562,14 @@ def check_key(
         logger.info("could not check the %s key (%s)", provider.name, type(exc).__name__)
         return KeyCheck(unread=type(exc).__name__)
     card = listing.card if isinstance(listing, Served) else None
+    thinks = next(
+        (
+            entry.thinks
+            for entry in (listing if isinstance(listing, list) else [])
+            if isinstance(entry, Listed) and entry.id == model
+        ),
+        None,
+    )
     served = (
         listing.names
         if isinstance(listing, Served)
@@ -550,7 +580,9 @@ def check_key(
     # A server the user runs, or a gateway, may list its models by other names.
     company = alias_for_base_url(provider.base_url) == provider.name
     if model is None or served is None or not company or model in served:
-        return KeyCheck(card=card, unread=None if served is not None else "no list came back")
+        return KeyCheck(
+            card=card, unread=None if served is not None else "no list came back", thinks=thinks
+        )
     shown_names = sorted(served)
     listing_text = ", ".join(shown_names) if 0 < len(shown_names) <= 12 else ""
     return KeyCheck(
@@ -634,11 +666,69 @@ def _ollama_listed(host: str, timeout: float) -> list[Listed]:
         said = entry.get("capabilities")
         capabilities = tuple(str(c) for c in said) if isinstance(said, list) else None
         named = name if ":" in name else f"{name}:latest"
-        found.setdefault(
+        if named in found:
+            continue
+        found[named] = Listed(
             named,
-            Listed(named, created=_when(entry.get("modified_at")), capabilities=capabilities),
+            created=_when(entry.get("modified_at")),
+            capabilities=capabilities,
+            thinks=ollama_thinks(host, named, timeout),
         )
     return list(found.values())
+
+
+def _ollama_show(host: str, model: str, timeout: float) -> dict[str, Any]:
+    import httpx
+
+    response = httpx.post(f"{host.rstrip('/')}/api/show", json={"model": model}, timeout=timeout)
+    response.raise_for_status()
+    shown = response.json()
+    return shown if isinstance(shown, dict) else {}
+
+
+OLLAMA_SHOW = "Ollama's /api/show"
+
+
+def ollama_thinks(host: str, model: str, timeout: float = 5.0) -> Thinks | None:
+    """How a pulled model thinks, as Ollama's free, local /api/show says: on or off, at
+    named levels, or not at all, and the temperature it is served at when none is sent.
+    None where the server does not answer or says nothing of either."""
+    try:
+        shown = _ollama_show(host, model, timeout)
+    except Exception as exc:
+        logger.info("Ollama's /api/show did not answer for %s (%s)", model, type(exc).__name__)
+        return None
+    return thinks_of_show(shown)
+
+
+def thinks_of_show(shown: Mapping[str, Any]) -> Thinks | None:
+    """/api/show's reply read as how the model thinks."""
+    temperature: float | None = None
+    for line in str(shown.get("parameters") or "").splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0] == "temperature":
+            try:
+                temperature = float(parts[1])
+            except ValueError:
+                temperature = None
+    thinking = shown.get("thinking")
+    if not isinstance(thinking, dict):
+        if temperature is None:
+            return None
+        return Thinks(own_temperature=temperature, source=OLLAMA_SHOW)
+    values = thinking.get("values")
+    said = list(values) if isinstance(values, list) else []
+    levels = [str(v).lower() for v in said if isinstance(v, str)]
+    default = thinking.get("default")
+    return Thinks(
+        reasons=True in said or bool(levels),
+        efforts=tuple(level for level in EFFORTS if level != "none" and level in levels),
+        takes_none=False in said and not levels,
+        default=str(default).lower() if isinstance(default, str) else None,
+        listed=True,
+        source=OLLAMA_SHOW,
+        own_temperature=temperature,
+    )
 
 
 def _list_models(provider: Provider, timeout: float, model: str | None) -> list[Listed]:
@@ -656,7 +746,8 @@ def _list_models(provider: Provider, timeout: float, model: str | None) -> list[
 
 def _openai_listed(entry: Any) -> Listed:
     """An OpenAI-wire list row: the shutdown date a newer library types and an older one
-    keeps as an extra field."""
+    keeps as an extra field, and the effort levels a list that names them gives
+    (DeepSeek's)."""
     extra = getattr(entry, "model_extra", None) or {}
     shutdown = getattr(entry, "shutdown_date", None) or extra.get("shutdown_date")
     created = getattr(entry, "created", None)
@@ -664,6 +755,27 @@ def _openai_listed(entry: Any) -> Listed:
         str(entry.id),
         created=_when(created),
         shutdown=_day(shutdown),
+        thinks=_listed_thinks(entry),
+    )
+
+
+def _listed_thinks(entry: Any) -> Thinks | None:
+    """How a listed model thinks, where its list row names its effort levels."""
+    effort = field(entry, "effort")
+    levels = field(effort, "supported_levels")
+    if not isinstance(levels, list):
+        return None
+    named = [str(level).lower() for level in levels]
+    default = field(effort, "default_level")
+    most = field(entry, "max_output_tokens")
+    return Thinks(
+        reasons=True,
+        efforts=tuple(level for level in EFFORTS if level != "none" and level in named),
+        takes_none=True if "none" in named else None,
+        default=str(default).lower() if isinstance(default, str) else None,
+        max_output=most if isinstance(most, int) and not isinstance(most, bool) else None,
+        listed=True,
+        source="the provider's model list",
     )
 
 
@@ -779,13 +891,19 @@ def build_target_client(
     base_url: str | None,
     api_key: str | None,
     settings: CallSettings | None = None,
+    cache_writes: bool | None = None,
 ) -> LLMClient:
     """The client for the model under test. Its endpoint and its key are always given
-    to it, so it never falls through to the harness's settings. ``settings`` are bound
-    into a Claude client, which builds its request from them; the other clients take
-    the cap and the temperature on each call."""
+    to it, so it never falls through to the harness's settings. Every client builds its
+    request from ``settings``: the thinking in its provider's words, the cap, the
+    temperature. An OpenAI model that thinks is called through the Responses API, one
+    that does not through Chat Completions; ``cache_writes`` names a model whose
+    prompt-cache writes are billed, read off its price row, and with no row known, off
+    its name (GPT-5.6 and later)."""
     if backend == "ollama":
-        return build_client(backend, model=model, base_url=base_url, api_key=None)
+        return build_client(
+            backend, model=model, base_url=base_url, api_key=None, settings=settings
+        )
     if _PROVIDERS.get(backend, _Known("")).wire == "anthropic":
         found = Provider(
             name=backend,
@@ -815,9 +933,43 @@ def build_target_client(
     )
     if (why := not_callable(provider, in_a_cell=True, wire=wire_of(backend))) is not None:
         raise ProviderError(why)
+    if settings is not None and responses_wire(provider.name, settings):
+        from iterate.llm.openai_responses import OpenAIResponsesClient
+
+        return OpenAIResponsesClient(
+            model=model,
+            api_key=provider.api_key or NO_KEY,
+            base_url=provider.base_url or "",
+            settings=settings,
+            cache_writes=writes_cache(model) if cache_writes is None else cache_writes,
+        )
     return build_client(
-        backend, model=model, base_url=provider.base_url, api_key=provider.api_key or NO_KEY
+        backend,
+        model=model,
+        base_url=provider.base_url,
+        api_key=provider.api_key or NO_KEY,
+        settings=settings,
+        provider=provider.name,
     )
+
+
+def responses_wire(provider: str, settings: CallSettings | None) -> bool:
+    """Whether a model is called through OpenAI's Responses API: an OpenAI model whose
+    settings switch its thinking, which every model that reasons has. gpt-4.x, whose
+    settings say nothing of thinking, stays on Chat Completions."""
+    return provider == "openai" and settings is not None and settings.thinking is not None
+
+
+_GPT_VERSION = re.compile(r"^gpt-(\d+)(?:\.(\d+))?(?=-|$)")
+# The first OpenAI models whose prompt-cache writes are billed.
+_FIRST_BILLED_WRITES = (5, 6)
+
+
+def writes_cache(model: str) -> bool:
+    """Whether OpenAI bills this model's prompt-cache writes, read off its name where no
+    price row says: GPT-5.6 and later, as OpenAI's caching guide says."""
+    found = _GPT_VERSION.match(model)
+    return found is not None and (int(found[1]), int(found[2] or 0)) >= _FIRST_BILLED_WRITES
 
 
 def cache_scope(backend: str, base_url: str | None) -> str:
@@ -881,6 +1033,7 @@ __all__ = [
     "not_callable",
     "not_ready",
     "ollama_refusal",
+    "ollama_thinks",
     "on_own_network",
     "own_key_env",
     "own_key_for",
@@ -888,9 +1041,12 @@ __all__ = [
     "provider_name",
     "refused_key",
     "resolve_base_url",
+    "responses_wire",
     "same_place",
     "shown",
     "takes_a_key",
+    "thinks_of_show",
     "unknown",
     "wire_of",
+    "writes_cache",
 ]

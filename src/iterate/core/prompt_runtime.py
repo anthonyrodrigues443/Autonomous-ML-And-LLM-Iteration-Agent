@@ -92,6 +92,21 @@ TUNING_RUN_ENV = "ITERATE_TUNING_RUN"
 _REASONING_EXTRACTION = "reasoning_extraction"
 # The finish reasons of a reply the answer cap cut off, Claude's and the OpenAI wire's.
 _CUT = ("max_tokens", "length")
+# A request field iterate sends that a provider's 400 can name, by the words it names it
+# with, and the setting it is: the request as sent is refused the same on every try.
+_SENT_FIELDS = (
+    ("max_tokens", "cap"),
+    ("max_completion_tokens", "cap"),
+    ("max_output_tokens", "cap"),
+    ("tool_choice", "tool"),
+    ("temperature", "temperature"),
+    ("top_p", "temperature"),
+    ("reasoning_effort", "effort"),
+    ("reasoning", "effort"),
+    ("effort", "effort"),
+    ("thinking", "effort"),
+)
+_PARAM = re.compile(r"""['"]param['"]\s*:\s*['"]([^'"]+)['"]""")
 
 
 class NoReplyError(RuntimeError):
@@ -162,6 +177,11 @@ class AskStats:
     cut: int = 0
     # A lower --target-effort is one the pass's settings can take.
     lower_effort: bool = False
+    # The requests the key has left today, the fewest any reply of the pass said (Groq).
+    requests_left: int | None = None
+    # The setting the first 400 that named a field iterate sent refused: tool,
+    # temperature, effort or cap.
+    refused_field: str | None = None
 
     def summary(self) -> str:
         parts = [f"{self.calls} calls", f"{self.cached} cached"]
@@ -171,7 +191,8 @@ class AskStats:
             parts.append(f"{self.no_reply} not answered by the provider")
         if self.refusals:
             named = ", ".join(f"{n} {c}" for c, n in sorted(self.refusals.items()))
-            parts.append(f"{sum(self.refusals.values())} refused by Claude ({named})")
+            who = _refuser(*self.refusals)
+            parts.append(f"{sum(self.refusals.values())} refused by {who} ({named})")
         if self.cut:
             parts.append(f"{self.cut} cut at the answer cap ({_cut_remedy(self.lower_effort)})")
         said = ", ".join(parts)
@@ -572,6 +593,10 @@ class _Asked(NamedTuple):
     refusal: str | None = None
     # The cap cut the reply, and the same cap cuts it again.
     cut: bool = False
+    # The requests the key has left today, where the reply said.
+    requests_left: int | None = None
+    # The setting a 400 refused, where it named a field iterate sent.
+    refused_field: str | None = None
 
 
 def _answer_cap(
@@ -612,8 +637,9 @@ def _one(
 
     A refusal is not asked again: resent, it is refused again, and billed again. Nor is
     a reply the cap cut where the model thought or was left to call the answer tool
-    itself, which the same cap cuts again, or a forced answer tool the model does not
-    take (Anthropic's free 400).
+    itself, which the same cap cuts again, on any wire, or a 400 that names a field
+    iterate sent (a temperature, an effort, a forced answer tool): the request as sent
+    is refused the same on every try, and the probe settles it in one more call.
     """
     messages = [
         Message(role="system", content=prompt.system),
@@ -627,6 +653,8 @@ def _one(
     served: tuple[int, int] | None = None
     # Unlike replied, never set by a request the provider turned down: no reply landed.
     landed = False
+    left: int | None = None
+    refused: str | None = None
 
     cap = settings.max_tokens if settings is not None else _answer_cap(labels, numeric_range)
     temperature = settings.temperature if settings is not None else 0.0
@@ -643,11 +671,16 @@ def _one(
                 raise ProviderSpendLimit(why) from exc
             last_error = f"{type(exc).__name__}: {exc}"
             replied = replied or _turned_down(exc)
-            if forced_tool_refused(last_error):
+            # Read off the error and the body the provider sent: a newer OpenAI library
+            # leaves the field it names out of the error's words.
+            refused = "tool" if forced_tool_refused(last_error) else _refused_by(exc)
+            if refused is not None:
                 # The request as sent is what is refused, the same on every try.
                 break
             continue
         replied = landed = True
+        if reply.requests_left is not None:
+            left = reply.requests_left
         if on_reply is not None:
             on_reply(reply.usage)
         # Counted even on a retry: a run that burned three calls to get one answer
@@ -665,21 +698,32 @@ def _one(
                 UNPARSEABLE,
                 prompt_tokens,
                 completion_tokens,
-                f"Claude refused ({reply.refusal})",
+                f"{_refuser(reply.refusal)} refused ({reply.refusal})",
                 True,
                 served,
                 served is None,
                 True,
                 refusal=reply.refusal,
+                requests_left=left,
             )
         raw = reply.tool_calls[0].arguments.get("value") if reply.tool_calls else reply.content
         text = None if raw is None else str(raw)
         answer = coerce_number(text, *numeric_range) if numeric_range else coerce(text, labels)
         if answer != UNPARSEABLE:
             return _Asked(
-                answer, prompt_tokens, completion_tokens, None, True, served, served is None, True
+                answer,
+                prompt_tokens,
+                completion_tokens,
+                None,
+                True,
+                served,
+                served is None,
+                True,
+                requests_left=left,
             )
-        thought = reply.usage.thinking_tokens > 0
+        # Read from the count where the reply gives one, else from thinking it returned
+        # as text, which Groq's count may leave at 0.
+        thought = reply.usage.thinking_tokens > 0 or reply.thought
         if reply.finish_reason in _CUT and (
             thought or (settings is not None and settings.tool == "auto")
         ):
@@ -695,6 +739,7 @@ def _one(
                 served is None,
                 True,
                 cut=True,
+                requests_left=left,
             )
         last_error = "model did not produce a usable answer"
 
@@ -707,7 +752,38 @@ def _one(
         served,
         landed and served is None,
         landed,
+        requests_left=left,
+        refused_field=refused,
     )
+
+
+# The categories OpenAI's client names a refusal by; Claude names its own.
+_OPENAI_REFUSALS = ("refusal", "content_filter")
+
+
+def _refuser(*categories: str) -> str:
+    """Who declined a record, in words, read off the categories it was declined under."""
+    return "the model" if any(c in _OPENAI_REFUSALS for c in categories) else "Claude"
+
+
+def _refused_by(exc: BaseException) -> str | None:
+    """The setting a provider's 400 refused, read off the field it names, its words and
+    the body it sent."""
+    param = getattr(exc, "param", None)
+    named = f"'param': '{param}'" if isinstance(param, str) and param else ""
+    status = _status(exc)
+    return refused_field(f"{status} {named} {exc} {_said(exc)}") if status == 400 else None
+
+
+def refused_field(said: str) -> str | None:
+    """The setting a provider's 400 refused, where the error names a field iterate sent:
+    tool for a forced answer tool, temperature, effort for the thinking level or switch,
+    or cap. None for any other error."""
+    if "400" not in said or any(words in said for words in _TURNED_DOWN):
+        return None
+    named = _PARAM.search(said)
+    where = named.group(1).lower() if named else said.lower()
+    return next((setting for words, setting in _SENT_FIELDS if words in where), None)
 
 
 def _status(exc: BaseException) -> int | None:
@@ -861,6 +937,9 @@ def ask(
                 usage.completion_tokens,
                 usage.rate,
                 worst_usd=worst,
+                thinking_tokens=usage.thinking_tokens,
+                cache_write_tokens=usage.cache_write_tokens,
+                tier=usage.tier,
             )
 
     def handle(index: int, *, again: bool = False) -> None:
@@ -922,6 +1001,15 @@ def ask(
         if asked.refusal is not None:
             counters.refusals[asked.refusal] = counters.refusals.get(asked.refusal, 0) + 1
         counters.cut += asked.cut
+        if asked.refused_field is not None and counters.refused_field is None:
+            counters.refused_field = asked.refused_field
+        if asked.requests_left is not None:
+            counters.requests_left = min(
+                asked.requests_left,
+                counters.requests_left
+                if counters.requests_left is not None
+                else asked.requests_left,
+            )
         if not asked.replied:
             missed[index] = asked.error or "no reply"
             return
@@ -1120,6 +1208,9 @@ def make_ask(
         default_cap=_answer_cap(labels, numeric_range),
     )
 
+    # A row with no write price may be a page read that failed: the name decides then.
+    writes = (ledger.cache_writes(scope, model) or None) if ledger is not None else None
+
     def client_factory() -> LLMClient:
         key = (
             api_key
@@ -1127,7 +1218,12 @@ def make_ask(
             or factory.own_key_for(factory.provider_name(backend, base_url))
         )
         return factory.build_target_client(
-            backend, model=model, base_url=base_url, api_key=key, settings=asked
+            backend,
+            model=model,
+            base_url=base_url,
+            api_key=key,
+            settings=asked,
+            cache_writes=writes,
         )
 
     def bound(
@@ -1184,5 +1280,6 @@ __all__ = [
     "call_key_for",
     "coerce",
     "make_ask",
+    "refused_field",
     "scorer_for",
 ]

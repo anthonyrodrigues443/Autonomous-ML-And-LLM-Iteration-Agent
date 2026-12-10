@@ -10,6 +10,8 @@ shape and the response back to a normalized ``ChatResponse``.
 from __future__ import annotations
 
 import json
+import logging
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, cast
 
 from openai import (
@@ -22,12 +24,16 @@ from openai import (
 from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
 from iterate.config import get_settings
+from iterate.core.tuning import tier_rate, unknown_tier
 from iterate.schemas.llm import ChatResponse, ToolCall, Usage
 
 if TYPE_CHECKING:
     from openai.types.chat import ChatCompletion, ChatCompletionMessageParam
 
+    from iterate.core.call_settings import CallSettings
     from iterate.schemas.llm import Message, ToolSpec
+
+log = logging.getLogger(__name__)
 
 # Transient failures worth retrying; bad requests / auth errors are not.
 _RETRYABLE = (APIConnectionError, APITimeoutError, RateLimitError, InternalServerError)
@@ -41,10 +47,8 @@ _SPEND_LIMIT_CODES = frozenset(
         "insufficient_quota",
     }
 )
-# No OpenAI model bills its Fast tier (once named Priority) at more than twice its
-# standard row.
-_FAST_TIER_RATE = 2.0
-_FAST_TIERS = ("priority", "fast")
+# Groq's header for the requests a key has left today.
+_REQUESTS_LEFT = "x-ratelimit-remaining-requests"
 
 
 def _worth_retrying(exc: BaseException) -> bool:
@@ -100,6 +104,56 @@ def keep_openais_own_at_home(client: OpenAI, base_url: str) -> OpenAI:
     return client
 
 
+def field(value: object, name: str) -> Any:
+    """A field of a reply read three ways: a typed attribute, an extra field the library
+    kept beside its types (a newer API field on an older library), or a plain dict."""
+    if isinstance(value, Mapping):
+        return value.get(name)
+    found = getattr(value, name, None)
+    if found is not None:
+        return found
+    extra = getattr(value, "model_extra", None)
+    return extra.get(name) if isinstance(extra, Mapping) else None
+
+
+def count(value: object) -> int:
+    """A token count, 0 where the reply gives none."""
+    return int(value) if isinstance(value, int | float) and not isinstance(value, bool) else 0
+
+
+def thinking_fields(provider: str | None, shape: CallSettings | None) -> dict[str, Any]:
+    """The request fields that switch a model's thinking, in its provider's own words:
+    Groq's reasoning_effort (none turns it off), DeepSeek's thinking switch and effort,
+    Together's reasoning switch or effort. Nothing for a model that does not think, or
+    a provider iterate knows no switch of."""
+    if shape is None or shape.thinking not in ("disabled", "adaptive"):
+        return {}
+    off = shape.thinking == "disabled"
+    effort = shape.effort if shape.effort not in (None, "none") else None
+    if provider == "groq":
+        level = "none" if off else effort
+        return {"reasoning_effort": level} if level is not None else {}
+    if provider == "deepseek":
+        if off:
+            return {"thinking": {"type": "disabled"}}
+        return {"thinking": {"type": "enabled"}, **({"reasoning_effort": effort} if effort else {})}
+    if provider == "together":
+        if off:
+            return {"reasoning": {"enabled": False}}
+        return {"reasoning_effort": effort} if effort else {"reasoning": {"enabled": True}}
+    return {}
+
+
+def warn_unknown_tier(tier: str | None) -> None:
+    if unknown_tier(tier):
+        log.warning(
+            "the provider says it served a reply at its %r tier, which iterate did not ask "
+            "for; the spend counts it at %gx the standard price",
+            tier,
+            tier_rate(tier),
+        )
+
+
 def _parse_arguments(raw: str | None) -> dict[str, Any]:
     """Tool-call arguments as a dict, whatever the backend sent. Groq emits the
     string "null" for no-arg tools; weak models can emit malformed JSON — both
@@ -127,16 +181,23 @@ class OpenAICompatibleClient:
         model: str | None = None,
         api_key: str | None = None,
         timeout: float | None = None,
+        provider: str | None = None,
+        settings: CallSettings | None = None,
     ) -> None:
-        settings = get_settings()
-        self._model = model if model is not None else settings.iterate_model
-        url = base_url if base_url is not None else settings.iterate_backend_url
-        key = api_key if api_key is not None else settings.iterate_backend_api_key
+        # The model under test's provider and settings: the fields that switch its
+        # thinking, OpenAI's tier and storage, Groq's requests left. The harness's own
+        # client passes neither.
+        self._provider = provider
+        self._settings = settings
+        settings_ = get_settings()
+        self._model = model if model is not None else settings_.iterate_model
+        url = base_url if base_url is not None else settings_.iterate_backend_url
+        key = api_key if api_key is not None else settings_.iterate_backend_api_key
         self._client = keep_openais_own_at_home(
             OpenAI(
                 base_url=url,
                 api_key=key,
-                timeout=timeout if timeout is not None else settings.iterate_backend_timeout,
+                timeout=timeout if timeout is not None else settings_.iterate_backend_timeout,
             ),
             url,
         )
@@ -164,8 +225,23 @@ class OpenAICompatibleClient:
         if temperature is not None:
             params["temperature"] = temperature
         if max_tokens is not None:
+            # max_tokens on every provider: DeepSeek and Together take nothing else.
             params["max_tokens"] = max_tokens
-        return self._to_chat_response(self._create(oai_messages, params))
+        if self._provider == "openai":
+            # The standard tier, so a project set to Fast is never billed at its rate, and
+            # nothing kept on OpenAI's side.
+            params["service_tier"] = "default"
+            params["store"] = False
+        if switch := thinking_fields(self._provider, self._settings):
+            params["extra_body"] = switch
+        # Only OpenAI's tier names are priced. Groq names its default on_demand, the
+        # harness's own client has no provider, and neither is counted at a tier.
+        tiers = self._provider == "openai"
+        if self._provider == "groq":
+            completion, left = self._create_counted(oai_messages, params)
+            reply = self._to_chat_response(completion, tiers=tiers)
+            return reply.model_copy(update={"requests_left": left}) if left is not None else reply
+        return self._to_chat_response(self._create(oai_messages, params), tiers=tiers)
 
     @retry(
         retry=retry_if_exception(_worth_retrying),
@@ -183,6 +259,26 @@ class OpenAICompatibleClient:
             "ChatCompletion",
             self._client.chat.completions.create(model=self._model, messages=messages, **params),
         )
+
+    @retry(
+        retry=retry_if_exception(_worth_retrying),
+        stop=stop_after_attempt(3),
+        wait=wait_exponential(min=1, max=10),
+        reraise=True,
+    )
+    def _create_counted(
+        self,
+        messages: list[ChatCompletionMessageParam],
+        params: dict[str, Any],
+    ) -> tuple[ChatCompletion, int | None]:
+        """The reply and the requests the key has left today, read from the reply's
+        headers, which only the library's raw response keeps."""
+        raw: Any = self._client.chat.completions.with_raw_response.create(
+            model=self._model, messages=messages, **params
+        )
+        said = raw.headers.get(_REQUESTS_LEFT)
+        left = int(said) if isinstance(said, str) and said.strip().isdigit() else None
+        return cast("ChatCompletion", raw.parse()), left
 
     @staticmethod
     def _to_openai_message(m: Message) -> dict[str, Any]:
@@ -214,7 +310,7 @@ class OpenAICompatibleClient:
         }
 
     @staticmethod
-    def _to_chat_response(completion: ChatCompletion) -> ChatResponse:
+    def _to_chat_response(completion: ChatCompletion, *, tiers: bool = True) -> ChatResponse:
         choice = completion.choices[0]
         message = choice.message
         tool_calls: list[ToolCall] = []
@@ -230,22 +326,44 @@ class OpenAICompatibleClient:
             )
         # The tier the reply was served on, whatever was asked: a project can default
         # to Fast.
-        rate = _FAST_TIER_RATE if getattr(completion, "service_tier", None) in _FAST_TIERS else 1.0
-        usage = Usage(rate=rate)
-        if completion.usage is not None:
+        said_tier = field(completion, "service_tier") if tiers else None
+        tier = str(said_tier) if isinstance(said_tier, str) else None
+        warn_unknown_tier(tier)
+        usage = Usage(rate=tier_rate(tier), tier=tier)
+        # Groq and Together return the thinking as text, DeepSeek and some of Together's
+        # as reasoning_content; Groq's count of it may read 0.
+        said = field(message, "reasoning") or field(message, "reasoning_content")
+        thinking = said if isinstance(said, str) and said else None
+        found = completion.usage
+        if found is not None:
+            # Nested as OpenAI nests it, or flat on some of Together's models.
+            thought = count(field(field(found, "completion_tokens_details"), "reasoning_tokens"))
+            took = field(found, "prompt_tokens_details")
             usage = Usage(
-                prompt_tokens=completion.usage.prompt_tokens,
-                completion_tokens=completion.usage.completion_tokens,
-                total_tokens=completion.usage.total_tokens,
-                rate=rate,
+                prompt_tokens=found.prompt_tokens,
+                completion_tokens=found.completion_tokens,
+                total_tokens=found.total_tokens,
+                rate=usage.rate,
+                thinking_tokens=thought or count(field(found, "reasoning_tokens")),
+                cached_tokens=count(field(took, "cached_tokens")),
+                cache_write_tokens=count(field(took, "cache_write_tokens")),
+                tier=tier,
             )
         return ChatResponse(
             content=message.content,
+            thinking=thinking,
             tool_calls=tool_calls,
             usage=usage,
             model=completion.model,
             finish_reason=choice.finish_reason,
+            thought=usage.thinking_tokens > 0 or thinking is not None,
         )
 
 
-__all__ = ["OpenAICompatibleClient", "keep_openais_own_at_home"]
+__all__ = [
+    "OpenAICompatibleClient",
+    "count",
+    "field",
+    "keep_openais_own_at_home",
+    "thinking_fields",
+]

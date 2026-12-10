@@ -28,6 +28,7 @@ from iterate.core.tuning import (
     pass_fits,
     per_call_usd,
     small_money,
+    tier_rate,
 )
 
 if TYPE_CHECKING:
@@ -45,16 +46,15 @@ _TUNING_RUNS_TABLE = (
     "usd_per_1m_in REAL, usd_per_1m_out REAL, prices_read_on TEXT, "
     "budget_usd REAL, cap_usd REAL, reserve_usd REAL NOT NULL DEFAULT 0, call_usd REAL, "
     "host_pid INTEGER, opened_at REAL, closed_at REAL, "
-    "stopped_code TEXT, stopped_why TEXT, max_tokens INTEGER, in_factor REAL)"
+    "stopped_code TEXT, stopped_why TEXT, max_tokens INTEGER, in_factor REAL, "
+    "fast_rate REAL, usd_per_1m_cache_write REAL)"
 )
-# Columns an older db lacks: added when a run opens on it, or a kernel attaches. scope is
-# the chosen model's, written by choose().
-_ADDED_RUN_COLUMNS = (("max_tokens", "INTEGER"), ("in_factor", "REAL"), ("scope", "TEXT"))
 _TUNING_SPEND_TABLE = (
     "CREATE TABLE IF NOT EXISTS tuning_spend ("
     "run TEXT NOT NULL, scope TEXT NOT NULL, model TEXT NOT NULL, "
     "requests INTEGER NOT NULL, prompt_tokens INTEGER NOT NULL, "
     "completion_tokens INTEGER NOT NULL, usd REAL, "
+    "thinking_tokens INTEGER NOT NULL DEFAULT 0, "
     "PRIMARY KEY (run, scope, model)) WITHOUT ROWID"
 )
 # One price per model a run may call. A model with no row here is priced at the run's.
@@ -63,21 +63,40 @@ _TUNING_PRICES_TABLE = (
     "run TEXT NOT NULL, scope TEXT NOT NULL, model TEXT NOT NULL, provider TEXT, "
     "usd_per_1m_in REAL, usd_per_1m_out REAL, prices_read_on TEXT, "
     "free INTEGER NOT NULL DEFAULT 0, max_tokens INTEGER, in_factor REAL, "
+    "fast_rate REAL, usd_per_1m_cache_write REAL, "
     "PRIMARY KEY (run, scope, model)) WITHOUT ROWID"
 )
 SPEND_TABLES = (_TUNING_RUNS_TABLE, _TUNING_SPEND_TABLE, _TUNING_PRICES_TABLE)
+# Columns an older db lacks, by table: added when a run opens on it, or a kernel
+# attaches. scope is the chosen model's, written by choose(); fast_rate and the
+# cache-write price are a price row's beyond its standard prices; thinking_tokens are
+# the completion tokens a model spent thinking.
+_ADDED_COLUMNS = (
+    ("tuning_runs", "max_tokens", "INTEGER"),
+    ("tuning_runs", "in_factor", "REAL"),
+    ("tuning_runs", "scope", "TEXT"),
+    ("tuning_runs", "fast_rate", "REAL"),
+    ("tuning_runs", "usd_per_1m_cache_write", "REAL"),
+    ("tuning_prices", "fast_rate", "REAL"),
+    ("tuning_prices", "usd_per_1m_cache_write", "REAL"),
+    ("tuning_spend", "thinking_tokens", "INTEGER NOT NULL DEFAULT 0"),
+)
+# A cache write on a row whose price page gives no write price is counted at the
+# dearest write any OpenAI row lists, 2.5x input, so it is never counted under.
+WRITE_RATE_UNKNOWN = 2.5
 # One upsert per (scope, model) row, carrying the billed reply and any this process
 # could not write before, so two processes adding at once lose nothing. A reply with no
 # price adds tokens and no dollars.
 _RECORD_SPEND = (
     "INSERT INTO tuning_spend "
-    "(run, scope, model, requests, prompt_tokens, completion_tokens, usd) "
-    "VALUES (?, ?, ?, ?, ?, ?, ?) "
+    "(run, scope, model, requests, prompt_tokens, completion_tokens, usd, thinking_tokens) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
     "ON CONFLICT(run, scope, model) DO UPDATE SET "
     "requests = requests + excluded.requests, "
     "prompt_tokens = prompt_tokens + excluded.prompt_tokens, "
     "completion_tokens = completion_tokens + excluded.completion_tokens, "
-    "usd = CASE WHEN excluded.usd IS NULL THEN usd ELSE COALESCE(usd, 0) + excluded.usd END"
+    "usd = CASE WHEN excluded.usd IS NULL THEN usd ELSE COALESCE(usd, 0) + excluded.usd END, "
+    "thinking_tokens = thinking_tokens + excluded.thinking_tokens"
 )
 _RUN_STATE = (
     "SELECT stopped_code, stopped_why, cap_usd, budget_usd, "
@@ -91,7 +110,10 @@ class PriceRow:
     """One model's price in a run: the cache scope and the model its replies are filed
     under, its provider, and its live price per million tokens in and out, None with no
     live price or, where ``free`` says so, no API fees. ``max_tokens`` and ``in_factor``
-    size its call at its worst, the factor once its probe has measured it."""
+    size its call at its worst, the factor once its probe has measured it.
+    ``fast_rate`` and ``usd_per_1m_cache_write`` are what its price page says a reply
+    served Fast and a token written to the prompt cache cost, None where it says
+    nothing."""
 
     scope: str
     model: str
@@ -102,6 +124,8 @@ class PriceRow:
     free: bool = False
     max_tokens: int | None = None
     in_factor: float | None = None
+    fast_rate: float | None = None
+    usd_per_1m_cache_write: float | None = None
 
     @property
     def priced(self) -> bool:
@@ -110,12 +134,12 @@ class PriceRow:
 
 _PRICE_COLUMNS = (
     "scope, model, provider, usd_per_1m_in, usd_per_1m_out, prices_read_on, free, "
-    "max_tokens, in_factor"
+    "max_tokens, in_factor, fast_rate, usd_per_1m_cache_write"
 )
 
 
 def _price_row(found: Any) -> PriceRow:
-    scope, model, provider, usd_in, usd_out, read_on, free, out_cap, factor = found
+    scope, model, provider, usd_in, usd_out, read_on, free, out_cap, factor, fast, write = found
     return PriceRow(
         scope=str(scope),
         model=str(model),
@@ -126,6 +150,8 @@ def _price_row(found: Any) -> PriceRow:
         free=bool(free),
         max_tokens=out_cap,
         in_factor=factor,
+        fast_rate=fast,
+        usd_per_1m_cache_write=write,
     )
 
 
@@ -135,6 +161,7 @@ class _Unsaved:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     usd: float | None = None
+    thinking_tokens: int = 0
 
 
 @dataclass
@@ -178,6 +205,7 @@ def _add(into: _Unsaved, row: _Unsaved) -> None:
     into.requests += row.requests
     into.prompt_tokens += row.prompt_tokens
     into.completion_tokens += row.completion_tokens
+    into.thinking_tokens += row.thinking_tokens
     if row.usd is not None:
         into.usd = (into.usd or 0.0) + row.usd
 
@@ -202,15 +230,18 @@ def _unmeasured_tokens_in(text_chars: float, tool: ToolSpec, provider: str) -> f
 
 
 def _add_run_columns(cache: AnswerCache) -> str | None:
-    """What the db could not do adding the columns a run row has since Day 8, or None."""
-    try:
-        have = {str(row[1]) for row in cache.read("PRAGMA table_info(tuning_runs)", ())}
-    except sqlite3.Error as exc:
-        return f"cannot be read ({exc})"
-    for name, kind in _ADDED_RUN_COLUMNS:
-        if name in have:
+    """What the db could not do adding the columns the spend tables have gained since
+    Day 8, or None."""
+    have: dict[str, set[str]] = {}
+    for table in dict.fromkeys(table for table, _, _ in _ADDED_COLUMNS):
+        try:
+            have[table] = {str(row[1]) for row in cache.read(f"PRAGMA table_info({table})", ())}
+        except sqlite3.Error as exc:
+            return f"cannot be read ({exc})"
+    for table, name, kind in _ADDED_COLUMNS:
+        if name in have[table]:
             continue
-        failed = cache.write(f"ALTER TABLE tuning_runs ADD COLUMN {name} {kind}", ())
+        failed = cache.write(f"ALTER TABLE {table} ADD COLUMN {name} {kind}", ())
         # Another process may have added it since the read.
         if failed is not None and "duplicate column" not in failed:
             return failed
@@ -259,6 +290,8 @@ class SpendLedger:
         in_factor: float | None = None,
         rows: dict[tuple[str, str], PriceRow] | None = None,
         chosen: tuple[str | None, str | None] = (None, None),
+        fast_rate: float | None = None,
+        usd_per_1m_cache_write: float | None = None,
     ) -> None:
         self._cache = cache
         self._run = run
@@ -275,6 +308,8 @@ class SpendLedger:
         self._follow = follow
         self._max_tokens = max_tokens
         self._in_factor = in_factor
+        self._fast = fast_rate
+        self._write = usd_per_1m_cache_write
         self._rows = dict(rows or {})
         # The model the run's row is priced at: one pinned at open, or chosen.
         self._chosen = chosen
@@ -299,6 +334,8 @@ class SpendLedger:
         max_tokens: int | None = None,
         in_factor: float | None = None,
         prices: list[PriceRow] | None = None,
+        fast_rate: float | None = None,
+        usd_per_1m_cache_write: float | None = None,
     ) -> SpendLedger:
         """The host's ledger for a run, written where its kernel will find it.
         ``budget_usd`` is the budget as the user typed it, which every message names;
@@ -313,7 +350,7 @@ class SpendLedger:
         if failed is None and rows:
             failed = cache.write_many(
                 f"INSERT OR REPLACE INTO tuning_prices (run, {_PRICE_COLUMNS}) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 [
                     (
                         run,
@@ -326,6 +363,8 @@ class SpendLedger:
                         int(row.free),
                         row.max_tokens,
                         row.in_factor,
+                        row.fast_rate,
+                        row.usd_per_1m_cache_write,
                     )
                     for row in rows.values()
                 ],
@@ -334,8 +373,8 @@ class SpendLedger:
             failed = cache.write(
                 "INSERT INTO tuning_runs (run, provider, model, usd_per_1m_in, "
                 "usd_per_1m_out, prices_read_on, budget_usd, cap_usd, reserve_usd, call_usd, "
-                "host_pid, opened_at, max_tokens, in_factor) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "host_pid, opened_at, max_tokens, in_factor, fast_rate, usd_per_1m_cache_write) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     run,
                     provider,
@@ -351,6 +390,8 @@ class SpendLedger:
                     time.time(),
                     max_tokens,
                     in_factor,
+                    fast_rate,
+                    usd_per_1m_cache_write,
                 ),
             )
         if failed is not None and cap_usd is not None:
@@ -377,6 +418,8 @@ class SpendLedger:
             in_factor=in_factor,
             rows=rows,
             chosen=(None, model or None),
+            fast_rate=fast_rate,
+            usd_per_1m_cache_write=usd_per_1m_cache_write,
         )
         if failed is not None:
             with _TALLIES_LOCK:
@@ -416,6 +459,8 @@ class SpendLedger:
                 in_factor=host._in_factor,
                 rows=host._rows,
                 chosen=host._chosen,
+                fast_rate=host._fast,
+                usd_per_1m_cache_write=host._write,
             )
 
         def refused(why: str) -> SpendLedger:
@@ -435,8 +480,8 @@ class SpendLedger:
         def read() -> list[Any]:
             return cache.read(
                 "SELECT usd_per_1m_in, usd_per_1m_out, cap_usd, reserve_usd, call_usd, "
-                "closed_at, provider, budget_usd, max_tokens, in_factor, model, scope "
-                "FROM tuning_runs WHERE run = ?",
+                "closed_at, provider, budget_usd, max_tokens, in_factor, model, scope, "
+                "fast_rate, usd_per_1m_cache_write FROM tuning_runs WHERE run = ?",
                 (run,),
             )
 
@@ -467,6 +512,8 @@ class SpendLedger:
             factor,
             model,
             scope,
+            fast,
+            write,
         ) = rows[0]
         if cap is not None:
             unwritable = cache.write(
@@ -489,6 +536,8 @@ class SpendLedger:
             in_factor=factor,
             rows=_rows_of(cache, run),
             chosen=(scope, model),
+            fast_rate=fast,
+            usd_per_1m_cache_write=write,
         )
 
     @property
@@ -520,6 +569,32 @@ class SpendLedger:
             return row.usd_per_1m_in, row.usd_per_1m_out
         return self._in, self._out
 
+    def _tiers(self, scope: str | None, model: str | None) -> tuple[float | None, float | None]:
+        """The model's Fast rate and cache-write price, the run's own with no row."""
+        row = self._row(scope, model)
+        if row is not None:
+            return row.fast_rate, row.usd_per_1m_cache_write
+        return self._fast, self._write
+
+    def rate_for(
+        self, tier: str | None, *, scope: str | None = None, model: str | None = None
+    ) -> float:
+        """What a reply the provider says it served at ``tier`` is billed at, against
+        the model's standard row: its own Fast row where its price page lists one."""
+        return tier_rate(tier, fast=self._tiers(scope, model)[0])
+
+    def cache_write_usd(self, scope: str | None = None, model: str | None = None) -> float | None:
+        """The price a million prompt-cache writes of the model cost, where its page
+        lists one."""
+        return self._tiers(scope, model)[1]
+
+    def cache_writes(self, scope: str | None = None, model: str | None = None) -> bool | None:
+        """Whether the model's price row bills prompt-cache writes, which such a model is
+        called with its cache off for; None where it has no live price to say."""
+        if not self._is_priced(scope, model):
+            return None
+        return self.cache_write_usd(scope, model) is not None
+
     def _usd(
         self,
         prompt_tokens: float,
@@ -528,11 +603,18 @@ class SpendLedger:
         *,
         scope: str | None = None,
         model: str | None = None,
+        cache_write_tokens: float = 0,
     ) -> float | None:
         usd_in, usd_out = self._prices(scope, model)
         if usd_in is None or usd_out is None:
             return None
-        return per_call_usd(prompt_tokens, completion_tokens, usd_in, usd_out, rate)
+        written = min(max(cache_write_tokens, 0), prompt_tokens)
+        usd = per_call_usd(prompt_tokens - written, completion_tokens, usd_in, usd_out, rate)
+        if written:
+            listed = self._tiers(scope, model)[1]
+            each = listed if listed is not None else WRITE_RATE_UNKNOWN * usd_in
+            usd += written * max(each, usd_in) / 1e6 * rate
+        return usd
 
     def worst_call_usd(
         self,
@@ -587,16 +669,34 @@ class SpendLedger:
         rate: float = 1.0,
         *,
         worst_usd: float | None = None,
+        thinking_tokens: int = 0,
+        cache_write_tokens: int = 0,
+        tier: str | None = None,
     ) -> None:
         """One billed reply. A reply the db will not take is still counted, in this
         process, and written with the next write the db takes, since a cap that loses
         spend lets a run past it. A reply that says nothing of its tokens is billed all
-        the same, so it is counted at ``worst_usd``."""
-        usd = self._usd(prompt_tokens, completion_tokens, rate, scope=scope, model=model)
+        the same, so it is counted at ``worst_usd``. A reply that names the ``tier`` it
+        was served at is counted at that tier's rate; its cache writes at the write
+        price."""
+        if tier is not None:
+            rate = self.rate_for(tier, scope=scope, model=model)
+        usd = self._usd(
+            prompt_tokens,
+            completion_tokens,
+            rate,
+            scope=scope,
+            model=model,
+            cache_write_tokens=cache_write_tokens,
+        )
         if usd is not None and not (prompt_tokens or completion_tokens) and worst_usd is not None:
             usd = worst_usd * rate
         self._save(
-            {(scope, model): _Unsaved(1, prompt_tokens, completion_tokens, usd)},
+            {
+                (scope, model): _Unsaved(
+                    1, prompt_tokens, completion_tokens, usd, max(thinking_tokens, 0)
+                )
+            },
             usd,
             (scope, model),
         )
@@ -634,6 +734,7 @@ class SpendLedger:
                             row.prompt_tokens,
                             row.completion_tokens,
                             row.usd,
+                            row.thinking_tokens,
                         )
                         for (scope, model), row in batch.items()
                     ],
@@ -910,13 +1011,14 @@ class SpendLedger:
         self._in, self._out = row.usd_per_1m_in, row.usd_per_1m_out
         self._max_tokens = row.max_tokens or self._max_tokens
         self._in_factor = row.in_factor
+        self._fast, self._write = row.fast_rate, row.usd_per_1m_cache_write
         self._chosen = (scope, model)
         if not self._stored:
             return
         failed = self._cache.write(
             "UPDATE tuning_runs SET provider = ?, model = ?, scope = ?, usd_per_1m_in = ?, "
-            "usd_per_1m_out = ?, prices_read_on = ?, max_tokens = ?, in_factor = ? "
-            "WHERE run = ?",
+            "usd_per_1m_out = ?, prices_read_on = ?, max_tokens = ?, in_factor = ?, "
+            "fast_rate = ?, usd_per_1m_cache_write = ? WHERE run = ?",
             (
                 row.provider,
                 model,
@@ -926,6 +1028,8 @@ class SpendLedger:
                 row.prices_read_on,
                 self._max_tokens,
                 row.in_factor,
+                row.fast_rate,
+                row.usd_per_1m_cache_write,
                 self._run,
             ),
         )
@@ -1111,5 +1215,31 @@ class SpendLedger:
         if failed is not None:
             log.warning("the tuning spend's run was not closed: the answer cache %s", failed)
 
+    def thinking_tokens(self, scope: str | None = None, model: str | None = None) -> int:
+        """The completion tokens the model asked spent thinking, by every process; every
+        model's with none asked."""
+        query = "SELECT COALESCE(SUM(thinking_tokens), 0) FROM tuning_spend WHERE run = ?"
+        params: list[Any] = [self._run]
+        if model is not None:
+            query += " AND model = ?"
+            params.append(model)
+        if scope is not None:
+            query += " AND scope = ?"
+            params.append(scope)
+        with _TALLIES_LOCK:
+            unsaved = sum(
+                kept.thinking_tokens
+                for (filed, named), kept in self._tally.unsaved.items()
+                if (model is None or named == model) and (scope is None or filed == scope)
+            )
+        if not self._stored:
+            return unsaved
+        try:
+            found = self._cache.read(query, params)
+        except sqlite3.Error as exc:
+            log.info("the thinking tokens could not be read (%s)", exc)
+            return unsaved
+        return int(found[0][0] or 0) + unsaved if found else unsaved
 
-__all__ = ["SPEND_TABLES", "PriceRow", "SpendLedger"]
+
+__all__ = ["SPEND_TABLES", "WRITE_RATE_UNKNOWN", "PriceRow", "SpendLedger"]

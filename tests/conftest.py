@@ -8,7 +8,7 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -39,6 +39,24 @@ def _no_key_is_checked_over_the_network(monkeypatch: pytest.MonkeyPatch) -> None
     )
     monkeypatch.setattr("iterate.llm.factory._ollama_models", lambda host, timeout: _EveryModel())
     monkeypatch.setattr("iterate.llm.factory._ollama_tags", lambda host, timeout: [])
+
+    def no_show(host: str, model: str, timeout: float) -> dict[str, object]:
+        raise OSError(f"no test reads {host}/api/show")
+
+    monkeypatch.setattr("iterate.llm.factory._ollama_show", no_show)
+
+    import httpx
+    from openai import OpenAI
+
+    def refused(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(418, json={"error": {"message": f"no test reaches {request.url}"}})
+
+    def offline(**kwargs: Any) -> OpenAI:
+        kwargs.setdefault("http_client", httpx.Client(transport=httpx.MockTransport(refused)))
+        return OpenAI(**kwargs)
+
+    # The Responses client is built apart from build_client, which most tests replace.
+    monkeypatch.setattr("iterate.llm.openai_responses.OpenAI", offline)
     monkeypatch.setattr("iterate.llm.factory._claude_listed", lambda provider, timeout: [])
 
     def counted_nowhere(*args: object, **kwargs: object) -> int:

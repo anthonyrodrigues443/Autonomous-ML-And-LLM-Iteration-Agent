@@ -23,6 +23,7 @@ from iterate.config import get_settings
 from iterate.schemas.llm import ChatResponse, ToolCall, Usage
 
 if TYPE_CHECKING:
+    from iterate.core.call_settings import CallSettings
     from iterate.schemas.llm import Message, ToolSpec
 
 # Transient connection/timeout failures worth retrying; HTTP 4xx/5xx are not.
@@ -44,13 +45,17 @@ class OllamaClient:
         timeout: float | None = None,
         think: bool = False,
         num_ctx: int | None = None,
+        settings: CallSettings | None = None,
     ) -> None:
-        settings = get_settings()
-        self._host = (host if host is not None else settings.ollama_host).rstrip("/")
-        self._model = model if model is not None else settings.iterate_model
-        self._timeout = timeout if timeout is not None else settings.ollama_timeout
+        defaults = get_settings()
+        self._host = (host if host is not None else defaults.ollama_host).rstrip("/")
+        self._model = model if model is not None else defaults.iterate_model
+        self._timeout = timeout if timeout is not None else defaults.ollama_timeout
         self._think = think
-        self._num_ctx = num_ctx if num_ctx is not None else settings.ollama_num_ctx
+        self._num_ctx = num_ctx if num_ctx is not None else defaults.ollama_num_ctx
+        # The model under test's settings, which decide its thinking on every call; the
+        # harness's own client passes none and thinks as ``think`` says.
+        self._settings = settings
 
     @property
     def model(self) -> str:
@@ -66,7 +71,7 @@ class OllamaClient:
     ) -> ChatResponse:
         payload: dict[str, Any] = {
             "model": self._model,
-            "think": self._think,
+            "think": think_for(self._settings, default=self._think),
             "stream": False,
             "messages": [self._to_message(m) for m in messages],
         }
@@ -133,14 +138,27 @@ class OllamaClient:
             completion_tokens=completion_tokens,
             total_tokens=prompt_tokens + completion_tokens,
         )
+        thinking = message.get("thinking") or None
         return ChatResponse(
             content=message.get("content") or None,
-            thinking=message.get("thinking") or None,
+            thinking=thinking,
             tool_calls=tool_calls,
             usage=usage,
             model=str(data.get("model") or ""),
             finish_reason="tool_calls" if tool_calls else data.get("done_reason"),
+            thought=bool(thinking),
         )
 
 
-__all__ = ["OllamaClient"]
+def think_for(settings: CallSettings | None, *, default: bool | str = False) -> bool | str:
+    """Ollama's think field for a request at ``settings``: false with thinking off,
+    the level where the model thinks at one, true where it thinks at none; ``default``
+    with no settings, or settings that say nothing of thinking."""
+    if settings is None or settings.thinking is None:
+        return default
+    if settings.thinking != "adaptive":
+        return False
+    return settings.effort if settings.effort is not None and settings.effort != "none" else True
+
+
+__all__ = ["OllamaClient", "think_for"]

@@ -35,7 +35,7 @@ classifiers = [
 dependencies = [
     # LLM client — OpenAI SDK works against any OpenAI-compatible endpoint
     # (Ollama, Groq, Together, Deepseek, OpenAI, LM Studio, vLLM, llama.cpp server)
-    "openai>=1.50.0",
+    "openai>=1.75.0",
     # Schemas + config
     "pydantic>=2.9.0",
     "pydantic-settings>=2.5.0",

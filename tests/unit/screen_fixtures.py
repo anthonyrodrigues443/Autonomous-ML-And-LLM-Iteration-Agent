@@ -8,6 +8,7 @@ ones Anthropic answered that day, Mythos's again Fable's."""
 from __future__ import annotations
 
 import json
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -19,6 +20,7 @@ if TYPE_CHECKING:
     import pytest
 
 SCREEN = Path(__file__).resolve().parent.parent / "fixtures" / "screen"
+SAVED_ON = date(2026, 12, 10)
 
 _DOCS = "https://platform.claude.com/docs/en/models/"
 
@@ -141,6 +143,18 @@ def serve_lists(
         return loaded
 
     monkeypatch.setattr("iterate.llm.factory._ollama_tags", tags)
+
+    # The lists and pages were saved on 2026-12-09 and 10, with the shutdown dates they
+    # held then: a run reading them is read on that day, whatever the clock says.
+    from iterate.core import candidates
+
+    listed_on = candidates.list_candidates
+
+    def on_the_day_saved(*args: Any, **kwargs: Any) -> Any:
+        kwargs["today"] = kwargs.get("today") or SAVED_ON
+        return listed_on(*args, **kwargs)
+
+    monkeypatch.setattr(candidates, "list_candidates", on_the_day_saved)
 
 
 def claude_counts() -> dict[str, Any]:

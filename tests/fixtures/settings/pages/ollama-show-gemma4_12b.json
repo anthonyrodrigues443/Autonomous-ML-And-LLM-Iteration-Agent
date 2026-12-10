@@ -1,0 +1,27 @@
+{
+ "thinking": {
+  "values": [
+   false,
+   true
+  ],
+  "default": true
+ },
+ "parameters": "temperature                    1\ntop_k                          64\ntop_p                          0.95",
+ "capabilities": [
+  "completion",
+  "vision",
+  "audio",
+  "tools",
+  "thinking"
+ ],
+ "details": {
+  "parent_model": "",
+  "format": "gguf",
+  "family": "gemma4",
+  "families": [
+   "gemma4"
+  ],
+  "parameter_size": "11.9B",
+  "quantization_level": "Q4_K_M"
+ }
+}
