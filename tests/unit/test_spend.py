@@ -65,7 +65,7 @@ def _spent_elsewhere(path: Path, run: str, *, requests: int, usd: float) -> None
     """Spend counted by processes long gone: this one has seen none of their replies."""
     written = sqlite3.connect(path)
     written.execute(
-        "INSERT INTO tuning_spend VALUES (?, 'earlier', ?, ?, 0, 0, ?)", (run, MODEL, requests, usd)
+        "INSERT INTO tuning_spend (run, scope, model, requests, prompt_tokens, completion_tokens, usd) VALUES (?, 'earlier', ?, ?, 0, 0, ?)", (run, MODEL, requests, usd)
     )
     written.commit()
     written.close()

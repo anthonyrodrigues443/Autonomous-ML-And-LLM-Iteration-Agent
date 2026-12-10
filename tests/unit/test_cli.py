@@ -63,8 +63,11 @@ def test_run_help_says_what_the_settings_of_the_model_under_test_are() -> None:
     assert (
         "none | low | medium | high | xhigh | max. none turns thinking off and forces the "
         "answer tool where the model allows; any other level lets it think first, at that "
-        "effort. A Claude model takes the levels its Models API record lists"
+        "effort. Each model takes the levels its provider's own record lists: Claude's "
+        "Models API, OpenAI's model page, Groq's and Together's reasoning pages, DeepSeek's "
+        "model list, Ollama's /api/show."
     ) in said
+    assert "for now" not in said
 
 
 def test_setup_saves_local_defaults(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

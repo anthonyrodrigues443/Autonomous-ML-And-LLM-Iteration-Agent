@@ -509,10 +509,12 @@ def test_a_providers_spend_limit_mid_screen_leaves_its_models_out_and_the_screen
         models=_Models(**{"gemma4:12b": gemma, "deepseek-flash": flash, "deepseek-v4-pro": pro}),
     )
     _screened(result, tmp_path)
-    assert (
-        "screen of deepseek deepseek-flash on the first 24 records: 1 call, $0.0000756; left "
-        "out: its provider's spend limit stopped the screen"
-    ) in text
+    # How many calls were billed before the limit's reply came back depends on the calls in flight.
+    assert re.search(
+        r"screen of deepseek deepseek-flash on the first 24 records: \d+ calls?, \$[0-9.]+; left "
+        r"out: its provider's spend limit stopped the screen",
+        text,
+    )
     assert (
         "left out by the screen: deepseek deepseek-flash, deepseek-v4-pro: its provider's spend "
         "limit stopped the screen (the provider says this account's spend limit is reached "

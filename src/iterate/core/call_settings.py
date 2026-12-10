@@ -19,6 +19,9 @@ EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
 THINK_CAP = 512
 THINK_CAP_FREE_TEXT = 2048
 ThinkingOff = Literal["not_needed", "disabled", "between_tools", "cannot"]
+# When a model takes a temperature: on every request, only with its thinking off, or
+# never.
+TemperatureRule = Literal["always", "off_only", "never"]
 
 _VERSION = 1
 _THINKING = ("disabled", "between_tools", "adaptive")
@@ -131,16 +134,39 @@ def legacy(
 @dataclass(frozen=True)
 class ModelRules:
     """What one model takes in a request. ``efforts`` lowest first; ``levels_known``
-    when they were read from the model's own record, so a level it lacks is its own."""
+    when they were read from the model's own record, so a level it lacks is its own.
+    ``thinking_off`` disabled with no ``efforts`` and ``levels_known`` is a model that
+    thinks or not, at no level. ``own_temperature`` is the one the model is served at
+    when none is sent, where its provider says."""
 
     efforts: tuple[str, ...] = ()
     thinking_off: ThinkingOff = "not_needed"
-    takes_temperature: bool = True
+    temperature: TemperatureRule = "always"
     max_output: int | None = None
     source: str = ""
     levels_known: bool = False
     lifecycle: str | None = None
     retires_at: date | None = None
+    default_effort: str | None = None
+    own_temperature: float | None = None
+
+
+@dataclass(frozen=True)
+class Thinks:
+    """How a model thinks, as its provider's own free record says: whether it thinks at
+    all, its levels lowest first (none left out), whether thinking can be turned off
+    (None where the record does not say), the level it thinks at when none is asked,
+    the most it writes, and whether the levels were ``listed`` by the record or are the
+    API's own list. ``source`` names the record."""
+
+    reasons: bool = False
+    efforts: tuple[str, ...] = ()
+    takes_none: bool | None = None
+    default: str | None = None
+    max_output: int | None = None
+    listed: bool = False
+    source: str = ""
+    own_temperature: float | None = None
 
 
 class SettingsRefused(ValueError):  # noqa: N818
@@ -148,23 +174,78 @@ class SettingsRefused(ValueError):  # noqa: N818
 
 
 def rules_for_run(
-    provider: str, model: str, *, card: Mapping[str, Any] | None = None
+    provider: str,
+    model: str,
+    *,
+    card: Mapping[str, Any] | None = None,
+    thinks: Thinks | None = None,
 ) -> ModelRules:
     """What the model takes, as far as iterate knows before any call. A Claude model's
-    rules are read from its Models API record, ``card``, and with none it is refused."""
-    if provider == "ollama":
-        # Its own client always sends think=False.
-        return ModelRules(thinking_off="disabled", source="iterate's Ollama client")
-    if provider != "anthropic":
-        return ModelRules()
-    if card is None:
-        raise SettingsRefused(
-            f"iterate reads how to call {model} from Anthropic's Models API, and no record of "
-            "it was read"
-        )
-    from iterate.llm.claude_models import from_card
+    rules are read from its Models API record, ``card``, and with none it is refused.
+    Every other provider's from ``thinks``, what its own free record says of how the
+    model thinks: OpenAI's model page, Groq's and Together's reasoning pages, DeepSeek's
+    model list, Ollama's /api/show. With none, or for a model that does not think, the
+    model is called as one that does not, and Ollama with its thinking off."""
+    if provider == "anthropic":
+        if card is None:
+            raise SettingsRefused(
+                f"iterate reads how to call {model} from Anthropic's Models API, and no "
+                "record of it was read"
+            )
+        from iterate.llm.claude_models import from_card
 
-    return from_card(card)
+        return from_card(card)
+    if provider == "ollama" and (thinks is None or not thinks.reasons):
+        # Thinking off, as iterate's Ollama client has always sent it.
+        return ModelRules(
+            thinking_off="disabled",
+            source="iterate's Ollama client",
+            own_temperature=thinks.own_temperature if thinks is not None else None,
+        )
+    if thinks is None or not thinks.reasons:
+        return ModelRules()
+    if provider == "deepseek":
+        # Its own switch turns thinking off, which its list of levels leaves out.
+        thinks = replace(thinks, takes_none=True)
+    return _thinking_rules(provider, thinks)
+
+
+def _thinking_rules(provider: str, thinks: Thinks) -> ModelRules:
+    off: ThinkingOff = "disabled" if thinks.takes_none else "cannot"
+    # An OpenAI page that names no level (gpt-6.2's): the API's own list, the lowest asked
+    # first, and a level the model refuses is the probe's free 400. Another provider's
+    # model with none listed is sent no effort and thinks at its own.
+    efforts = thinks.efforts or (
+        EFFORTS[1:] if provider == "openai" and not thinks.takes_none else ()
+    )
+    temperature = _TEMPERATURE.get(provider, "always")
+    if temperature == "off_only" and off == "cannot":
+        temperature = "never"
+    return ModelRules(
+        efforts=tuple(level for level in EFFORTS if level != "none" and level in efforts),
+        thinking_off=off,
+        temperature=temperature,
+        max_output=thinks.max_output,
+        source=thinks.source,
+        levels_known=thinks.listed,
+        default_effort=thinks.default,
+        own_temperature=thinks.own_temperature,
+    )
+
+
+# OpenAI's reasoning models take a temperature at effort none only, and DeepSeek ignores
+# one while it thinks; every other provider's model takes one on every request.
+_TEMPERATURE: dict[str, TemperatureRule] = {"openai": "off_only", "deepseek": "off_only"}
+
+
+def temperature_for(rules: ModelRules, thinking: str | None) -> float | None:
+    """The temperature a request at ``thinking`` sends: 0 where the model takes one
+    then, None where it takes none."""
+    if rules.temperature == "always":
+        return 0.0
+    if rules.temperature == "off_only" and thinking in (None, "disabled"):
+        return 0.0
+    return None
 
 
 @dataclass(frozen=True)
@@ -189,25 +270,17 @@ def resolve(
     tool gets ``default_cap``.
     """
     effort = asked.effort
-    temperature = 0.0 if rules.takes_temperature else None
     if effort not in (None, "none"):
-        if not rules.levels_known:
-            raise SettingsRefused(f"--target-effort {effort}: only none is taken for now")
         if effort not in rules.efforts:
-            takes = (
-                f"this model takes {', '.join(rules.efforts)} or none"
-                if rules.efforts
-                else "this model takes no effort level, only none"
-            )
-            raise SettingsRefused(f"--target-effort {effort}: {takes}")
+            raise SettingsRefused(f"--target-effort {effort}: {_levels_taken(rules)}")
         if rules.thinking_off == "not_needed":
             # It has no adaptive thinking: the effort alone is sent, thinking stays off.
             return CallSettings(
                 max_tokens=_cap(asked, rules, default_cap),
-                temperature=temperature,
+                temperature=temperature_for(rules, None),
                 effort=effort,
             )
-        return _thinks_first(asked, rules, think_cap, temperature, effort)
+        return _thinks_first(asked, rules, think_cap, effort)
     if rules.thinking_off == "cannot":
         if effort == "none":
             lowest = (
@@ -218,29 +291,35 @@ def resolve(
             raise SettingsRefused(
                 f"--target-effort none: this model cannot turn its thinking off{lowest}"
             )
-        return _thinks_first(
-            asked, rules, think_cap, temperature, rules.efforts[0] if rules.efforts else None
-        )
+        return _thinks_first(asked, rules, think_cap, rules.efforts[0] if rules.efforts else None)
     between = rules.thinking_off == "between_tools"
+    thinking = None if rules.thinking_off == "not_needed" else rules.thinking_off
     return CallSettings(
         max_tokens=_cap(asked, rules, think_cap if between else default_cap),
-        temperature=temperature,
-        thinking=None if rules.thinking_off == "not_needed" else rules.thinking_off,
+        temperature=temperature_for(rules, thinking),
+        thinking=thinking,
         tool="auto" if between else "forced",
         strict=between,
     )
 
 
+def _levels_taken(rules: ModelRules) -> str:
+    if rules.efforts:
+        off = " or none" if rules.thinking_off != "cannot" else ""
+        return f"this model takes {', '.join(rules.efforts)}{off}"
+    if rules.thinking_off == "cannot":
+        return "its provider lists no effort level for this model, which thinks at its own"
+    if rules.levels_known:
+        return "this model takes no effort level, only none"
+    return "no effort level of this model is known to iterate, so only none is taken"
+
+
 def _thinks_first(
-    asked: AskedSettings,
-    rules: ModelRules,
-    think_cap: int,
-    temperature: float | None,
-    effort: str | None,
+    asked: AskedSettings, rules: ModelRules, think_cap: int, effort: str | None
 ) -> CallSettings:
     return CallSettings(
         max_tokens=_cap(asked, rules, think_cap),
-        temperature=temperature,
+        temperature=temperature_for(rules, "adaptive"),
         effort=effort,
         thinking="adaptive",
         tool="auto",
@@ -295,10 +374,13 @@ __all__ = [
     "CallSettings",
     "ModelRules",
     "SettingsRefused",
+    "TemperatureRule",
     "ThinkingOff",
+    "Thinks",
     "legacy",
     "lower_effort_taken",
     "resolve",
     "rules_for_run",
+    "temperature_for",
     "tool_left_to_model",
 ]

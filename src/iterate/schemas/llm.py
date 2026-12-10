@@ -61,6 +61,13 @@ class Usage(BaseModel):
     rate: float = 1.0
     # Of completion_tokens, the ones the model spent thinking, where the provider says.
     thinking_tokens: int = 0
+    # Of prompt_tokens, the ones read from the provider's prompt cache, and the ones
+    # written to it, which some providers bill above the input price.
+    cached_tokens: int = 0
+    cache_write_tokens: int = 0
+    # The price tier the reply says served it (OpenAI's service_tier), None where the
+    # provider names none.
+    tier: str | None = None
 
 
 class ChatResponse(BaseModel):
@@ -82,6 +89,12 @@ class ChatResponse(BaseModel):
     # Set when the provider's safety check declined to answer: the category it named
     # (Claude's stop_details), "uncategorized" when it named none.
     refusal: str | None = None
+    # The model thought before it answered, where the reply shows it some way: a count
+    # of thinking tokens may read 0 on a provider that returns the thinking as text.
+    thought: bool = False
+    # The requests the key has left today, where the provider says so in a header
+    # (Groq); None elsewhere.
+    requests_left: int | None = None
 
     @property
     def has_tool_calls(self) -> bool:

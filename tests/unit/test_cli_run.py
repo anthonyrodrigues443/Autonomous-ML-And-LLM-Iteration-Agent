@@ -4340,9 +4340,10 @@ def test_a_premium_tier_is_named_where_a_reply_can_be_billed_above_the_list(
     )
     assert result.exit_code == 0, result.output
     assert (
-        "up to x2 where the OpenAI project's service tier is Fast; the spend counts each reply "
-        "at the rate it was billed"
+        "every call asks OpenAI for its standard tier; a reply served at another is counted "
+        "at that tier's rate"
     ) in _said(result)
+    assert "x2" not in _said(result)
 
 
 def test_a_budget_a_hair_under_what_the_run_needs_is_refused_and_one_over_scores_it(
@@ -4758,8 +4759,8 @@ def test_the_settings_flags_on_a_run_with_no_task_are_refused(
             "turbo",
             "--target-effort is one of none | low | medium | high | xhigh | max, got 'turbo'",
         ),
-        ("LOW", "--target-effort low: only none is taken for now"),
-        ("max", "--target-effort max: only none is taken for now"),
+        ("LOW", "--target-effort low: no effort level of this model is known to iterate"),
+        ("max", "--target-effort max: no effort level of this model is known to iterate"),
     ],
 )
 def test_an_effort_not_taken_is_refused_before_anything_is_written(
@@ -4789,7 +4790,7 @@ def test_a_cap_over_the_models_own_limit_is_refused_before_anything_is_written(
     monkeypatch.setattr(
         call_settings,
         "rules_for_run",
-        lambda provider, model, card=None: call_settings.ModelRules(max_output=100),
+        lambda provider, model, card=None, thinks=None: call_settings.ModelRules(max_output=100),
     )
     result, built = _prompt_run(
         tmp_path, monkeypatch, [*_QWEN, "--target-max-tokens", "200"], env=_GROQ_KEY
@@ -5076,8 +5077,10 @@ def test_a_probe_the_provider_never_answers_refuses_the_run(
 def test_a_probe_refused_for_a_setting_iterate_sends_says_the_model_is_not_called_yet(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str, message: str, code: str
 ) -> None:
-    """OpenAI's 400 for a reasoning model, as gpt-6-luna gave it live on 2026-12-09: the
-    provider's words are kept and one plain sentence says what it means."""
+    """OpenAI's 400 for a reasoning model, as gpt-6-luna gave it live on 2026-12-09, when
+    its page could not be read: the provider's words are kept, and plain sentences say
+    what it means. A temperature is settled with one more call first; this model refuses
+    every call alike, so the second is refused too."""
     import httpx
 
     openai = pytest.importorskip("openai")
@@ -5101,9 +5104,18 @@ def test_a_probe_refused_for_a_setting_iterate_sends_says_the_model_is_not_calle
     assert message in said
     assert (
         f"). iterate does not call this model yet: it refuses the {field} setting iterate "
-        "sends. OpenAI's reasoning models come in a later release. The probe spent nothing."
+        "sends. Its page could not be read (no test reads "
+        "https://developers.openai.com/api/docs/models/gpt-6-luna.md), so iterate called it "
+        "as a model that does not think; run again when the page answers. The probe spent "
+        "nothing."
     ) in said
+    assert "later release" not in said
     assert "Day" not in said
+    # Each refusal is one call, never three.
+    assert len(client.requests) == (2 if field == "temperature" else 1)
+    if field == "temperature":
+        assert "probe: gpt-6-luna does not take a temperature (a 400, not billed)" in said
+        assert [r.get("temperature") for r in client.requests] == [0.0, None]
     assert _spend_rows(tmp_path) == []
 
 

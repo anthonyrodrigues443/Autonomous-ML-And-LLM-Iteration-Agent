@@ -16,7 +16,7 @@ from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from iterate.core import api_prices
-from iterate.core.call_settings import ModelRules, SettingsRefused, rules_for_run
+from iterate.core.call_settings import ModelRules, SettingsRefused, Thinks, rules_for_run
 from iterate.core.tuning import PROMPT_GROWTH, small_money
 from iterate.llm import claude_models, factory
 from iterate.schemas.llm import Message
@@ -66,6 +66,8 @@ class Candidate:
     unpriced_because: str | None = None
     created: datetime | None = None
     settings: CallSettings | None = None
+    # What its replies cost off its standard row: a Fast rate, a cache-write price.
+    tiers: api_prices.Tiers = field(default_factory=api_prices.Tiers)
 
     @property
     def display(self) -> str:
@@ -155,6 +157,8 @@ def list_candidates(
                     matched.update(hits)
                     narrowed.append(candidate)
             models = narrowed
+        else:
+            models = [_pro_out(candidate) for candidate in models]
         for candidate in models:
             candidate = _lifecycle(candidate, day, named=wanted is not None)
             if candidate.left_out_because is None and not candidate.free:
@@ -240,7 +244,7 @@ def _ollama(entry: factory.Listed) -> Candidate:
     candidate = Candidate(
         "ollama",
         entry.id,
-        rules=rules_for_run("ollama", entry.id),
+        rules=rules_for_run("ollama", entry.id, thinks=entry.thinks),
         free=True,
         created=entry.created,
     )
@@ -307,6 +311,8 @@ def _joined(name: str, served: list[factory.Listed], pages: api_prices.Pages) ->
         [e.id for e in on_page if not isinstance(prices[e.id], api_prices.NoLivePrice)],
         pages=pages,
     )
+    tiers = api_prices.read_tiers(name, [e.id for e in on_page], pages=pages)
+    thinking = api_prices.read_thinking(name, pages=pages)
     preview: set[str] = set()
     if name == "groq":
         try:
@@ -314,12 +320,17 @@ def _joined(name: str, served: list[factory.Listed], pages: api_prices.Pages) ->
         except api_prices.NoLivePrice:
             preview = set()
     for entry in on_page:
+        page = facts.get(entry.id)
+        thinks = _thinks(name, entry, page, thinking)
         candidate = _with_price(
             Candidate(
                 name,
                 entry.id,
-                rules=ModelRules(retires_at=entry.shutdown),
+                rules=replace(
+                    rules_for_run(name, entry.id, thinks=thinks), retires_at=entry.shutdown
+                ),
                 created=entry.created,
+                tiers=tiers.get(entry.id, api_prices.Tiers()),
             ),
             prices[entry.id],
         )
@@ -329,7 +340,6 @@ def _joined(name: str, served: list[factory.Listed], pages: api_prices.Pages) ->
             candidate = candidate.leave_out(
                 f"no price per token on {name}'s page ({prices[entry.id]})"
             )
-        page = facts.get(entry.id)
         if page is not None and candidate.left_out_because is None:
             candidate = _page_checks(name, candidate, page)
         if entry.id.lower() in preview:
@@ -345,20 +355,54 @@ _NOT_ON_PAGE = {
 }
 
 
+def _thinks(
+    name: str,
+    entry: factory.Listed,
+    page: api_prices.ModelPage | None,
+    thinking: Mapping[str, Thinks],
+) -> Thinks | None:
+    """How a listed model thinks, as its provider's own free record says: OpenAI's model
+    page, Groq's reasoning page with the most its model page says it writes, DeepSeek's
+    list."""
+    if name == "openai":
+        return page.thinks() if page is not None else None
+    if name == "groq":
+        found = thinking.get(entry.id)
+        most = page.max_output if page is not None else None
+        return replace(found, max_output=most) if found is not None and most else found
+    return entry.thinks
+
+
 def _page_checks(name: str, candidate: Candidate, page: api_prices.ModelPage) -> Candidate:
-    """What the model's own page rules out."""
+    """What the model's own page rules out: on OpenAI, the endpoint iterate calls it
+    through, Responses for a model that reasons and Chat Completions for one that does
+    not."""
     if page.moderation:
         return candidate.leave_out("a content moderation model, not one that answers a task")
     if name == "openai" and page.reasons_first:
-        return candidate.leave_out(
-            "a reasoning model (its page lists reasoning tokens): iterate calls OpenAI's "
-            "reasoning models from a later version"
-        )
-    if page.chat_completions is False:
+        if page.responses is not True:
+            return candidate.leave_out(
+                "a reasoning model its page does not list as served on the Responses API, "
+                "which iterate calls OpenAI's reasoning models through"
+            )
+    elif page.chat_completions is False:
         return candidate.leave_out("not served on Chat Completions, which iterate calls")
     if page.tool_use is False:
         return candidate.leave_out("cannot call a tool, and every answer comes through one")
+    if page.pro:
+        return candidate.flag("pro")
     return candidate
+
+
+def _pro_out(candidate: Candidate) -> Candidate:
+    """A Pro model is left out of a screen the run did not name it in: its page says a
+    request may take several minutes, and it costs many times its line's other models."""
+    if "pro" not in candidate.flags or candidate.left_out_because is not None:
+        return candidate
+    return candidate.leave_out(
+        "a Pro model: its page says a request may take several minutes; name it in "
+        "--target-model to try it"
+    )
 
 
 def _together(pages: api_prices.Pages) -> list[Candidate]:
@@ -371,9 +415,17 @@ def _together(pages: api_prices.Pages) -> list[Candidate]:
             f"its model page could not be read ({exc}), and its page is its list"
         ) from exc
     prices = api_prices.read_all("together", [row.model for row in rows], pages=pages)
+    thinking = api_prices.read_thinking("together", pages=pages)
     found: list[Candidate] = []
     for row in rows:
-        candidate = _with_price(Candidate("together", row.model), prices[row.model])
+        candidate = _with_price(
+            Candidate(
+                "together",
+                row.model,
+                rules=rules_for_run("together", row.model, thinks=thinking.get(row.model)),
+            ),
+            prices[row.model],
+        )
         if not row.function_calling:
             candidate = candidate.leave_out(
                 "cannot call a tool, and every answer comes through one"

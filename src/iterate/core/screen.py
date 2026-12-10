@@ -78,7 +78,8 @@ class Standing:
     """What the screen found of one model. ``first`` is its score on the base rows over
     ``compared`` records, ``both`` the top 2's over the rows both were asked, paired
     between the two, over ``compared_both``; both as the metric reads, None where not
-    scored."""
+    scored. ``requests_left`` is the fewest requests its key had left today that any
+    reply said (Groq's)."""
 
     name: str
     order: int
@@ -90,6 +91,7 @@ class Standing:
     unanswered: int = 0
     checked: bool = False
     left_out: str | None = None
+    requests_left: int | None = None
 
 
 @dataclass
@@ -198,6 +200,10 @@ def run(
                 return False
             held[index][lo:hi] = got
             standing = standings[index]
+            if stats.requests_left is not None:
+                standing.requests_left = min(
+                    n for n in (stats.requests_left, standing.requests_left) if n is not None
+                )
             standing.asked += hi - lo
             standing.unanswered += sum(not usable(a) for a in got)
             if standing.unanswered > UNANSWERED_SHARE * standing.asked:

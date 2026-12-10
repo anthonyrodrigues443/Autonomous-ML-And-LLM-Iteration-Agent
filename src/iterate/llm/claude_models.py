@@ -90,7 +90,7 @@ def from_card(card: Mapping[str, Any]) -> ModelRules:
     return ModelRules(
         efforts=levels if _supported(effort) else (),
         thinking_off=off,
-        takes_temperature=False,
+        temperature="never",
         max_output=most if isinstance(most, int) and not isinstance(most, bool) and most > 0 else None,
         source=SOURCE,
         levels_known=True,

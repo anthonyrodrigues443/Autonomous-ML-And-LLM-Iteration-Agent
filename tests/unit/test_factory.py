@@ -329,9 +329,24 @@ def test_the_target_client_is_always_given_its_address_and_its_key(
             "model": "m",
             "base_url": "https://api.groq.com/openai/v1",
             "api_key": "gsk",
+            "settings": None,
+            "provider": "groq",
         },
-        {"name": "vllm", "model": "m", "base_url": "http://gpu:8000/v1", "api_key": "not-needed"},
-        {"name": "ollama", "model": "m", "base_url": "http://box:11434", "api_key": None},
+        {
+            "name": "vllm",
+            "model": "m",
+            "base_url": "http://gpu:8000/v1",
+            "api_key": "not-needed",
+            "settings": None,
+            "provider": "vllm",
+        },
+        {
+            "name": "ollama",
+            "model": "m",
+            "base_url": "http://box:11434",
+            "api_key": None,
+            "settings": None,
+        },
     ]
     with pytest.raises(factory.ProviderError, match="groq has no key here: set GROQ_API_KEY"):
         factory.build_target_client("groq", model="m", base_url=None, api_key=None)
@@ -353,7 +368,15 @@ def test_a_notebook_from_before_v07_finds_its_server_where_that_run_did(
         factory.build_target_client("vllm", model="m", base_url=None, api_key=None)
     finally:
         get_settings.cache_clear()
-    assert seen == [{"model": "m", "base_url": "http://gpu-box:8000/v1", "api_key": "not-needed"}]
+    assert seen == [
+        {
+            "model": "m",
+            "base_url": "http://gpu-box:8000/v1",
+            "api_key": "not-needed",
+            "settings": None,
+            "provider": "vllm",
+        }
+    ]
 
 
 @pytest.mark.parametrize(

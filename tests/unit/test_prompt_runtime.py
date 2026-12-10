@@ -1298,7 +1298,7 @@ def test_a_pass_dearer_than_the_room_the_run_keeps_is_refused_before_any_call(
     )
     earlier = sqlite3.connect(path)
     earlier.execute(
-        "INSERT INTO tuning_spend VALUES (?, 'earlier', 'fake-12b', 4000, 0, 0, 0.95)", (run,)
+        "INSERT INTO tuning_spend (run, scope, model, requests, prompt_tokens, completion_tokens, usd) VALUES (?, 'earlier', 'fake-12b', 4000, 0, 0, 0.95)", (run,)
     )
     earlier.commit()
     earlier.close()

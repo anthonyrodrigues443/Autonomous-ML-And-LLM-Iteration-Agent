@@ -175,34 +175,57 @@ def test_openais_list_is_joined_to_its_standard_price_table(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     found = _found(monkeypatch, "openai")
-    assert _kept(found) == ["gpt-4.1-mini", "gpt-4.1", "gpt-4o-mini", "gpt-4o"]
+    assert _kept(found) == [
+        "gpt-6-luna",
+        "gpt-5.4-mini",
+        "gpt-4.1-mini",
+        "gpt-4.1",
+        "gpt-4o-mini",
+        "gpt-4o",
+        "o3",
+    ]
     not_on_table = "not on OpenAI's standard price table, so not a chat model iterate prices"
     for name in ("gpt-4.1-mini-2025-04-14", "text-embedding-3-small", "whisper-1"):
         assert _why(found, name) == not_on_table
 
 
-def test_openais_models_that_reason_wait_for_a_later_version(
+def test_openais_models_that_reason_are_kept_with_the_rules_their_pages_give(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """The leave-out is lifted: each is called through the Responses API at the levels
+    its page lists; a page that lists none gives the API's own list, lowest first."""
     found = _found(monkeypatch, "openai")
-    for name in ("gpt-6-luna", "gpt-5.4-mini", "o3"):
-        assert _why(found, name) == (
-            "a reasoning model (its page lists reasoning tokens): iterate calls OpenAI's "
-            "reasoning models from a later version"
-        )
+    rules = {c.model: c.rules for c in found.kept}
+    luna = rules["gpt-6-luna"]
+    assert (luna.thinking_off, luna.efforts, luna.temperature, luna.levels_known) == (
+        "disabled",
+        ("low", "medium", "high", "xhigh", "max"),
+        "off_only",
+        True,
+    )
+    assert rules["gpt-5.4-mini"].efforts == ("low", "medium", "high", "xhigh")
+    o3 = rules["o3"]
+    assert (o3.thinking_off, o3.efforts, o3.temperature, o3.levels_known) == (
+        "cannot",
+        ("low", "medium", "high", "xhigh", "max"),
+        "never",
+        False,
+    )
+    assert rules["gpt-4.1"].thinking_off == "not_needed"
 
 
 def test_openais_shutdown_date_leaves_a_model_out_within_30_days(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     found = _found(monkeypatch, "openai", today=date(2026, 12, 15))
-    assert _kept(found) == []
+    assert _kept(found) == ["gpt-6-luna", "gpt-5.4-mini", "o3"]
     assert _why(found, "gpt-4.1-mini") == (
         "shuts down 2027-01-14, within 30 days; name it in --target-model to try it"
     )
     # A day earlier the window is not open, and the date is shown.
     day_before = _found(monkeypatch, "openai", today=date(2026, 12, 14))
-    assert day_before.kept[0].flags == ("shuts down 2027-01-14",)
+    mini = next(c for c in day_before.kept if c.model == "gpt-4.1-mini")
+    assert mini.flags == ("shuts down 2027-01-14",)
 
 
 def test_a_model_already_shut_down_is_left_out_even_when_named(

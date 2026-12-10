@@ -125,6 +125,35 @@ def per_call_usd(
     return (tokens_in * usd_per_1m_in + tokens_out * usd_per_1m_out) / 1e6 * rate
 
 
+# What a reply served at each of OpenAI's price tiers is billed at against the standard
+# row. iterate asks for the standard tier; a project set to Fast is billed at the
+# model's own Fast row where the price page lists it, else at the dearest Fast row the
+# page lists (gpt-5.5's). Ultrafast, and any tier iterate does not know, at the dearest
+# rate any row lists.
+STANDARD_TIERS = ("default", "auto", "standard")
+FAST_TIERS = ("priority", "fast")
+FAST_RATE = 2.5
+FLEX_RATE = 0.5
+DEAREST_TIER_RATE = 6.0
+
+
+def tier_rate(tier: str | None, *, fast: float | None = None) -> float:
+    """The rate a reply the provider says it served at ``tier`` is billed at, against
+    the standard row; ``fast`` is the model's own Fast row over its standard one."""
+    if tier is None or tier in STANDARD_TIERS:
+        return 1.0
+    if tier in FAST_TIERS:
+        return fast if fast is not None else FAST_RATE
+    if tier == "flex":
+        return FLEX_RATE
+    return DEAREST_TIER_RATE
+
+
+def unknown_tier(tier: str | None) -> bool:
+    """A tier iterate neither asks for nor prices from a row of its own."""
+    return tier is not None and tier not in (*STANDARD_TIERS, *FAST_TIERS, "flex")
+
+
 def pass_fits(spent: float, room: float, calls: int, each: float, cap: float) -> bool:
     """Pass admission's one test, shared with the check made before a run starts so the
     two never disagree by a rounding: what is spent, room for the calls in flight and the
@@ -718,4 +747,6 @@ __all__ = [
     "shape_for",
     "share_of",
     "small_money",
+    "tier_rate",
+    "unknown_tier",
 ]

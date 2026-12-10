@@ -132,6 +132,8 @@ def _stopped(result: Any, tmp_path: Path) -> str:
 
 
 _OLLAMA = ["--providers", "ollama"]
+# OpenAI's models that think, in the saved list: left out where a test is of gpt-4.x alone.
+_OPENAI_THINKERS = ("gpt-6-luna", "gpt-5.4-mini", "o3")
 
 
 # ─── when a run picks ─────────────────────────────────────────────────────────
@@ -900,7 +902,11 @@ def test_a_paid_screen_with_no_tuning_budget_is_refused_with_its_estimate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     result, built, _ = _screen(
-        tmp_path, monkeypatch, ["--providers", "openai"], env={"OPENAI_API_KEY": "sk-o"}
+        tmp_path,
+        monkeypatch,
+        ["--providers", "openai"],
+        env={"OPENAI_API_KEY": "sk-o"},
+        lists={"without": _OPENAI_THINKERS},
     )
     text = _refused(result, tmp_path)
     assert "a run that picks its model asks each of 4 candidates on 24 training records" in text
@@ -924,6 +930,7 @@ def test_the_serving_floor_leaves_out_a_model_for_free(
         monkeypatch,
         ["--providers", "openai", "--tuning-budget", "5", "--serving-budget", "30"],
         env={"OPENAI_API_KEY": "sk-o"},
+        lists={"without": _OPENAI_THINKERS},
     )
     text = " ".join(_plain(result.output).split())
     assert result.exit_code == 0, result.output
@@ -1910,3 +1917,64 @@ def test_setup_and_config_say_a_run_with_no_target_model_sends_records_to_each_p
         "the ones served at --target-base-url when it is given, and only this provider gets "
         "records; one --target-model pins that model here."
     ) in helped
+
+
+# ─── OpenAI's models that think (v0.7 Day 10) ────────────────────────────────
+
+
+def test_openais_models_that_think_are_screened_at_their_starting_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The reasoning leave-out is lifted: each is probed at its own start, effort none
+    with temperature 0 and a forced tool where it turns thinking off, its lowest level
+    with room for 512 where it cannot, and the screen's estimate sizes the second at an
+    answer that thinks first."""
+    probe = {name: _ProbeClient(model=name) for name in ("gpt-6-luna", "gpt-5.4-mini", "o3")}
+    result, built, text = _screen(
+        tmp_path,
+        monkeypatch,
+        ["--providers", "openai", "--tuning-budget", "5"],
+        env={"OPENAI_API_KEY": "sk-o"},
+        models=_Models(**probe),
+    )
+    assert result.exit_code == 0, result.output
+    assert "later version" not in text
+    assert "reasoning model" not in text
+    probed = _probes(built, 7)
+    assert {"gpt-6-luna", "gpt-5.4-mini", "o3"} <= set(probed)
+    luna = probe["gpt-6-luna"].requests[0]
+    assert (luna["temperature"], luna["max_tokens"]) == (0.0, 64)
+    o3 = probe["o3"].requests[0]
+    assert (o3["temperature"], o3["max_tokens"]) == (None, 512)
+
+
+class _Dwindling(_ProbeClient):
+    """A Groq model whose key has requests in plenty at its probe and 5 left once the
+    screen has asked it more."""
+
+    def chat(self, messages: Any, *, tools: Any = None, **kwargs: Any) -> Any:
+        reply = super().chat(messages, tools=tools, **kwargs)
+        left = 1_000_000 if len(self.requests) == 1 else 5
+        return reply.model_copy(update={"requests_left": left})
+
+
+class _DwindlingModels(_Models):
+    def __call__(self, backend: str, *, model: str, api_key: str | None, **kw: Any) -> Any:
+        self.clients.setdefault(model, _Dwindling(model=model))
+        return super().__call__(backend, model=model, api_key=api_key, **kw)
+
+
+def test_the_requests_left_line_reads_what_the_screen_left_not_the_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The screen's calls spend the same daily limit the probe read before them."""
+    result, _, _ = _screen(
+        tmp_path,
+        monkeypatch,
+        ["--target-backend", "groq", "--tuning-budget", "5"],
+        models=_DwindlingModels(),
+        env={"GROQ_API_KEY": "gsk-own"},
+    )
+    text = _screened(result, tmp_path)
+    assert "model screen: " in text
+    assert "groq says this key has 5 requests left today" in text

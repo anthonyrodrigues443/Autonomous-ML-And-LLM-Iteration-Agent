@@ -649,3 +649,27 @@ def test_every_model_is_asked_on_its_passes_in_candidate_order() -> None:
     )
     assert seen == [("a", "first"), ("b", "first"), ("a", "check"), ("b", "check")]
     assert out.paired == 10
+
+
+class _Counted(_Model):
+    """A Groq model whose pass replies say how many requests its key has left today:
+    ``left`` in turn, one per pass."""
+
+    def __init__(self, answer: Callable[[int], str], left: list[int]) -> None:
+        super().__init__(answer)
+        self.left = iter(left)
+
+    def __call__(self, prompt: Prompt, rows: Sequence[dict[str, Any]], **kw: Any) -> list[str]:
+        got = super().__call__(prompt, rows, **kw)
+        if kw.get("stats") is not None:
+            kw["stats"].requests_left = next(self.left)
+        return got
+
+
+def test_each_model_keeps_the_fewest_requests_left_its_passes_said() -> None:
+    """The run's line for Groq's daily limit reads this, after the screen's calls."""
+    first = _Counted(_right, [40, 30])
+    second = _Counted(_wrong_on(1), [30, 45])
+    out = _run([_entrant("a", first), _entrant("b", second)])
+    left = {s.name: s.requests_left for s in out.standings}
+    assert left == {"a": 30, "b": 30}

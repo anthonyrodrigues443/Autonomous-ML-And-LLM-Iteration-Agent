@@ -97,7 +97,7 @@ def _run(
             "INSERT INTO answers VALUES (?, ?)", (_key(scope, model, PROMPT, text, filed), answer)
         )
     conn.execute(
-        "INSERT INTO tuning_spend VALUES ('t', ?, ?, ?, 0, 0, NULL)", (scope, model, len(answered))
+        "INSERT INTO tuning_spend (run, scope, model, requests, prompt_tokens, completion_tokens, usd) VALUES ('t', ?, ?, ?, 0, 0, NULL)", (scope, model, len(answered))
     )
     conn.commit()
     conn.close()

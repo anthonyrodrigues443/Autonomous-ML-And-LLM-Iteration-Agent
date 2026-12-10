@@ -339,7 +339,7 @@ def test_a_claude_that_thinks_by_default_is_turned_off_and_takes_no_temperature(
     rules = rules_for_run("anthropic", model, card=card(model))
 
     assert rules.thinking_off == "disabled"
-    assert rules.takes_temperature is False
+    assert rules.temperature == "never"
     assert rules.efforts == ("low", "medium", "high", "xhigh", "max")
     assert rules.max_output == 128_000
 
@@ -348,7 +348,7 @@ def test_haiku_4_5_needs_no_thinking_turned_off_and_takes_no_temperature_either(
     rules = rules_for_run("anthropic", "claude-haiku-4-5", card=card("claude-haiku-4-5"))
 
     assert rules.thinking_off == "not_needed"
-    assert rules.takes_temperature is False
+    assert rules.temperature == "never"
     assert rules.efforts == ()
 
 
@@ -363,14 +363,14 @@ def test_every_other_provider_takes_temperature_and_needs_nothing_turned_off(
 ) -> None:
     assert rules_for_run(provider, "any-model") == ModelRules()
     assert ModelRules().thinking_off == "not_needed"
-    assert ModelRules().takes_temperature is True
+    assert ModelRules().temperature == "always"
     assert ModelRules().levels_known is False
 
 
 def test_ollama_takes_temperature_and_its_thinking_is_turned_off() -> None:
     rules = rules_for_run("ollama", "qwen3:8b")
 
-    assert (rules.thinking_off, rules.takes_temperature) == ("disabled", True)
+    assert (rules.thinking_off, rules.temperature) == ("disabled", "always")
 
 
 def test_rules_for_claude_say_where_they_came_from() -> None:
@@ -410,7 +410,7 @@ def test_no_flags_on_a_claude_that_thinks_turns_thinking_off_and_sends_no_temper
 def test_a_model_whose_lowest_setting_is_between_tools_gets_it_with_a_strict_auto_tool() -> None:
     """It thinks between tool calls, so a forced tool is not taken, and with the tool its
     own to call it gets the room a model that thinks first gets."""
-    rules = ModelRules(thinking_off="between_tools", takes_temperature=False)
+    rules = ModelRules(thinking_off="between_tools", temperature="never")
 
     settings = resolve(AskedSettings(), rules, default_cap=64, think_cap=THINK_CAP)
 
@@ -424,7 +424,7 @@ def test_a_model_whose_lowest_setting_is_between_tools_gets_it_with_a_strict_aut
 
 
 def test_a_between_tools_model_gets_the_free_text_room_on_free_text() -> None:
-    rules = ModelRules(thinking_off="between_tools", takes_temperature=False)
+    rules = ModelRules(thinking_off="between_tools", temperature="never")
 
     settings = resolve(AskedSettings(), rules, default_cap=512, think_cap=THINK_CAP_FREE_TEXT)
 
@@ -432,7 +432,7 @@ def test_a_between_tools_model_gets_the_free_text_room_on_free_text() -> None:
 
 
 def test_a_between_tools_model_takes_the_cap_the_flag_gives() -> None:
-    rules = ModelRules(thinking_off="between_tools", takes_temperature=False)
+    rules = ModelRules(thinking_off="between_tools", temperature="never")
 
     settings = resolve(AskedSettings(max_tokens=64), rules, default_cap=64, think_cap=THINK_CAP)
 
@@ -494,16 +494,19 @@ def test_effort_none_is_taken_and_is_the_same_as_no_effort() -> None:
 
 
 @pytest.mark.parametrize("effort", [e for e in EFFORTS if e != "none"])
-def test_every_effort_above_none_is_refused_in_the_plans_words(effort: str) -> None:
+def test_every_effort_above_none_is_refused_on_a_model_with_no_levels_known(effort: str) -> None:
     with pytest.raises(SettingsRefused) as refused:
         resolve(AskedSettings(effort=effort), ModelRules(), default_cap=64, think_cap=THINK_CAP)
 
-    assert str(refused.value) == f"--target-effort {effort}: only none is taken for now"
+    assert str(refused.value) == (
+        f"--target-effort {effort}: no effort level of this model is known to iterate, so "
+        "only none is taken"
+    )
 
 
 @pytest.mark.parametrize("effort", ["minimal", "None", ""])
 def test_an_effort_iterate_does_not_know_is_refused_the_same_way(effort: str) -> None:
-    with pytest.raises(SettingsRefused, match="only none is taken for now"):
+    with pytest.raises(SettingsRefused, match="so only none is taken"):
         resolve(AskedSettings(effort=effort), ModelRules(), default_cap=64, think_cap=THINK_CAP)
 
 
@@ -641,7 +644,7 @@ def test_a_forced_tool_refused_moves_to_a_strict_auto_tool_with_the_think_cap(
 ) -> None:
     from iterate.core.call_settings import tool_left_to_model
 
-    rules = ModelRules(thinking_off="disabled", takes_temperature=False, max_output=128_000)
+    rules = ModelRules(thinking_off="disabled", temperature="never", max_output=128_000)
     asked = AskedSettings(max_tokens=flag)
     forced = resolve(asked, rules, default_cap=64, think_cap=THINK_CAP)
 
@@ -654,7 +657,7 @@ def test_a_forced_tool_refused_moves_to_a_strict_auto_tool_with_the_think_cap(
 def test_a_think_cap_over_what_the_model_writes_is_refused_when_the_tool_moves_to_auto() -> None:
     from iterate.core.call_settings import tool_left_to_model
 
-    rules = ModelRules(thinking_off="disabled", takes_temperature=False, max_output=256)
+    rules = ModelRules(thinking_off="disabled", temperature="never", max_output=256)
     forced = resolve(AskedSettings(), rules, default_cap=64, think_cap=THINK_CAP)
 
     with pytest.raises(SettingsRefused) as refused:
@@ -689,7 +692,7 @@ def test_a_cap_above_what_the_record_says_the_model_writes_is_refused() -> None:
 
 
 def test_an_effort_on_a_model_with_no_adaptive_thinking_is_sent_alone() -> None:
-    rules = ModelRules(efforts=("low", "medium", "high"), takes_temperature=False, levels_known=True)
+    rules = ModelRules(efforts=("low", "medium", "high"), temperature="never", levels_known=True)
 
     settings = resolve(AskedSettings(effort="medium"), rules, default_cap=64, think_cap=THINK_CAP)
 
@@ -697,7 +700,7 @@ def test_an_effort_on_a_model_with_no_adaptive_thinking_is_sent_alone() -> None:
 
 
 def test_a_model_that_cannot_stop_thinking_and_lists_no_level_thinks_with_none_named() -> None:
-    rules = ModelRules(thinking_off="cannot", takes_temperature=False, levels_known=True)
+    rules = ModelRules(thinking_off="cannot", temperature="never", levels_known=True)
 
     settings = resolve(AskedSettings(), rules, default_cap=64, think_cap=THINK_CAP)
 

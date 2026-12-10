@@ -15,12 +15,13 @@ from __future__ import annotations
 import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 import httpx
 
+from iterate.core.call_settings import EFFORTS, Thinks
 from iterate.core.prices import today
 from iterate.schemas.serving import Host
 
@@ -44,6 +45,11 @@ PAGES: dict[str, str] = {
 MODEL_PAGES: dict[str, str] = {
     "openai": "https://developers.openai.com/api/docs/models/{model}.md",
     "groq": "https://console.groq.com/docs/model/{model}.md",
+}
+# The pages a provider says which of its models think on, and at which levels.
+REASONING_PAGES: dict[str, str] = {
+    "groq": "https://console.groq.com/docs/reasoning.md",
+    "together": "https://docs.together.ai/docs/inference/chat/reasoning.md",
 }
 # Pages fetched at once when a run prices every model it lists.
 _FETCHERS = 8
@@ -173,7 +179,10 @@ def read_all(
 @dataclass(frozen=True)
 class ModelPage:
     """What a model's own docs page says of it. None where the page does not say, or
-    could not be read (``unread`` says why)."""
+    could not be read (``unread`` says why). ``efforts`` are the levels its effort
+    sentence lists, lowest first and none left out; ``takes_none`` whether it lists none
+    or says the API rejects it; ``pro`` a model the page says may take several minutes
+    a request."""
 
     reasons_first: bool | None = None
     moderation: bool | None = None
@@ -181,6 +190,38 @@ class ModelPage:
     chat_completions: bool | None = None
     limited: bool = False
     unread: str | None = None
+    responses: bool | None = None
+    efforts: tuple[str, ...] = ()
+    takes_none: bool | None = None
+    default_effort: str | None = None
+    max_output: int | None = None
+    pro: bool = False
+    url: str = ""
+
+    def thinks(self) -> Thinks | None:
+        """How the model thinks, as the page says; None where the page says nothing of
+        it or could not be read."""
+        if self.unread is not None or self.reasons_first is None:
+            return None
+        return Thinks(
+            reasons=self.reasons_first,
+            efforts=self.efforts,
+            takes_none=self.takes_none,
+            default=self.default_effort,
+            max_output=self.max_output,
+            listed=bool(self.efforts),
+            source=self.url or "the model's page",
+        )
+
+
+@dataclass(frozen=True)
+class Tiers:
+    """What a model's replies cost off its standard row: its Fast row over its
+    standard one, and the price a million tokens written to its prompt cache are
+    billed at. None where the price page has no such row."""
+
+    fast_rate: float | None = None
+    usd_per_1m_cache_write: float | None = None
 
 
 def model_page_for(provider: str, model: str) -> str | None:
@@ -212,9 +253,10 @@ def read_model_pages(
         try:
             text = found.get(url)
         except NoLivePrice as exc:
-            read[model] = ModelPage(unread=str(exc))
+            read[model] = ModelPage(unread=str(exc), url=url)
             continue
-        read[model] = _MODEL_PAGE_READERS.get(provider, _no_facts)(text)
+        page = _MODEL_PAGE_READERS.get(provider, _no_facts)(text)
+        read[model] = replace(page, url=url)
     return read
 
 
@@ -223,21 +265,69 @@ def _no_facts(text: str) -> ModelPage:
 
 
 def _openai_page(text: str) -> ModelPage:
-    endpoints = None
+    endpoints: dict[str, bool] = {}
     for table in _tables(_section(text, "## Endpoints")):
         for row in table[1:]:
-            if row and row[0].lower() == "chat completions" and len(row) > 2:
-                endpoints = row[2].lower() == "supported"
+            if len(row) > 2:
+                endpoints[row[0].lower()] = row[2].lower() == "supported"
     features = _section(text, "## Supported features")
+    efforts, takes_none, default = effort_sentence(text)
+    most = re.search(r"([0-9][0-9,]*) max output tokens", text)
     return ModelPage(
         reasons_first="reasoning token support" in text.lower(),
         tool_use="function_calling" in features if features else None,
-        chat_completions=endpoints,
+        chat_completions=endpoints.get("chat completions"),
+        responses=endpoints.get("responses"),
+        efforts=efforts,
+        takes_none=takes_none,
+        default_effort=default,
+        max_output=int(most.group(1).replace(",", "")) if most else None,
+        pro="may take several minutes" in " ".join(text.lower().split()),
     )
+
+
+_LEVEL = re.compile(r"\b(none|minimal|low|medium|high|xhigh|max)\b`?(\s*\(default\))?")
+
+
+def effort_sentence(text: str) -> tuple[tuple[str, ...], bool | None, str | None]:
+    """The levels an OpenAI model page's effort sentence lists, lowest first and none
+    left out, whether it takes none, and its default: the page words it many ways, a
+    sentence broken across lines among them. A page that says only that the API rejects
+    none lists no level and takes no none."""
+    sentences = [
+        sentence
+        for paragraph in re.split(r"\n\s*\n", text)
+        for sentence in re.split(r"(?<=[.!?])\s+", " ".join(paragraph.split()))
+    ]
+    for sentence in sentences:
+        lowered = sentence.lower()
+        if "reasoning.effort" not in lowered or "support" not in lowered:
+            continue
+        after = sentence[lowered.index("support") :]
+        found = [(m.group(1), bool(m.group(2))) for m in _LEVEL.finditer(after)]
+        named = [level for level, _ in found]
+        if not named:
+            continue
+        default = next((level for level, marked in found if marked), None)
+        if default is None and len(named) == 1:
+            default = named[0]
+        levels = tuple(level for level in EFFORTS if level != "none" and level in named)
+        return levels, "none" in named, default if default in EFFORTS else None
+    if any(
+        "reject" in s.lower() and "none" in s.lower() and "effort" in s.lower() for s in sentences
+    ):
+        return (), False, None
+    return (), None, None
 
 
 def _groq_page(text: str) -> ModelPage:
     lines = text.splitlines()
+    most: int | None = None
+    for at, line in enumerate(lines):
+        if line.strip().upper() == "MAX OUTPUT TOKENS":
+            said = next((rest.strip() for rest in lines[at + 1 :] if rest.strip()), "")
+            if re.fullmatch(r"[0-9][0-9,]*", said):
+                most = int(said.replace(",", ""))
     for at, line in enumerate(lines):
         if line.strip().upper() != "CAPABILITIES":
             continue
@@ -247,8 +337,82 @@ def _groq_page(text: str) -> ModelPage:
             reasons_first="reasoning" in named,
             moderation="content moderation" in named,
             tool_use="tool use" in named,
+            max_output=most,
         )
-    return ModelPage()
+    return ModelPage(max_output=most)
+
+
+def groq_thinking(text: str) -> dict[str, Thinks]:
+    """The models Groq's reasoning page lists, each with the reasoning_effort values its
+    table takes: none among them is thinking that can be turned off."""
+    source = REASONING_PAGES["groq"]
+    found: dict[str, Thinks] = {}
+    for table in _tables(_section(text, "## [Supported Models](#supported-models)")):
+        name = _column(table[0], "Model ID")
+        if name is None:
+            continue
+        for row in table[1:]:
+            if len(row) > name and row[name]:
+                found[row[name]] = Thinks(reasons=True, source=source)
+    lines = text.splitlines()
+    for at, line in enumerate(lines):
+        if not line.startswith("### [Options for Reasoning Effort"):
+            continue
+        body = _section("\n".join(lines[at:]), line.strip())
+        intro = body.split("|", 1)[0]
+        models = re.findall(r"console\.groq\.com/docs/model/([A-Za-z0-9._/-]+?)\)", intro)
+        options: list[str] = []
+        default: str | None = None
+        for table in _tables(body):
+            for row in table[1:]:
+                option = row[0].replace("\\", "").strip("` ").lower() if row else ""
+                options.append(option)
+                if len(row) > 1 and "this is the default" in row[1].lower():
+                    default = option
+        for model in models:
+            found[model] = Thinks(
+                reasons=True,
+                efforts=tuple(level for level in EFFORTS if level != "none" and level in options),
+                takes_none="none" in options,
+                default=default,
+                listed=True,
+                source=source,
+            )
+    return found
+
+
+def together_thinking(text: str) -> dict[str, Thinks]:
+    """The serverless models Together's reasoning page names: a hybrid turns its
+    thinking on or off, a reasoning-only one cannot turn it off, and a model the
+    reasoning-effort section names takes the levels it lists."""
+    source = REASONING_PAGES["together"]
+    found: dict[str, Thinks] = {}
+    for table in _tables(_section(text, "## Supported models")):
+        name, kind = _column(table[0], "API string"), _column(table[0], "Type")
+        if name is None or kind is None:
+            continue
+        for row in table[1:]:
+            if len(row) <= max(name, kind):
+                continue
+            model = row[name].strip("`")
+            hybrid = row[kind].lower().startswith("hybrid")
+            found[model] = Thinks(reasons=True, takes_none=hybrid, listed=True, source=source)
+    effort = _section(text, "## Reasoning effort")
+    named = re.findall(r'model[=:]\s*"([^"]+)"', effort)
+    for display, levels in re.findall(r"([A-Za-z0-9._-]+) accepts ([^.]*?)\.(?:\s|$)", effort):
+        matched = next((m for m in named if m.lower().endswith(f"/{display.lower()}")), None)
+        if matched is None:
+            continue
+        listed = re.findall(r'"(\w+)"', levels)
+        found[matched] = Thinks(
+            reasons=True,
+            efforts=tuple(level for level in EFFORTS if level != "none" and level in listed),
+            # Together's pages do not say; its other hybrids turn off with the same switch.
+            takes_none=True,
+            listed=True,
+            source=source,
+        )
+    return found
 
 
 def _anthropic_page(text: str) -> ModelPage:
@@ -436,21 +600,89 @@ def _anthropic(text: str, model: str, url: str) -> tuple[float, float]:
     return _priced(usd_in, usd_out, model, url)
 
 
-def _openai(text: str, model: str, url: str) -> tuple[float, float]:
-    # The standard tier only: Batch, Flex and the rest list the same names at other rates.
-    for table in _tables(_section(text, "### Standard pricing data")):
-        header = table[0]
-        name = _column(header, "Model")
-        given = _column(header, "Input", "Short context input")
-        answered = _column(header, "Output", "Short context output")
-        if name is None or given is None or answered is None:
+def _openai_row(text: str, heading: str, model: str) -> dict[str, str] | None:
+    """The model's row of one of the price page's tier tables, by column name."""
+    for table in _tables(_section(text, heading)):
+        header = [cell.lower() for cell in table[0]]
+        name = _column(table[0], "Model")
+        if name is None:
             continue
         for row in table[1:]:
-            if len(row) <= max(name, given, answered):
+            if len(row) <= name:
                 continue
             if re.sub(r"\s*\(.*\)\s*$", "", row[name]).lower() == model.lower():
-                return _priced(_dollars(row[given]), _dollars(row[answered]), model, url)
-    raise NotListed(f"{url} does not list {model} at the standard tier")
+                cells = [*row, *[""] * (len(header) - len(row))][: len(header)]
+                return dict(zip(header, cells, strict=True))
+    return None
+
+
+def _cell(row: dict[str, str], *names: str) -> float | None:
+    for name in names:
+        if name in row:
+            return _dollars(row[name])
+    return None
+
+
+def _openai(text: str, model: str, url: str) -> tuple[float, float]:
+    # The standard tier only: Batch, Flex and the rest list the same names at other rates.
+    row = _openai_row(text, "### Standard pricing data", model)
+    if row is None:
+        raise NotListed(f"{url} does not list {model} at the standard tier")
+    return _priced(
+        _cell(row, "input", "short context input"),
+        _cell(row, "output", "short context output"),
+        model,
+        url,
+    )
+
+
+def openai_tiers(text: str, model: str) -> Tiers:
+    """The model's Fast row over its standard row, the dearer of in and out so a reply
+    served Fast is never counted under, and its 30-minute cache-write price, from
+    OpenAI's price page."""
+    standard = _openai_row(text, "### Standard pricing data", model)
+    if standard is None:
+        return Tiers()
+    fast = _openai_row(text, "### Fast pricing data", model)
+    rate: float | None = None
+    if fast is not None:
+        ratios = [
+            mine / theirs
+            for names in (("input", "short context input"), ("output", "short context output"))
+            if (mine := _cell(fast, *names)) is not None
+            and (theirs := _cell(standard, *names)) is not None
+            and theirs > 0
+        ]
+        rate = round(max(ratios), 4) if ratios else None
+    return Tiers(fast_rate=rate, usd_per_1m_cache_write=_cell(standard, "short context 30m write"))
+
+
+def read_tiers(
+    provider: str, models: Iterable[str], *, pages: Pages | None = None
+) -> dict[str, Tiers]:
+    """Every model's Fast rate and cache-write price, read from the price page it is
+    priced from; empty rows where the provider has none or the page cannot be read."""
+    named = list(dict.fromkeys(models))
+    if provider != "openai":
+        return dict.fromkeys(named, Tiers())
+    try:
+        text = (pages or Pages()).get(PAGES[provider])
+    except NoLivePrice:
+        return dict.fromkeys(named, Tiers())
+    return {model: openai_tiers(text, model) for model in named}
+
+
+def read_thinking(provider: str, *, pages: Pages | None = None) -> dict[str, Thinks]:
+    """The models a provider's reasoning page names, each as it thinks; empty where the
+    provider has no such page or it cannot be read."""
+    reader = {"groq": groq_thinking, "together": together_thinking}.get(provider)
+    url = REASONING_PAGES.get(provider)
+    if reader is None or url is None:
+        return {}
+    try:
+        return reader((pages or Pages()).get(url))
+    except NoLivePrice:
+        return {}
 
 
 def _groq(text: str, model: str, url: str) -> tuple[float, float]:
@@ -516,17 +748,25 @@ _PARSERS: dict[str, Callable[[str, str, str], tuple[float, float]]] = {
 __all__ = [
     "MODEL_PAGES",
     "PAGES",
+    "REASONING_PAGES",
     "ModelPage",
     "NoLivePrice",
     "NotListed",
     "PageUnreadable",
     "Pages",
+    "Tiers",
     "TogetherRow",
+    "effort_sentence",
     "groq_preview",
+    "groq_thinking",
     "model_page_for",
+    "openai_tiers",
     "page_for",
     "read",
     "read_all",
     "read_model_pages",
+    "read_thinking",
+    "read_tiers",
     "together_chat",
+    "together_thinking",
 ]
