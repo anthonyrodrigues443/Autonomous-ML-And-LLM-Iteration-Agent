@@ -126,9 +126,9 @@ def test_with_no_probe_a_claude_prompt_is_sized_at_its_most_as_the_tuning_spend_
     )
 
     assert other.tokens_in == 100
-    assert claude.tokens_in == pytest.approx(100 * 1.35 + 804)
+    assert claude.tokens_in == pytest.approx(100 * 1.5 + 804)
     assert claude.basis == [
-        "about 939 tokens in and 8 out per record, estimated from the prompt text at "
+        "about 954 tokens in and 8 out per record, estimated from the prompt text at "
         "Claude's densest tokenizer, plus up to 804 tokens of the tool prompt Anthropic adds "
         "to every call, because no holdout record is measured before the run"
     ]

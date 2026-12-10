@@ -94,10 +94,31 @@ def _screen(
     return result, captured, " ".join(_plain(result.output).split())
 
 
+def _probes(built: dict[str, Any], n: int) -> list[str]:
+    """The models the first ``n`` clients were built for: the probes, one at a time,
+    before the screen builds any."""
+    return [m for _, m, _ in built["models"].built[:n]]
+
+
+def _screened(result: Any, tmp_path: Path) -> str:
+    """A run that picked its model and went on: the run folder made, the memory
+    archived, and the run's spend closed once the run ended."""
+    assert result.exit_code == 0, result.output
+    assert (tmp_path / ".iterate" / "runs").exists()
+    conn = sqlite3.connect(tmp_path / ".iterate" / "prompt-answers.db")
+    try:
+        closed = conn.execute("SELECT closed_at FROM tuning_runs").fetchall()
+    finally:
+        conn.close()
+    assert len(closed) == 1
+    assert closed[0][0] is not None
+    return " ".join(_plain(result.output).split())
+
+
 def _stopped(result: Any, tmp_path: Path) -> str:
-    """A run stopped once its probes were made: no run folder, the memory where it was,
-    and the run's spend closed."""
-    assert result.exit_code == 1, result.output
+    """A run stopped once its probes or its screen were made: no run folder, the
+    memory where it was, and the run's spend closed."""
+    assert result.exit_code != 0, result.output
     assert not (tmp_path / ".iterate" / "runs").exists()
     assert sorted(p.name for p in tmp_path.glob("m*")) == ["m.db"]
     conn = sqlite3.connect(tmp_path / ".iterate" / "prompt-answers.db")
@@ -120,7 +141,7 @@ def test_providers_with_no_target_model_screen_the_models_they_serve(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     result, built, text = _screen(tmp_path, monkeypatch, _OLLAMA)
-    _stopped(result, tmp_path)
+    _screened(result, tmp_path)
     assert (
         "model screen: iterate picks the model among the providers you allow (ollama, from --providers)"
         in text
@@ -133,15 +154,19 @@ def test_providers_with_no_target_model_screen_the_models_they_serve(
         "probe of ollama gemma4:12b: 1 call on a training record, 33 tokens out of 64, free" in text
     )
     assert "probe of ollama qwen3:14b: 1 call on a training record" in text
-    assert "the screen that picks among them is not built yet; pin one with --target-model" in text
-    assert "The probes made 2 calls, with no API fees." in text
-    assert [m for _, m, _ in built["models"].built] == ["gemma4:12b", "qwen3:14b"]
-    assert built["loop"].get("target") is None
+    assert (
+        "model screen: the starting prompt on the same 24 training records for each of 2 models"
+        in text
+    )
+    assert "screen of ollama gemma4:12b on the first 24 records: 23 calls, free" in text
+    assert "chosen: ollama gemma4:12b" in text
+    assert _probes(built, 2) == ["gemma4:12b", "qwen3:14b"]
+    assert built["loop"]["target"].name == "prompt ollama/gemma4:12b"
 
 
 def test_a_saved_list_screens_too(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     result, _, text = _screen(tmp_path, monkeypatch, [], saved={"allowed": ["ollama"]})
-    _stopped(result, tmp_path)
+    _screened(result, tmp_path)
     assert "(ollama, saved by iterate setup)" in text
 
 
@@ -149,7 +174,7 @@ def test_with_no_list_saved_the_screen_names_ollama_as_the_default(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     result, _, text = _screen(tmp_path, monkeypatch, ["--target-model", "gemma4:12b,qwen3:14b"])
-    _stopped(result, tmp_path)
+    _screened(result, tmp_path)
     assert "(ollama, the default with no list saved)" in text
 
 
@@ -298,21 +323,21 @@ def test_target_backend_alone_picks_among_its_models_with_no_list_saved(
         ["--model", "gemma4:12b", "--target-backend", "ollama"],
         lists={"where": where},
     )
-    _stopped(result, tmp_path)
+    _screened(result, tmp_path)
     assert (
         "model screen: iterate picks the model among the models ollama serves at "
         "http://localhost:11434 (from --target-backend ollama)"
     ) in text
     assert where == ["ollama http://localhost:11434"]
-    assert [m for _, m, _ in built["models"].built] == ["gemma4:12b", "qwen3:14b"]
+    assert _probes(built, 2) == ["gemma4:12b", "qwen3:14b"]
     assert (
-        "records go to 1 provider before the model is chosen: ollama, 1 training record to "
+        "records go to 1 provider before the model is chosen: ollama, 24 training records to "
         "each of its 2 models, the label never sent. The holdout goes only to the model "
         "chosen. Pin one with --target-model"
     ) in text
     assert "narrow with --providers" not in text
     assert "to let iterate pick the model" not in text
-    assert "the screen that picks among them is not built yet" in text
+    assert "chosen: ollama gemma4:12b" in text
 
 
 def test_target_backend_alone_narrows_a_saved_list_to_its_one_provider(
@@ -353,7 +378,7 @@ def test_target_backend_alone_with_providers_narrows_them_too(
         env={"DEEPSEEK_API_KEY": "sk-d"},
         lists={"where": where},
     )
-    _stopped(result, tmp_path)
+    _screened(result, tmp_path)
     assert where == ["ollama http://localhost:11434"]
     assert "(from --target-backend ollama)" in text
 
@@ -436,7 +461,7 @@ def test_target_backend_alone_never_takes_the_harness_model_or_its_key(
         ],
         env={"GROQ_API_KEY": "gsk-own", "ITERATE_MODEL": "model-from-the-environment"},
     )
-    _stopped(result, tmp_path)
+    _screened(result, tmp_path)
     assert "model screen: iterate picks the model among the models groq serves at " in text
     built_with = built["models"].built
     assert built_with
@@ -511,7 +536,7 @@ def test_target_backend_alone_lists_at_the_address_saved_for_it(
         },
         lists={"where": where},
     )
-    _stopped(result, tmp_path)
+    _screened(result, tmp_path)
     assert where == ["ollama http://under-test:11434"]
     assert "among the models ollama serves at http://under-test:11434" in text
 
@@ -529,13 +554,13 @@ def test_target_backend_with_target_base_url_lists_the_models_served_there(
         ],
         lists={"where": where},
     )
-    _stopped(result, tmp_path)
+    _screened(result, tmp_path)
     assert where == ["ollama http://gpu-box:11434"]
     assert (
         "model screen: iterate picks the model among the models ollama serves at "
         "http://gpu-box:11434 (from --target-backend ollama)"
     ) in text
-    assert built["models"].at == ["http://gpu-box:11434", "http://gpu-box:11434"]
+    assert set(built["models"].at) == {"http://gpu-box:11434"}
 
 
 def test_a_server_you_run_lists_its_models_at_its_address_and_one_left_goes_on(
@@ -579,7 +604,7 @@ def test_target_backend_and_names_narrow_to_that_provider_at_its_address(
         saved={"allowed": ["deepseek", "ollama"]},
         lists={"where": where},
     )
-    _stopped(result, tmp_path)
+    _screened(result, tmp_path)
     assert where == ["ollama http://gpu-box:11434"]
     assert "(from --target-backend ollama), narrowed to gemma4:12b, qwen3:14b" in text
 
@@ -835,7 +860,7 @@ def test_a_provider_with_no_key_is_left_out_with_a_line(
         ["--providers", "ollama,openai"],
         lists={"asked": asked},
     )
-    _stopped(result, tmp_path)
+    _screened(result, tmp_path)
     assert "openai left out: no key, set OPENAI_API_KEY" in text
     assert asked == []
 
@@ -888,7 +913,7 @@ def test_a_free_screen_needs_no_tuning_budget(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     result, _, _ = _screen(tmp_path, monkeypatch, _OLLAMA)
-    _stopped(result, tmp_path)
+    _screened(result, tmp_path)
 
 
 def test_the_serving_floor_leaves_out_a_model_for_free(
@@ -985,10 +1010,10 @@ def test_the_notice_names_every_provider_that_gets_records_and_how_many(
         ["--providers", "ollama,deepseek", "--tuning-budget", "2"],
         env={"DEEPSEEK_API_KEY": "sk-d"},
     )
-    _stopped(result, tmp_path)
+    _screened(result, tmp_path)
     assert (
-        "records go to 2 providers before the model is chosen: ollama, 1 training record to "
-        "each of its 2 models; deepseek, 1 training record to each of its 2 models, the label "
+        "records go to 2 providers before the model is chosen: ollama, 24 training records to "
+        "each of its 2 models; deepseek, 24 training records to each of its 2 models, the label "
         "never sent. The holdout goes only to the model chosen. Pin one with --target-model, "
         "or narrow with --providers"
     ) in text
@@ -1176,37 +1201,41 @@ def test_the_measured_fit_counts_what_the_probes_spent(
         ["--providers", "deepseek", "--tuning-budget", "2"],
         env={"DEEPSEEK_API_KEY": "sk-d"},
     )
-    _stopped(result, tmp_path)
+    _screened(result, tmp_path)
     probes = (120 * 0.3 + 33 * 1.2) / 1e6 + (120 * 1.32 + 33 * 3.96) / 1e6
     assert fits[0] == (0.0, False)
     assert fits[1][1] is True
     assert fits[1][0] == pytest.approx(probes)
 
 
-def test_the_interim_stop_shows_each_model_left_and_closes_the_spend(
+def test_a_paid_screen_counts_each_model_at_its_own_price_and_a_tie_goes_to_the_cheaper(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    result, _, _ = _screen(
+    result, built, _ = _screen(
         tmp_path,
         monkeypatch,
         ["--providers", "deepseek", "--tuning-budget", "2"],
         env={"DEEPSEEK_API_KEY": "sk-d"},
     )
-    text = _stopped(result, tmp_path)
-    assert "2 models are left after the probes:" in text
-    assert "deepseek deepseek-flash ($0.3/$1.2 per 1M): probe 33 tokens out of 64, $" in text
-    assert "a month" in text
-    assert "The probes made 2 calls, $" in text
+    text = _screened(result, tmp_path)
     rows = (
         sqlite3.connect(tmp_path / ".iterate" / "prompt-answers.db")
         .execute("SELECT model, requests, usd FROM tuning_spend ORDER BY model")
         .fetchall()
     )
-    assert [(m, n) for m, n, _ in rows] == [("deepseek-flash", 1), ("deepseek-v4-pro", 1)]
-    # Each probe is priced at its own model's row.
+    # Each model's probe and the other 23 records of the base sample, every reply priced
+    # at its own model's row.
+    assert [(m, n) for m, n, _ in rows] == [("deepseek-flash", 24), ("deepseek-v4-pro", 24)]
     flash, pro = (usd for _, _, usd in rows)
-    assert flash == pytest.approx((120 * 0.3 + 33 * 1.2) / 1e6)
-    assert pro == pytest.approx((120 * 1.32 + 33 * 3.96) / 1e6)
+    assert flash == pytest.approx(24 * (120 * 0.3 + 33 * 1.2) / 1e6)
+    assert pro == pytest.approx(24 * (120 * 1.32 + 33 * 3.96) / 1e6)
+    # Both answer every record alike: the cheaper to serve wins the tie.
+    assert "chosen: deepseek deepseek-flash, 0.5000 on the first 24 records" in text
+    assert "runner-up deepseek deepseek-v4-pro" in text
+    assert "an equal score goes to the cheaper to serve" in text
+    assert "Chosen on score alone: cost only breaks a tie" in text
+    assert built["model"] == "deepseek-flash"
+    assert built["loop"]["target"].name == "prompt deepseek/deepseek-flash"
 
 
 def test_a_paid_single_survivor_goes_on_with_the_estimate_and_its_ledger_row(
@@ -1333,6 +1362,22 @@ def test_a_pinned_run_prints_what_it_printed_before_but_its_memory_name(
     )
 
 
+def test_a_pinned_runs_prompts_yaml_is_what_main_wrote(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """origin/main's prompts.yaml for the Ollama default, kept in tests/fixtures/screen: a
+    pinned run's record gains no screen block and no serving price on v0."""
+    from iterate.adapters.compute import confine
+
+    monkeypatch.setattr(confine, "sandbox_available", lambda: True)
+    result, _ = _prompt_run(
+        tmp_path, monkeypatch, ["--model", "gemma4:12b"], probe_client=_ProbeClient(model="m")
+    )
+    assert result.exit_code == 0, result.output
+    (kept,) = (tmp_path / ".iterate" / "runs").glob("*/prompts.yaml")
+    assert kept.read_text() == (fx.SCREEN / "pinned-main-ollama-default.yaml").read_text()
+
+
 # ─── Claude in a screen ──────────────────────────────────────────────────────
 
 
@@ -1359,13 +1404,13 @@ def test_a_claude_screen_prunes_older_models_on_what_a_record_costs(
         ["--providers", "anthropic", "--tuning-budget", "50"],
         env={"ANTHROPIC_API_KEY": "sk-ant"},
     )
-    text = _stopped(result, tmp_path)
+    text = _screened(result, tmp_path)
     assert "left out before any probe: anthropic claude-opus-4-7: an older opus model: " in text
     assert (
         "left out before any probe: anthropic claude-haiku-4-5-20251001: an older haiku model: claude-haiku-5-5 costs no more"
         in text
     )
-    probed = sorted(m for _, m, _ in built["models"].built)
+    probed = sorted(_probes(built, 7))
     assert probed == sorted(
         [
             "claude-fable-5-2",
@@ -1377,7 +1422,10 @@ def test_a_claude_screen_prunes_older_models_on_what_a_record_costs(
             "claude-sonnet-5",
         ]
     )
-    assert "anthropic, 1 training record to each of its 7 models" in text
+    assert (
+        "anthropic, 24 training records to each of its 7 models, and 1 of them to its free "
+        "token count"
+    ) in text
     assert "anthropic claude-mythos-5-2 ($8/$40 per 1M, limited availability)" in text
 
 
@@ -1409,16 +1457,18 @@ def test_anthropics_free_count_is_sent_the_probes_record_and_said_before_it(
         env={"ANTHROPIC_API_KEY": "sk-ant"},
         models=_Models(**{"claude-haiku-5-5": haiku}),
     )
-    text = _stopped(result, tmp_path)
+    text = _screened(result, tmp_path)
     assert len(sent) == 4
-    assert set(sent) == {request["user"] for request in haiku.requests}
+    # The count is sent the probe's record alone; the screen then asks the base sample.
+    assert set(sent) == {haiku.requests[0]["user"]}
     assert all(said_first)
     assert (
         "Anthropic's free token count gets 1 training record, the one the probes send, to "
         "price a record on each of 2 Claude models, the label never sent"
     ) in text
     assert (
-        "anthropic, 1 training record to each of its 2 models and to its free token count"
+        "anthropic, 24 training records to each of its 2 models, and 1 of them to its free "
+        "token count"
     ) in text
 
 
@@ -1451,7 +1501,7 @@ def test_a_claude_share_is_sized_from_its_count_and_its_request_shape(
         ],
         env={"ANTHROPIC_API_KEY": "sk-ant"},
     )
-    _stopped(result, tmp_path)
+    _screened(result, tmp_path)
     new, old = sized["claude-haiku-5-5"], sized["claude-haiku-4-5-20251001"]
     # Each counted on its own tokenizer, not both at the densest guess.
     assert new["in_factor"] != pytest.approx(old["in_factor"])
@@ -1482,7 +1532,7 @@ def test_a_claude_models_price_row_is_sized_from_its_count(
         ],
         env={"ANTHROPIC_API_KEY": "sk-ant"},
     )
-    _stopped(result, tmp_path)
+    _screened(result, tmp_path)
     rows = {row.model: row.in_factor for row in opened[0]}
     assert rows["claude-haiku-5-5"] is not None
     assert rows["claude-haiku-4-5-20251001"] is not None
@@ -1522,7 +1572,7 @@ def test_a_count_that_fails_keeps_every_claude_model_and_says_so(
         ],
         env={"ANTHROPIC_API_KEY": "sk-ant"},
     )
-    text = _stopped(result, tmp_path)
+    text = _screened(result, tmp_path)
     probed = [m for _, m, _ in built["models"].built]
     assert {"claude-opus-4-5-20251101", "claude-haiku-4-5-20251001", "claude-opus-5"} <= set(probed)
     assert "an older" not in text
@@ -1545,8 +1595,8 @@ def test_claude_models_the_run_names_are_counted_and_none_left_out(
         ],
         env={"ANTHROPIC_API_KEY": "sk-ant"},
     )
-    text = _stopped(result, tmp_path)
-    assert sorted(m for _, m, _ in built["models"].built) == ["claude-opus-4-6", "claude-opus-5"]
+    text = _screened(result, tmp_path)
+    assert sorted(_probes(built, 2)) == ["claude-opus-4-6", "claude-opus-5"]
     assert "an older opus model" not in text
     assert "free token count gets 1 training record" in text
 
@@ -1590,12 +1640,15 @@ def test_the_count_line_names_only_the_claude_models_it_counts(
         env={"ANTHROPIC_API_KEY": "sk-ant"},
         down=("haiku-5-5", "sonnet-5-5"),
     )
-    text = _stopped(result, tmp_path)
+    text = _screened(result, tmp_path)
     assert counted == []
     assert "free token count" not in text
     assert "anthropic claude-haiku-5-5 (not priced)" in text
-    # Billed at no price iterate could read, the probes' calls are not called free.
-    assert "The probes made 2 calls, with no live price to count it." in text
+    # Billed at no price iterate could read, the calls are not called free.
+    assert "anthropic claude-haiku-5-5: 0.5000; 23 calls, no live price; serving not priced" in text
+    assert (
+        "anthropic claude-sonnet-5-5: 0.5000; 23 calls, no live price; serving not priced" in text
+    )
 
 
 def test_settings_a_candidate_refuses_leave_it_out_and_the_rest_go_on(
@@ -1652,13 +1705,15 @@ def test_a_candidate_that_refuses_a_forced_tool_is_asked_auto_once_and_kept(
         ],
         env={"ANTHROPIC_API_KEY": "sk-ant"},
     )
-    text = _stopped(result, tmp_path)
+    text = _screened(result, tmp_path)
     assert (
         "probe: claude-sonnet-5 does not take a forced answer tool (a 400, not billed), so the "
         "run asks it with tool_choice auto and a strict answer tool, up to 512 tokens"
     ) in text
     assert asked.index("claude-sonnet-5:forced") < asked.index("claude-sonnet-5:auto")
-    assert "2 models are left after the probes:" in text
+    # The screen asks it as the probe settled: the forced tool is never sent again.
+    assert asked.count("claude-sonnet-5:forced") == 1
+    assert "screen of anthropic claude-sonnet-5 on the first 24 records: 23 calls" in text
 
 
 def test_the_notice_for_one_model_names_it_alone() -> None:

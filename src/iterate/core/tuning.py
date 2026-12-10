@@ -55,7 +55,8 @@ API_SHAPE = ExperimentShape(
 )
 # The prompts best() asks on the check rows past the sample (low, typical, high): one
 # fresh where the other was checked in an earlier experiment and is cached, both in a
-# run's first experiment, where nothing is cached yet.
+# run's first experiment, even after a screen: its check rows are BASE's, cached only
+# while BASE stays in the session's top 2.
 PROMOTED_PER_EXPERIMENT = (1.0, 1.0, 2.0)
 PROMOTED_IN_FIRST = 2.0
 # An inspect session loads the same preamble, so it can ask too.
@@ -71,10 +72,11 @@ ADDED_RULE_CHARS = 800
 CHARS_PER_TOKEN = 4.0
 # The chat template around every call's text.
 TEMPLATE_TOKENS = 10
-# A Claude call no probe or count has measured: its denser tokenizer at 1.35x the tokens
+# A Claude call no probe or count has measured: its denser tokenizer at 1.5x the tokens
 # of the 4-characters-a-token guess, and the largest tool prompt on the pricing page,
-# 804 tokens (Opus 4.7, a forced tool). Dense text such as tweets counts over it.
-CLAUDE_TOKENIZER_AT_MOST = 1.35
+# 804 tokens (Opus 4.7, a forced tool). Not a strict bound on a whole call: its fixed
+# part, the tool's schema and the template, can count above it.
+CLAUDE_TOKENIZER_AT_MOST = 1.5
 CLAUDE_TOOL_PROMPT_AT_MOST = 804
 
 
@@ -286,6 +288,7 @@ def estimate(
     spent: float = 0.0,
     measured_call: float | None = None,
     dearest_reply: float = 0.0,
+    cached_first: int = 0,
 ) -> TuningEstimate:
     """The run's likely spend from what is in hand before it starts: the starting system
     text, the rendered holdout records every submit is judged on (the loop slice) and the
@@ -294,6 +297,8 @@ def estimate(
     default those of 1,000 training rows or fewer), the probe's answer size and input
     factor, and what the run's ledger holds from the probe: the dollars spent, its average
     call and its dearest reply. ``api_fees`` picks the experiment's shape (`shape_for`).
+    ``cached_first`` is how many of the first experiment's calls the answer cache already
+    holds: the starting prompt's base sample, after a screen asked it.
 
     The low end is `patience` experiments at the low call count on the starting prompt,
     the first with both of the top 2 checked, and no re-score, since that runs only when a
@@ -331,8 +336,9 @@ def estimate(
         return round(ranked) + round(shape.submits[end] * loop)
 
     per_experiment = (calls_at(0), calls_at(1), calls_at(2))
-    first_low = calls_at(0, PROMOTED_IN_FIRST)
-    first_typ = calls_at(1, PROMOTED_IN_FIRST)
+    cached_first = max(cached_first, 0)
+    first_low = max(calls_at(0, PROMOTED_IN_FIRST) - cached_first, 0)
+    first_typ = max(calls_at(1, PROMOTED_IN_FIRST) - cached_first, 0)
     low_run = first_low + (experiments[0] - 1) * per_experiment[0] if experiments[0] else 0
     rescore_calls = len(rest_records)
     inspect_high = INSPECT_SESSIONS * INSPECT_CALLS
@@ -534,7 +540,9 @@ class ScreenShare:
     """One candidate's share of a run that picks its model, at its own call's size: its
     probe (nothing once sent), the rest of the base sample, the check rows past it that
     the top 2 are asked, and, were it chosen, the rest of the run: its baseline, its
-    first experiment and room for the calls in flight."""
+    first experiment and room for the calls in flight. ``cached`` is the part of that
+    rest a screen pays for: the first experiment's rank of the starting prompt on the
+    base sample, which the screen leaves in the cache."""
 
     name: str
     probe: float
@@ -542,11 +550,13 @@ class ScreenShare:
     check: float
     rest: float
     free: bool = False
+    cached: float = 0.0
 
     @property
     def alone(self) -> float:
-        """What it needs by itself: its probe, its screen, its check and its rest."""
-        return self.probe + self.screen + self.check + self.rest
+        """What it needs by itself: its probe, its screen, its check and its rest after
+        the screen."""
+        return self.probe + self.screen + self.check + self.rest - self.cached
 
 
 def share_of(
@@ -555,20 +565,23 @@ def share_of(
     """A candidate's share from its own estimate: the screen asks the starting prompt,
     so every screen call is its low call."""
     each = est.call[0]
+    rest = max(est.needed - est.spent, 0.0)
     return ScreenShare(
         name=name,
         probe=0.0 if probe_sent else each,
         screen=max(est.sample_records - 1, 0) * each,
         check=max(est.check_records - est.sample_records, 0) * each,
-        rest=max(est.needed - est.spent, 0.0),
+        rest=rest,
         free=free,
+        cached=min(est.sample_records * est.call_weighed, rest),
     )
 
 
 def screen_whole(shares: Sequence[ScreenShare], spent: float = 0.0) -> float:
     """What a run that picks among ``shares`` needs: what is spent, every probe and
-    screen, the check rows of the two dearest at it, and the dearest rest, since any may
-    be chosen. One candidate is chosen with no screen: its probe and its rest."""
+    screen, the check rows of the two dearest at it, and the dearest rest after the
+    screen, since any may be chosen. One candidate is chosen with no screen: its probe and
+    its whole rest."""
     if not shares:
         return spent
     if len(shares) == 1:
@@ -578,8 +591,21 @@ def screen_whole(shares: Sequence[ScreenShare], spent: float = 0.0) -> float:
         spent
         + sum(share.probe + share.screen for share in shares)
         + sum(checks)
-        + max(share.rest for share in shares)
+        + max(share.rest - share.cached for share in shares)
     )
+
+
+def screen_span(shares: Sequence[ScreenShare], retried: float = 1.0) -> tuple[float, float]:
+    """What the screen of ``shares`` costs beyond what is spent: every probe and base
+    sample, and the check rows of the two cheapest at the least and of the two dearest
+    at the most, since which two are checked is known only once they are ranked, that
+    most times ``retried``, the calls a model kept with unusable answers asked again
+    makes. One candidate has no screen."""
+    if len(shares) < 2:
+        return 0.0, 0.0
+    screens = sum(share.probe + share.screen for share in shares)
+    checks = sorted(share.check for share in shares)
+    return screens + sum(checks[:2]), (screens + sum(checks[-2:])) * max(retried, 1.0)
 
 
 def fit_screen(
@@ -683,6 +709,7 @@ __all__ = [
     "pass_fits",
     "per_call_usd",
     "render",
+    "screen_span",
     "screen_whole",
     "shape_for",
     "share_of",

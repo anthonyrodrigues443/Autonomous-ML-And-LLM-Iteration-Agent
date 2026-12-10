@@ -45,7 +45,7 @@ from iterate.deliver import saved_model
 # sklearn+pandas import cost on every invocation.
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Mapping, Sequence
 
     from iterate.adapters.data.images import OutsideDataError
     from iterate.adapters.data.linking import Inventory, LinkedFrames, LinkError
@@ -1541,6 +1541,9 @@ def run(
     # counted in it, and a run refused from here on leaves that row closed.
     run_token: str | None = None
     ledger: SpendLedger | None = None
+    board: _Board | None = None
+    probed: ProbeTokens | None = None
+    cached_first = 0
     if task is not None:
         assert sample is not None
         if free_screen is not None:
@@ -1553,7 +1556,11 @@ def run(
                 tuning_budget=tuning_budget,
                 max_iterations=max_iterations,
                 patience=patience,
+                dataset=dataset,
+                metric=run_setup.metric if run_setup is not None else str(metric),
+                interactive=interactive_tty,
             )
+            board, cached_first = chosen.board, chosen.cached_first
             settled, asking, tuning_plan = chosen.settled, chosen.asking, chosen.plan
             run_token, ledger, probe = chosen.run, chosen.ledger, chosen.probe
             under_test, under_test_model = settled.provider, settled.model
@@ -1616,6 +1623,7 @@ def run(
             max_iterations=max_iterations,
             patience=patience,
             ledger=ledger,
+            cached_first=cached_first,
         )
         _plan_tuning_ledger(
             ledger,
@@ -1874,7 +1882,12 @@ def run(
                                 cast("RunResult", result),
                                 metric,
                                 wall=wall,
-                                tuning=_tuning_spend(ledger, tuning_plan),
+                                tuning=_tuning_spend(
+                                    ledger,
+                                    tuning_plan,
+                                    screened=board is not None and board.screened,
+                                ),
+                                board=board,
                             )
                     if ledger is not None:
                         with contextlib.suppress(Exception):
@@ -2177,7 +2190,9 @@ def run(
                 ledger=ledger,
                 tuning=tuning_plan,
             )
-        tuning_spend = _tuning_spend(ledger, tuning_plan)
+        tuning_spend = _tuning_spend(
+            ledger, tuning_plan, screened=board is not None and board.screened
+        )
         record = prompt_record.write(
             run_dir,
             task=str(task),
@@ -2199,6 +2214,18 @@ def run(
             ),
             tuning=_tuning_block(tuning_spend) if tuning_spend is not None else None,
             call=asking.settings.as_dict() if asking is not None else None,
+            screen=_screen_block(board) if board is not None else None,
+            baseline_serving=(
+                _v0_serving(
+                    wall,
+                    provider=wall_provider,
+                    model=wall_model,
+                    prompt_chars=wall_prompt_chars,
+                    probe=probed,
+                )
+                if board is not None
+                else None
+            ),
         )
         ledger.close()
         console.print(f"[dim]prompts written to {record}[/dim]")
@@ -2233,7 +2260,9 @@ def run(
         )
 
     # ─── Summary ───────────────────────────────────────────────────────────
-    _render_summary(result, metric, serving=serving_profile, wall=wall, tuning=tuning_spend)
+    _render_summary(
+        result, metric, serving=serving_profile, wall=wall, tuning=tuning_spend, board=board
+    )
 
 
 prices_app = typer.Typer(
@@ -2876,6 +2905,8 @@ class _Seat:
     counted_in: int | None = None
     verdict: _Verdict | None = None
     serving: Any = None
+    # The base sample's answers to the starting prompt the screen left in the cache.
+    cached_first: int = 0
 
     @property
     def name(self) -> str:
@@ -3040,7 +3071,16 @@ def _screen_free(
     if not free.seats:
         _refuse_no_candidate(found, alone=screen.alone)
     _dim(f"candidates ({len(free.seats)}): " + "; ".join(_seat_words(seat) for seat in free.seats))
-    _dim(_notice_line(free.seats, each=1, counted=bool(claude), alone=screen.alone))
+    screened = len(free.seats) > 1
+    _dim(
+        _notice_line(
+            free.seats,
+            each=sample.size if screened else 1,
+            more=sample.check - sample.size if screened else 0,
+            counted=bool(claude),
+            alone=screen.alone,
+        )
+    )
     return free
 
 
@@ -3142,11 +3182,12 @@ def _seat_words(seat: _Seat) -> str:
 
 
 def _notice_line(
-    seats: list[_Seat], *, each: int, counted: bool = False, alone: bool = False
+    seats: list[_Seat], *, each: int, more: int = 0, counted: bool = False, alone: bool = False
 ) -> str:
-    """Who receives the run's records before it chooses, and how many each gets.
-    ``counted`` when Anthropic's free token count was sent the probes' record; ``alone``
-    when --target-backend narrowed the run to one provider."""
+    """Who receives the run's records before it chooses, and how many each gets: ``each``
+    to every model, and ``more`` to the top 2. ``counted`` when Anthropic's free token
+    count was sent the probes' record; ``alone`` when --target-backend narrowed the run
+    to one provider."""
     models: dict[str, int] = {}
     for seat in seats:
         models[seat.candidate.provider] = models.get(seat.candidate.provider, 0) + 1
@@ -3165,9 +3206,10 @@ def _notice_line(
         return f"{provider}, {records} to {to}, and 1 of them to its free token count"
 
     parts = [sent(provider, n) for provider, n in models.items()]
+    top2 = f"; the top 2 get {more:,} more each" if more > 0 else ""
     return (
         f"records go to {len(models)} provider{'' if len(models) == 1 else 's'} before the "
-        f"model is chosen: {'; '.join(parts)}, the label never sent. The holdout goes only "
+        f"model is chosen: {'; '.join(parts)}{top2}, the label never sent. The holdout goes only "
         "to the model chosen. Pin one with --target-model"
         + ("" if alone else ", or narrow with --providers")
     )
@@ -3343,7 +3385,8 @@ def _fit_tuning(
 
 @dataclass(frozen=True)
 class _Chosen:
-    """The model a run that picks goes on with, and what its probe left in hand."""
+    """The model a run that picks goes on with, what its probe left in hand, and the
+    screen's leaderboard."""
 
     settled: UnderTest
     asking: _Asking
@@ -3351,6 +3394,8 @@ class _Chosen:
     probe: _Probe
     run: str
     ledger: SpendLedger
+    board: _Board
+    cached_first: int = 0
 
 
 def _screen_paid(
@@ -3363,13 +3408,17 @@ def _screen_paid(
     tuning_budget: float | None,
     max_iterations: int,
     patience: int,
+    dataset: Any,
+    metric: str,
+    interactive: bool = False,
 ) -> _Chosen:
     """The paid part: the run's ledger opens with every candidate's own price, each is
     probed at its own settings, a probe cut at the default cap asked again with room to
     think, and the serving and tuning budgets held again at what the probes measured.
-    One model left goes on; more than one stops here, before anything is written, until
-    the screen that picks among them is built."""
+    More than one model left is screened, and the one chosen is the best the tuning
+    budget can still carry through its baseline and first experiment."""
     from iterate.core import call_settings, candidates, tuning
+    from iterate.core.prompt_runtime import TuningBudgetSpent
     from iterate.llm import factory
 
     _ignore_run_folder(Path(get_settings().iterate_runs_dir))
@@ -3417,6 +3466,7 @@ def _screen_paid(
             max_tokens=seat.asking.settings.max_tokens,
         )
     _screen_measured(free)
+    shares: dict[str, Any] = {}
     if tuning_budget is not None and len(free.seats) > 1:
         shares = {
             seat.name: _measured_share(
@@ -3432,29 +3482,63 @@ def _screen_paid(
         _fit_tuning(free, shares, tuning_budget, spent=ledger.spent(), probed=True)
     for line in candidates.grouped(free.found.left_out[before:]):
         _dim(f"left out by its probe: {line}")
-    totals = ledger.totals()
-    usd = totals["usd"]
-    if not totals["requests"]:
-        said = ", so nothing was spent."
-    elif usd is not None:
-        said = f", {tuning.small_money(float(usd))} counted in this run's tuning spend."
-    elif all(seat.candidate.free for seat in probed):
-        said = ", with no API fees."
-    else:
-        said = ", with no live price to count it."
-    spent = (
-        f"The probes made {totals['requests']:,} call{'' if totals['requests'] == 1 else 's'}"
-        + said
-    )
+    spent = _spent_words(ledger, probed, "The probes")
     if not free.seats:
         ledger.close()
         _refuse_no_candidate(free.found, spent, alone=free.source.alone)
+    probes = ledger.totals()
+    outcome = None
     if len(free.seats) > 1:
-        _interim_stop(free, ledger, spent)
+        before = len(free.found.left_out)
+        try:
+            outcome = _screen_seats(
+                free,
+                ledger,
+                dataset=dataset,
+                metric=metric,
+                cache_path=cache_path,
+                run=run,
+                probes=probes,
+                shares=[shares[seat.name] for seat in free.seats if seat.name in shares],
+                interactive=interactive,
+            )
+        except KeyboardInterrupt:
+            ledger.stop(_STOPPED_BY_HAND, _STOPPED_BY_HAND_WHY)
+            ledger.close()
+            console.print(
+                "stopped by hand during the screen; nothing was written. "
+                + _spent_words(ledger, probed, "The probes and the screen"),
+                markup=False,
+                highlight=False,
+            )
+            raise typer.Exit(130) from None
+        for line in candidates.grouped(free.found.left_out[before:]):
+            _dim(f"left out by the screen: {line}")
+        spent = _spent_words(ledger, probed, "The probes and the screen")
+        if not free.seats:
+            ledger.close()
+            _refuse_no_candidate(free.found, spent, alone=free.source.alone)
+    passed: list[tuple[_Seat, float]] = []
     seat = free.seats[0]
+    if outcome is not None:
+        picked, passed = _affordable(
+            free,
+            ledger,
+            sample=sample,
+            cache_path=cache_path,
+            max_iterations=max_iterations,
+            patience=patience,
+        )
+        if picked is None:
+            _refuse_after_probe(ledger, _none_carried(passed, ledger) + " " + spent)
+        seat = picked
     candidate = seat.candidate
     assert seat.verdict is not None
     assert seat.verdict.probe is not None
+    stop = ledger.stopped()
+    if stop is not None and stop[0] == TuningBudgetSpent.code:
+        # The screen's stop: the model chosen is free, or what is left carries it.
+        ledger.set_cap(ledger.cap())
     try:
         ledger.choose(seat.scope, candidate.model)
     except Exception as exc:
@@ -3462,7 +3546,11 @@ def _screen_paid(
         console.print(str(exc), markup=False, highlight=False)
         raise typer.Exit(1) from exc
     n = len(free.found.kept) + len(free.found.left_out)
-    _dim(f"chosen: {seat.name}, the one model left of {n} listed")
+    if outcome is None:
+        _dim(f"chosen: {seat.name}, the one model left of {n} listed")
+    else:
+        for line in _choice_lines(free, outcome, seat, passed, ledger):
+            _dim(line)
     under_test = seat.asking.under_test
     settled = factory.UnderTest(
         provider=under_test,
@@ -3472,8 +3560,768 @@ def _screen_paid(
         listed=free.source.listed,
         card=candidate.card,
     )
-    plan = dataclasses.replace(seat.plan, budget=tuning_budget if candidate.paid else None)
-    return _Chosen(settled, seat.asking, plan, seat.verdict.probe, run, ledger)
+    budget = ledger.budget() if ledger.budget() is not None else tuning_budget
+    plan = dataclasses.replace(seat.plan, budget=budget if candidate.paid else None)
+    probe = dataclasses.replace(seat.verdict.probe, cost=spent)
+    board = _board(
+        free, seat, outcome, ledger, probes=probes, metric=metric, probed=probed, passed=passed
+    )
+    return _Chosen(settled, seat.asking, plan, probe, run, ledger, board, seat.cached_first)
+
+
+def _spent_words(ledger: SpendLedger, asked: list[_Seat], what: str) -> str:
+    """What the run spent so far, as a sentence: ``what`` made N calls, and their cost."""
+    from iterate.core import tuning
+
+    totals = ledger.totals()
+    usd = totals["usd"]
+    if not totals["requests"]:
+        said = ", so nothing was spent."
+    elif usd is not None:
+        said = f", {tuning.small_money(float(usd))} counted in this run's tuning spend."
+    elif all(seat.candidate.free for seat in asked):
+        said = ", with no API fees."
+    else:
+        said = ", with no live price to count it."
+    calls = int(totals["requests"])
+    return f"{what} made {calls:,} call{'' if calls == 1 else 's'}" + said
+
+
+def _model_spend(
+    ledger: SpendLedger | None, seat: _Seat, *, totals: dict[str, Any] | None = None
+) -> tuple[int, int, int, float | None]:
+    """One candidate's calls, tokens in and out, and priced dollars in ``totals``, by
+    default the ledger's now."""
+    if totals is None:
+        totals = ledger.totals() if ledger is not None else {"by_model": []}
+    row = next(
+        (
+            r
+            for r in totals["by_model"]
+            if r["scope"] == seat.scope and r["model"] == seat.candidate.model
+        ),
+        None,
+    )
+    if row is None:
+        return 0, 0, 0, None
+    return (
+        int(row["requests"]),
+        int(row["prompt_tokens"]),
+        int(row["completion_tokens"]),
+        row["usd"],
+    )
+
+
+def _screen_seats(
+    free: _FreeScreen,
+    ledger: SpendLedger,
+    *,
+    dataset: Any,
+    metric: str,
+    cache_path: Path,
+    run: str,
+    probes: dict[str, Any],
+    shares: list[Any],
+    interactive: bool,
+) -> Any:
+    """The screen of the models the probes left: each asked the starting prompt on the
+    session's base sample, the top 2 again on its check rows, through the answer cache
+    under the session's keys. A model the screen leaves out leaves the run, with why."""
+    from iterate.core import codegen, screen, slices, tuning
+    from iterate.core.prompt_runtime import _DEFAULT_RETRIES, NO_REPLY, make_ask, scorer_for
+    from iterate.core.scoring import direction, task_for_metric
+    from iterate.llm.factory import NO_KEY
+    from iterate.targets.prompt import median_answer, sample_kind
+
+    frame = codegen.kernel_train_frame(dataset)
+    truth = frame[dataset.target].tolist()
+    kind = sample_kind(dataset, metric)
+    order = slices.slice_order(truth, kind=kind)
+    base = slices.base_size(order, truth, kind=kind)
+    check = slices.check_size(base, len(frame))
+    rows = frame.drop(columns=[dataset.target]).iloc[order[:check]].to_dict(orient="records")
+    answers = [truth[i] for i in order[:check]]
+    task_kind = task_for_metric(metric)
+    median = median_answer(dataset) if task_kind == "regression" else None
+    seats = list(free.seats)
+
+    def asks(seat: _Seat) -> Callable[..., list[str]]:
+        asking = seat.asking
+        return make_ask(
+            columns=asking.columns,
+            labels=asking.labels,
+            numeric_range=asking.numeric,
+            backend=asking.backend,
+            model=asking.model,
+            base_url=asking.under_test.base_url,
+            api_key=asking.under_test.api_key or NO_KEY,
+            cache_path=cache_path,
+            scoped=True,
+            run=run,
+            settings=asking.settings.as_dict(),
+        )
+
+    entrants = [
+        screen.Entrant(
+            seat.name,
+            seat.scope,
+            asks(seat),
+            serving_usd=seat.serving.usd_per_month if seat.serving is not None else None,
+            free=not seat.candidate.paid,
+        )
+        for seat in seats
+    ]
+    more = check - base
+    what = (
+        f"model screen: the starting prompt on the same {base:,} training records for each "
+        f"of {len(seats)} models" + (f", then the top 2 on {more:,} more" if more > 0 else "")
+    )
+    if shares and any(not share.free for share in shares):
+        low, high = tuning.screen_span(
+            shares, retried=1 + screen.UNANSWERED_SHARE * _DEFAULT_RETRIES
+        )
+        what += (
+            f": about {tuning.small_money(low)}"
+            + (f" to {tuning.small_money(high)}" if high > low else "")
+            + " at the sizes the probes measured"
+        )
+    _dim(what)
+    asked = {seat.name: seat for seat in seats}
+    seen = {seat.name: _model_spend(None, seat, totals=probes) for seat in seats}
+
+    def said(standing: Any, chunk: str) -> None:
+        seat = asked[standing.name]
+        now = _model_spend(ledger, seat)
+        was, seen[seat.name] = seen[seat.name], now
+        calls = now[0] - was[0]
+        if seat.candidate.free:
+            money = "free"
+        elif now[3] is None:
+            money = "no live price"
+        else:
+            money = tuning.small_money(float(now[3]) - float(was[3] or 0.0))
+        rows_said = f"the first {base:,} records" if chunk == "first" else f"{more:,} more records"
+        tail = (f", {standing.unanswered:,} unanswered" if standing.unanswered else "") + (
+            f"; left out: {standing.left_out}" if standing.left_out else ""
+        )
+        _dim(
+            f"screen of {seat.name} on {rows_said}: {calls:,} call"
+            f"{'' if calls == 1 else 's'}, {money}{tail}"
+        )
+
+    top_up = _screen_top_up(ledger) if interactive else None
+    declined: list[str] = []
+
+    def more_money(why: str) -> bool:
+        assert top_up is not None
+        if top_up(why):
+            return True
+        declined.append(why)
+        return False
+
+    prompt = seats[0].asking.prompt
+    outcome = screen.run(
+        entrants,
+        prompt,
+        rows,
+        answers,
+        base=base,
+        check=check,
+        score=scorer_for(metric, task_kind, median=median),
+        sign=1.0 if direction(metric) == "maximize" else -1.0,
+        more_money=more_money if top_up is not None else None,
+        on_pass=said,
+    )
+    for standing in outcome.left_out:
+        seat = asked[standing.name]
+        if seat in free.seats:
+            _seat_out(free, seat, str(standing.left_out))
+    if outcome.stopped is not None:
+        _dim(
+            "the tuning budget ran out during the screen, and "
+            + ("you chose to stop, so" if declined else "with no one to ask for more")
+            + " the run chooses among the models screened so far"
+        )
+    ranked = outcome.ranked
+    if ranked:
+        line = "; ".join(
+            f"{s.name} {_score(s.first)}" for s in sorted(ranked, key=lambda s: s.order)
+        )
+        _dim(f"screen, {metric} on the {outcome.paired:,} records every model answered: {line}")
+    if _head_to_head(outcome):
+        lead, other = ranked[:2]
+        _dim(_top2_line(outcome, metric, lead, other))
+    elif outcome.dropped and ranked:
+        _dim(
+            f"{_left_on_check(outcome.dropped)}, so {ranked[0].name}"
+            + (", the other of the top 2," if len(outcome.dropped) == 1 else "")
+            + " ranks first"
+        )
+    by_entrant = {e.name: e for e in entrants}
+    for standing in ranked:
+        held = by_entrant[standing.name].ask(prompt, rows[:base], cached_only=True)
+        asked[standing.name].cached_first = sum(a != NO_REPLY for a in held)
+    free.seats = [asked[s.name] for s in ranked]
+    return outcome
+
+
+def _left_on_check(names: Sequence[str]) -> str:
+    """The top 2 left out on the check rows, as a clause."""
+    return f"{' and '.join(names)} {'was' if len(names) == 1 else 'were'} left out on the check rows"
+
+
+def _top2_line(outcome: Any, metric: str, lead: Any, other: Any) -> str:
+    """How the top 2 were compared: over both chunks, or head to head on the rows both
+    have when there were no check rows or the money ran out before they were asked."""
+    scores = f"{lead.name} {_score(lead.both)}, {other.name} {_score(other.both)}"
+    if outcome.checked:
+        return (
+            f"top-2 check, {metric} over both chunks on the {lead.compared_both:,} records "
+            f"both answered: {scores}"
+        )
+    why = (
+        ""
+        if outcome.check_rows <= outcome.base_rows
+        else "; the tuning budget ran out before both were asked the check rows"
+    )
+    return (
+        f"top 2 head to head, {metric} on the {lead.compared_both:,} records both "
+        f"answered: {scores}{why}"
+    )
+
+
+def _score(value: float | None) -> str:
+    return f"{value:.4f}" if value is not None else "not scored"
+
+
+def _screen_top_up(ledger: SpendLedger) -> Callable[[str], bool] | None:
+    """How a screen on a terminal asks for more when the tuning budget runs out: the
+    loop's "tuning $N", typed here, before the run has a chat. None with no budget."""
+    from iterate.core.tuning import budget_text, small_money
+
+    top_up = _tuning_top_up(ledger)
+    if top_up is None or ledger.budget() is None:
+        return None
+    lines = top_up
+
+    def more(why: str) -> bool:
+        console.print(
+            f'{why}. Type "tuning $N" to raise it and go on with the screen, or "stop" to '
+            "choose among the models screened so far.",
+            markup=False,
+            highlight=False,
+        )
+        while True:
+            typed = sys.stdin.readline()
+            if not typed or typed.strip().lower().lstrip("/") in ("stop", "quit", "q"):
+                return False
+            moves = lines.moves
+            reply = lines.read(typed)
+            if reply is not None and lines.moves != moves:
+                reply = (
+                    f"tuning budget is now {budget_text(ledger.budget() or 0.0)} "
+                    f"({small_money(ledger.spent())} spent so far); the screen goes on"
+                )
+            console.print(
+                reply or 'type "tuning $N", such as "tuning $5", or "stop"',
+                markup=False,
+                highlight=False,
+            )
+            if lines.moves != moves:
+                return True
+
+    return more
+
+
+def _affordable(
+    free: _FreeScreen,
+    ledger: SpendLedger,
+    *,
+    sample: _Sample,
+    cache_path: Path,
+    max_iterations: int,
+    patience: int,
+) -> tuple[_Seat | None, list[tuple[_Seat, float]]]:
+    """The first model, in the screen's order, that what is left of the tuning budget
+    carries through its baseline and first experiment, and every better one passed over
+    with the budget it would need. A free model always fits."""
+    budget = ledger.budget()
+    passed: list[tuple[_Seat, float]] = []
+    for seat in free.seats:
+        if budget is None or not seat.candidate.paid:
+            return seat, passed
+        assert seat.verdict is not None
+        assert seat.verdict.probe is not None
+        probe = seat.verdict.probe
+        est = _sized(
+            free.records,
+            asking=seat.asking,
+            plan=seat.plan,
+            sample=sample,
+            loop=free.records.loop,
+            rest=free.records.rest,
+            answer=probe.answer,
+            in_factor=probe.in_factor,
+            cache_path=cache_path,
+            max_iterations=max_iterations,
+            patience=patience,
+            spent=ledger.spent(),
+            measured=ledger.average_call_usd(seat.scope, seat.candidate.model),
+            dearest=ledger.dearest_reply_usd(seat.scope, seat.candidate.model),
+            cached_first=seat.cached_first,
+        )
+        if not est.priced or est.run_fits(budget):
+            return seat, passed
+        passed.append((seat, est.needed))
+    return None, passed
+
+
+def _none_carried(passed: list[tuple[_Seat, float]], ledger: SpendLedger) -> str:
+    from iterate.core.tuning import budget_text, small_money
+
+    budget = budget_text(ledger.budget() or 0.0)
+    named = "; ".join(f"{seat.name} needs about {small_money(usd)}" for seat, usd in passed)
+    return (
+        f"what is left of your --tuning-budget of {budget} carries no model left through its "
+        f"baseline and first experiment: {named}. Raise --tuning-budget, or pin one model "
+        "with --target-model."
+    )
+
+
+def _choice_lines(
+    free: _FreeScreen,
+    outcome: Any,
+    seat: _Seat,
+    passed: list[tuple[_Seat, float]],
+    ledger: SpendLedger,
+) -> list[str]:
+    """The choice: the winner and its score on both chunks, the runner-up, what each
+    costs to serve, the better models the tuning budget could not carry, and a serving
+    budget to pass when there is none."""
+    from iterate.core.tuning import budget_text, small_money
+
+    by_name = {s.name: s for s in outcome.standings}
+    rate = free.wall.requests_per_hour
+    paired = _head_to_head(outcome)
+
+    def scored(name: str) -> str:
+        standing = by_name[name]
+        said = f"{_score(standing.first)} on the first {outcome.base_rows:,} records"
+        if paired and standing.both is not None:
+            said += (
+                f" and {_score(standing.both)} over both chunks"
+                if outcome.checked
+                else f" and {_score(standing.both)} head to head on the "
+                f"{standing.compared_both:,} records both answered"
+            )
+        return said
+
+    def serves(one: _Seat) -> str:
+        priced = one.serving
+        if priced is None or priced.usd_per_month is None:
+            return f"{one.name} not priced"
+        return f"{one.name} about ${priced.usd_per_month:,.2f}"
+
+    lines: list[str] = []
+    for better, usd in passed:
+        ahead = "ranked above" if _same_score(by_name[better.name], by_name[seat.name]) else (
+            "scored better"
+        )
+        lines.append(
+            f"{better.name} {ahead}, but what is left of your --tuning-budget of "
+            f"{budget_text(ledger.budget() or 0.0)} cannot carry it through its baseline and "
+            f"first experiment: a --tuning-budget of about {small_money(usd)} would carry it"
+        )
+    ranked = [s.name for s in outcome.ranked]
+    runner = next((name for name in ranked if name != seat.name), None)
+    head = f"chosen: {seat.name}, {scored(seat.name)}"
+    if runner is not None:
+        above = any(better.name == runner for better, _ in passed)
+        head += f"; {'above it' if above else 'runner-up'} {runner}, {scored(runner)}"
+    if outcome.tie is not None:
+        head += f"; {outcome.tie}"
+    if outcome.dropped and ranked and ranked[0] == seat.name:
+        head += (
+            f"; the other of the top 2, {outcome.dropped[0]}, was left out on the check rows"
+            if len(outcome.dropped) == 1
+            else f"; the top 2, {' and '.join(outcome.dropped)}, were left out on the check rows"
+        )
+    lines.append(head)
+    shown = [seat] + [s for s in free.seats if s.name == runner]
+    if passed:
+        why = "Chosen as the best score what is left of your --tuning-budget carries" + (
+            ", of the models screened before it ran out" if outcome.stopped is not None else ""
+        )
+    elif outcome.stopped is not None:
+        why = (
+            "Chosen on score among the models screened before the tuning budget ran out: cost "
+            "only breaks a tie"
+        )
+    else:
+        why = "Chosen on score alone: cost only breaks a tie"
+    lines.append(
+        "serving the starting prompt a month at "
+        f"{rate:,} requests an hour: {', '.join(serves(one) for one in shown)}. {why}"
+    )
+    priced = seat.serving
+    if free.wall.budget is None and priced is not None and priced.usd_per_month is not None:
+        lines.append(
+            f"no --serving-budget: --serving-budget {_round_up(priced.usd_per_month)} would "
+            "hold every tuned prompt to about what this one costs to serve"
+        )
+    return lines
+
+
+def _head_to_head(outcome: Any) -> bool:
+    """Whether the top 2's own comparison says more than the base rows' ranking: over
+    both chunks, or head to head on other records or to other scores."""
+    top = outcome.ranked[:2]
+    if len(top) < 2 or top[1].both is None:
+        return False
+    return bool(outcome.checked) or any(
+        s.both != s.first or s.compared_both != outcome.paired for s in top
+    )
+
+
+def _same_score(one: Any, other: Any) -> bool:
+    """Whether two screened models scored the same, over both chunks where both have
+    that score, else on the base rows."""
+    if one.both is not None and other.both is not None:
+        return bool(one.both == other.both)
+    return bool(one.first == other.first)
+
+
+def _round_up(usd: float) -> str:
+    """A budget a little above ``usd``, as a user would type it."""
+    if usd >= 100:
+        step = 10 ** (len(str(int(usd))) - 2)
+        return f"{math.ceil(usd / step) * step:,.0f}".replace(",", "")
+    if usd >= 1:
+        return f"{math.ceil(usd):d}"
+    return f"{math.ceil(usd * 100) / 100:.2f}"
+
+
+@dataclass(frozen=True)
+class _BoardRow:
+    """One screened model on the leaderboard."""
+
+    name: str
+    provider: str
+    model: str
+    first: float | None
+    both: float | None
+    compared: int
+    compared_both: int
+    unanswered: int
+    calls: int
+    tokens_in: int
+    tokens_out: int
+    usd: float | None
+    serving_usd: float | None
+    serving_on: str
+    usd_per_1m_in: float | None
+    usd_per_1m_out: float | None
+    read_on: str | None
+    free: bool
+    chosen: bool
+
+
+@dataclass(frozen=True)
+class _Board:
+    """The screen's leaderboard, for the end lines and prompts.yaml: every screened
+    model in the screen's order, the top 2, every model left out (provider, model, why),
+    the probes' spend, and the rows the screen asked. ``checked`` when the top 2 were
+    both asked the check rows, ``paired`` when their head-to-head says more than the
+    base rows; ``passed_over`` the better models the tuning budget could not carry,
+    with what it would need."""
+
+    rows: list[_BoardRow]
+    top2: tuple[str, ...]
+    left_out: list[tuple[str, str, str]]
+    probes: dict[str, Any]
+    metric: str
+    chosen: str
+    base_rows: int
+    check_rows: int
+    paired: int
+    screened: bool
+    requests_per_hour: int
+    stopped: str | None = None
+    tie: str | None = None
+    checked: bool = False
+    head_to_head: bool = False
+    dropped: tuple[str, ...] = ()
+    passed_over: tuple[tuple[str, float], ...] = ()
+
+
+def _board(
+    free: _FreeScreen,
+    chosen: _Seat,
+    outcome: Any,
+    ledger: SpendLedger,
+    *,
+    probes: dict[str, Any],
+    metric: str,
+    probed: list[_Seat],
+    passed: list[tuple[_Seat, float]] | None = None,
+) -> _Board:
+    by_name = {seat.name: seat for seat in probed}
+    order = [s.name for s in outcome.ranked] if outcome is not None else [chosen.name]
+    standings = {s.name: s for s in outcome.standings} if outcome is not None else {}
+    rows: list[_BoardRow] = []
+    for name in order:
+        seat = by_name[name]
+        standing = standings.get(name)
+        # The screen's own spend: what the ledger holds of the model, less its probe.
+        now = _model_spend(ledger, seat)
+        probe = _model_spend(None, seat, totals=probes)
+        calls, tokens_in, tokens_out = (a - b for a, b in zip(now[:3], probe[:3], strict=True))
+        usd = None if now[3] is None else float(now[3]) - float(probe[3] or 0.0)
+        row = seat.candidate.price
+        priced = seat.serving
+        rows.append(
+            _BoardRow(
+                name=name,
+                provider=seat.candidate.provider,
+                model=seat.candidate.model,
+                first=standing.first if standing is not None else None,
+                both=standing.both if standing is not None else None,
+                compared=standing.compared if standing is not None else 0,
+                compared_both=standing.compared_both if standing is not None else 0,
+                unanswered=standing.unanswered if standing is not None else 0,
+                calls=calls,
+                tokens_in=tokens_in,
+                tokens_out=tokens_out,
+                usd=None if seat.candidate.free else usd,
+                serving_usd=priced.usd_per_month if priced is not None else None,
+                serving_on=priced.host if priced is not None else "",
+                usd_per_1m_in=row.usd_per_1m_in if row is not None else None,
+                usd_per_1m_out=row.usd_per_1m_out if row is not None else None,
+                read_on=row.read_on if row is not None else None,
+                free=seat.candidate.free,
+                chosen=name == chosen.name,
+            )
+        )
+    left = [(c.provider, c.model, str(c.left_out_because)) for c in free.found.left_out]
+    top2 = (chosen.name, *(n for n in order if n != chosen.name))[:2]
+    return _Board(
+        rows=rows,
+        top2=top2,
+        left_out=left,
+        probes={
+            "calls": probes["requests"],
+            "tokens_in": probes["prompt_tokens"],
+            "tokens_out": probes["completion_tokens"],
+            "usd": probes["usd"],
+        },
+        metric=metric,
+        chosen=chosen.name,
+        base_rows=outcome.base_rows if outcome is not None else 0,
+        check_rows=outcome.check_rows if outcome is not None else 0,
+        paired=outcome.paired if outcome is not None else 0,
+        screened=outcome is not None,
+        requests_per_hour=free.wall.requests_per_hour,
+        stopped=outcome.stopped if outcome is not None else None,
+        tie=outcome.tie if outcome is not None else None,
+        checked=bool(outcome is not None and outcome.checked),
+        head_to_head=outcome is not None and _head_to_head(outcome),
+        dropped=tuple(outcome.dropped) if outcome is not None else (),
+        passed_over=tuple((seat.name, usd) for seat, usd in passed or ()),
+    )
+
+
+def _board_lines(board: _Board) -> list[str]:
+    """The leaderboard in a few lines: each screened model's score, what it was spent
+    and what its starting prompt costs to serve."""
+    from iterate.core.tuning import small_money
+
+    if not board.screened:
+        return []
+    both = board.head_to_head
+    said = "both chunks" if board.checked else "head to head"
+    passed = dict(board.passed_over)
+    lines = [
+        f"model screen, {board.metric} on the {board.paired:,} of the first {board.base_rows:,} "
+        "training records every model answered"
+        + (f", and for the top 2 {'over ' if board.checked else ''}{said}" if both else "")
+        + ":"
+    ]
+    for row in board.rows:
+        score = (
+            _score(row.first)
+            + (
+                f", {_score(row.both)} {said} on {row.compared_both:,} records"
+                if both and row.both is not None
+                else ""
+            )
+            + (f", {row.unanswered:,} unanswered" if row.unanswered else "")
+        )
+        if row.free:
+            money = "free"
+        elif row.usd is None:
+            money = "no live price"
+        else:
+            money = small_money(float(row.usd))
+        serves = (
+            f"serves for about ${row.serving_usd:,.2f} a month"
+            if row.serving_usd is not None
+            else "serving not priced"
+        )
+        mark = "  (chosen)" if row.chosen else ""
+        if row.name in passed:
+            mark = (
+                f"  (passed over: a --tuning-budget of about {small_money(passed[row.name])} "
+                "would carry it)"
+            )
+        lines.append(
+            f"  {row.name}: {score}; {row.calls:,} call{'' if row.calls == 1 else 's'}, "
+            f"{money}; {serves}{mark}"
+        )
+    return lines
+
+
+def _screen_block(board: _Board) -> dict[str, Any]:
+    """The screen as prompts.yaml keeps it."""
+
+    def dollars(usd: float | None) -> float | None:
+        return round(float(usd), 6) if usd is not None else None
+
+    if board.screened:
+        more = board.check_rows - board.base_rows
+        if board.dropped:
+            top = (
+                f"; the top 2 were asked {more} more, and {' and '.join(board.dropped)} "
+                f"{'was' if len(board.dropped) == 1 else 'were'} left out on them, so "
+                + ("the other ranked first" if len(board.dropped) == 1 else "the next ranked first")
+            )
+        elif board.checked:
+            top = f"; the top 2 were asked {more} more, and the higher score over both chunks"
+            top += " was chosen"
+        elif more > 0:
+            top = (
+                f"; the top 2 were to be asked {more} more, but the tuning budget ran out "
+                "first, so the higher score head to head on the records both answered was "
+                "chosen"
+            )
+        else:
+            top = (
+                "; the higher score, the top 2 head to head on the records both answered, "
+                "was chosen"
+            )
+        passed = (
+            " A model ranked higher that what was left of the tuning budget could not carry "
+            "through its baseline and first experiment was passed over for the next one it "
+            "carries."
+            if board.passed_over
+            else ""
+        )
+        rule = (
+            f"Every model was asked the starting prompt on the same first {board.base_rows} "
+            "training records and compared on the records every model answered usably"
+            + top
+            + ". An equal score goes to the cheaper to serve, then to the one ranked first. "
+            "Cost is never a weight on the score. A model that left more than 1 record in "
+            "5 unanswered was left out."
+            + passed
+        )
+    else:
+        rule = "One model was left after the probes, so there was no screen pass."
+    block: dict[str, Any] = {
+        "rule": rule,
+        "metric": board.metric,
+        "base_records": board.base_rows,
+        "check_records": board.check_rows,
+        "paired_records": board.paired,
+        "chosen": board.chosen,
+        "top_2": list(board.top2),
+    }
+    if board.tie is not None:
+        block["tie"] = board.tie
+    if board.stopped is not None:
+        block["stopped"] = (
+            "the tuning budget ran out during the screen, so the run chose among the models "
+            f"screened so far ({board.stopped})"
+        )
+    block["requests_per_hour"] = board.requests_per_hour
+
+    def chunks(row: _BoardRow) -> dict[str, Any]:
+        both = board.checked and row.both is not None
+        said: dict[str, Any] = {
+            "score_both_chunks": round(row.both, 4) if both and row.both is not None else None,
+            "records_compared_both": row.compared_both if both else None,
+        }
+        if not board.checked and row.both is not None:
+            said["score_head_to_head"] = round(row.both, 4)
+            said["records_head_to_head"] = row.compared_both
+        return said
+
+    block["ranked"] = [
+        {
+            "model": row.model,
+            "provider": row.provider,
+            "score_first_chunk": round(row.first, 4) if row.first is not None else None,
+            "records_compared": row.compared,
+            **chunks(row),
+            "unanswered": row.unanswered,
+            "spent": {
+                "calls": row.calls,
+                "tokens_in": row.tokens_in,
+                "tokens_out": row.tokens_out,
+                "usd": dollars(row.usd),
+            },
+            "serving_usd_per_month": (
+                round(row.serving_usd, 2) if row.serving_usd is not None else None
+            ),
+            "price": {
+                "usd_per_1m_in": row.usd_per_1m_in,
+                "usd_per_1m_out": row.usd_per_1m_out,
+                "read_on": row.read_on,
+            },
+            "free": row.free,
+        }
+        for row in board.rows
+    ]
+    if board.passed_over:
+        by_name = {row.name: row for row in board.rows}
+        block["passed_over"] = [
+            {
+                "provider": by_name[name].provider,
+                "model": by_name[name].model,
+                "tuning_budget_needed_usd": dollars(usd),
+            }
+            for name, usd in board.passed_over
+        ]
+    block["left_out"] = [
+        {"provider": provider, "model": model, "why": why}
+        for provider, model, why in board.left_out
+    ]
+    block["probes"] = {**board.probes, "usd": dollars(board.probes["usd"])}
+    return block
+
+
+def _v0_serving(
+    wall: Wall, *, provider: str, model: str, prompt_chars: int, probe: ProbeTokens | None
+) -> dict[str, Any] | None:
+    """What the starting prompt costs to serve on the model under test, priced as the
+    refusal before the run prices it, for v0 in prompts.yaml. None when the pricing
+    fails."""
+    from iterate.core import serving
+
+    try:
+        facts = serving.baseline_facts(
+            "prompt", provider=provider, model=model, prompt_chars=prompt_chars, probe=probe
+        )
+        profile = serving.profile(facts, wall.requests_per_hour, wall.prices, budget=wall.budget)
+    except Exception:
+        return None
+    if profile.chosen is None:
+        return {"not_priced": profile.unpriced_because, "basis": list(profile.basis)}
+    return {
+        "usd_per_month": round(profile.chosen.usd_per_month, 2),
+        "on": profile.chosen.host.label,
+        "requests_per_hour": profile.requests_per_hour,
+        "basis": list(profile.basis),
+    }
 
 
 def _probe_seat(
@@ -3616,38 +4464,6 @@ def _measured_share(
         patience=patience,
     )
     return tuning.share_of(est, name=seat.name, probe_sent=True)
-
-
-def _interim_stop(free: _FreeScreen, ledger: SpendLedger, spent: str) -> NoReturn:
-    """More than one model is left: the run stops before anything is written and says
-    what it found of each, until the screen that picks among them is built."""
-    from iterate.core.tuning import small_money
-
-    _dim(f"{len(free.seats)} models are left after the probes:")
-    for seat in free.seats:
-        verdict = seat.verdict
-        assert verdict is not None
-        assert verdict.probe is not None
-        tokens = verdict.probe.tokens
-        said = (
-            f"{tokens[1]:,} tokens out of {seat.asking.settings.max_tokens:,}"
-            if tokens is not None
-            else "no token counts"
-        )
-        usd = verdict.word if verdict.usd is None else small_money(verdict.usd)
-        month = (
-            f"serves for about ${seat.serving.usd_per_month:,.2f} a month"
-            if seat.serving is not None and seat.serving.usd_per_month is not None
-            else "serving cost not priced"
-        )
-        _dim(f"  {_seat_words(seat)}: probe {said}, {usd}; {month}")
-    ledger.close()
-    console.print(
-        "the screen that picks among them is not built yet; pin one with --target-model. " + spent,
-        markup=False,
-        highlight=False,
-    )
-    raise typer.Exit(1)
 
 
 def _memory_name(provider: str, model: str, card: Mapping[str, Any] | None) -> str:
@@ -4323,6 +5139,8 @@ class _TuningSpend:
     budget: float | None = None
     # The chosen model's cache scope; None for a pinned run, whose every row is its own.
     scope: str | None = None
+    # The other models were screened, not only probed.
+    screened: bool = False
 
     def own(self, row: dict[str, Any]) -> bool:
         """Whether a by-model row of ``totals`` is the model under test's."""
@@ -5025,8 +5843,10 @@ def _sized(
     spent: float = 0.0,
     measured: float | None = None,
     dearest: float = 0.0,
+    cached_first: int = 0,
 ) -> TuningEstimate:
-    """One model's estimate, at its own price, settings and measured call."""
+    """One model's estimate, at its own price, settings and measured call.
+    ``cached_first`` is how many of the first experiment's calls the screen cached."""
     from iterate.core import tuning
     from iterate.core.prompt_runtime import _DEFAULT_WORKERS
     from iterate.llm import factory
@@ -5064,6 +5884,7 @@ def _sized(
         measured_call=measured,
         dearest_reply=dearest,
         api_fees=not plan.free and not factory.is_self_hosted(plan.provider),
+        cached_first=cached_first,
     )
 
 
@@ -5079,11 +5900,13 @@ def _tuning_estimate(
     max_iterations: int,
     patience: int,
     ledger: SpendLedger,
+    cached_first: int = 0,
 ) -> _TuningPlan:
     """What a priced prompt run is likely to spend on the model under test, sized from
     the probe's call and printed, and the refusal of a --tuning-budget that cannot pay
     for the baseline and the first experiment after it, which says what the probe
-    cost. A run with no price has no estimate."""
+    cost. A run with no price has no estimate. ``cached_first`` is how many of the first
+    experiment's calls the screen of a run that picked its model cached."""
     from iterate.core import tuning
 
     row, budget = plan.row, plan.budget
@@ -5113,6 +5936,7 @@ def _tuning_estimate(
             spent=spent,
             measured=measured,
             dearest=dearest,
+            cached_first=cached_first,
         )
 
     est = sized(loop_records, rest_records)
@@ -5150,7 +5974,9 @@ def _tuning_estimate(
     return dataclasses.replace(plan, estimate=est)
 
 
-def _tuning_spend(ledger: SpendLedger | None, plan: _TuningPlan | None) -> _TuningSpend | None:
+def _tuning_spend(
+    ledger: SpendLedger | None, plan: _TuningPlan | None, *, screened: bool = False
+) -> _TuningSpend | None:
     if ledger is None or plan is None:
         return None
     return _TuningSpend(
@@ -5159,6 +5985,7 @@ def _tuning_spend(ledger: SpendLedger | None, plan: _TuningPlan | None) -> _Tuni
         stop=ledger.stopped(),
         budget=ledger.budget(),
         scope=ledger.chosen[0],
+        screened=screened,
     )
 
 
@@ -5288,7 +6115,8 @@ def _tuning_lines(
             whole = f"; {small_money(usd)}{of} in all" if usd is not None else ""
             lines.append(
                 f"  and {asked:,} call{'' if asked == 1 else 's'}{money} to probe "
-                f"{len(others)} other model{'' if len(others) == 1 else 's'} before this one "
+                f"{'and screen ' if spend.screened else ''}{len(others)} other model"
+                f"{'' if len(others) == 1 else 's'} before this one "
                 f"was chosen{whole}"
             )
     return lines
@@ -5309,8 +6137,9 @@ def _tuning_block(spend: _TuningSpend) -> dict[str, Any]:
         "tokens_out": totals["completion_tokens"],
         "prices_read_on": plan.row.read_on if plan.row is not None else None,
         "counts": (
-            "calls to the model under test, and the probes of the other models before it "
-            "was chosen"
+            "calls to the model under test, and the probes "
+            + ("and the screen " if spend.screened else "")
+            + "of the other models before it was chosen"
             if any(not spend.own(row) for row in totals["by_model"])
             else "calls to the model under test only"
         ),
@@ -5796,6 +6625,7 @@ def _render_summary(
     serving: ServingProfile | None = None,
     wall: Wall | None = None,
     tuning: _TuningSpend | None = None,
+    board: _Board | None = None,
 ) -> None:
     from iterate.core.agent_loop import COMPARED_ON_COMMON
 
@@ -5847,6 +6677,8 @@ def _render_summary(
         if tuning is not None
         else ()
     ):
+        console.print(line, markup=False, highlight=False)
+    for line in _board_lines(board) if board is not None else ():
         console.print(line, markup=False, highlight=False)
     if result.best is not None and result.best.result and result.best.result.metrics:
         improvement = (
