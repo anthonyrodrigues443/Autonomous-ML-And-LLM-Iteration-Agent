@@ -37,12 +37,13 @@ from iterate.core.spend import SpendLedger
 from iterate.schemas.experiment import ExperimentResult, Metrics
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Mapping, Sequence
     from pathlib import Path
 
     from iterate.adapters.compute.runner import RunResult
     from iterate.adapters.data.tabular import TabularDataset
     from iterate.core.call_settings import CallSettings
+    from iterate.core.switch import Chunks
     from iterate.schemas.experiment import Candidate
 
 log = logging.getLogger(__name__)
@@ -238,6 +239,8 @@ class PromptTarget:
         self._max_workers = max_workers
         self._settings = settings
         self._settings_searched = settings_searched
+        # The line a session's opening cell prints after the loop switched pairs.
+        self._opening: str | None = None
         # The user's production prompt when they have one, otherwise the minimal
         # honest prompt built from their one-line task. Either way it is measured
         # rather than assumed: `baseline()` runs it like any other candidate.
@@ -274,6 +277,103 @@ class PromptTarget:
         twin._dataset = dataset
         twin._baseline_prompt = prompt
         return twin
+
+    def at(
+        self,
+        *,
+        backend: str,
+        model: str,
+        base_url: str | None,
+        api_key: str | None,
+        settings: CallSettings | None,
+        opening: str | None = None,
+    ) -> PromptTarget:
+        """This target at another (model, setting) pair, for a switch and every session
+        after one: its calls, meta.json and answers at that pair, the run's token, data
+        and starting prompt kept. ``opening`` is the line naming the pair that a session's
+        opening cell prints in place of the settings search's."""
+        twin = copy.copy(self)
+        twin._target_backend = backend
+        twin._target_model = model
+        twin._target_base_url = base_url
+        twin._target_api_key = api_key
+        twin._settings = settings
+        twin._opening = opening
+        return twin
+
+    def training_chunks(self) -> Chunks:
+        """The training rows in the session's order as it reads train.csv, their answers,
+        the base and check sizes and the session's scorer: where a switch's second pass
+        takes its rows from."""
+        from iterate.core import slices
+        from iterate.core.prompt_runtime import scorer_for
+        from iterate.core.scoring import direction
+        from iterate.core.switch import Chunks
+
+        frame = codegen.kernel_train_frame(self._dataset)
+        truth = frame[self._dataset.target].tolist()
+        kind = sample_kind(self._dataset, self._metric)
+        order = slices.slice_order(truth, kind=kind)
+        base = slices.base_size(order, truth, kind=kind)
+        median = median_answer(self._dataset) if self._task_kind == "regression" else None
+        return Chunks(
+            rows=frame.drop(columns=[self._dataset.target]).iloc[order].to_dict(orient="records"),
+            truth=[truth[i] for i in order],
+            base=base,
+            check=slices.check_size(base, len(frame)),
+            score=scorer_for(self._metric, self._task_kind, median=median),
+            sign=1.0 if direction(self._metric) == "maximize" else -1.0,
+        )
+
+    def uncached_for(self, prompt: Prompt, rows: Sequence[Mapping[str, Any]] | None = None) -> int:
+        """How many of these records (the holdout as a session reads it, with none) a
+        pass of ``prompt`` at this target's pair would pay for."""
+        from pathlib import Path
+
+        from iterate.core.tuning import cached_count
+
+        if rows is None:
+            rows = codegen.kernel_holdout_frame(self._dataset).to_dict(orient="records")
+        columns = list(self._dataset.features)
+        keys = answer_keys(
+            prompt,
+            [prompt.rendered_for(row, columns) for row in rows],
+            backend=self._target_backend,
+            model=self._target_model,
+            base_url=self._target_base_url,
+            settings=self._settings,
+            default_cap=_answer_cap(self._labels, self._numeric_range),
+        )
+        if self._cache_path is None:
+            return len(keys)
+        return len(keys) - cached_count(Path(self._cache_path), keys)
+
+    def switch_pass(
+        self, prompt: Prompt, *, call_usd: float | None = None, experiment_id: str = "switch"
+    ) -> ExperimentResult:
+        """``prompt`` over the holdout at this target's pair, for a switch: the records
+        rendered as a session reads holdout.csv, the pass admitted at ``call_usd`` a call,
+        and its prompt.json kept with the tokens it served a record, as submit() keeps
+        them, so the wall, the record and a later submit read it alike."""
+        return self._evaluate(
+            prompt,
+            experiment_id=experiment_id,
+            frame=codegen.kernel_holdout_frame(self._dataset),
+            call_usd=call_usd,
+            keep_prompt=True,
+        )
+
+    def chunk_answers(
+        self,
+        prompt: Prompt,
+        rows: Sequence[Mapping[str, Any]],
+        *,
+        call_usd: float | None = None,
+    ) -> list[str]:
+        """``prompt``'s answers on training rows at this target's pair, NO_REPLY for a
+        record the provider never answered. An answer the cache holds costs no call."""
+        more: dict[str, Any] = {"call_usd": call_usd} if call_usd is not None else {}
+        return self._ask()(prompt, list(rows), strict=False, **more)
 
     def uncached_records(self) -> int:
         """How many holdout records a pass of the baseline prompt would pay for: the
@@ -350,6 +450,8 @@ class PromptTarget:
     def session_preamble(self) -> str:
         """The prompt path's opening cell: the data, plus `ask`, and the settings a
         settings search chose, in one line."""
+        if self._opening is not None:
+            return codegen.prompt_session_preamble(self._opening)
         if self._settings is None or not self._settings_searched:
             return codegen.prompt_session_preamble()
         return codegen.prompt_session_preamble(settings_line(self._settings))
@@ -414,13 +516,8 @@ class PromptTarget:
             self._max_workers,
         )
 
-    def _evaluate(self, prompt: Prompt, *, experiment_id: str) -> ExperimentResult:
-        """Run one prompt over the sealed holdout, host-side.
-
-        The direct path, used for the baseline and for a typed prompt candidate. The
-        code path goes through the session instead, but lands on the same scorer.
-        """
-        ask = make_ask(
+    def _ask(self) -> Callable[..., list[str]]:
+        return make_ask(
             columns=list(self._dataset.features),
             labels=self._labels,
             numeric_range=self._numeric_range,
@@ -434,7 +531,25 @@ class PromptTarget:
             run=self._run,
             settings=None if self._settings is None else self._settings.as_dict(),
         )
-        rows = self._dataset.test_features.to_dict(orient="records")
+
+    def _evaluate(
+        self,
+        prompt: Prompt,
+        *,
+        experiment_id: str,
+        frame: pd.DataFrame | None = None,
+        call_usd: float | None = None,
+        keep_prompt: bool = False,
+    ) -> ExperimentResult:
+        """Run one prompt over the sealed holdout, host-side.
+
+        The direct path, used for the baseline and for a typed prompt candidate. The
+        code path goes through the session instead, but lands on the same scorer. A
+        switch's pass renders ``frame``, admits at ``call_usd`` and keeps its prompt.json.
+        """
+        ask = self._ask()
+        source = self._dataset.test_features if frame is None else frame
+        rows = source.to_dict(orient="records")
         log.info(
             "%s: running the prompt over %d holdout records (one model call each, %d at a time)",
             experiment_id,
@@ -443,14 +558,16 @@ class PromptTarget:
         )
         self._warn_if_serialised()
         stats = AskStats()
+        more: dict[str, Any] = {"call_usd": call_usd} if call_usd is not None else {}
         try:
-            answers = ask(prompt, rows, stats=stats)
+            answers = ask(prompt, rows, stats=stats, **more)
         except PassTooBig as exc:
             # Admission stores no stop, and the loop reads only a stop the run holds: a
-            # host pass it refused cannot be made smaller, so it stops the run here.
+            # host pass it refused cannot be made smaller, so it stops the run here. A
+            # switch's refused pass only loses the switch: the run goes on where it is.
             ledger = (
                 SpendLedger.attach(AnswerCache(self._cache_path), self._run)
-                if self._run and self._cache_path is not None
+                if self._run and self._cache_path is not None and not keep_prompt
                 else None
             )
             if ledger is not None:
@@ -478,6 +595,9 @@ class PromptTarget:
                 error=f"every record came back unusable ({detail})",
                 logs=stats.summary(),
             )
+        artifacts = {ANSWERS: json.dumps(answers)}
+        if keep_prompt:
+            artifacts[codegen.PROMPT_JSON] = _submitted(prompt, answers, stats)
         return ExperimentResult(
             experiment_id=experiment_id,
             metrics=Metrics(
@@ -487,7 +607,7 @@ class PromptTarget:
                 n_samples=len(answered),
             ),
             logs=stats.summary(),
-            artifacts={ANSWERS: json.dumps(answers)},
+            artifacts=artifacts,
         )
 
     def paired_scores(
@@ -558,6 +678,31 @@ def _answers(result: ExperimentResult, n_test: int) -> list[str] | None:
     if not isinstance(answers, list) or len(answers) != n_test:
         return None
     return [str(a) for a in answers]
+
+
+def _submitted(prompt: Prompt, answers: Sequence[str], stats: AskStats) -> str:
+    """A host pass's prompt.json, as submit() writes it: the prompt, the fingerprint of
+    what the model answered, and the tokens it served and paid a record."""
+    import hashlib
+
+    served = stats.served_records
+    return json.dumps(
+        {
+            **prompt.as_dict(),
+            "answers_sha256": hashlib.sha256(
+                chr(10).join(str(a) for a in answers).encode()
+            ).hexdigest(),
+            "tokens_in_per_record": stats.served_prompt_tokens / served if served else None,
+            "tokens_out_per_record": stats.served_completion_tokens / served if served else None,
+            "records_measured": served,
+            "records_unmetered": stats.unmetered,
+            "tokens_paid_in": stats.prompt_tokens,
+            "tokens_paid_out": stats.completion_tokens,
+            "tokens_retried_in": stats.retried_prompt_tokens,
+            "tokens_retried_out": stats.retried_completion_tokens,
+            "no_reply_rows": list(stats.no_reply_rows),
+        }
+    )
 
 
 def _direction(metric: str) -> Any:

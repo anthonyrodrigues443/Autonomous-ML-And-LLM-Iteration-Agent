@@ -9,7 +9,9 @@ price onto the run's row, which a kernel reads as before.
 
 A settings search asks one model at several settings, each pass admitted at its own
 probe's price. `choose(mark=True)` then marks the chosen model's calls so far, and its
-average counts only the calls after the mark, the chosen setting's.
+average counts only the calls after the mark, the chosen setting's. When the loop switches
+to another (model, setting), `switch_to` moves the row to that model and writes the mark
+as the model's calls less that setting's own, so its average is that setting's alone.
 """
 
 from __future__ import annotations
@@ -1039,6 +1041,14 @@ class SpendLedger:
         own = model is None or model == self._chosen[1]
         return self._call_usd if own else None
 
+    def counted(self, scope: str | None = None, model: str | None = None) -> tuple[int, float]:
+        """The calls and dollars of the model asked that its average counts: every one,
+        or once a settings search chose the model, those after the mark."""
+        requests, usd = self._of(scope, model)
+        if (mark := self._marked(scope, model)) is not None:
+            return max(0, requests - mark[0]), max(0.0, (usd or 0.0) - mark[1])
+        return requests, usd or 0.0
+
     def call_usd_of(
         self, tokens_in: float, tokens_out: float, *, scope: str | None, model: str | None
     ) -> float | None:
@@ -1119,7 +1129,56 @@ class SpendLedger:
         `choose(mark=True)` on the run's own row, which already holds the model, with the
         chosen setting's cap and input factor."""
         requests, usd = self._of(scope, model)
-        self._mark = (requests, usd or 0.0)
+        self._write_mark(
+            (requests, usd or 0.0),
+            model,
+            call_usd=call_usd,
+            max_tokens=max_tokens,
+            in_factor=in_factor,
+            what="the chosen setting's mark",
+        )
+
+    def switch_to(
+        self,
+        scope: str,
+        model: str,
+        *,
+        own: tuple[int, float],
+        call_usd: float | None,
+        max_tokens: int | None = None,
+        in_factor: float | None = None,
+    ) -> None:
+        """The loop goes on at one setting of ``model``, after a switch: the run's row is
+        priced at that model's row where the model changes, and its mark becomes the
+        model's calls and dollars so far less ``own``, that setting's own, so its average
+        counts exactly that setting's calls, earlier ones included. The setting's cap and
+        input factor are written with it, and the dearest reply this process saw of the
+        model is forgotten. ``call_usd`` is its average until it has made a call."""
+        if model != self._chosen[1] or (
+            None not in (scope, self._chosen[0]) and scope != self._chosen[0]
+        ):
+            self.choose(scope, model)
+        requests, usd = self._of(scope, model)
+        self._write_mark(
+            (max(0, requests - own[0]), max(0.0, (usd or 0.0) - own[1])),
+            model,
+            call_usd=call_usd,
+            max_tokens=max_tokens,
+            in_factor=in_factor,
+            what="the switched setting's mark",
+        )
+
+    def _write_mark(
+        self,
+        mark: tuple[int, float],
+        model: str,
+        *,
+        call_usd: float | None,
+        max_tokens: int | None,
+        in_factor: float | None,
+        what: str,
+    ) -> None:
+        self._mark = mark
         self._call_usd = call_usd
         self._max_tokens = max_tokens or self._max_tokens
         self._in_factor = in_factor if in_factor is not None else self._in_factor
@@ -1139,7 +1198,7 @@ class SpendLedger:
                 f"{failed}"
             )
         if failed is not None:
-            log.warning("the chosen setting's mark was not saved: the answer cache %s", failed)
+            log.warning("%s was not saved: the answer cache %s", what, failed)
 
     def measure(
         self, scope: str, model: str, *, in_factor: float, max_tokens: int | None = None
@@ -1275,6 +1334,11 @@ class SpendLedger:
     def stopped(self) -> tuple[str, str] | None:
         """(code, why) of the run's stop, or None."""
         return self._state().stop
+
+    def scope_stopped(self, scope: str) -> bool:
+        """Whether a provider's spend limit stopped ``scope`` before the run chose."""
+        with _TALLIES_LOCK:
+            return scope in self._tally.scope_stops
 
     def stopped_code(self) -> str | None:
         """The code of the stop the run holds, never one stop_reason() would predict."""

@@ -49,6 +49,7 @@ if TYPE_CHECKING:
     from iterate.core.serving import Wall
     from iterate.core.summarizer import Summarizer
     from iterate.core.supervisor import Supervisor, SupervisorDecision
+    from iterate.core.switch import Planned, Switcher
     from iterate.core.terminator import Terminator
     from iterate.schemas.experiment import ExperimentResult
     from iterate.targets.base import BenchmarkTarget
@@ -186,6 +187,10 @@ def run_supervised(
     # An interactive run waits on a typed "tuning $N" when the tuning budget runs out,
     # and goes on from where it is; a scripted one stops with its best so far.
     tuning_top_up: TuningTopUp | None = None,
+    # A prompt run whose pool holds more than one (model, setting) pair: at the top of an
+    # iteration it may ask the best prompt at another pair in place of a session. None is
+    # the loop with one pair.
+    switcher: Switcher | None = None,
 ) -> RunResult:
     """Run the Supervisor + Coder loop until the terminator (or supervisor) stops.
 
@@ -201,7 +206,9 @@ def run_supervised(
     ``on_experiment`` is called after EVERY completed experiment with
     ``experiment=, baseline=, is_best=, run_id=``. ``controller`` is the interactive
     seam: checkpoints at every iteration boundary, deadline suspended while paused,
-    drained guidance and rules folded into ``decide``."""
+    drained guidance and rules folded into ``decide``. ``switcher`` runs a switch
+    iteration with no Supervisor, Coder, Critic or Summarizer: it counts as an experiment,
+    and one that wins is the best, its outcome "improved"."""
     baseline = run_in_process(target)  # spec default = the bar to beat
     if not baseline.succeeded or baseline.metrics is None:
         log.warning("agent loop: baseline failed (%s); aborting", baseline.error)
@@ -210,7 +217,6 @@ def run_supervised(
 
     run_id = memory.start_run(target.name, baseline)
     vision = _vision_refs(baseline, target) if family == "vision" else None
-    direction = baseline.metrics.direction
     current_run: list[Experiment] = []
     best: Experiment | None = None
     seen_digests: set[str] = set()  # sha256 of EVERY submission so far, for the no-op gate
@@ -290,227 +296,223 @@ def run_supervised(
                 rules = controller.rules
             outcome: AttemptOutcome
             last_experiment: Experiment | None = None
-            try:
-                # Only pass the interactive kwargs when there is something to say, so
-                # a controller-less run calls decide exactly as before.
-                extra: dict[str, Any] = {}
-                if guidance:
-                    extra["user_guidance"] = "; ".join(guidance)
-                if rules:
-                    extra["standing_rules"] = rules
-                # Iteration 1 always researches: with no history there is nothing for
-                # the supervisor to base a want_research judgement on. After that it
-                # is the supervisor's ask, bounded by the run cap.
-                if (
-                    researcher is not None
-                    and (iteration == 1 or wants_research)
-                    and (research_calls < max_research_calls)
-                ):
-                    research_calls += 1
-                    findings = researcher.research(
-                        profile=data_summary,
-                        tried=(
-                            vl.tried_components(current_run)
-                            if vision is not None
-                            else run_ledger(memory.history(target.name)).tried_components
-                        ),
-                    )
-                    wants_research = False
-                    if findings:
-                        last_findings = findings
-                        extra["research"] = findings.render()
-                        log.info(
-                            "agent loop: researched %d papers -> %d suggestions",
-                            findings.papers_seen,
-                            len(findings.suggestions),
-                        )
-                if wants_inspect and inspect_calls < max_inspect_calls:
-                    inspect_calls += 1
-                    wants_inspect = False
-                    observed = make_coder().inspect(
-                        dataset=dataset,
-                        brief=last_brief,
-                        experiment_id=f"inspect-{inspect_calls:02d}",
-                    )
-                    if observed:
-                        last_inspection = observed
-                        log.info(
-                            "agent loop: inspected the data -> %d facts (unscored)",
-                            len(observed.splitlines()),
-                        )
-                if last_inspection:
-                    extra["inspection"] = last_inspection
-                if vision is not None:
-                    # Every image run is named "vision-model", so memory can hold an
-                    # earlier run's rows; the levers open and close on this run alone.
-                    extra["this_run"] = list(current_run)
-                    if last_findings is not None:
-                        extra["known_findings"] = last_findings.render()
-                # Memory already holds every recorded experiment (line below records each
-                # one) — adding current_run would feed this run's experiments in twice.
-                decide = partial(
-                    supervisor.decide,
-                    data_summary=data_summary,
+            planned = switcher.next(best, iteration) if switcher is not None else None
+            if planned is not None:
+                assert switcher is not None
+                best, outcome, last_experiment = _switch_iteration(
+                    switcher,
+                    planned,
+                    best=best,
                     baseline=baseline,
-                    history=memory.history(target.name),
-                    # the loop's ACTUAL carried best — the brief's "so far:" slot is
-                    # grounded on this so it describes the code the coder receives,
-                    # never a cross-run best the coder does not hold.
-                    carried_best=best,
-                )
-                decision, budget_rounds, last_findings = _decide_within_the_wall(
-                    decide,
-                    extra,
-                    guidance,
-                    wall=wall,
-                    researcher=researcher,
-                    controller=controller,
-                    profile=data_summary,
-                    this_run=current_run,
-                    findings=last_findings,
-                    max_rounds=max_budget_rounds,
                     iteration=iteration,
+                    target=target,
+                    wall=wall,
+                    memory=memory,
+                    run_id=run_id,
+                    guidance=guidance,
+                    controller=controller,
+                    on_experiment=on_experiment,
+                    current_run=current_run,
                 )
-                if controller is not None:
-                    rules = controller.rules
-                # The budget this brief was judged under, read after the last decide. A
-                # budget typed while the session runs holds from the NEXT brief, as the
-                # reply promised.
-                briefed_budget = wall.budget if wall is not None else None
-                wants_research = decision.want_research
-                wants_inspect = decision.want_inspect
-                last_brief = decision.brief
-            except SupervisorError as exc:
-                if exc.findings is not None:
-                    last_findings = exc.findings
-                log.warning("agent loop: iteration %d supervisor failed: %s", iteration, exc)
-                memory.record_proposer_failure(run_id, iteration, "supervisor", str(exc))
-                outcome = "proposer_error"
-                if controller is not None:  # the drained steers must survive the retry
-                    for note in guidance:
-                        controller.requeue_brief_note(note)
             else:
-                if decision.stop:
-                    stopped_because = decision.stopped_because or "supervisor"
-                    break
-                if controller is not None:
-                    controller.emit(
-                        "brief", iteration=iteration, title=decision.title, brief=decision.brief
-                    )
-                start_code = (
-                    _own_code(best) if vision is not None else _winning_code(best)
-                )  # carry the best working code forward
-                start_score = (
-                    best.result.metrics.primary_value
-                    if best is not None
-                    and best.result is not None
-                    and best.result.metrics is not None
-                    else None
-                )
                 try:
-                    experiment, preds_digest = _run_experiment(
-                        make_coder(),
-                        dataset,
-                        decision,
-                        iteration,
-                        target.name,
-                        start_code,
-                        start_score,
-                        seen_digests=frozenset(seen_digests),
-                        findings=last_findings,
-                        vision=vision,
-                        best=best,
-                    )
-                except Exception as exc:  # one bad experiment must not kill the run
-                    # e.g. the LLM backend timing out after retries, or a kernel dying.
-                    # Record it and let the terminator (patience) decide, like a failed cell.
-                    log.warning("agent loop: iteration %d coder failed: %s", iteration, exc)
-                    memory.record_proposer_failure(run_id, iteration, "coder", str(exc))
-                    outcome = "proposer_error"
-                else:
-                    if preds_digest and preds_digest in seen_digests:
-                        # Byte-identical to an earlier submission: stamp it so the
-                        # supervisor's history shows a re-run, not a fresh result.
-                        experiment.candidate.changes["duplicate_submission"] = True
-                        log.info(
-                            "agent loop: iteration %d submission duplicates an earlier experiment",
-                            iteration,
-                        )
-                    elif preds_digest:
-                        seen_digests.add(preds_digest)
-                    # Audit trail: which human words shaped this experiment (the
-                    # same post-hoc stamp pattern as duplicate_submission above).
+                    # Only pass the interactive kwargs when there is something to say, so
+                    # a controller-less run calls decide exactly as before.
+                    extra: dict[str, Any] = {}
                     if guidance:
-                        experiment.candidate.changes["user_guidance"] = "; ".join(guidance)
+                        extra["user_guidance"] = "; ".join(guidance)
                     if rules:
-                        experiment.candidate.changes["user_rules"] = list(rules)
-                    if budget_rounds:
-                        experiment.candidate.changes["research_rounds"] = budget_rounds
-                    _hold_against_the_wall(experiment, wall, iteration, briefed_budget)
-                    if summarizer is not None:
-                        experiment = _digest(summarizer, experiment, iteration)
-                    experiment = _sanitize_unmeasured_digest(experiment, decision.brief)
-                    current_run.append(experiment)
-                    if critic is not None:
-                        bar = (
-                            best.result.metrics.primary_value
-                            if best is not None
-                            and best.result is not None
-                            and best.result.metrics is not None
-                            else None
-                        )
-                        stamp_verdict(experiment, critic.review(experiment, previous_best=bar))
-                    memory.record(run_id, experiment)
-                    last_experiment = experiment
-                    result = experiment.result
-                    assert result is not None
-                    if result.succeeded and result.metrics is not None:
-                        log.info(
-                            "agent loop: iteration %d %r -> %s=%.4f",
-                            iteration,
-                            decision.title,
-                            result.metrics.primary,
-                            result.metrics.primary_value,
-                        )
-                    else:
-                        log.info(
-                            "agent loop: iteration %d %r -> failed (%s)",
-                            iteration,
-                            decision.title,
-                            result.error,
-                        )
-                    paired = getattr(target, "paired_scores", None)
-                    _stamp_pairing(experiment, best, baseline, paired)
+                        extra["standing_rules"] = rules
+                    # Iteration 1 always researches: with no history there is nothing for
+                    # the supervisor to base a want_research judgement on. After that it
+                    # is the supervisor's ask, bounded by the run cap.
                     if (
-                        result.succeeded
-                        and _improves(result, best, baseline, direction, paired)
-                        and not was_rejected(experiment)
-                        and "over_budget" not in experiment.candidate.changes
+                        researcher is not None
+                        and (iteration == 1 or wants_research)
+                        and (research_calls < max_research_calls)
                     ):
-                        best = experiment
-                        outcome = "improved"
-                    else:
-                        outcome = "no_improvement"
+                        research_calls += 1
+                        findings = researcher.research(
+                            profile=data_summary,
+                            tried=(
+                                vl.tried_components(current_run)
+                                if vision is not None
+                                else run_ledger(
+                                    _seen_history(memory, target.name, current_run, switcher)
+                                ).tried_components
+                            ),
+                        )
+                        wants_research = False
+                        if findings:
+                            last_findings = findings
+                            extra["research"] = findings.render()
+                            log.info(
+                                "agent loop: researched %d papers -> %d suggestions",
+                                findings.papers_seen,
+                                len(findings.suggestions),
+                            )
+                    if wants_inspect and inspect_calls < max_inspect_calls:
+                        inspect_calls += 1
+                        wants_inspect = False
+                        observed = make_coder().inspect(
+                            dataset=dataset,
+                            brief=last_brief,
+                            experiment_id=f"inspect-{inspect_calls:02d}",
+                        )
+                        if observed:
+                            last_inspection = observed
+                            log.info(
+                                "agent loop: inspected the data -> %d facts (unscored)",
+                                len(observed.splitlines()),
+                            )
+                    if last_inspection:
+                        extra["inspection"] = last_inspection
+                    if vision is not None:
+                        # Every image run is named "vision-model", so memory can hold an
+                        # earlier run's rows; the levers open and close on this run alone.
+                        extra["this_run"] = list(current_run)
+                        if last_findings is not None:
+                            extra["known_findings"] = last_findings.render()
+                    # Memory already holds every recorded experiment (line below records each
+                    # one) — adding current_run would feed this run's experiments in twice.
+                    decide = partial(
+                        supervisor.decide,
+                        data_summary=data_summary,
+                        baseline=baseline,
+                        history=_seen_history(memory, target.name, current_run, switcher),
+                        # the loop's ACTUAL carried best — the brief's "so far:" slot is
+                        # grounded on this so it describes the code the coder receives,
+                        # never a cross-run best the coder does not hold.
+                        carried_best=best,
+                    )
+                    decision, budget_rounds, last_findings = _decide_within_the_wall(
+                        decide,
+                        extra,
+                        guidance,
+                        wall=wall,
+                        researcher=researcher,
+                        controller=controller,
+                        profile=data_summary,
+                        this_run=current_run,
+                        findings=last_findings,
+                        max_rounds=max_budget_rounds,
+                        iteration=iteration,
+                    )
+                    if controller is not None:
+                        rules = controller.rules
+                    # The budget this brief was judged under, read after the last decide. A
+                    # budget typed while the session runs holds from the NEXT brief, as the
+                    # reply promised.
+                    briefed_budget = wall.budget if wall is not None else None
+                    wants_research = decision.want_research
+                    wants_inspect = decision.want_inspect
+                    last_brief = decision.brief
+                except SupervisorError as exc:
+                    if exc.findings is not None:
+                        last_findings = exc.findings
+                    log.warning("agent loop: iteration %d supervisor failed: %s", iteration, exc)
+                    memory.record_proposer_failure(run_id, iteration, "supervisor", str(exc))
+                    outcome = "proposer_error"
+                    if controller is not None:  # the drained steers must survive the retry
+                        for note in guidance:
+                            controller.requeue_brief_note(note)
+                else:
+                    if decision.stop:
+                        stopped_because = decision.stopped_because or "supervisor"
+                        break
                     if controller is not None:
                         controller.emit(
-                            "score",
-                            iteration=iteration,
-                            score=(
-                                result.metrics.primary_value if result.metrics is not None else None
-                            ),
-                            error=result.error,
-                            is_best=(best is experiment),
+                            "brief", iteration=iteration, title=decision.title, brief=decision.brief
                         )
-                    if on_experiment is not None:
-                        try:
-                            on_experiment(
-                                experiment=experiment,
-                                baseline=baseline,
-                                is_best=(best is experiment),
-                                run_id=run_id,
+                    start_code = (
+                        _own_code(best) if vision is not None else _winning_code(best)
+                    )  # carry the best working code forward
+                    start_score = (
+                        best.result.metrics.primary_value
+                        if best is not None
+                        and best.result is not None
+                        and best.result.metrics is not None
+                        else None
+                    )
+                    filed_as = (switcher.at.memory_name or None) if switcher is not None else None
+                    try:
+                        experiment, preds_digest = _run_experiment(
+                            make_coder(),
+                            dataset,
+                            decision,
+                            iteration,
+                            target.name,
+                            start_code,
+                            start_score,
+                            seen_digests=frozenset(seen_digests),
+                            findings=last_findings,
+                            vision=vision,
+                            best=best,
+                        )
+                    except Exception as exc:  # one bad experiment must not kill the run
+                        # e.g. the LLM backend timing out after retries, or a kernel dying.
+                        # Record it and let the terminator (patience) decide, like a failed cell.
+                        log.warning("agent loop: iteration %d coder failed: %s", iteration, exc)
+                        memory.record_proposer_failure(run_id, iteration, "coder", str(exc))
+                        outcome = "proposer_error"
+                    else:
+                        if preds_digest and preds_digest in seen_digests:
+                            # Byte-identical to an earlier submission: stamp it so the
+                            # supervisor's history shows a re-run, not a fresh result.
+                            experiment.candidate.changes["duplicate_submission"] = True
+                            log.info(
+                                "agent loop: iteration %d submission duplicates an earlier experiment",
+                                iteration,
                             )
-                        except Exception:  # a deliverable hook must never kill the run
-                            log.warning("agent loop: on_experiment hook failed", exc_info=True)
+                        elif preds_digest:
+                            seen_digests.add(preds_digest)
+                        # Audit trail: which human words shaped this experiment (the
+                        # same post-hoc stamp pattern as duplicate_submission above).
+                        if guidance:
+                            experiment.candidate.changes["user_guidance"] = "; ".join(guidance)
+                        if rules:
+                            experiment.candidate.changes["user_rules"] = list(rules)
+                        if budget_rounds:
+                            experiment.candidate.changes["research_rounds"] = budget_rounds
+                        if switcher is not None:
+                            switcher.mark_session(experiment)
+                        _hold_against_the_wall(experiment, wall, iteration, briefed_budget)
+                        if summarizer is not None:
+                            experiment = _digest(summarizer, experiment, iteration)
+                        experiment = _sanitize_unmeasured_digest(experiment, decision.brief)
+                        current_run.append(experiment)
+                        if critic is not None:
+                            bar = (
+                                best.result.metrics.primary_value
+                                if best is not None
+                                and best.result is not None
+                                and best.result.metrics is not None
+                                else None
+                            )
+                            stamp_verdict(experiment, critic.review(experiment, previous_best=bar))
+                        last_experiment = experiment
+                        best, outcome = _settle(
+                            experiment,
+                            title=decision.title,
+                            won=None,
+                            best=best,
+                            baseline=baseline,
+                            paired=getattr(target, "paired_scores", None),
+                            memory=memory,
+                            run_id=run_id,
+                            filed_as=filed_as,
+                            iteration=iteration,
+                            controller=controller,
+                            on_experiment=on_experiment,
+                        )
+            if switcher is not None and planned is None:
+                switcher.after_session(
+                    last_experiment,
+                    outcome,
+                    best=best,
+                    baseline=baseline,
+                    paired=getattr(target, "paired_scores", None),
+                )
 
             paused_total = controller.paused_seconds_total if controller is not None else 0.0
             state = LoopState(
@@ -559,6 +561,156 @@ def run_supervised(
         stopped_because=stopped_because,
         run_id=run_id,
     )
+
+
+def _seen_history(
+    memory: Memory, name: str, current_run: list[Experiment], switcher: Switcher | None
+) -> list[Experiment]:
+    """What the Supervisor and the Researcher read: memory under the run's name; with a
+    switcher, earlier runs at the current pair's model, then this whole run in order,
+    since memory files each experiment under its own pair's model."""
+    if switcher is None:
+        return memory.history(name)
+    mine = {experiment.id for experiment in current_run}
+    earlier = memory.history(switcher.at.memory_name or name)
+    return [e for e in earlier if e.id not in mine] + list(current_run)
+
+
+def _settle(
+    experiment: Experiment,
+    *,
+    title: str,
+    won: bool | None,
+    best: Experiment | None,
+    baseline: ExperimentResult,
+    paired: Callable[[ExperimentResult, ExperimentResult], tuple[float, float] | None] | None,
+    memory: Memory,
+    run_id: str,
+    filed_as: str | None,
+    iteration: int,
+    controller: RunController | None,
+    on_experiment: Callable[..., None] | None,
+) -> tuple[Experiment | None, AttemptOutcome]:
+    """What every finished experiment goes through, a session or a switch: recorded in
+    memory (under ``filed_as`` where the run asked another pair's model), weighed against
+    the best, said, and handed to the hook. ``won`` is a switch's own verdict; None weighs
+    a session: it beats the best, the Critic did not reject it and the wall did not stamp
+    it. Returns the best and the outcome."""
+    if filed_as is None:
+        memory.record(run_id, experiment)
+    else:
+        memory.record(run_id, experiment, target_name=filed_as)
+    result = experiment.result
+    assert result is not None
+    if result.succeeded and result.metrics is not None:
+        log.info(
+            "agent loop: iteration %d %r -> %s=%.4f",
+            iteration,
+            title,
+            result.metrics.primary,
+            result.metrics.primary_value,
+        )
+    else:
+        log.info("agent loop: iteration %d %r -> failed (%s)", iteration, title, result.error)
+    assert baseline.metrics is not None
+    _stamp_pairing(experiment, best, baseline, paired)
+    if won is None:
+        won = (
+            result.succeeded
+            and _improves(result, best, baseline, baseline.metrics.direction, paired)
+            and not was_rejected(experiment)
+            and "over_budget" not in experiment.candidate.changes
+        )
+    outcome: AttemptOutcome = "improved" if won else "no_improvement"
+    if won:
+        best = experiment
+    if controller is not None:
+        controller.emit(
+            "score",
+            iteration=iteration,
+            score=(result.metrics.primary_value if result.metrics is not None else None),
+            error=result.error,
+            is_best=(best is experiment),
+        )
+    if on_experiment is not None:
+        try:
+            on_experiment(
+                experiment=experiment,
+                baseline=baseline,
+                is_best=(best is experiment),
+                run_id=run_id,
+            )
+        except Exception:  # a deliverable hook must never kill the run
+            log.warning("agent loop: on_experiment hook failed", exc_info=True)
+    return best, outcome
+
+
+def _switch_iteration(
+    switcher: Switcher,
+    planned: Planned,
+    *,
+    best: Experiment | None,
+    baseline: ExperimentResult,
+    iteration: int,
+    target: BenchmarkTarget,
+    wall: Wall | None,
+    memory: Memory,
+    run_id: str,
+    guidance: list[str],
+    controller: RunController | None,
+    on_experiment: Callable[..., None] | None,
+    current_run: list[Experiment],
+) -> tuple[Experiment | None, AttemptOutcome, Experiment]:
+    """One iteration that asks the best prompt at another pair: no Supervisor, Coder,
+    Critic or Summarizer. The steers drained for it wait for the next brief."""
+    if controller is not None:
+        for note in guidance:
+            controller.requeue_brief_note(note)
+        controller.emit(
+            "brief",
+            iteration=iteration,
+            title=f"switch to {planned.pair.name}",
+            brief=f"the best prompt so far, unchanged, asked at {planned.pair.name}",
+        )
+    log.info("agent loop: iteration %d asks the best prompt at %s", iteration, planned.pair.name)
+    paired = getattr(target, "paired_scores", None)
+    experiment, won = switcher.attempt(
+        planned,
+        best=best,
+        baseline=baseline,
+        iteration=iteration,
+        target_name=target.name,
+        paired=paired,
+        stamp=partial(
+            _stamped,
+            wall=wall,
+            iteration=iteration,
+            budget=wall.budget if wall is not None else None,
+        ),
+    )
+    current_run.append(experiment)
+    best, outcome = _settle(
+        experiment,
+        title=experiment.candidate.description,
+        won=won,
+        best=best,
+        baseline=baseline,
+        paired=paired,
+        memory=memory,
+        run_id=run_id,
+        filed_as=planned.pair.memory_name or None,
+        iteration=iteration,
+        controller=controller,
+        on_experiment=on_experiment,
+    )
+    return best, outcome, experiment
+
+
+def _stamped(
+    experiment: Experiment, *, wall: Wall | None, iteration: int, budget: float | None
+) -> bool:
+    _hold_against_the_wall(experiment, wall, iteration, budget)
+    return "over_budget" in experiment.candidate.changes
 
 
 def _make_interpreter(

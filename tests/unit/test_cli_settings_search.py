@@ -1784,6 +1784,7 @@ def test_the_money_fallback_counts_each_pairs_cached_base_answers(
         )
 
     monkeypatch.setattr(cli_module, "_sized", sized)
+    monkeypatch.setattr(cli_module, "_pass_size", lambda *a, **kw: None)
     pair = cli_module._Pair(
         name="m (effort high)",
         model=SimpleNamespace(paid=True, asking=_Asked(), plan=None),
@@ -1798,6 +1799,8 @@ def test_the_money_fallback_counts_each_pairs_cached_base_answers(
         sample=None,
         records=SimpleNamespace(loop=[], rest=[]),
         cache_path=None,
+        rows=None,
+        run="r",
         max_iterations=3,
         patience=2,
     )

@@ -1136,7 +1136,7 @@ def test_a_run_that_picks_sizes_its_estimate_from_the_chosen_settings_pass(
     ) in text
 
 
-def test_a_run_that_picks_with_no_search_sizes_its_estimate_from_the_probe(
+def test_a_run_that_picks_with_no_search_sizes_its_estimate_from_the_screen_pass(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     models = _PerSetting(
@@ -1160,8 +1160,10 @@ def test_a_run_that_picks_with_no_search_sizes_its_estimate_from_the_probe(
     )
     _screened(result, tmp_path)
     assert "settings search: off, the tuning budget ran out during the model screen" in text
-    assert "one answer: about 33 tokens (the probe's reply)" in text
-    assert "the chosen setting's pass" not in text
+    assert "one answer: about 33 tokens (the chosen setting's pass on 100 training records)" in (
+        text
+    )
+    assert "(the probe's reply)" not in text
 
 
 def test_the_search_holds_a_screened_thinking_setting_at_its_own_probe_and_check(

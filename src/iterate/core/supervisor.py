@@ -1718,10 +1718,40 @@ def _was_floor_banked(exp: Experiment) -> bool:
     )
 
 
+def _switch_line(switch: dict[str, Any], metric: str) -> str:
+    """A switch the loop tried, in one line: the prompt, the pair it was asked at, both
+    scores on each pass it made, and whether the run went on there."""
+    to, came = switch.get("to") or {}, switch.get("from") or {}
+    whence = (
+        f"the prompt from iteration {switch['prompt_from']}"
+        if switch.get("prompt_from")
+        else "the starting prompt"
+    )
+    line = f"- switch: {whence} asked at {to.get('name', '?')}"
+    if (holdout := switch.get("holdout")) is not None:
+        line += (
+            f": {metric} {holdout[0]:.4f} on the holdout against {holdout[1]:.4f} at "
+            f"{came.get('name', '?')}"
+        )
+    if (chunk := switch.get("chunk")) is not None:
+        from iterate.core.switch import where_read
+
+        where = where_read(str(switch.get("rows") or "the training rows"))
+        line += f"; {chunk[0]:.4f} against {chunk[1]:.4f} on {where}"
+    if switch.get("outcome") == "switched":
+        return line + " -> switched, the run goes on there"
+    return line + f" -> stayed ({switch.get('why') or 'it did not beat the best'})"
+
+
 def _format_history(history: list[Experiment], metric: str, family: str = "tabular") -> list[str]:
     lines = []
     for exp in history:
+        if isinstance(switch := exp.candidate.changes.get("switch"), dict):
+            lines.append(_switch_line(switch, metric))
+            continue
         desc = exp.candidate.description.strip()[:90]
+        if isinstance(pair := exp.candidate.changes.get("pair"), dict) and pair.get("name"):
+            desc += f" [at {pair['name']}]"
         code = exp.candidate.changes.get("code")
         used = ""
         # An image cell's components are 'AdamW' and 'Linear', which name no lever.

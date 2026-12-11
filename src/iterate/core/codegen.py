@@ -1376,6 +1376,28 @@ def kernel_train_frame(dataset: TabularDataset) -> pd.DataFrame:
     return pd.read_csv(io.BytesIO(_train_csv(dataset)))
 
 
+def kernel_holdout_frame(dataset: TabularDataset) -> pd.DataFrame:
+    """The holdout's features as a session reads holdout.csv: what a host pass renders
+    them from, so a later submit at the same pair, and a delivered Run All, find its
+    answers under the same keys."""
+    import io
+
+    import pandas as pd
+
+    return pd.read_csv(io.BytesIO(dataset.test_features.to_csv(index=False).encode()))
+
+
+def switch_cells(prompt: Mapping[str, Any]) -> list[str]:
+    """A switch's notebook after its setup cell: the prompt the loop asked at this pair,
+    unchanged, and one submit of it, whose answers the switch left in the cache."""
+    return [
+        "# The best prompt so far, asked unchanged at this model and settings.\n"
+        f"PROMPT = Prompt(system={str(prompt.get('system') or '')!r}, "
+        f"user_template={str(prompt.get('user_template') or '')!r})",
+        "answers = submit(PROMPT)",
+    ]
+
+
 def task_for_metric_safe(dataset: TabularDataset) -> str:
     """The task as the loader decided it, conveyed to the session through meta.json."""
     return dataset.task
