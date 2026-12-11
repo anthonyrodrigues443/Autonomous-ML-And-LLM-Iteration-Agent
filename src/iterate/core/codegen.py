@@ -220,9 +220,10 @@ def session_preamble() -> str:
     )
 
 
-def prompt_session_preamble() -> str:
+def prompt_session_preamble(settings_line: str | None = None) -> str:
     """The prompt path's opening cell: the tabular data contract, the fixed training
-    sample and its helpers. ``ask`` runs a prompt over records against the one model
+    sample and its helpers. ``settings_line`` is printed among its first lines, where a
+    settings search chose the settings every call sends. ``ask`` runs a prompt over records against the one model
     under test, ``evaluate`` scores with the RUN'S metric, ``rank`` scores a prompt on
     the sample, ``best`` checks the top 2 on a second chunk of the same size and returns
     the one with the higher score on the two chunks together, and ``submit`` runs the prompt
@@ -400,7 +401,8 @@ def prompt_session_preamble() -> str:
         "print('loaded:', X_train.shape, 'train /', X_holdout.shape, 'holdout; answers:', "
         "(_labels if _labels else 'free text'))\n"
         "print('task:', TASK)\n"
-        "print(_check.line)\n"
+        + (f"print({settings_line!r})\n" if settings_line else "")
+        + "print(_check.line)\n"
         "for _w in _check.warnings:\n"
         "    print('sample check warning:', _w)\n"
         "if _short:\n"

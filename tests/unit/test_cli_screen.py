@@ -1323,7 +1323,7 @@ def test_a_metric_the_researcher_picks_is_refused_before_anything_is_written(
     ("name", "extra", "env"),
     [
         (
-            "claude-budget",
+            "search-claude-budget",
             [
                 *["--target-backend", "anthropic", "--target-model", "claude-haiku-5-5"],
                 *["--tuning-budget", "2"],
@@ -1331,22 +1331,32 @@ def test_a_metric_the_researcher_picks_is_refused_before_anything_is_written(
             {"ANTHROPIC_API_KEY": "sk-ant"},
         ),
         (
-            "budget-too-small",
+            "main-claude-effort",
+            [
+                *["--target-backend", "anthropic", "--target-model", "claude-haiku-5-5"],
+                *["--target-effort", "low", "--tuning-budget", "2"],
+            ],
+            {"ANTHROPIC_API_KEY": "sk-ant"},
+        ),
+        (
+            "main-budget-too-small",
             [
                 *["--target-backend", "openai", "--target-model", "gpt-4.1-mini"],
                 *["--tuning-budget", "0.0001"],
             ],
             {"OPENAI_API_KEY": "sk-o"},
         ),
-        ("ollama-default", ["--model", "gemma4:12b"], {}),
+        ("main-ollama-default", ["--model", "gemma4:12b"], {}),
     ],
 )
 def test_a_pinned_run_prints_what_it_printed_before_but_its_memory_name(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, extra: list[str], env: Any
 ) -> None:
     """The text origin/main printed for the same run (masked the same way), kept in
-    tests/fixtures/screen: the one line that changes names the memory, and a run with
-    no list and no target flags gains the hint."""
+    tests/fixtures/screen as pinned-main-*: the one line that changes names the memory,
+    and a run with no list and no target flags gains the hint. A run that pins its model
+    and its effort prints what main printed; one that pins the model alone on a paid model
+    under a budget now searches its settings after its probe (pinned-search-*)."""
     import re
 
     from iterate.adapters.compute import confine
@@ -1360,7 +1370,7 @@ def test_a_pinned_run_prints_what_it_printed_before_but_its_memory_name(
     text = re.sub(r"\d{8}-\d{6}", "<stamp>", text)
     text = re.sub(r"runs/[0-9a-z_-]+", "runs/<id>", text)
     now = f"exit {result.exit_code}\n{text}"
-    before = (fx.SCREEN / f"pinned-main-{name}.txt").read_text()
+    before = (fx.SCREEN / f"pinned-{name}.txt").read_text()
     hint = (
         " to let iterate pick the model, allow providers with `iterate setup` or pass --providers"
     )
@@ -1369,20 +1379,35 @@ def test_a_pinned_run_prints_what_it_printed_before_but_its_memory_name(
     )
 
 
+@pytest.mark.parametrize(
+    ("name", "extra", "env"),
+    [
+        ("ollama-default", ["--model", "gemma4:12b"], {}),
+        (
+            "claude-effort",
+            [
+                *["--target-backend", "anthropic", "--target-model", "claude-haiku-5-5"],
+                *["--target-effort", "low", "--tuning-budget", "2"],
+            ],
+            {"ANTHROPIC_API_KEY": "sk-ant"},
+        ),
+    ],
+)
 def test_a_pinned_runs_prompts_yaml_is_what_main_wrote(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, extra: list[str], env: Any
 ) -> None:
-    """origin/main's prompts.yaml for the Ollama default, kept in tests/fixtures/screen: a
-    pinned run's record gains no screen block and no serving price on v0."""
+    """origin/main's prompts.yaml for the Ollama default and for a run that pins its model
+    and its effort, kept in tests/fixtures/screen: a pinned run's record gains no screen
+    block, no settings block and no serving price on v0."""
     from iterate.adapters.compute import confine
 
     monkeypatch.setattr(confine, "sandbox_available", lambda: True)
     result, _ = _prompt_run(
-        tmp_path, monkeypatch, ["--model", "gemma4:12b"], probe_client=_ProbeClient(model="m")
+        tmp_path, monkeypatch, extra, env=env, probe_client=_ProbeClient(model="m")
     )
     assert result.exit_code == 0, result.output
     (kept,) = (tmp_path / ".iterate" / "runs").glob("*/prompts.yaml")
-    assert kept.read_text() == (fx.SCREEN / "pinned-main-ollama-default.yaml").read_text()
+    assert kept.read_text() == (fx.SCREEN / f"pinned-main-{name}.yaml").read_text()
 
 
 # ─── Claude in a screen ──────────────────────────────────────────────────────
@@ -1651,8 +1676,16 @@ def test_the_count_line_names_only_the_claude_models_it_counts(
     assert counted == []
     assert "free token count" not in text
     assert "anthropic claude-haiku-5-5 (not priced)" in text
-    # Billed at no price iterate could read, the calls are not called free.
-    assert "anthropic claude-haiku-5-5: 0.5000; 23 calls, no live price; serving not priced" in text
+    # Billed at no price iterate could read, the calls are not called free. Haiku 5.5 is
+    # screened twice, once with thinking off and once thinking, each a row of its own.
+    assert (
+        "anthropic claude-haiku-5-5 (thinking off): 0.5000; 23 calls, no live price; serving "
+        "not priced"
+    ) in text
+    assert (
+        "anthropic claude-haiku-5-5 (effort low): 0.5000; 23 calls, no live price; serving "
+        "not priced"
+    ) in text
     assert (
         "anthropic claude-sonnet-5-5: 0.5000; 23 calls, no live price; serving not priced" in text
     )
@@ -1720,7 +1753,9 @@ def test_a_candidate_that_refuses_a_forced_tool_is_asked_auto_once_and_kept(
     assert asked.index("claude-sonnet-5:forced") < asked.index("claude-sonnet-5:auto")
     # The screen asks it as the probe settled: the forced tool is never sent again.
     assert asked.count("claude-sonnet-5:forced") == 1
-    assert "screen of anthropic claude-sonnet-5 on the first 24 records: 23 calls" in text
+    assert "screen of anthropic claude-sonnet-5 (thinking off) on the first 24 records: 23 calls" in (
+        text
+    )
 
 
 def test_the_notice_for_one_model_names_it_alone() -> None:

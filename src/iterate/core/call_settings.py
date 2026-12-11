@@ -349,6 +349,169 @@ def lower_effort_taken(settings: CallSettings, rules: ModelRules | None = None) 
     return settings.effort in rules.efforts and rules.efforts.index(settings.effort) > 0
 
 
+# The room each level gets in the settings search: a level thinks longer than the one
+# below it. Free text gets THINK_CAP_FREE_TEXT over THINK_CAP times as much.
+LEVEL_CAPS = {"low": 512, "medium": 1024, "high": 2048}
+ABOVE_HIGH_CAP = 4096
+# A probe the cap cut is asked once more with this many times the room.
+CUT_RAISE = 4
+# An answer no probe measured, at the lowest level a model thinks at; each level above
+# doubles it, never past the level's cap.
+LOWEST_THINKING_ANSWER = 128.0
+
+
+def level_of(settings: CallSettings) -> str:
+    """The level a request thinks at, in one word: off, an effort level, between (tool
+    calls, at the model's own level), or on (at the model's own level)."""
+    effort = None if settings.effort in (None, "none") else settings.effort
+    if settings.thinking == "between_tools":
+        return effort or "between"
+    if settings.thinking == "adaptive":
+        return effort or "on"
+    if settings.thinking == "disabled" or settings.effort == "none":
+        return "off"
+    return effort or "off"
+
+
+def label(settings: CallSettings) -> str:
+    """The setting in a few words, for a leaderboard: effort high, thinking off."""
+    effort = None if settings.effort in (None, "none") else settings.effort
+    if settings.thinking == "between_tools":
+        return "between tool calls" + (f", effort {effort}" if effort else "")
+    if settings.thinking == "adaptive":
+        return f"effort {effort}" if effort else "thinking on"
+    if effort is not None:
+        return f"effort {effort}"
+    if settings.thinking == "disabled" or settings.effort == "none":
+        return "thinking off"
+    return "its one setting"
+
+
+def thinks(settings: CallSettings) -> bool:
+    """Whether a request lets the model think before it answers."""
+    return settings.thinking in ("adaptive", "between_tools") or settings.effort not in (
+        None,
+        "none",
+    )
+
+
+def level_cap(level: str, *, rules: ModelRules, asked: AskedSettings, think_cap: int) -> int | None:
+    """The room a level is given in the settings search, or None where the model writes
+    less than the level needs. A pinned --target-max-tokens is every level's room."""
+    if asked.max_tokens is not None:
+        return asked.max_tokens
+    room = LEVEL_CAPS.get(level, LEVEL_CAPS["medium"] if level == "on" else ABOVE_HIGH_CAP)
+    room = room * think_cap // THINK_CAP
+    if rules.max_output is not None:
+        room = min(room, rules.max_output)
+    return room if room >= 1 else None
+
+
+def level_answer(settings: CallSettings, rules: ModelRules) -> float | None:
+    """The tokens an answer at a thinking level is taken to be where no probe measured
+    one: 128 at the model's lowest level, doubling per level above, never past the
+    level's cap. A request that names no level thinks at the model's own default one.
+    None for a request that does not think, sized as before."""
+    if not thinks(settings):
+        return None
+    level = level_of(settings)
+    if level in ("between", "on") and rules.efforts:
+        level = rules.default_effort or "high"
+    levels = rules.efforts or tuple(e for e in EFFORTS if e != "none")
+    steps = levels.index(level) if level in levels else 0
+    return min(LOWEST_THINKING_ANSWER * float(2**steps), float(settings.max_tokens))
+
+
+def settings_list(
+    starting: CallSettings,
+    rules: ModelRules,
+    asked: AskedSettings,
+    *,
+    think_cap: int,
+) -> tuple[list[CallSettings], list[CallSettings]]:
+    """Every setting the settings search asks of one model, the starting one first, then
+    each level up to high, cheapest first; and the levels above high, in order, each
+    asked only while the one below leads the model. A pinned --target-effort leaves the
+    starting setting alone. Thinking off with an effort level is not asked (a forced
+    answer has nothing for effort to shorten), so neither is Anthropic's documented 400
+    of thinking off above high; thinking between tool calls is asked only below high,
+    which leaves out its documented 400 above high, and never at the model's own default
+    level, the request the starting setting sends with no effort."""
+    if asked.effort is not None:
+        return [starting], []
+    off = rules.thinking_off
+    if off == "not_needed" or (off == "cannot" and not rules.efforts):
+        return [starting], []
+    dropped = starting.temperature is None and temperature_for(rules, starting.thinking) is not None
+
+    def at(thinking: str, effort: str | None) -> CallSettings | None:
+        room = level_cap(effort or "on", rules=rules, asked=asked, think_cap=think_cap)
+        if room is None:
+            return None
+        return CallSettings(
+            max_tokens=room,
+            temperature=None if dropped else temperature_for(rules, thinking),
+            effort=effort,
+            thinking=thinking,
+            tool="auto",
+            strict=True,
+        )
+
+    high = EFFORTS.index("high")
+    below = [e for e in rules.efforts if EFFORTS.index(e) <= high]
+    above = [e for e in rules.efforts if EFFORTS.index(e) > high]
+    wanted: list[CallSettings | None] = []
+    if off == "between_tools":
+        default = rules.default_effort or "high"
+        wanted += [at("between_tools", e) for e in below if e != default]
+    if rules.efforts:
+        wanted += [at("adaptive", e) for e in below]
+    elif off == "disabled" and rules.levels_known:
+        wanted.append(at("adaptive", None))
+    upper = [at("adaptive", e) for e in above]
+    seen = {_shape(starting)}
+    kept: list[CallSettings] = [starting]
+    for found in wanted:
+        if found is not None and _shape(found) not in seen:
+            seen.add(_shape(found))
+            kept.append(found)
+    return kept, [found for found in upper if found is not None and _shape(found) not in seen]
+
+
+def screen_thinking(
+    starting: CallSettings, rules: ModelRules, asked: AskedSettings, *, think_cap: int
+) -> CallSettings | None:
+    """The one thinking setting the model screen asks a model beside the one it starts
+    at: the lowest level it thinks at up to high, with that level's room, an on/off
+    model's at medium's, as the settings search would ask it. None where the effort is
+    pinned, where the model cannot turn thinking off or does not think, or where the
+    setting it starts at already thinks."""
+    if asked.effort is not None or rules.thinking_off != "disabled" or thinks(starting):
+        return None
+    low, _ = settings_list(starting, rules, asked, think_cap=think_cap)
+    return next((found for found in low[1:] if found.thinking == "adaptive"), None)
+
+
+def shape(settings: CallSettings) -> tuple[str | None, str | None]:
+    """How a setting thinks, whatever its room: its thinking and its effort."""
+    return _shape(settings)
+
+
+def _shape(settings: CallSettings) -> tuple[str | None, str | None]:
+    return settings.thinking, None if settings.effort == "none" else settings.effort
+
+
+def raised(settings: CallSettings, rules: ModelRules, asked: AskedSettings) -> CallSettings | None:
+    """``settings`` with CUT_RAISE times the room, for a probe the cap cut: None where
+    the room is pinned by --target-max-tokens or the model writes no more."""
+    if asked.max_tokens is not None:
+        return None
+    room = settings.max_tokens * CUT_RAISE
+    if rules.max_output is not None:
+        room = min(room, rules.max_output)
+    return replace(settings, max_tokens=room) if room > settings.max_tokens else None
+
+
 def _cap(asked: AskedSettings, rules: ModelRules, default: int) -> int:
     max_tokens = asked.max_tokens if asked.max_tokens is not None else default
     if max_tokens < 1:
@@ -367,7 +530,11 @@ def _cap(asked: AskedSettings, rules: ModelRules, default: int) -> int:
 
 
 __all__ = [
+    "ABOVE_HIGH_CAP",
+    "CUT_RAISE",
     "EFFORTS",
+    "LEVEL_CAPS",
+    "LOWEST_THINKING_ANSWER",
     "THINK_CAP",
     "THINK_CAP_FREE_TEXT",
     "AskedSettings",
@@ -377,10 +544,19 @@ __all__ = [
     "TemperatureRule",
     "ThinkingOff",
     "Thinks",
+    "label",
     "legacy",
+    "level_answer",
+    "level_cap",
+    "level_of",
     "lower_effort_taken",
+    "raised",
     "resolve",
     "rules_for_run",
+    "screen_thinking",
+    "settings_list",
+    "shape",
     "temperature_for",
+    "thinks",
     "tool_left_to_model",
 ]

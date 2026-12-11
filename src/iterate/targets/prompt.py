@@ -149,6 +149,13 @@ def answer_keys(
     return [_key(scope, model, prompt, text, call) for text in rendered]
 
 
+def settings_line(settings: CallSettings) -> str:
+    """The settings a settings search chose, as the session's opening cell prints them:
+    'settings: thinks first at effort medium, up to 1,024 tokens (chosen by the settings
+    search)'."""
+    return f"settings: {settings.describe(names_tool=False)} (chosen by the settings search)"
+
+
 def sample_kind(dataset: TabularDataset, metric: str) -> str:
     """The kind `slices.slice_order` draws the training sample by: the labels, five
     bands of the number, or one shuffle for free text."""
@@ -207,6 +214,7 @@ class PromptTarget:
         starting_prompt: Prompt | None = None,
         # The request every call sends, in the kernel too; None is Day 7's request.
         settings: CallSettings | None = None,
+        settings_searched: bool = False,
     ) -> None:
         self.name = name
         self._dataset = dataset
@@ -229,6 +237,7 @@ class PromptTarget:
         self._run = run
         self._max_workers = max_workers
         self._settings = settings
+        self._settings_searched = settings_searched
         # The user's production prompt when they have one, otherwise the minimal
         # honest prompt built from their one-line task. Either way it is measured
         # rather than assumed: `baseline()` runs it like any other candidate.
@@ -339,8 +348,11 @@ class PromptTarget:
 
     # ─── session wiring ────────────────────────────────────────────────────
     def session_preamble(self) -> str:
-        """The prompt path's opening cell: the data, plus `ask`."""
-        return codegen.prompt_session_preamble()
+        """The prompt path's opening cell: the data, plus `ask`, and the settings a
+        settings search chose, in one line."""
+        if self._settings is None or not self._settings_searched:
+            return codegen.prompt_session_preamble()
+        return codegen.prompt_session_preamble(settings_line(self._settings))
 
     def meta_json(self) -> bytes:
         """Everything the in-kernel `ask` needs to reach the model under test.
@@ -560,4 +572,11 @@ def _tail(text: str | None) -> str:
     return text[-_OUTPUT_TAIL_CHARS:]
 
 
-__all__ = ["PromptTarget", "answer_keys", "label_set", "majority_answer", "sample_kind"]
+__all__ = [
+    "PromptTarget",
+    "answer_keys",
+    "label_set",
+    "majority_answer",
+    "sample_kind",
+    "settings_line",
+]

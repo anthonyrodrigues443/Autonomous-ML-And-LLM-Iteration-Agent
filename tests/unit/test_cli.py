@@ -58,14 +58,18 @@ def test_run_help_says_what_the_settings_of_the_model_under_test_are() -> None:
         "Prompt runs only: the most the model under test may write for one record, its "
         "thinking included. Default 64 for a label or a number and 512 for free text, or "
         "512 and 2,048 where the model is left to call the answer tool itself, as a model "
-        "that thinks first is."
+        "that thinks first is; in the settings search, each level's own room: 512 at low, "
+        "1,024 at medium, 2,048 at high and 4,096 above, four times each for free text."
     ) in said
     assert (
         "none | low | medium | high | xhigh | max. none turns thinking off and forces the "
         "answer tool where the model allows; any other level lets it think first, at that "
         "effort. Each model takes the levels its provider's own record lists: Claude's "
         "Models API, OpenAI's model page, Groq's and Together's reasoning pages, DeepSeek's "
-        "model list, Ollama's /api/show."
+        "model list, Ollama's /api/show. Default: the level the settings search chooses "
+        "where one runs (under --tuning-budget on a paid model), starting from none, or the "
+        "lowest level for a model that cannot stop thinking; with no search, that starting "
+        "level."
     ) in said
     assert "for now" not in said
 

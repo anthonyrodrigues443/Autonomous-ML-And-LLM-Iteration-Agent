@@ -46,16 +46,21 @@ def _run(
     folder: bool,
     start: float,
     tuned: float,
-    answered: range = range(30),
+    answered: range | None = None,
+    n: int = 30,
+    call: dict[str, Any] | None = None,
 ) -> Path:
-    """A recorded run: its cache answers the starting prompt on ``answered`` training
-    comments, right but on ``wrong``; its prompts.yaml says what it scored."""
+    """A recorded run of ``n`` training comments: its cache answers the starting prompt
+    on ``answered`` of them (all by default) at the setting ``call`` (CALL by default),
+    right but on ``wrong``; its prompts.yaml says what it scored."""
     from iterate.core.call_settings import CallSettings
 
+    call = call or CALL
+    answered = range(n) if answered is None else answered
     run = root / name
     kept = run / ".iterate" / "runs" / "r1"
     kept.mkdir(parents=True)
-    rows = [{"text": f"comment {i}", "label": _truth(i)} for i in range(30)]
+    rows = [{"text": f"comment {i}", "label": _truth(i)} for i in range(n)]
     if folder:
         lines = ["text,label"] + [f"{r['text']},{r['label']}" for r in rows]
         (kept / "train.csv").write_text("\n".join(lines), encoding="utf-8")
@@ -69,14 +74,14 @@ def _run(
             "numeric_range": None,
             "median": None,
             "baseline_prompt": PROMPT.as_dict(),
-            "target_settings": CALL,
+            "target_settings": call,
         }
         (kept / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
     doc = {
         "task": "say whether the comment is toxic",
         "metric": "f1",
         "model_under_test": model,
-        "call": CALL,
+        "call": call,
         "versions": [
             {"version": "v0", "score": start, **PROMPT.as_dict(), "best": False},
             {"version": "v1", "score": tuned, "system": "x", "user_template": "y", "best": True},
@@ -84,7 +89,7 @@ def _run(
     }
     (kept / "prompts.yaml").write_text(yaml.safe_dump(doc), encoding="utf-8")
     filed = call_key_for(
-        CallSettings.from_dict(CALL), provider=scope.split("|")[0], model=model, default_cap=64
+        CallSettings.from_dict(call), provider=scope.split("|")[0], model=model, default_cap=64
     )
     conn = sqlite3.connect(run / ".iterate" / "prompt-answers.db")
     conn.execute("CREATE TABLE answers (key TEXT PRIMARY KEY, value TEXT)")

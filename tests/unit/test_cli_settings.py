@@ -105,7 +105,7 @@ def test_a_temperature_the_model_refuses_is_settled_in_one_more_call_and_kept(
     result, built = _prompt_run(
         tmp_path,
         monkeypatch,
-        ["--target-backend", "openai", "--target-model", "gpt-5.5", "--tuning-budget", "1"],
+        ["--target-backend", "openai", "--target-model", "gpt-5.5"],
         env=_OPENAI_KEY,
         probe_client=client,
     )
@@ -130,7 +130,7 @@ def test_effort_none_refused_moves_the_probe_up_one_level(
     result, built = _prompt_run(
         tmp_path,
         monkeypatch,
-        ["--target-backend", "openai", "--target-model", "gpt-6-luna", "--tuning-budget", "1"],
+        ["--target-backend", "openai", "--target-model", "gpt-6-luna"],
         env=_OPENAI_KEY,
         probe_client=client,
     )
@@ -448,7 +448,7 @@ def test_a_second_effort_refused_moves_the_probe_up_again(
     result, built = _prompt_run(
         tmp_path,
         monkeypatch,
-        ["--target-backend", "openai", "--target-model", "gpt-6.2-sol", "--tuning-budget", "1"],
+        ["--target-backend", "openai", "--target-model", "gpt-6.2-sol"],
         env=_OPENAI_KEY,
         probe_client=client,
     )
@@ -532,7 +532,7 @@ def test_a_refused_probe_of_a_model_that_thinks_first_is_sized_at_128_and_named(
     result, _ = _prompt_run(
         tmp_path,
         monkeypatch,
-        ["--target-backend", "openai", "--target-model", "gpt-6.2-sol", "--tuning-budget", "5"],
+        ["--target-backend", "openai", "--target-model", "gpt-6.2-sol"],
         env=_OPENAI_KEY,
         probe_client=_Refusing(model="gpt-6.2-sol"),
     )

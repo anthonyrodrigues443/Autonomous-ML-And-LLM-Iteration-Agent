@@ -442,6 +442,23 @@ def test_a_winner_that_served_no_measured_record_is_sized_from_the_probes_call(
     assert facts.basis[0].endswith("because every holdout answer came from the cache")
 
 
+def test_a_starting_prompt_sized_from_a_settings_pass_says_so() -> None:
+    probe = serving.ProbeTokens(
+        tokens_in=198.8,
+        tokens_out=30.0,
+        prompt_chars=300,
+        source="the chosen setting's pass on 100 training records",
+    )
+
+    facts = serving.baseline_facts("prompt", provider="openai", model="mini", probe=probe)
+
+    assert (facts.tokens_in, facts.tokens_out) == (198.8, 30.0)
+    assert facts.basis == [
+        "about 199 tokens in and 30 out per record, from the chosen setting's pass on 100 "
+        "training records, because no holdout record is measured before the run"
+    ]
+
+
 def test_a_winner_measured_on_the_holdout_is_priced_from_that_and_not_the_probe() -> None:
     probe = serving.ProbeTokens(tokens_in=400.0, tokens_out=12.0, prompt_chars=300)
     record = json.dumps(

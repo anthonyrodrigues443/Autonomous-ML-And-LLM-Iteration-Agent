@@ -6,6 +6,10 @@ row, each reply is priced at its own model's row, and the average call, the dear
 reply and the room for the calls in flight are each model's own, so a cheap model's
 calls never make a dear one's passes look cheap. `choose` writes the chosen model's
 price onto the run's row, which a kernel reads as before.
+
+A settings search asks one model at several settings, each pass admitted at its own
+probe's price. `choose(mark=True)` then marks the chosen model's calls so far, and its
+average counts only the calls after the mark, the chosen setting's.
 """
 
 from __future__ import annotations
@@ -47,7 +51,7 @@ _TUNING_RUNS_TABLE = (
     "budget_usd REAL, cap_usd REAL, reserve_usd REAL NOT NULL DEFAULT 0, call_usd REAL, "
     "host_pid INTEGER, opened_at REAL, closed_at REAL, "
     "stopped_code TEXT, stopped_why TEXT, max_tokens INTEGER, in_factor REAL, "
-    "fast_rate REAL, usd_per_1m_cache_write REAL)"
+    "fast_rate REAL, usd_per_1m_cache_write REAL, mark_requests INTEGER, mark_usd REAL)"
 )
 _TUNING_SPEND_TABLE = (
     "CREATE TABLE IF NOT EXISTS tuning_spend ("
@@ -70,7 +74,8 @@ SPEND_TABLES = (_TUNING_RUNS_TABLE, _TUNING_SPEND_TABLE, _TUNING_PRICES_TABLE)
 # Columns an older db lacks, by table: added when a run opens on it, or a kernel
 # attaches. scope is the chosen model's, written by choose(); fast_rate and the
 # cache-write price are a price row's beyond its standard prices; thinking_tokens are
-# the completion tokens a model spent thinking.
+# the completion tokens a model spent thinking; the mark is the chosen model's calls and
+# dollars when a settings search chose it.
 _ADDED_COLUMNS = (
     ("tuning_runs", "max_tokens", "INTEGER"),
     ("tuning_runs", "in_factor", "REAL"),
@@ -80,7 +85,10 @@ _ADDED_COLUMNS = (
     ("tuning_prices", "fast_rate", "REAL"),
     ("tuning_prices", "usd_per_1m_cache_write", "REAL"),
     ("tuning_spend", "thinking_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("tuning_runs", "mark_requests", "INTEGER"),
+    ("tuning_runs", "mark_usd", "REAL"),
 )
+_HELD_FOR_RESCORE = "the winner's re-score"
 # A cache write on a row whose price page gives no write price is counted at the
 # dearest write any OpenAI row lists, 2.5x input, so it is never counted under.
 WRITE_RATE_UNKNOWN = 2.5
@@ -186,6 +194,8 @@ class _ProcessTally:
     # every later attach here counts beside it instead of refusing.
     unstored: SpendLedger | None = None
     closed: bool = False
+    # What the budget past the cap is held for, where not the winner's re-score.
+    held_for: str | None = None
     # Held across a write of the run's spend and the room it raises, and across a read
     # of both, so this process never sees one without the other.
     lock: threading.Lock = field(default_factory=threading.Lock, compare=False)
@@ -292,6 +302,7 @@ class SpendLedger:
         chosen: tuple[str | None, str | None] = (None, None),
         fast_rate: float | None = None,
         usd_per_1m_cache_write: float | None = None,
+        mark: tuple[int, float] | None = None,
     ) -> None:
         self._cache = cache
         self._run = run
@@ -313,6 +324,9 @@ class SpendLedger:
         self._rows = dict(rows or {})
         # The model the run's row is priced at: one pinned at open, or chosen.
         self._chosen = chosen
+        # Its calls and dollars when a settings search chose it: its average is of the
+        # calls after these.
+        self._mark = mark
         self._pass_calls = 0
         self._tally = _tally_for(run)
 
@@ -461,6 +475,7 @@ class SpendLedger:
                 chosen=host._chosen,
                 fast_rate=host._fast,
                 usd_per_1m_cache_write=host._write,
+                mark=host._mark,
             )
 
         def refused(why: str) -> SpendLedger:
@@ -481,7 +496,8 @@ class SpendLedger:
             return cache.read(
                 "SELECT usd_per_1m_in, usd_per_1m_out, cap_usd, reserve_usd, call_usd, "
                 "closed_at, provider, budget_usd, max_tokens, in_factor, model, scope, "
-                "fast_rate, usd_per_1m_cache_write FROM tuning_runs WHERE run = ?",
+                "fast_rate, usd_per_1m_cache_write, mark_requests, mark_usd FROM tuning_runs "
+                "WHERE run = ?",
                 (run,),
             )
 
@@ -514,6 +530,8 @@ class SpendLedger:
             scope,
             fast,
             write,
+            marked_requests,
+            marked_usd,
         ) = rows[0]
         if cap is not None:
             unwritable = cache.write(
@@ -538,6 +556,11 @@ class SpendLedger:
             chosen=(scope, model),
             fast_rate=fast,
             usd_per_1m_cache_write=write,
+            mark=(
+                (int(marked_requests), float(marked_usd or 0.0))
+                if marked_requests is not None
+                else None
+            ),
         )
 
     @property
@@ -896,21 +919,22 @@ class SpendLedger:
 
     def _budget_words(self) -> tuple[str, str]:
         """The budget as the user typed it, and a clause saying what of it is held back
-        from the calls for the winner's re-score, empty when nothing is."""
+        from the calls, and for what, empty when nothing is."""
         cap = self._cap or 0.0
         budget = self._budget if self._budget is not None else cap
         held = budget - cap
-        clause = (
-            f", and {small_money(held)} more is held for the winner's re-score" if held > 0 else ""
-        )
+        held_for = self._tally.held_for or _HELD_FOR_RESCORE
+        clause = f", and {small_money(held)} more is held for {held_for}" if held > 0 else ""
         return budget_text(budget), clause
 
-    def set_cap(self, cap: float | None) -> str | None:
+    def set_cap(self, cap: float | None, *, held_for: str | None = None) -> str | None:
         """A new cap for the rest of the run. A stop for the tuning budget was measured
-        against the old cap and is lifted; a provider's stop stays. Returns why the db
-        did not take it, or None."""
+        against the old cap and is lifted; a provider's stop stays. ``held_for`` says what
+        the budget past the cap is held for, by default the winner's re-score. Returns why
+        the db did not take it, or None."""
         self._cap = cap
         with _TALLIES_LOCK:
+            self._tally.held_for = held_for
             if self._tally.stop is not None and self._tally.stop[0] == TuningBudgetSpent.code:
                 self._tally.stop = None
         if self._stored:
@@ -959,7 +983,10 @@ class SpendLedger:
         """The estimate's numbers, set once the probe has measured a call: the loop's
         cap, the room for the calls in flight, the first average, the calls one more
         experiment is weighed at, and the input factor every worst call is sized by.
-        With a cap and nowhere to write them, raises, as `open` does."""
+        With a cap and nowhere to write them, raises, as `open` does. A settings search's
+        mark keeps the chosen setting's own measured call as the first average."""
+        if self._mark is not None and self._call_usd is not None:
+            call_usd = self._call_usd
         self._cap, self._reserve, self._call_usd = cap, reserve, call_usd
         self._in_factor = in_factor
         self.set_pass_size(pass_calls)
@@ -987,25 +1014,60 @@ class SpendLedger:
         the run's own, which the room for its calls in flight is sized by."""
         return self._state(scope, model).priciest
 
+    def _marked(self, scope: str | None, model: str | None) -> tuple[int, float] | None:
+        """The mark, where the model asked is the one a settings search chose."""
+        if self._mark is None:
+            return None
+        if model is None:
+            return self._mark
+        chosen_scope, chosen_model = self._chosen
+        if model != chosen_model or (None not in (scope, chosen_scope) and scope != chosen_scope):
+            return None
+        return self._mark
+
     def average_call_usd(self, scope: str | None = None, model: str | None = None) -> float | None:
         """The dollars of one call of the model asked, by default the run's own: its own
         calls' average once any is measured, else the run's estimate for the run's
-        own model."""
+        own model. Once a settings search chose the model, only its calls after the mark
+        are averaged."""
         requests, usd = self._of(scope, model)
-        if requests and usd is not None:
+        if (mark := self._marked(scope, model)) is not None:
+            requests -= mark[0]
+            usd = usd - mark[1] if usd is not None else None
+        if requests > 0 and usd is not None:
             return usd / requests
         own = model is None or model == self._chosen[1]
         return self._call_usd if own else None
 
-    def choose(self, scope: str, model: str) -> None:
+    def call_usd_of(
+        self, tokens_in: float, tokens_out: float, *, scope: str | None, model: str | None
+    ) -> float | None:
+        """One call of ``model`` at these tokens, at its own row's list price."""
+        return self._usd(tokens_in, tokens_out, scope=scope, model=model)
+
+    def choose(
+        self, scope: str, model: str, *, mark: bool = False, call_usd: float | None = None
+    ) -> None:
         """The run's row priced at the chosen model's row, before any kernel attaches,
         so every later attach and every stop reads its price. Under a cap, a db that will
         not take it ends the run, as `open` does. A scope its provider's spend limit
-        stopped is refused."""
+        stopped is refused.
+
+        ``mark`` when a settings search chose the model at one of several settings: its
+        calls and dollars so far are marked, its average counts only the calls after them,
+        and the dearest reply this process saw of it is forgotten, so the other settings'
+        passes weigh nothing in the loop's admission or its stop. ``call_usd`` is the
+        chosen setting's own measured call, the average until one is made."""
         with _TALLIES_LOCK:
             stopped = self._tally.scope_stops.get(scope)
         if stopped is not None:
             raise _stopped_error(stopped)
+        if mark:
+            requests, usd = self._of(scope, model)
+            self._mark = (requests, usd or 0.0)
+            self._call_usd = call_usd
+            with _TALLIES_LOCK:
+                self._tally.priciest.pop((scope, model), None)
         row = self._rows[scope, model]
         self._provider = row.provider
         self._in, self._out = row.usd_per_1m_in, row.usd_per_1m_out
@@ -1018,7 +1080,9 @@ class SpendLedger:
         failed = self._cache.write(
             "UPDATE tuning_runs SET provider = ?, model = ?, scope = ?, usd_per_1m_in = ?, "
             "usd_per_1m_out = ?, prices_read_on = ?, max_tokens = ?, in_factor = ?, "
-            "fast_rate = ?, usd_per_1m_cache_write = ? WHERE run = ?",
+            "fast_rate = ?, usd_per_1m_cache_write = ?"
+            + (", mark_requests = ?, mark_usd = ?, call_usd = ?" if mark else "")
+            + " WHERE run = ?",
             (
                 row.provider,
                 model,
@@ -1030,6 +1094,7 @@ class SpendLedger:
                 row.in_factor,
                 row.fast_rate,
                 row.usd_per_1m_cache_write,
+                *((*self._mark, self._call_usd) if mark and self._mark is not None else ()),
                 self._run,
             ),
         )
@@ -1040,6 +1105,41 @@ class SpendLedger:
             )
         if failed is not None:
             log.warning("the chosen model's price was not saved: the answer cache %s", failed)
+
+    def mark(
+        self,
+        scope: str | None,
+        model: str,
+        *,
+        call_usd: float | None,
+        max_tokens: int | None = None,
+        in_factor: float | None = None,
+    ) -> None:
+        """A settings search chose the setting of the model a run pinned: as
+        `choose(mark=True)` on the run's own row, which already holds the model, with the
+        chosen setting's cap and input factor."""
+        requests, usd = self._of(scope, model)
+        self._mark = (requests, usd or 0.0)
+        self._call_usd = call_usd
+        self._max_tokens = max_tokens or self._max_tokens
+        self._in_factor = in_factor if in_factor is not None else self._in_factor
+        with _TALLIES_LOCK:
+            for key in [key for key in self._tally.priciest if key[1] == model]:
+                del self._tally.priciest[key]
+        if not self._stored:
+            return
+        failed = self._cache.write(
+            "UPDATE tuning_runs SET mark_requests = ?, mark_usd = ?, call_usd = ?, "
+            "max_tokens = ?, in_factor = ? WHERE run = ?",
+            (*self._mark, call_usd, self._max_tokens, self._in_factor, self._run),
+        )
+        if failed is not None and self._cap is not None:
+            raise TuningBudgetSpent(
+                f"the tuning budget cannot be counted: the answer cache at {self._cache.path} "
+                f"{failed}"
+            )
+        if failed is not None:
+            log.warning("the chosen setting's mark was not saved: the answer cache %s", failed)
 
     def measure(
         self, scope: str, model: str, *, in_factor: float, max_tokens: int | None = None
@@ -1072,12 +1172,14 @@ class SpendLedger:
         after: int = 0,
         scope: str | None = None,
         model: str | None = None,
+        each: float | None = None,
     ) -> None:
         """Pass admission: a pass of ``calls`` uncached calls to ``model`` is started
-        only when what is left pays for it at that model's average, beside room for its
-        calls in flight, each up to ``pass_worst``, the pass's dearest call, and for the
-        ``after`` calls that must follow it. So the budget never cuts a pass half way
-        unless the average was wrong. A pass refused here raises PassTooBig and stops
+        only when what is left pays for it at that model's average, or at ``each`` a call
+        where the caller measured the pass's own (a settings search's probe), beside room
+        for its calls in flight, each up to ``pass_worst``, the pass's dearest call, and
+        for the ``after`` calls that must follow it. So the budget never cuts a pass half
+        way unless the average was wrong. A pass refused here raises PassTooBig and stops
         nothing: a smaller one may fit."""
         if calls <= 0:
             return
@@ -1089,7 +1191,8 @@ class SpendLedger:
         if self._cap is None or self._is_free(scope, model):
             return
         spent = seen.spent
-        each = self.average_call_usd(scope, model) or 0.0
+        if each is None:
+            each = self.average_call_usd(scope, model) or 0.0
         standing = self._room(seen)
         room = self._room(seen, pass_worst)
         after = max(after, 0)

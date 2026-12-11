@@ -774,6 +774,16 @@ def test_the_leaderboard_lines_name_each_score_spend_and_serving_price() -> None
     assert "0.8000 head to head on 196 records" in head[1]
 
 
+def test_a_paid_model_the_cache_answered_whole_says_nothing_was_spent_not_no_price() -> None:
+    cached = cli_module._board_lines(_board(free=False, calls=0, usd=None))
+    assert "0 calls, $0.00;" in cached[1]
+    unpriced = cli_module._board_lines(_board(free=False, calls=12, usd=None))
+    assert "12 calls, no live price;" in unpriced[1]
+    assert cli_module._pass_money(free=False, usd=None, calls=0) == "$0.00"
+    assert cli_module._pass_money(free=False, usd=None, calls=3) == "no live price"
+    assert cli_module._pass_money(free=True, usd=None, calls=3) == "free"
+
+
 def test_the_screen_block_keeps_the_rule_the_left_out_and_a_money_stop() -> None:
     block = cli_module._screen_block(_board(stopped="the tuning budget of $1 is spent"))
     assert block["rule"] == (
@@ -981,7 +991,10 @@ def test_with_no_live_price_and_no_budget_the_winner_is_not_priced_and_no_budget
     )
     text = _screened(result, tmp_path)
     assert "chosen: anthropic claude-sonnet-5-5" in text
-    assert "anthropic claude-sonnet-5-5 not priced, anthropic claude-haiku-5-5 not priced" in text
+    assert (
+        "anthropic claude-sonnet-5-5 not priced, anthropic claude-haiku-5-5 (thinking off) not "
+        "priced"
+    ) in text
     assert "no --serving-budget:" not in text
     assert built["model"] == "claude-sonnet-5-5"
     screen = _yaml(tmp_path)["screen"]

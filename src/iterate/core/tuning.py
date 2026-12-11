@@ -8,7 +8,8 @@ baseline, the coder's ranks, checks and submits, the inspect sessions and, with
 row before the run starts, `render` says it in plain lines, and `per_call_usd` is the one
 arithmetic the Pricer and the spend counter share. A run that picks its model adds the
 screen: each candidate's probe and sample, the top 2's check rows, and the rest of the
-run for the dearest that may be chosen (`ScreenShare`, `screen_whole`, `fit_screen`). It
+run for the dearest that may be chosen (`ScreenShare`, `screen_whole`, `fit_screen`), and
+the settings search the same shares of each setting, with its minutes (`search_span`). It
 runs above the archive, so it imports nothing heavy and never writes a file.
 """
 
@@ -24,7 +25,7 @@ from typing import TYPE_CHECKING
 from iterate.core.slices import SAMPLE_RECORDS
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Collection, Sequence
 
     from iterate.schemas.llm import ToolSpec
     from iterate.schemas.serving import Host
@@ -575,7 +576,8 @@ class ScreenShare:
     the top 2 are asked, and, were it chosen, the rest of the run: its baseline, its
     first experiment and room for the calls in flight. ``cached`` is the part of that
     rest a screen pays for: the first experiment's rank of the starting prompt on the
-    base sample, which the screen leaves in the cache."""
+    base sample, which the screen leaves in the cache. ``group`` is the model a share of
+    the model screen belongs to, where it screens a model at two settings."""
 
     name: str
     probe: float
@@ -584,6 +586,7 @@ class ScreenShare:
     rest: float
     free: bool = False
     cached: float = 0.0
+    group: str = ""
 
     @property
     def alone(self) -> float:
@@ -593,7 +596,12 @@ class ScreenShare:
 
 
 def share_of(
-    est: TuningEstimate, *, name: str, probe_sent: bool = False, free: bool = False
+    est: TuningEstimate,
+    *,
+    name: str,
+    probe_sent: bool = False,
+    free: bool = False,
+    group: str = "",
 ) -> ScreenShare:
     """A candidate's share from its own estimate: the screen asks the starting prompt,
     so every screen call is its low call."""
@@ -607,19 +615,30 @@ def share_of(
         rest=rest,
         free=free,
         cached=min(est.sample_records * est.call_weighed, rest),
+        group=group,
     )
+
+
+def _checks(shares: Sequence[ScreenShare], pick: Callable[..., float]) -> list[float]:
+    """One check per model: of a model's settings, the one ``pick`` takes, since the
+    model screen checks two models, not two settings of one."""
+    found: dict[str | int, float] = {}
+    for i, share in enumerate(shares):
+        key: str | int = share.group or i
+        found[key] = pick(found[key], share.check) if key in found else share.check
+    return list(found.values())
 
 
 def screen_whole(shares: Sequence[ScreenShare], spent: float = 0.0) -> float:
     """What a run that picks among ``shares`` needs: what is spent, every probe and
-    screen, the check rows of the two dearest at it, and the dearest rest after the
-    screen, since any may be chosen. One candidate is chosen with no screen: its probe and
+    screen, the check rows of the two dearest models at it, and the dearest rest after
+    the screen, since any may be chosen. One candidate is chosen with no screen: its probe and
     its whole rest."""
     if not shares:
         return spent
     if len(shares) == 1:
         return spent + shares[0].probe + shares[0].rest
-    checks = sorted((share.check for share in shares), reverse=True)[:2]
+    checks = sorted(_checks(shares, max), reverse=True)[:2]
     return (
         spent
         + sum(share.probe + share.screen for share in shares)
@@ -630,33 +649,88 @@ def screen_whole(shares: Sequence[ScreenShare], spent: float = 0.0) -> float:
 
 def screen_span(shares: Sequence[ScreenShare], retried: float = 1.0) -> tuple[float, float]:
     """What the screen of ``shares`` costs beyond what is spent: every probe and base
-    sample, and the check rows of the two cheapest at the least and of the two dearest
-    at the most, since which two are checked is known only once they are ranked, that
-    most times ``retried``, the calls a model kept with unusable answers asked again
+    sample, and the check rows of the two cheapest models at the least and of the two
+    dearest at the most, since which two are checked is known only once they are ranked,
+    that most times ``retried``, the calls a model kept with unusable answers asked again
     makes. One candidate has no screen."""
     if len(shares) < 2:
         return 0.0, 0.0
     screens = sum(share.probe + share.screen for share in shares)
-    checks = sorted(share.check for share in shares)
-    return screens + sum(checks[:2]), (screens + sum(checks[-2:])) * max(retried, 1.0)
+    least, most = sorted(_checks(shares, min)), sorted(_checks(shares, max))
+    return screens + sum(least[:2]), (screens + sum(most[-2:])) * max(retried, 1.0)
 
 
 def fit_screen(
-    shares: Sequence[ScreenShare], budget: float, spent: float = 0.0
+    shares: Sequence[ScreenShare],
+    budget: float,
+    spent: float = 0.0,
+    *,
+    first: Collection[str] = (),
 ) -> tuple[list[ScreenShare], list[ScreenShare]]:
     """The candidates ``budget`` carries, and the ones left out: the dearest by what it
     needs by itself goes first, until every screen and the dearest survivor's rest fit.
-    A free candidate is never left out; a tie leaves out the later one."""
+    The shares ``first`` names go before any other, the dearest of them first; once the
+    rest fit, each of them whose own group is still in comes back, the cheapest first,
+    where the budget carries it beside them. A free candidate is never left out; a tie
+    leaves out the later one."""
     kept = list(shares)
     out: list[ScreenShare] = []
     while kept and screen_whole(kept, spent) > budget:
         paid = [share for share in kept if not share.free]
         if not paid:
             break
-        dearest = max(reversed(paid), key=lambda share: share.alone)
+        early = [share for share in paid if share.name in first]
+        dearest = max(reversed(early or paid), key=lambda share: share.alone)
         kept.remove(dearest)
         out.append(dearest)
+    for share in sorted((s for s in out if s.name in first), key=lambda s: s.alone):
+        if share.group and not any(k.group == share.group for k in kept):
+            continue
+        if screen_whole([*kept, share], spent) <= budget:
+            kept.append(share)
+            out.remove(share)
     return kept, out
+
+
+@dataclass(frozen=True)
+class SettingTime:
+    """One setting's seconds in a settings search: its probe and its pass on the base
+    sample, and the check rows were it one of the top 2."""
+
+    name: str
+    first: float
+    check: float
+
+
+def search_span(
+    shares: Sequence[ScreenShare], times: Sequence[SettingTime], retried: float = 1.0
+) -> tuple[tuple[float, float], tuple[float, float]]:
+    """What a settings search over ``shares`` costs beyond what is spent, and how long it
+    takes, low and high: every setting's probe and pass, the check rows of the two
+    cheapest at the least and of the two dearest at the most, the most times
+    ``retried``. A setting the model screen answered costs nothing and takes no time."""
+    usd = screen_span(shares, retried)
+    if len(times) < 2:
+        return usd, (0.0, 0.0)
+    firsts = sum(time.first for time in times)
+    checks = sorted(time.check for time in times)
+    return usd, (firsts + sum(checks[:2]), (firsts + sum(checks[-2:])) * max(retried, 1.0))
+
+
+def fits_session(seconds_a_call: float, calls: int, wall: float) -> bool:
+    """Whether one experiment of ``calls`` calls, each ``seconds_a_call`` of the
+    session's time, ends inside the session's ``wall``."""
+    return seconds_a_call * calls <= wall
+
+
+def minutes(span: tuple[float, float]) -> str:
+    """Seconds, low and high, as a reader says them: about 10 to 15 minutes."""
+    low, high = (max(1, math.ceil(seconds / 60)) for seconds in span)
+    if span[1] < 60:
+        return "under a minute"
+    if low == high:
+        return f"about {high} minute{'' if high == 1 else 's'}"
+    return f"about {low} to {high} minutes"
 
 
 def cached_count(cache_path: Path, keys: Sequence[str]) -> int:
@@ -731,6 +805,7 @@ __all__ = [
     "AnswerSize",
     "ExperimentShape",
     "ScreenShare",
+    "SettingTime",
     "TuningEstimate",
     "budget_text",
     "cached_count",
@@ -738,12 +813,15 @@ __all__ = [
     "claude_tokens_in_at_most",
     "estimate",
     "fit_screen",
+    "fits_session",
     "in_factor_of",
+    "minutes",
     "pass_fits",
     "per_call_usd",
     "render",
     "screen_span",
     "screen_whole",
+    "search_span",
     "shape_for",
     "share_of",
     "small_money",

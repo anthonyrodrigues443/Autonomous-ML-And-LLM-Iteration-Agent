@@ -201,3 +201,73 @@ def test_the_screens_span_holds_the_retries_of_a_model_kept_with_unusable_answer
         pytest.approx(high * 1.4),
     )
     assert tuning.screen_span([cheap, dear], retried=0.5) == (low, high)
+
+
+def test_the_shares_named_first_are_left_out_before_a_dearer_one() -> None:
+    model = ScreenShare("sonnet", 0.0, 3.5, 0.0, 4.0, group="sonnet")
+    other = ScreenShare("haiku", 0.0, 0.01, 0.0, 0.01, group="haiku")
+    thinking = ScreenShare("haiku (effort low)", 0.0, 1.0, 0.0, 0.5, group="haiku")
+    kept, out = fit_screen([model, other, thinking], 8.0, first={"haiku (effort low)"})
+    assert [s.name for s in out] == ["haiku (effort low)"]
+    assert [s.name for s in kept] == ["sonnet", "haiku"]
+    # Named first by no one, the dearer model goes.
+    assert [s.name for s in fit_screen([model, other, thinking], 8.0)[1]] == ["sonnet"]
+
+
+def test_every_share_named_first_goes_dearest_first_before_any_other() -> None:
+    dear = ScreenShare("opus", 0.0, 40.0, 0.0, 60.0, group="opus")
+    cheap = ScreenShare("haiku", 0.0, 0.01, 0.0, 0.01, group="haiku")
+    low = ScreenShare("haiku (effort low)", 0.0, 1.0, 0.0, 0.5, group="haiku")
+    mini = ScreenShare("mini (effort low)", 0.0, 2.0, 0.0, 1.0, group="mini")
+    shares = [dear, cheap, low, mini]
+    # $1 carries Haiku alone, not beside its effort low, so neither comes back.
+    out = fit_screen(shares, 1.0, first={"haiku (effort low)", "mini (effort low)"})[1]
+    assert [s.name for s in out] == ["mini (effort low)", "haiku (effort low)", "opus"]
+
+
+def test_a_share_named_first_comes_back_once_a_model_that_never_fit_is_out() -> None:
+    """Opus needs $6 by itself, more than the $5 budget: Haiku's effort low goes first and
+    makes no room, then Opus goes, and with Opus out effort low fits again."""
+    opus = ScreenShare("opus", 0.0, 3.0, 0.0, 3.0, group="opus")
+    haiku = ScreenShare("haiku", 0.0, 0.5, 0.0, 0.5, group="haiku")
+    low = ScreenShare("haiku (effort low)", 0.0, 1.0, 0.0, 0.5, group="haiku")
+    mini = ScreenShare("mini", 0.0, 0.5, 0.0, 0.5, group="mini")
+    kept, out = fit_screen([opus, haiku, mini, low], 5.0, first={"haiku (effort low)"})
+    assert [s.name for s in out] == ["opus"]
+    assert {s.name for s in kept} == {"haiku", "mini", "haiku (effort low)"}
+    assert screen_whole(kept) <= 5.0
+
+
+def test_the_shares_named_first_come_back_the_cheapest_first() -> None:
+    """With Opus out, $4 carries either thinking share beside the two models but not both:
+    Haiku's, the cheaper, comes back."""
+    opus = ScreenShare("opus", 0.0, 3.0, 0.0, 3.0, group="opus")
+    haiku = ScreenShare("haiku", 0.0, 0.5, 0.0, 0.5, group="haiku")
+    low = ScreenShare("haiku (effort low)", 0.0, 1.0, 0.0, 0.5, group="haiku")
+    mini = ScreenShare("mini", 0.0, 0.5, 0.0, 0.5, group="mini")
+    mini_low = ScreenShare("mini (effort low)", 0.0, 2.0, 0.0, 0.5, group="mini")
+    kept, out = fit_screen([opus, haiku, low, mini, mini_low], 4.0, first={low.name, mini_low.name})
+    assert [s.name for s in out] == ["mini (effort low)", "opus"]
+    assert [s.name for s in kept] == ["haiku", "mini", "haiku (effort low)"]
+
+
+def test_a_share_named_first_never_comes_back_without_its_own_model() -> None:
+    """With Opus out there is room for both thinking shares, but Mini's own model is not
+    in the run: only Haiku's comes back."""
+    dear = ScreenShare("opus", 0.0, 40.0, 0.0, 60.0, group="opus")
+    cheap = ScreenShare("haiku", 0.0, 0.01, 0.0, 0.01, group="haiku")
+    low = ScreenShare("haiku (effort low)", 0.0, 1.0, 0.0, 0.5, group="haiku")
+    mini = ScreenShare("mini (effort low)", 0.0, 2.0, 0.0, 1.0, group="mini")
+    kept, out = fit_screen(
+        [dear, cheap, low, mini], 8.0, first={"haiku (effort low)", "mini (effort low)"}
+    )
+    assert [s.name for s in out] == ["mini (effort low)", "opus"]
+    assert [s.name for s in kept] == ["haiku", "haiku (effort low)"]
+
+
+def test_a_free_share_named_first_is_never_left_out() -> None:
+    thinking = ScreenShare("gemma (thinking on)", 0.0, 0.0, 0.0, 0.0, free=True, group="gemma")
+    dear = _share("opus", 0.0045, 8.5)
+    kept, out = fit_screen([thinking, dear], 0.5, first={"gemma (thinking on)"})
+    assert [s.name for s in kept] == ["gemma (thinking on)"]
+    assert [s.name for s in out] == ["opus"]
