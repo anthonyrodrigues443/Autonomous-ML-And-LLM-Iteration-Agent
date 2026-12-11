@@ -118,6 +118,7 @@ def build(
     call: dict[str, Any] | None = None,
     screen: dict[str, Any] | None = None,
     baseline_serving: dict[str, Any] | None = None,
+    settings: dict[str, Any] | None = None,
 ) -> str:
     """Render the whole record. Pure, so it is testable without a run.
 
@@ -132,6 +133,8 @@ def build(
     `screen` is how a run that picked its model chose it: the leaderboard of the models
     it screened and the ones it left out. `baseline_serving` is what the starting prompt
     costs to serve on the model under test, kept on v0 whether or not a prompt beat it.
+    `settings` is how a settings search chose the setting `call` holds: every setting it
+    tried, its scores, spend and serving price, and the ones it left out and why.
     """
     entries: list[dict[str, Any]] = [
         {
@@ -206,6 +209,8 @@ def build(
         document["tuning"] = tuning
     if screen is not None:
         document["screen"] = screen
+    if settings is not None:
+        document["settings"] = settings
     document["versions"] = entries
     body = str(yaml.safe_dump(document, sort_keys=False, allow_unicode=True, width=100))
     return "".join(f"# {line}\n" for line in _HEADER.splitlines()) + "\n" + body

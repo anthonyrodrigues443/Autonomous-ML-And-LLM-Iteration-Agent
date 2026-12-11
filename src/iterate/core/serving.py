@@ -290,12 +290,14 @@ def provider_for(backend: str, base_url: str | None) -> str:
 
 @dataclass(frozen=True)
 class ProbeTokens:
-    """The probe's one call on a training record: its tokens in and out, and the
-    characters of the starting prompt (system and template) it was sent."""
+    """The probe's one call on a training record, or the pass the serving wall held a
+    setting at: its tokens in and out a record, the characters of the starting prompt
+    (system and template) it was sent, and which call or pass that was."""
 
     tokens_in: float
     tokens_out: float
     prompt_chars: int
+    source: str = "the probe's call on one training record"
 
 
 def facts_from_prompt(
@@ -353,12 +355,12 @@ def facts_from_prompt(
         sized_in = max(1.0, probe.tokens_in + grown / tuning.CHARS_PER_TOKEN)
         if grown:
             what = (
-                f"the probe's call on one training record, with the {abs(grown):,} characters "
+                f"{probe.source}, with the {abs(grown):,} characters "
                 f"the prompt {'gained' if grown > 0 else 'lost'} since at "
                 f"{tuning.CHARS_PER_TOKEN:g} a token"
             )
         else:
-            what = "the probe's call on one training record"
+            what = probe.source
         return ServingFacts(
             family="prompt",
             provider=provider,

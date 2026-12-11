@@ -1304,6 +1304,7 @@ def test_every_constructor_field_carries_over_to_the_rescore_target(
         "run": "run-7",
         "max_workers": 3,
         "settings": CallSettings(max_tokens=128, temperature=None),
+        "settings_searched": True,
     }
     swapped = ("self", "dataset", "starting_prompt")
     fields = [n for n in inspect.signature(PromptTarget.__init__).parameters if n not in swapped]

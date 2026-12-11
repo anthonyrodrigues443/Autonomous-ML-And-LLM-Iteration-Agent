@@ -1,0 +1,46 @@
+# Every prompt this run tried, in order, with the score it reached on the sealed
+# holdout. The one marked best is the one to put into production.
+# 
+# {input} in a user_template is replaced with the record's input columns.
+# {column_name} is replaced with that one column.
+
+task: say whether the comment is toxic
+metric: f1
+direction: maximize
+model_under_test: claude-haiku-5-5
+call:
+  effort: low
+  max_tokens: 512
+  strict: true
+  temperature: null
+  thinking: adaptive
+  tool: auto
+  v: 1
+tuning:
+  spent_usd: 2.9e-05
+  budget_usd: 2.0
+  calls: 1
+  tokens_in: 120
+  tokens_out: 33
+  prices_read_on: '2026-09-30'
+  counts: calls to the model under test only
+  by_model:
+  - scope: anthropic|api.anthropic.com
+    model: claude-haiku-5-5
+    calls: 1
+    tokens_in: 120
+    tokens_out: 33
+    spent_usd: 2.9e-05
+versions:
+- version: v0
+  kind: baseline
+  score: 0.7
+  changed: the starting prompt, measured like any other candidate
+  system: |-
+    say whether the comment is toxic
+
+    Answer with exactly one of: clean, toxic
+  user_template: |-
+    {input}
+  records: 100
+  best: true

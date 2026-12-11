@@ -23,8 +23,9 @@ import signal
 import sys
 import tempfile
 import threading
+import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn, cast
@@ -923,7 +924,10 @@ def run(
         help="Prompt runs only: the most the model under test may write for one record, "
         "its thinking included. Default 64 for a label or a number and 512 for free text, "
         "or 512 and 2,048 where the model is left to call the answer tool itself, as a "
-        "model that thinks first is. Checked by the probe call before the run.",
+        "model that thinks first is; in the settings search, each level's own room: 512 at "
+        "low, 1,024 at medium, 2,048 at high and 4,096 above, four times each for free "
+        "text. Checked by the probe call before the run. Pins it, out of the settings "
+        "search: every setting it tries is sent with this room.",
     ),
     target_effort: str | None = typer.Option(
         None,
@@ -933,8 +937,10 @@ def run(
         "answer tool where the model allows; any other level lets it think first, at that "
         "effort. Each model takes the levels its provider's own record lists: Claude's "
         "Models API, OpenAI's model page, Groq's and Together's reasoning pages, DeepSeek's "
-        "model list, Ollama's /api/show. Default: none, or the lowest level for a model "
-        "that cannot stop thinking.",
+        "model list, Ollama's /api/show. Default: the level the settings search chooses "
+        "where one runs (under --tuning-budget on a paid model), starting from none, or "
+        "the lowest level for a model that cannot stop thinking; with no search, that "
+        "starting level. Pins it, out of the settings search, which then does not run.",
     ),
     providers: str | None = typer.Option(
         None,
@@ -1436,7 +1442,7 @@ def run(
         # Settled with the task above.
         assert under_test is not None
         assert settled is not None
-        thinks, unread = _pinned_thinks(settled, effort=target_effort)
+        thinks, unread = _pinned_thinks(settled, effort=target_effort, named=named_by_flags)
         asking = _settle_asking(
             dataset,
             under_test=under_test,
@@ -1548,8 +1554,11 @@ def run(
     run_token: str | None = None
     ledger: SpendLedger | None = None
     board: _Board | None = None
+    settings_board: _SettingsBoard | None = None
     probed: ProbeTokens | None = None
     cached_first = 0
+    probe_seconds: float | None = None
+    measured_pass: _PassSize | None = None
     if task is not None:
         assert sample is not None
         if free_screen is not None:
@@ -1567,6 +1576,7 @@ def run(
                 interactive=interactive_tty,
             )
             board, cached_first = chosen.board, chosen.cached_first
+            settings_board, measured_pass = chosen.settings, chosen.measured
             settled, asking, tuning_plan = chosen.settled, chosen.asking, chosen.plan
             run_token, ledger, probe = chosen.run, chosen.ledger, chosen.probe
             under_test, under_test_model = settled.provider, settled.model
@@ -1599,6 +1609,7 @@ def run(
             # context; os._exit and an unhandled signal do not, and only the run's own
             # kernels hold the token that reads an open row.
             ctx.call_on_close(ledger.close)
+            began = time.monotonic()
             probe = _probe_target(
                 asking,
                 sample,
@@ -1607,8 +1618,28 @@ def run(
                 plan=tuning_plan,
                 ledger=ledger,
             )
+            probe_seconds = time.monotonic() - began
         if probe.settings is not None:
             asking = dataclasses.replace(asking, settings=probe.settings)
+        if free_screen is None and target_effort is None:
+            pinned = _search_pinned(
+                asking,
+                probe,
+                plan=tuning_plan,
+                ledger=ledger,
+                run=run_token,
+                sample=sample,
+                cache_path=answer_cache,
+                dataset=dataset,
+                metric=run_setup.metric if run_setup is not None else str(metric),
+                wall=wall,
+                in_loop=in_loop,
+                max_iterations=max_iterations,
+                patience=patience,
+                seconds=probe_seconds if probe.tokens is not None else None,
+            )
+            if pinned is not None:
+                asking, probe, cached_first, settings_board, measured_pass = pinned
         probed = _probed(probe, asking)
         wall.facts_of = _facts_of(
             family=wall_family,
@@ -1616,7 +1647,7 @@ def run(
             provider=wall_provider,
             model=wall_model,
             prompt_chars=probed.prompt_chars if probed is not None else wall_prompt_chars,
-            probe=probed,
+            probe=probe.served or probed,
         )
         tuning_plan = _tuning_estimate(
             dataset,
@@ -1630,12 +1661,13 @@ def run(
             patience=patience,
             ledger=ledger,
             cached_first=cached_first,
+            measured=measured_pass,
         )
         _plan_tuning_ledger(
             ledger,
             tuning_plan,
             loop_calls=in_loop,
-            in_factor=probe.in_factor,
+            in_factor=measured_pass.in_factor if measured_pass is not None else probe.in_factor,
             probe_cost=probe.cost,
         )
         if wall.budget is not None:
@@ -1649,7 +1681,7 @@ def run(
                     provider=wall_provider,
                     model=wall_model,
                     prompt_chars=wall_prompt_chars,
-                    probe=probed,
+                    probe=probe.served or probed,
                 )
             except typer.BadParameter as refused:
                 _refuse_after_probe(ledger, f"{refused.message} {probe.cost}")
@@ -1721,6 +1753,11 @@ def run(
             allow_free_text=allow_free_text,
             run=run_token,
             settings=asking.settings if asking is not None else None,
+            settings_searched=(
+                settings_board is not None
+                and settings_board.stands is None
+                and not settings_board.quiet
+            ),
             name=_memory_name(
                 under_test.name if under_test is not None else str(target_backend or backend),
                 under_test_model,
@@ -2197,7 +2234,10 @@ def run(
                 tuning=tuning_plan,
             )
         tuning_spend = _tuning_spend(
-            ledger, tuning_plan, screened=board is not None and board.screened
+            ledger,
+            tuning_plan,
+            screened=board is not None and board.screened,
+            search=settings_board,
         )
         record = prompt_record.write(
             run_dir,
@@ -2221,13 +2261,14 @@ def run(
             tuning=_tuning_block(tuning_spend) if tuning_spend is not None else None,
             call=asking.settings.as_dict() if asking is not None else None,
             screen=_screen_block(board) if board is not None else None,
+            settings=_settings_block(settings_board) if settings_board is not None else None,
             baseline_serving=(
                 _v0_serving(
                     wall,
                     provider=wall_provider,
                     model=wall_model,
                     prompt_chars=wall_prompt_chars,
-                    probe=probed,
+                    probe=probe.served or probed,
                 )
                 if board is not None
                 else None
@@ -2267,7 +2308,13 @@ def run(
 
     # ─── Summary ───────────────────────────────────────────────────────────
     _render_summary(
-        result, metric, serving=serving_profile, wall=wall, tuning=tuning_spend, board=board
+        result,
+        metric,
+        serving=serving_profile,
+        wall=wall,
+        tuning=tuning_spend,
+        board=board,
+        settings_board=settings_board,
     )
 
 
@@ -2902,6 +2949,37 @@ def _screen_one_provider(
 
 
 @dataclass
+class _Thinking:
+    """A model's second entrant in the model screen: the lowest level it thinks at,
+    asked beside the setting it starts at. ``setting`` keeps its probe, its own price,
+    its seconds and what its passes spent once probed; ``left_out`` says why it was left
+    out, None while it is in; ``entered`` once the screen asked it."""
+
+    settings: CallSettings
+    name: str
+    setting: Any = None
+    ask: Any = None
+    left_out: str | None = None
+    entered: bool = False
+    checked: bool = False
+    cached_first: int = 0
+    # Left out by the model screen's fit, beside the other candidates: the settings
+    # search weighs it again under its own money rule.
+    fit_out: bool = False
+
+    @property
+    def label(self) -> str:
+        from iterate.core.call_settings import label
+
+        return label(self.setting.settings if self.setting is not None else self.settings)
+
+    @property
+    def screened(self) -> bool:
+        """Asked by the screen and kept: a setting the model may go on with."""
+        return self.entered and self.left_out is None
+
+
+@dataclass
 class _Seat:
     """One model a run that picks may ask, as it asks it, and what it learned of it."""
 
@@ -2913,10 +2991,27 @@ class _Seat:
     serving: Any = None
     # The base sample's answers to the starting prompt the screen left in the cache.
     cached_first: int = 0
+    probe_seconds: float | None = None
+    thinking: _Thinking | None = None
+    # Its entrants' names in the screen: the one at its starting setting, and the one
+    # that ranked best; the seat's own name where it had one entrant.
+    start_entrant: str = ""
+    best_entrant: str = ""
+    # Why the screen left its starting setting out, where its thinking one stayed in.
+    start_out: str | None = None
 
     @property
     def name(self) -> str:
         return self.candidate.display
+
+    @property
+    def two_entrants(self) -> bool:
+        """The screen asked it at its starting setting and at its thinking one."""
+        return self.thinking is not None and self.thinking.entered
+
+    @property
+    def chose_thinking(self) -> bool:
+        return self.thinking is not None and self.best_entrant == self.thinking.name
 
     @property
     def plan(self) -> _TuningPlan:
@@ -2942,6 +3037,8 @@ class _FreeScreen:
     wall: Wall
     records: _Records
     typical: str
+    # The screen's entrants by name, each with the model it asks.
+    entrants: dict[str, _Seat] = field(default_factory=dict)
 
 
 def _screen_free(
@@ -3048,8 +3145,9 @@ def _screen_free(
         _screen_floor(free)
 
     def shares() -> dict[str, Any]:
-        return {
-            seat.name: _share(
+        found: dict[str, Any] = {}
+        for seat in free.seats:
+            found[seat.name] = _share(
                 free,
                 seat,
                 sample=sample,
@@ -3057,11 +3155,27 @@ def _screen_free(
                 max_iterations=max_iterations,
                 patience=patience,
             )
-            for seat in free.seats
-        }
+            if (other := seat.thinking) is not None and other.left_out is None:
+                found[other.name] = _share(
+                    free,
+                    seat,
+                    sample=sample,
+                    cache_path=cache_path,
+                    max_iterations=max_iterations,
+                    patience=patience,
+                    settings=other.settings,
+                )
+        return found
 
     if tuning_budget is None and any(seat.candidate.paid for seat in free.seats):
-        _refuse_unbounded(list(shares().values()), sample=sample, alone=screen.alone)
+        # The estimate counts the thinking entrants a budget would let the screen ask.
+        _screen_thinking(free)
+        _refuse_unbounded(
+            list(shares().values()),
+            sample=sample,
+            alone=screen.alone,
+            twice=sum(_thinking_in(seat) for seat in free.seats),
+        )
     claude = [
         seat
         for seat in free.seats
@@ -3072,10 +3186,17 @@ def _screen_free(
     ]
     if claude:
         _count_claude(free, claude, sample=sample, named=bool(screen.names))
+    _screen_thinking(free)
     if tuning_budget is not None:
         _fit_tuning(free, shares(), tuning_budget)
     for line in candidates.grouped(found.left_out):
         _dim(f"left out before any probe: {line}")
+    for seat in free.seats:
+        if seat.thinking is not None and seat.thinking.left_out is not None:
+            _dim(f"left out before any probe: {seat.thinking.name}: {seat.thinking.left_out}")
+    if len(free.seats) < 2:
+        for seat in free.seats:
+            seat.thinking = None
     if not free.seats:
         _refuse_no_candidate(found, alone=screen.alone)
     _dim(f"candidates ({len(free.seats)}): " + "; ".join(_seat_words(seat) for seat in free.seats))
@@ -3087,9 +3208,53 @@ def _screen_free(
             more=sample.check - sample.size if screened else 0,
             counted=bool(claude),
             alone=screen.alone,
+            searched=screened and any(_takes_settings(seat.asking) for seat in free.seats),
+            settings_rows=(
+                (sample.size, sample.check - sample.size)
+                if not screened and _takes_settings(free.seats[0].asking)
+                else None
+            ),
+            twice=sum(_thinking_in(seat) for seat in free.seats),
         )
     )
     return free
+
+
+def _screen_thinking(free: _FreeScreen) -> None:
+    """Each model the screen asks with thinking off that can think gets one entrant
+    more, at the lowest level it thinks at: only where more than one model is
+    screened."""
+    from iterate.core import call_settings
+
+    if len(free.seats) < 2:
+        return
+    for seat in free.seats:
+        asking = seat.asking
+        found = call_settings.screen_thinking(
+            asking.settings, asking.rules, asking.asked, think_cap=asking.think_cap
+        )
+        if found is not None:
+            seat.thinking = _Thinking(found, f"{seat.name} ({call_settings.label(found)})")
+
+
+def _thinking_in(seat: _Seat) -> bool:
+    """A model whose thinking entrant is still in."""
+    return seat.thinking is not None and seat.thinking.left_out is None
+
+
+def _thinking_name(seat: _Seat) -> str:
+    """Its thinking entrant's name while that is in, else nothing."""
+    return seat.thinking.name if seat.thinking is not None and _thinking_in(seat) else ""
+
+
+def _takes_settings(asking: _Asking) -> bool:
+    """Whether the settings search would ask a model at a setting but its first."""
+    from iterate.core import call_settings
+
+    low, high = call_settings.settings_list(
+        asking.settings, asking.rules, asking.asked, think_cap=asking.think_cap
+    )
+    return len(low) > 1 or bool(high)
 
 
 def _refuse_unmatched(found: Found, screen: _ScreenFrom) -> NoReturn:
@@ -3190,12 +3355,24 @@ def _seat_words(seat: _Seat) -> str:
 
 
 def _notice_line(
-    seats: list[_Seat], *, each: int, more: int = 0, counted: bool = False, alone: bool = False
+    seats: list[_Seat],
+    *,
+    each: int,
+    more: int = 0,
+    counted: bool = False,
+    alone: bool = False,
+    searched: bool = False,
+    settings_rows: tuple[int, int] | None = None,
+    twice: int = 0,
 ) -> str:
     """Who receives the run's records before it chooses, and how many each gets: ``each``
     to every model, and ``more`` to the top 2. ``counted`` when Anthropic's free token
     count was sent the probes' record; ``alone`` when --target-backend narrowed the run
-    to one provider."""
+    to one provider; ``searched`` when the top 2 may be asked the same records again at
+    each setting of the settings search; ``settings_rows`` the base and check rows the
+    settings search asks the one model of a run, at each setting it tries; ``twice`` the
+    most models the screen asks once with thinking off and once thinking, since a probe
+    can still settle a model's start at a level that thinks."""
     models: dict[str, int] = {}
     for seat in seats:
         models[seat.candidate.provider] = models.get(seat.candidate.provider, 0) + 1
@@ -3214,7 +3391,22 @@ def _notice_line(
         return f"{provider}, {records} to {to}, and 1 of them to its free token count"
 
     parts = [sent(provider, n) for provider, n in models.items()]
-    top2 = f"; the top 2 get {more:,} more each" if more > 0 else ""
+    top2 = (
+        f"; the screen asks at most {twice:,} of the models twice, once with thinking off and "
+        "once thinking"
+        if twice
+        else ""
+    )
+    top2 += f"; the top 2 get {more:,} more each" if more > 0 else ""
+    if searched:
+        top2 += "; the top 2 models get the same records again at each setting the settings "
+        top2 += "search tries"
+    if settings_rows is not None:
+        base, check = settings_rows
+        top2 += (
+            f"; it gets the first {base:,} training records at each setting the settings "
+            f"search tries, and its top 2 settings {check:,} more"
+        )
     return (
         f"records go to {len(models)} provider{'' if len(models) == 1 else 's'} before the "
         f"model is chosen: {'; '.join(parts)}{top2}, the label never sent. The holdout goes only "
@@ -3298,15 +3490,20 @@ def _share(
     cache_path: Path,
     max_iterations: int,
     patience: int,
+    settings: CallSettings | None = None,
 ) -> Any:
     """A candidate's share of the run, before any call: its call sized from Anthropic's
     free count where one was made, else at its densest for Claude and at the characters
-    for the rest, and its answer at a typical size for its request shape and provider."""
-    from iterate.core import tuning
+    for the rest, and its answer at a typical size for its request shape and provider.
+    ``settings`` sizes its thinking entrant instead, its answer reckoned by its level."""
+    from iterate.core import call_settings, tuning
 
     candidate = seat.candidate
+    name = seat.name
+    if settings is not None and seat.thinking is not None:
+        name = seat.thinking.name
     if not candidate.paid:
-        return tuning.ScreenShare(seat.name, 0.0, 0.0, 0.0, 0.0, free=True)
+        return tuning.ScreenShare(name, 0.0, 0.0, 0.0, 0.0, free=True, group=seat.name)
     asking = seat.asking
     text = len(asking.prompt.system) + len(free.typical)
     guess = tuning.call_tokens_in(text, asking.tool)
@@ -3320,7 +3517,14 @@ def _share(
         in_factor = (tuning.claude_tokens_in_at_most(words) + tuning.TEMPLATE_TOKENS) / guess
     else:
         in_factor = 1.0
-    if asking.settings.tool == "auto" or asking.settings.thinking == "adaptive":
+    level = (
+        call_settings.level_answer(settings, asking.rules) if settings is not None else None
+    )
+    if settings is not None:
+        asking = dataclasses.replace(asking, settings=settings)
+    if level is not None:
+        answer = tuning.AnswerSize(level, "reckoned by its level")
+    elif asking.settings.tool == "auto" or asking.settings.thinking == "adaptive":
         # A model that thinks first writes its thinking before the call.
         answer = tuning.ASSUMED_ANSWER_AUTO
     elif candidate.provider == "anthropic":
@@ -3340,20 +3544,24 @@ def _share(
         max_iterations=max_iterations,
         patience=patience,
     )
-    return tuning.share_of(est, name=seat.name)
+    return tuning.share_of(est, name=name, group=seat.name)
 
 
-def _refuse_unbounded(shares: list[Any], *, sample: _Sample, alone: bool = False) -> NoReturn:
+def _refuse_unbounded(
+    shares: list[Any], *, sample: _Sample, alone: bool = False, twice: int = 0
+) -> NoReturn:
     """A run that would pick among paid models with no --tuning-budget, refused with
-    what the screen is likely to spend."""
+    what the screen is likely to spend; ``twice`` the models it would ask thinking too."""
     from iterate.core import tuning
 
     screen = sum(share.probe + share.screen for share in shares)
     whole = tuning.screen_whole(shares)
     paid = sorted({share.name.split(" ", 1)[0] for share in shares if not share.free})
     raise typer.BadParameter(
-        f"a run that picks its model asks each of {len(shares)} candidates on "
-        f"{sample.size:,} training records, among them paid models of {', '.join(paid)}: "
+        f"a run that picks its model asks each of {len(shares) - twice} candidates on "
+        f"{sample.size:,} training records"
+        + (f", at most {twice} of them twice, once thinking" if twice else "")
+        + f", among them paid models of {', '.join(paid)}: "
         f"about {tuning.small_money(screen)} for the screen and about "
         f"{tuning.small_money(whole)} with the dearest one's baseline and first experiment, "
         "and only --tuning-budget bounds it. Pass --tuning-budget"
@@ -3376,26 +3584,52 @@ def _fit_tuning(
 ) -> None:
     """Leaves out the dearest candidate, each named with what it needs by itself, until
     every screen and the dearest survivor's rest fit ``budget``. ``probed`` once the
-    probes are sent and paid in ``spent``."""
+    probes are sent and paid in ``spent``. A model's thinking entrant counts as one of
+    its own, and every paid thinking entrant is left out, the dearest first, before any
+    model is, then comes back where the budget carries it beside the models kept."""
     from iterate.core import tuning
 
-    _, out = tuning.fit_screen([shares[seat.name] for seat in free.seats], budget, spent)
+    thinkers = {
+        seat.thinking.name: seat
+        for seat in free.seats
+        if _thinking_in(seat) and seat.thinking is not None and seat.thinking.name in shares
+    }
+    entrants = [shares[seat.name] for seat in free.seats]
+    entrants += [shares[name] for name in thinkers]
+    kept, out = tuning.fit_screen(entrants, budget, spent, first=thinkers)
     what = "its screen" if probed else "its probe, its screen"
+    thinking_out = any(share.name in thinkers for share in out) and not any(
+        share.name in thinkers and not share.free for share in kept
+    )
+    gone = (
+        "the paid thinking settings"
+        if any(share.name in thinkers and share.free for share in kept)
+        else "the thinking settings"
+    )
     for share in out:
-        seat = next(seat for seat in free.seats if seat.name == share.name)
-        _seat_out(
-            free,
-            seat,
+        why = (
             f"needs about {tuning.small_money(share.alone)} for {what}, its "
             f"baseline and its first experiment, and beside the others your --tuning-budget "
-            f"of {tuning.budget_text(budget)} cannot carry it",
+            f"of {tuning.budget_text(budget)} cannot carry it"
         )
+        thinker = thinkers.get(share.name)
+        if thinker is not None and thinker.thinking is not None:
+            thinker.thinking.left_out = why + "; a thinking setting is left out before any model"
+            thinker.thinking.fit_out = True
+            continue
+        seat = next((seat for seat in free.seats if seat.name == share.name), None)
+        if seat is not None:
+            _seat_out(
+                free,
+                seat,
+                why + (f", even with {gone} left out first" if thinking_out else ""),
+            )
 
 
 @dataclass(frozen=True)
 class _Chosen:
-    """The model a run that picks goes on with, what its probe left in hand, and the
-    screen's leaderboard."""
+    """The model a run that picks goes on with, what its probe left in hand, the
+    screen's leaderboard, and the settings search's where one ran."""
 
     settled: UnderTest
     asking: _Asking
@@ -3405,6 +3639,8 @@ class _Chosen:
     ledger: SpendLedger
     board: _Board
     cached_first: int = 0
+    settings: _SettingsBoard | None = None
+    measured: _PassSize | None = None
 
 
 def _screen_paid(
@@ -3439,13 +3675,17 @@ def _screen_paid(
         if tuning_budget is not None
         else ""
     )
+    thinkers = sum(_thinking_in(seat) for seat in free.seats)
     _dim(
         f"probes: one call to each of {len(free.seats)} model"
-        f"{'' if len(free.seats) == 1 else 's'} on a training record{counted}"
+        f"{'' if len(free.seats) == 1 else 's'} on a training record"
+        + (f", then one thinking to at most {thinkers:,} of them" if thinkers else "")
+        + counted
     )
     before = len(free.found.left_out)
     probed = list(free.seats)
     for seat in probed:
+        began = time.monotonic()
         verdict = _probe_seat(seat, sample, cache_path=cache_path, run=run, ledger=ledger)
         if (
             verdict.cut
@@ -3461,7 +3701,9 @@ def _screen_paid(
                 seat.asking,
                 settings=dataclasses.replace(seat.asking.settings, max_tokens=room),
             )
+            began = time.monotonic()
             verdict = _probe_seat(seat, sample, cache_path=cache_path, run=run, ledger=ledger)
+        seat.probe_seconds = time.monotonic() - began
         seat.verdict = verdict
         if verdict.probe is None:
             _seat_out(free, seat, f"{verdict.why} {verdict.cost}")
@@ -3474,11 +3716,30 @@ def _screen_paid(
             in_factor=verdict.probe.in_factor,
             max_tokens=seat.asking.settings.max_tokens,
         )
+        if seat.thinking is not None and call_settings.thinks(seat.asking.settings):
+            # A refused effort none moved the start up to the level its thinking entrant
+            # would ask.
+            _dim(
+                f"{seat.name}: its probe settled at {_label_of(seat.asking.settings)}, which "
+                "thinks, so the screen asks it at that one setting"
+            )
+            seat.thinking = None
     _screen_measured(free)
+    _probe_thinking(
+        free,
+        ledger,
+        sample=sample,
+        cache_path=cache_path,
+        run=run,
+        dataset=dataset,
+        metric=metric,
+        max_iterations=max_iterations,
+        patience=patience,
+    )
     shares: dict[str, Any] = {}
     if tuning_budget is not None and len(free.seats) > 1:
-        shares = {
-            seat.name: _measured_share(
+        for seat in free.seats:
+            shares[seat.name] = _measured_share(
                 free,
                 seat,
                 sample=sample,
@@ -3486,20 +3747,37 @@ def _screen_paid(
                 max_iterations=max_iterations,
                 patience=patience,
             )
-            for seat in free.seats
-        }
+            if _thinking_in(seat) and seat.thinking is not None:
+                shares[seat.thinking.name] = _measured_share(
+                    free,
+                    seat,
+                    sample=sample,
+                    cache_path=cache_path,
+                    max_iterations=max_iterations,
+                    patience=patience,
+                    thinking=True,
+                )
         _fit_tuning(free, shares, tuning_budget, spent=ledger.spent(), probed=True)
     for line in candidates.grouped(free.found.left_out[before:]):
         _dim(f"left out by its probe: {line}")
+    for seat in free.seats:
+        thinking = seat.thinking
+        if thinking is not None and thinking.setting is not None and thinking.left_out:
+            _dim(f"left out by its probe: {thinking.name}: {thinking.left_out}")
+    if len(free.seats) < 2:
+        for seat in free.seats:
+            seat.thinking = None
     spent = _spent_words(ledger, probed, "The probes")
     if not free.seats:
         ledger.close()
         _refuse_no_candidate(free.found, spent, alone=free.source.alone)
     probes = ledger.totals()
     outcome = None
-    if len(free.seats) > 1:
-        before = len(free.found.left_out)
-        try:
+    search: _SearchRun | None = None
+    stage, what = "the screen", "The probes and the screen"
+    try:
+        if len(free.seats) > 1:
+            before = len(free.found.left_out)
             outcome = _screen_seats(
                 free,
                 ledger,
@@ -3508,35 +3786,89 @@ def _screen_paid(
                 cache_path=cache_path,
                 run=run,
                 probes=probes,
-                shares=[shares[seat.name] for seat in free.seats if seat.name in shares],
+                shares=[
+                    shares[name]
+                    for seat in free.seats
+                    for name in (seat.name, _thinking_name(seat))
+                    if name in shares
+                ],
                 interactive=interactive,
             )
-        except KeyboardInterrupt:
-            ledger.stop(_STOPPED_BY_HAND, _STOPPED_BY_HAND_WHY)
-            ledger.close()
-            console.print(
-                "stopped by hand during the screen; nothing was written. "
-                + _spent_words(ledger, probed, "The probes and the screen"),
-                markup=False,
-                highlight=False,
-            )
-            raise typer.Exit(130) from None
-        for line in candidates.grouped(free.found.left_out[before:]):
-            _dim(f"left out by the screen: {line}")
-        spent = _spent_words(ledger, probed, "The probes and the screen")
-        if not free.seats:
-            ledger.close()
-            _refuse_no_candidate(free.found, spent, alone=free.source.alone)
-    passed: list[tuple[_Seat, float]] = []
+            for line in candidates.grouped(free.found.left_out[before:]):
+                _dim(f"left out by the screen: {line}")
+            spent = _spent_words(ledger, probed, "The probes and the screen")
+            if not free.seats:
+                ledger.close()
+                _refuse_no_candidate(free.found, spent, alone=free.source.alone)
+        stage = "the settings search"
+        what = (
+            "The probes, the screen and the settings search"
+            if outcome is not None
+            else "The probes and the settings search"
+        )
+        search = _search_screened(
+            free,
+            outcome,
+            ledger,
+            sample=sample,
+            cache_path=cache_path,
+            run=run,
+            dataset=dataset,
+            metric=metric,
+            max_iterations=max_iterations,
+            patience=patience,
+        )
+    except KeyboardInterrupt:
+        ledger.stop(_STOPPED_BY_HAND, _STOPPED_BY_HAND_WHY)
+        ledger.close()
+        console.print(
+            f"stopped by hand during {stage}; nothing was written. "
+            + _spent_words(ledger, probed, what),
+            markup=False,
+            highlight=False,
+        )
+        raise typer.Exit(130) from None
+    if search is not None:
+        spent = _spent_words(ledger, probed, what)
+    searched_pairs = search is not None and not search.stands and not search.quiet
+    before_search = search.before if search is not None else None
+    passed: list[tuple[str, float]] = []
     seat = free.seats[0]
-    if outcome is not None:
+    pair: _Pair | None = None
+    pairs_passed: list[tuple[_Pair, float]] = []
+    if search is not None and searched_pairs:
+        # Every pair left out of the search (a provider's spend limit mid-search): the
+        # models it searched go on at the settings the model screen chose them at.
+        searched = search.pairs or [
+            _seat_pair(s, ledger, before_search) for s in free.seats if s.name in search.models
+        ]
+        rest = [_seat_pair(s, ledger, before_search) for s in free.seats[len(search.models) :]]
+        pair, pairs_passed = _affordable_pair(
+            [*searched, *rest],
+            ledger,
+            sample=sample,
+            records=free.records,
+            cache_path=cache_path,
+            max_iterations=max_iterations,
+            patience=patience,
+        )
+        if pair is None:
+            _refuse_after_probe(
+                ledger,
+                _none_carried([(p.name, usd) for p, usd in pairs_passed], ledger) + " " + spent,
+            )
+        seat = next(s for s in free.seats if s.name == pair.model.name)
+    elif outcome is not None:
         picked, passed = _affordable(
             free,
             ledger,
+            outcome,
             sample=sample,
             cache_path=cache_path,
             max_iterations=max_iterations,
             patience=patience,
+            totals=before_search,
+            beside=search.asked_beside if search is not None else None,
         )
         if picked is None:
             _refuse_after_probe(ledger, _none_carried(passed, ledger) + " " + spent)
@@ -3544,22 +3876,115 @@ def _screen_paid(
     candidate = seat.candidate
     assert seat.verdict is not None
     assert seat.verdict.probe is not None
+    if pair is not None:
+        chosen_settings, chosen_probe = pair.settings, pair.probe
+        call_usd, cached_first = pair.call_usd, pair.cached_first
+    else:
+        chosen_settings, chosen_probe, call_usd, cached_first = _seat_best(
+            seat, ledger, before_search
+        )
+        if outcome is None and search is not None and search.stands:
+            # The one model left asked its starting setting in the search; its average
+            # before it holds the thinking entrant's probes, which it no longer names.
+            call_usd = search.found.chosen.call_usd or call_usd
+    # The model screen asked the chosen model at two settings, or a search that chose
+    # nothing asked it at another (a probe or a pass): its average is the chosen one's
+    # alone from here, as after a settings search.
+    mark = searched_pairs or (
+        pair is None
+        and (seat.two_entrants or (search is not None and search.asked_beside(seat.name)))
+    )
     stop = ledger.stopped()
     if stop is not None and stop[0] == TuningBudgetSpent.code:
         # The screen's stop: the model chosen is free, or what is left carries it.
         ledger.set_cap(ledger.cap())
     try:
-        ledger.choose(seat.scope, candidate.model)
+        if pair is not None or seat.chose_thinking:
+            ledger.measure(
+                seat.scope,
+                candidate.model,
+                in_factor=chosen_probe.in_factor,
+                max_tokens=chosen_settings.max_tokens,
+            )
+        ledger.choose(
+            seat.scope,
+            candidate.model,
+            mark=mark,
+            call_usd=call_usd if mark else None,
+        )
     except Exception as exc:
         ledger.close()
         console.print(str(exc), markup=False, highlight=False)
         raise typer.Exit(1) from exc
     n = len(free.found.kept) + len(free.found.left_out)
+    screen_chosen = free.seats[0].name if outcome is not None else None
     if outcome is None:
         _dim(f"chosen: {seat.name}, the one model left of {n} listed")
     else:
-        for line in _choice_lines(free, outcome, seat, passed, ledger):
+        lines = (
+            _choice_lines(free, outcome, free.seats[0], [], ledger, suggest=False)
+            if searched_pairs
+            else _choice_lines(free, outcome, seat, passed, ledger)
+        )
+        for line in lines:
             _dim(line)
+    settings_board: _SettingsBoard | None = None
+    if search is not None and pair is not None:
+        for line in _settings_choice_lines(
+            search, pair, pairs_passed, screen_chosen=screen_chosen, wall=free.wall, ledger=ledger
+        ):
+            _dim(line)
+        settings_board = _settings_board(
+            search,
+            pair,
+            pairs_passed,
+            screen_chosen=screen_chosen,
+            requests_per_hour=free.wall.requests_per_hour,
+        )
+    elif search is not None and search.quiet:
+        settings_board = dataclasses.replace(
+            _settings_board(
+                search,
+                _seat_pair(seat, ledger, before_search),
+                [],
+                screen_chosen=None,
+                requests_per_hour=free.wall.requests_per_hour,
+            ),
+            quiet=True,
+        )
+    elif search is not None:
+        settings_board = _stands_board(
+            search,
+            _seat_pair(seat, ledger, before_search),
+            requests_per_hour=free.wall.requests_per_hour,
+        )
+    measured = (
+        _pass_size(
+            seat.asking,
+            chosen_settings,
+            _screen_rows(dataset, metric),
+            cache_path=cache_path,
+            run=run,
+        )
+        if search is not None
+        else None
+    )
+    held = (pair is not None and pair.setting is not None) or seat.chose_thinking
+    served = (
+        _served(
+            measured
+            or _pass_size(
+                seat.asking,
+                chosen_settings,
+                _screen_rows(dataset, metric),
+                cache_path=cache_path,
+                run=run,
+            ),
+            seat.asking,
+        )
+        if held
+        else None
+    )
     under_test = seat.asking.under_test
     settled = factory.UnderTest(
         provider=under_test,
@@ -3573,18 +3998,49 @@ def _screen_paid(
     plan = dataclasses.replace(seat.plan, budget=budget if candidate.paid else None)
     # The screen's calls spend the same daily limit the probe read: its fewest left.
     screened = (
-        next((s.requests_left for s in outcome.standings if s.name == seat.name), None)
+        min(
+            (
+                s.requests_left
+                for s in outcome.standings
+                if free.entrants.get(s.name, None) is seat and s.requests_left is not None
+            ),
+            default=None,
+        )
         if outcome is not None
         else None
     )
     left = [n for n in (seat.verdict.probe.requests_left, screened) if n is not None]
     probe = dataclasses.replace(
-        seat.verdict.probe, cost=spent, requests_left=min(left, default=None)
+        chosen_probe,
+        cost=spent,
+        requests_left=min(left, default=None),
+        served=served,
     )
+    # The screen's record keeps the screen's own choice; the settings block says where
+    # the search went from it.
     board = _board(
-        free, seat, outcome, ledger, probes=probes, metric=metric, probed=probed, passed=passed
+        free,
+        free.seats[0] if searched_pairs else seat,
+        outcome,
+        ledger,
+        probes=probes,
+        metric=metric,
+        probed=probed,
+        passed=passed,
+        at=before_search,
     )
-    return _Chosen(settled, seat.asking, plan, probe, run, ledger, board, seat.cached_first)
+    return _Chosen(
+        settled,
+        dataclasses.replace(seat.asking, settings=chosen_settings),
+        plan,
+        probe,
+        run,
+        ledger,
+        board,
+        cached_first,
+        settings_board,
+        measured,
+    )
 
 
 def _spent_words(ledger: SpendLedger, asked: list[_Seat], what: str) -> str:
@@ -3603,6 +4059,18 @@ def _spent_words(ledger: SpendLedger, asked: list[_Seat], what: str) -> str:
         said = ", with no live price to count it."
     calls = int(totals["requests"])
     return f"{what} made {calls:,} call{'' if calls == 1 else 's'}" + said
+
+
+def _pass_money(*, free: bool, usd: float | None, calls: int) -> str:
+    """What a pass spent, in the screen's words: a pass the cache answered whole made no
+    call and has no spend row, which is not a missing price."""
+    from iterate.core.tuning import small_money
+
+    if free:
+        return "free"
+    if usd is None:
+        return small_money(0.0) if calls == 0 else "no live price"
+    return small_money(float(usd))
 
 
 def _model_spend(
@@ -3644,23 +4112,17 @@ def _screen_seats(
 ) -> Any:
     """The screen of the models the probes left: each asked the starting prompt on the
     session's base sample, the top 2 again on its check rows, through the answer cache
-    under the session's keys. A model the screen leaves out leaves the run, with why."""
-    from iterate.core import codegen, screen, slices, tuning
-    from iterate.core.prompt_runtime import _DEFAULT_RETRIES, NO_REPLY, make_ask, scorer_for
-    from iterate.core.scoring import direction, task_for_metric
+    under the session's keys. A model with a thinking entrant is asked again at that
+    setting, an entrant of its own named for its setting, and the top 2 are the top 2
+    models, each by its best entrant. A model the screen leaves out at every setting
+    leaves the run, with why."""
+    from iterate.core import screen, tuning
+    from iterate.core.prompt_runtime import _DEFAULT_RETRIES, NO_REPLY, make_ask
     from iterate.llm.factory import NO_KEY
-    from iterate.targets.prompt import median_answer, sample_kind
 
-    frame = codegen.kernel_train_frame(dataset)
-    truth = frame[dataset.target].tolist()
-    kind = sample_kind(dataset, metric)
-    order = slices.slice_order(truth, kind=kind)
-    base = slices.base_size(order, truth, kind=kind)
-    check = slices.check_size(base, len(frame))
-    rows = frame.drop(columns=[dataset.target]).iloc[order[:check]].to_dict(orient="records")
-    answers = [truth[i] for i in order[:check]]
-    task_kind = task_for_metric(metric)
-    median = median_answer(dataset) if task_kind == "regression" else None
+    asked_rows = _screen_rows(dataset, metric)
+    rows, answers = asked_rows.rows, asked_rows.answers
+    base, check = asked_rows.base, asked_rows.check
     seats = list(free.seats)
 
     def asks(seat: _Seat) -> Callable[..., list[str]]:
@@ -3679,20 +4141,50 @@ def _screen_seats(
             settings=asking.settings.as_dict(),
         )
 
-    entrants = [
-        screen.Entrant(
-            seat.name,
-            seat.scope,
-            asks(seat),
-            serving_usd=seat.serving.usd_per_month if seat.serving is not None else None,
-            free=not seat.candidate.paid,
+    entrants: list[Any] = []
+    asked: dict[str, _Seat] = {}
+    thinking_of: dict[str, _Thinking] = {}
+    for seat in seats:
+        other = seat.thinking if _thinking_in(seat) else None
+        if other is not None and other.ask is None:
+            other = None
+        seat.start_entrant = (
+            seat.name
+            if other is None
+            else f"{seat.name} ({_label_of(seat.asking.settings)})"
         )
-        for seat in seats
-    ]
+        entrants.append(
+            screen.Entrant(
+                seat.start_entrant,
+                seat.scope,
+                asks(seat),
+                serving_usd=seat.serving.usd_per_month if seat.serving is not None else None,
+                free=not seat.candidate.paid,
+                group=seat.name,
+            )
+        )
+        asked[seat.start_entrant] = seat
+        if other is not None:
+            entrants.append(
+                screen.Entrant(
+                    other.name,
+                    seat.scope,
+                    other.ask,
+                    serving_usd=other.setting.serving_usd,
+                    free=not seat.candidate.paid,
+                    group=seat.name,
+                )
+            )
+            asked[other.name] = seat
+            thinking_of[other.name] = other
+            other.entered = True
     more = check - base
+    twice = len(thinking_of)
     what = (
         f"model screen: the starting prompt on the same {base:,} training records for each "
-        f"of {len(seats)} models" + (f", then the top 2 on {more:,} more" if more > 0 else "")
+        f"of {len(seats)} models"
+        + (f", and again thinking for {twice:,} of them" if twice else "")
+        + (f", then the top 2 on {more:,} more" if more > 0 else "")
     )
     if shares and any(not share.free for share in shares):
         low, high = tuning.screen_span(
@@ -3704,7 +4196,6 @@ def _screen_seats(
             + " at the sizes the probes measured"
         )
     _dim(what)
-    asked = {seat.name: seat for seat in seats}
     seen = {seat.name: _model_spend(None, seat, totals=probes) for seat in seats}
 
     def said(standing: Any, chunk: str) -> None:
@@ -3712,20 +4203,19 @@ def _screen_seats(
         now = _model_spend(ledger, seat)
         was, seen[seat.name] = seen[seat.name], now
         calls = now[0] - was[0]
-        if seat.candidate.free:
-            money = "free"
-        elif now[3] is None:
-            money = "no live price"
-        else:
-            money = tuning.small_money(float(now[3]) - float(was[3] or 0.0))
+        usd = None if now[3] is None else float(now[3]) - float(was[3] or 0.0)
+        money = _pass_money(free=seat.candidate.free, usd=usd, calls=calls)
         rows_said = f"the first {base:,} records" if chunk == "first" else f"{more:,} more records"
         tail = (f", {standing.unanswered:,} unanswered" if standing.unanswered else "") + (
             f"; left out: {standing.left_out}" if standing.left_out else ""
         )
         _dim(
-            f"screen of {seat.name} on {rows_said}: {calls:,} call"
+            f"screen of {standing.name} on {rows_said}: {calls:,} call"
             f"{'' if calls == 1 else 's'}, {money}{tail}"
         )
+
+    def priced(name: str) -> float | None:
+        return _entrant_serving(free, name, asked)
 
     top_up = _screen_top_up(ledger) if interactive else None
     declined: list[str] = []
@@ -3745,15 +4235,26 @@ def _screen_seats(
         answers,
         base=base,
         check=check,
-        score=scorer_for(metric, task_kind, median=median),
-        sign=1.0 if direction(metric) == "maximize" else -1.0,
+        score=asked_rows.score,
+        sign=asked_rows.sign,
         more_money=more_money if top_up is not None else None,
         on_pass=said,
+        priced=priced if thinking_of else None,
+        by_model=True,
     )
+    out: dict[str, str] = {}
     for standing in outcome.left_out:
-        seat = asked[standing.name]
-        if seat in free.seats:
-            _seat_out(free, seat, str(standing.left_out))
+        other = thinking_of.get(standing.name)
+        if other is not None:
+            other.left_out = str(standing.left_out)
+        else:
+            out[standing.name] = str(standing.left_out)
+    for name, why in out.items():
+        seat = asked[name]
+        if seat.thinking is not None and seat.thinking.screened:
+            seat.start_out = why
+        elif seat in free.seats:
+            _seat_out(free, seat, why)
     if outcome.stopped is not None:
         _dim(
             "the tuning budget ran out during the screen, and "
@@ -3767,8 +4268,8 @@ def _screen_seats(
         )
         _dim(f"screen, {metric} on the {outcome.paired:,} records every model answered: {line}")
     if _head_to_head(outcome):
-        lead, other = ranked[:2]
-        _dim(_top2_line(outcome, metric, lead, other))
+        lead, other_standing = ranked[:2]
+        _dim(_top2_line(outcome, metric, lead, other_standing))
     elif outcome.dropped and ranked:
         _dim(
             f"{_left_on_check(outcome.dropped)}, so {ranked[0].name}"
@@ -3778,9 +4279,26 @@ def _screen_seats(
     by_entrant = {e.name: e for e in entrants}
     for standing in ranked:
         held = by_entrant[standing.name].ask(prompt, rows[:base], cached_only=True)
-        asked[standing.name].cached_first = sum(a != NO_REPLY for a in held)
-    free.seats = [asked[s.name] for s in ranked]
+        cached = sum(a != NO_REPLY for a in held)
+        if standing.name in thinking_of:
+            thinking_of[standing.name].cached_first = cached
+            thinking_of[standing.name].checked = standing.checked
+        else:
+            asked[standing.name].cached_first = cached
+    free.seats = []
+    for standing in ranked:
+        seat = asked[standing.name]
+        if seat not in free.seats:
+            seat.best_entrant = standing.name
+            free.seats.append(seat)
+    free.entrants = dict(asked)
     return outcome
+
+
+def _label_of(settings: CallSettings) -> str:
+    from iterate.core.call_settings import label
+
+    return label(settings)
 
 
 def _left_on_check(names: Sequence[str]) -> str:
@@ -3854,26 +4372,37 @@ def _screen_top_up(ledger: SpendLedger) -> Callable[[str], bool] | None:
 def _affordable(
     free: _FreeScreen,
     ledger: SpendLedger,
+    outcome: Any,
     *,
     sample: _Sample,
     cache_path: Path,
     max_iterations: int,
     patience: int,
-) -> tuple[_Seat | None, list[tuple[_Seat, float]]]:
-    """The first model, in the screen's order, that what is left of the tuning budget
-    carries through its baseline and first experiment, and every better one passed over
-    with the budget it would need. A free model always fits."""
+    totals: dict[str, Any] | None = None,
+    beside: Callable[[str], bool] | None = None,
+) -> tuple[_Seat | None, list[tuple[str, float]]]:
+    """The first entrant, in the screen's order, that what is left of the tuning budget
+    carries through its baseline and first experiment at its own setting, and every
+    better one passed over, by name, with the budget it would need: a model screened at
+    two settings is weighed at each, and goes on at the one carried. A free model always
+    fits. ``totals`` is the ledger's before a settings search spent on the models;
+    ``beside`` names a model a settings search that chose nothing asked at another
+    setting."""
     budget = ledger.budget()
-    passed: list[tuple[_Seat, float]] = []
-    for seat in free.seats:
+    passed: list[tuple[str, float]] = []
+    walked = [
+        (seat, standing.name)
+        for standing in outcome.ranked
+        if (seat := free.entrants.get(standing.name)) is not None and seat in free.seats
+    ]
+    for seat, entrant in walked:
         if budget is None or not seat.candidate.paid:
+            seat.best_entrant = entrant
             return seat, passed
-        assert seat.verdict is not None
-        assert seat.verdict.probe is not None
-        probe = seat.verdict.probe
+        settings, probe, call_usd, cached_first = _seat_best(seat, ledger, totals, entrant=entrant)
         est = _sized(
             free.records,
-            asking=seat.asking,
+            asking=dataclasses.replace(seat.asking, settings=settings),
             plan=seat.plan,
             sample=sample,
             loop=free.records.loop,
@@ -3884,21 +4413,83 @@ def _affordable(
             max_iterations=max_iterations,
             patience=patience,
             spent=ledger.spent(),
-            measured=ledger.average_call_usd(seat.scope, seat.candidate.model),
-            dearest=ledger.dearest_reply_usd(seat.scope, seat.candidate.model),
-            cached_first=seat.cached_first,
+            measured=call_usd,
+            # The mark a model asked at two settings gets forgets its dearest reply.
+            dearest=(
+                0.0
+                if seat.two_entrants or (beside is not None and beside(seat.name))
+                else ledger.dearest_reply_usd(seat.scope, seat.candidate.model)
+            ),
+            cached_first=cached_first,
         )
         if not est.priced or est.run_fits(budget):
+            seat.best_entrant = entrant
             return seat, passed
-        passed.append((seat, est.needed))
+        passed.append((entrant, est.needed))
     return None, passed
 
 
-def _none_carried(passed: list[tuple[_Seat, float]], ledger: SpendLedger) -> str:
+def _seat_best(
+    seat: _Seat,
+    ledger: SpendLedger,
+    totals: dict[str, Any] | None = None,
+    *,
+    entrant: str | None = None,
+) -> tuple[CallSettings, _Probe, float | None, int]:
+    """The setting a model goes on with where no settings search chose one: its best
+    entrant in the model screen, or ``entrant``, with that entrant's probe, its own price
+    a call and the base sample's answers it left in the cache."""
+    thinking = seat.thinking
+    name = _entrant_of(seat) if entrant is None else entrant
+    if thinking is not None and thinking.setting is not None and name == thinking.name:
+        found = thinking.setting
+        return found.settings, found.probe, found.call_usd, thinking.cached_first
+    assert seat.verdict is not None
+    assert seat.verdict.probe is not None
+    return (
+        seat.asking.settings,
+        seat.verdict.probe,
+        _start_call_usd(seat, ledger, totals),
+        seat.cached_first,
+    )
+
+
+def _start_call_usd(
+    seat: _Seat, ledger: SpendLedger, totals: dict[str, Any] | None = None
+) -> float | None:
+    """A call of the model at its starting setting: its calls' average in ``totals``, by
+    default the ledger's now, less what its thinking entrant's probe and passes spent."""
+    thinking = seat.thinking.setting if seat.thinking is not None else None
+    if totals is None and thinking is None:
+        return ledger.average_call_usd(seat.scope, seat.candidate.model)
+    calls, _, _, usd = _model_spend(ledger, seat, totals=totals)
+    if thinking is not None:
+        calls -= thinking.calls + thinking.probe_calls
+        if usd is not None:
+            usd = float(usd) - (thinking.usd or 0.0) - (thinking.probe_usd or 0.0)
+    if usd is None or calls <= 0:
+        return ledger.average_call_usd(seat.scope, seat.candidate.model)
+    return float(usd) / calls
+
+
+def _seat_pair(seat: _Seat, ledger: SpendLedger, totals: dict[str, Any] | None = None) -> _Pair:
+    """A model at its best entrant's setting, as the money fallback weighs it."""
+    settings, probe, call_usd, cached_first = _seat_best(seat, ledger, totals)
+    return _Pair(
+        name=f"{seat.name} ({_label_of(settings)})",
+        model=_searched_seat(seat),
+        settings=settings,
+        probe=probe,
+        call_usd=call_usd,
+        cached_first=cached_first,
+    )
+
+
+def _none_carried(passed: Sequence[tuple[str, float]], ledger: SpendLedger) -> str:
     from iterate.core.tuning import budget_text, small_money
 
     budget = budget_text(ledger.budget() or 0.0)
-    named = "; ".join(f"{seat.name} needs about {small_money(usd)}" for seat, usd in passed)
+    named = "; ".join(f"{name} needs about {small_money(usd)}" for name, usd in passed)
     return (
         f"what is left of your --tuning-budget of {budget} carries no model left through its "
         f"baseline and first experiment: {named}. Raise --tuning-budget, or pin one model "
@@ -3910,17 +4501,21 @@ def _choice_lines(
     free: _FreeScreen,
     outcome: Any,
     seat: _Seat,
-    passed: list[tuple[_Seat, float]],
+    passed: list[tuple[str, float]],
     ledger: SpendLedger,
+    *,
+    suggest: bool = True,
 ) -> list[str]:
     """The choice: the winner and its score on both chunks, the runner-up, what each
     costs to serve, the better models the tuning budget could not carry, and a serving
-    budget to pass when there is none."""
+    budget to pass when there is none, unless ``suggest`` is False because a settings
+    search goes on to suggest one at the setting it chose."""
     from iterate.core.tuning import budget_text, small_money
 
     by_name = {s.name: s for s in outcome.standings}
     rate = free.wall.requests_per_hour
     paired = _head_to_head(outcome)
+    chosen = _entrant_of(seat)
 
     def scored(name: str) -> str:
         standing = by_name[name]
@@ -3934,38 +4529,41 @@ def _choice_lines(
             )
         return said
 
-    def serves(one: _Seat) -> str:
-        priced = one.serving
-        if priced is None or priced.usd_per_month is None:
-            return f"{one.name} not priced"
-        return f"{one.name} about ${priced.usd_per_month:,.2f}"
+    def serves(name: str) -> str:
+        usd = _entrant_serving(free, name)
+        if usd is None:
+            return f"{name} not priced"
+        return f"{name} about ${usd:,.2f}"
 
     lines: list[str] = []
-    for better, usd in passed:
-        ahead = "ranked above" if _same_score(by_name[better.name], by_name[seat.name]) else (
+    for name, usd in passed:
+        ahead = "ranked above" if _same_score(by_name[name], by_name[chosen]) else (
             "scored better"
         )
         lines.append(
-            f"{better.name} {ahead}, but what is left of your --tuning-budget of "
+            f"{name} {ahead}, but what is left of your --tuning-budget of "
             f"{budget_text(ledger.budget() or 0.0)} cannot carry it through its baseline and "
             f"first experiment: a --tuning-budget of about {small_money(usd)} would carry it"
         )
     ranked = [s.name for s in outcome.ranked]
-    runner = next((name for name in ranked if name != seat.name), None)
-    head = f"chosen: {seat.name}, {scored(seat.name)}"
+    runner = next(
+        (name for name in ranked if name != chosen and free.entrants.get(name) is not seat),
+        None,
+    )
+    head = f"chosen: {chosen}, {scored(chosen)}"
     if runner is not None:
-        above = any(better.name == runner for better, _ in passed)
+        above = any(name == runner for name, _ in passed)
         head += f"; {'above it' if above else 'runner-up'} {runner}, {scored(runner)}"
     if outcome.tie is not None:
         head += f"; {outcome.tie}"
-    if outcome.dropped and ranked and ranked[0] == seat.name:
+    if outcome.dropped and ranked and ranked[0] == chosen:
         head += (
             f"; the other of the top 2, {outcome.dropped[0]}, was left out on the check rows"
             if len(outcome.dropped) == 1
             else f"; the top 2, {' and '.join(outcome.dropped)}, were left out on the check rows"
         )
     lines.append(head)
-    shown = [seat] + [s for s in free.seats if s.name == runner]
+    shown = [chosen] + ([runner] if runner is not None else [])
     if passed:
         why = "Chosen as the best score what is left of your --tuning-budget carries" + (
             ", of the models screened before it ran out" if outcome.stopped is not None else ""
@@ -3979,15 +4577,38 @@ def _choice_lines(
         why = "Chosen on score alone: cost only breaks a tie"
     lines.append(
         "serving the starting prompt a month at "
-        f"{rate:,} requests an hour: {', '.join(serves(one) for one in shown)}. {why}"
+        f"{rate:,} requests an hour: {', '.join(serves(name) for name in shown)}. {why}"
     )
-    priced = seat.serving
-    if free.wall.budget is None and priced is not None and priced.usd_per_month is not None:
+    priced = _entrant_serving(free, chosen)
+    if suggest and free.wall.budget is None and priced is not None:
         lines.append(
-            f"no --serving-budget: --serving-budget {_round_up(priced.usd_per_month)} would "
+            f"no --serving-budget: --serving-budget {_round_up(priced)} would "
             "hold every tuned prompt to about what this one costs to serve"
         )
     return lines
+
+
+def _entrant_of(seat: _Seat) -> str:
+    """The name a model's best entrant had in the screen: its own where it had one."""
+    return seat.best_entrant or seat.name
+
+
+def _entrant_serving(
+    free: _FreeScreen, name: str, entrants: Mapping[str, _Seat] | None = None
+) -> float | None:
+    """What an entrant of the model screen costs to serve a month at its own setting;
+    ``entrants`` the screen's, while it runs."""
+    seat = (entrants or free.entrants).get(name) or next(
+        (s for s in free.seats if s.name == name), None
+    )
+    if seat is None:
+        return None
+    thinking = seat.thinking
+    if thinking is not None and thinking.name == name and thinking.setting is not None:
+        usd = thinking.setting.serving_usd
+        return float(usd) if usd is not None else None
+    priced = seat.serving
+    return priced.usd_per_month if priced is not None else None
 
 
 def _head_to_head(outcome: Any) -> bool:
@@ -4042,6 +4663,8 @@ class _BoardRow:
     read_on: str | None
     free: bool
     chosen: bool
+    # The setting, where the screen asked the model at two.
+    label: str | None = None
 
 
 @dataclass(frozen=True)
@@ -4070,6 +4693,10 @@ class _Board:
     head_to_head: bool = False
     dropped: tuple[str, ...] = ()
     passed_over: tuple[tuple[str, float], ...] = ()
+    # A model was asked at two settings, once thinking; and the entrants left out of a
+    # model still in (provider, model, label, why).
+    twice: bool = False
+    entrants_out: tuple[tuple[str, str, str, str], ...] = ()
 
 
 def _board(
@@ -4081,22 +4708,46 @@ def _board(
     probes: dict[str, Any],
     metric: str,
     probed: list[_Seat],
-    passed: list[tuple[_Seat, float]] | None = None,
+    passed: list[tuple[str, float]] | None = None,
+    at: dict[str, Any] | None = None,
 ) -> _Board:
+    """The model screen's leaderboard; ``at`` the ledger's totals the screen's spend is
+    read from, before any settings search spent more on the same models. A model the
+    screen asked at two settings has a row for each, named for its setting."""
     by_name = {seat.name: seat for seat in probed}
+    by_name.update(free.entrants)
+    chosen_name = _entrant_of(chosen)
     order = [s.name for s in outcome.ranked] if outcome is not None else [chosen.name]
     standings = {s.name: s for s in outcome.standings} if outcome is not None else {}
     rows: list[_BoardRow] = []
     for name in order:
         seat = by_name[name]
         standing = standings.get(name)
-        # The screen's own spend: what the ledger holds of the model, less its probe.
-        now = _model_spend(ledger, seat)
+        thinking = seat.thinking
+        mine = thinking is not None and thinking.name == name and thinking.setting is not None
+        # The screen's own spend: what the ledger holds of the model, less its probes,
+        # and of a model asked at two settings, less the other setting's passes.
+        now = _model_spend(ledger, seat, totals=at)
         probe = _model_spend(None, seat, totals=probes)
         calls, tokens_in, tokens_out = (a - b for a, b in zip(now[:3], probe[:3], strict=True))
         usd = None if now[3] is None else float(now[3]) - float(probe[3] or 0.0)
+        if seat.two_entrants and thinking is not None and thinking.setting is not None:
+            other = thinking.setting
+            if mine:
+                calls, tokens_in, tokens_out = other.calls, other.tokens_in, other.tokens_out
+                usd = None if usd is None else float(other.usd or 0.0)
+            else:
+                calls -= other.calls
+                tokens_in -= other.tokens_in
+                tokens_out -= other.tokens_out
+                usd = None if usd is None else usd - float(other.usd or 0.0)
         row = seat.candidate.price
         priced = seat.serving
+        serving_usd = priced.usd_per_month if priced is not None else None
+        serving_on = priced.host if priced is not None else ""
+        if mine and thinking is not None:
+            serving_usd = thinking.setting.serving_usd
+            serving_on = thinking.setting.serving_on or serving_on
         rows.append(
             _BoardRow(
                 name=name,
@@ -4111,17 +4762,32 @@ def _board(
                 tokens_in=tokens_in,
                 tokens_out=tokens_out,
                 usd=None if seat.candidate.free else usd,
-                serving_usd=priced.usd_per_month if priced is not None else None,
-                serving_on=priced.host if priced is not None else "",
+                serving_usd=serving_usd,
+                serving_on=serving_on,
                 usd_per_1m_in=row.usd_per_1m_in if row is not None else None,
                 usd_per_1m_out=row.usd_per_1m_out if row is not None else None,
                 read_on=row.read_on if row is not None else None,
                 free=seat.candidate.free,
-                chosen=name == chosen.name,
+                chosen=name == chosen_name,
+                label=(
+                    (thinking.label if mine else _label_of(seat.asking.settings))
+                    if seat.two_entrants and thinking is not None
+                    else None
+                ),
             )
         )
     left = [(c.provider, c.model, str(c.left_out_because)) for c in free.found.left_out]
-    top2 = (chosen.name, *(n for n in order if n != chosen.name))[:2]
+    entrants_out: list[tuple[str, str, str, str]] = []
+    for seat in probed:
+        provider, model = seat.candidate.provider, seat.candidate.model
+        if seat.start_out is not None:
+            entrants_out.append(
+                (provider, model, _label_of(seat.asking.settings), seat.start_out)
+            )
+        if seat.thinking is not None and seat.thinking.left_out is not None:
+            entrants_out.append((provider, model, seat.thinking.label, seat.thinking.left_out))
+    others = [n for n in order if n != chosen_name and by_name[n] is not chosen]
+    top2 = (chosen_name, *others)[:2]
     return _Board(
         rows=rows,
         top2=top2,
@@ -4133,7 +4799,7 @@ def _board(
             "usd": probes["usd"],
         },
         metric=metric,
-        chosen=chosen.name,
+        chosen=chosen_name,
         base_rows=outcome.base_rows if outcome is not None else 0,
         check_rows=outcome.check_rows if outcome is not None else 0,
         paired=outcome.paired if outcome is not None else 0,
@@ -4144,7 +4810,9 @@ def _board(
         checked=bool(outcome is not None and outcome.checked),
         head_to_head=outcome is not None and _head_to_head(outcome),
         dropped=tuple(outcome.dropped) if outcome is not None else (),
-        passed_over=tuple((seat.name, usd) for seat, usd in passed or ()),
+        passed_over=tuple(passed or ()),
+        twice=any(row.label is not None for row in rows),
+        entrants_out=tuple(entrants_out),
     )
 
 
@@ -4174,12 +4842,7 @@ def _board_lines(board: _Board) -> list[str]:
             )
             + (f", {row.unanswered:,} unanswered" if row.unanswered else "")
         )
-        if row.free:
-            money = "free"
-        elif row.usd is None:
-            money = "no live price"
-        else:
-            money = small_money(float(row.usd))
+        money = _pass_money(free=row.free, usd=row.usd, calls=row.calls)
         serves = (
             f"serves for about ${row.serving_usd:,.2f} a month"
             if row.serving_usd is not None
@@ -4241,6 +4904,14 @@ def _screen_block(board: _Board) -> dict[str, Any]:
             "Cost is never a weight on the score. A model that left more than 1 record in "
             "5 unanswered was left out."
             + passed
+            + (
+                " A model screened with thinking off that can think was asked again at the "
+                "lowest level it thinks at, an entrant of its own held to the settings "
+                "search's money and time rules, and the top 2 were the top 2 models, each by "
+                "its best entrant."
+                if board.twice or board.entrants_out
+                else ""
+            )
         )
     else:
         rule = "One model was left after the probes, so there was no screen pass."
@@ -4277,6 +4948,7 @@ def _screen_block(board: _Board) -> dict[str, Any]:
         {
             "model": row.model,
             "provider": row.provider,
+            **({"label": row.label} if row.label is not None else {}),
             "score_first_chunk": round(row.first, 4) if row.first is not None else None,
             "records_compared": row.compared,
             **chunks(row),
@@ -4305,6 +4977,7 @@ def _screen_block(board: _Board) -> dict[str, Any]:
             {
                 "provider": by_name[name].provider,
                 "model": by_name[name].model,
+                **({"label": by_name[name].label} if by_name[name].label is not None else {}),
                 "tuning_budget_needed_usd": dollars(usd),
             }
             for name, usd in board.passed_over
@@ -4312,6 +4985,9 @@ def _screen_block(board: _Board) -> dict[str, Any]:
     block["left_out"] = [
         {"provider": provider, "model": model, "why": why}
         for provider, model, why in board.left_out
+    ] + [
+        {"provider": provider, "model": model, "label": label, "why": why}
+        for provider, model, label, why in board.entrants_out
     ]
     block["probes"] = {**board.probes, "usd": dollars(board.probes["usd"])}
     return block
@@ -4340,6 +5016,1715 @@ def _v0_serving(
         "requests_per_hour": profile.requests_per_hour,
         "basis": list(profile.basis),
     }
+
+
+@dataclass(frozen=True)
+class _ScreenRows:
+    """The training rows a screen asks, in the session's order, their answers, the base
+    sample's end and the check rows', and how a pass is scored."""
+
+    rows: list[dict[str, Any]]
+    answers: list[Any]
+    base: int
+    check: int
+    score: Callable[[Sequence[Any], Sequence[Any]], float]
+    sign: float
+
+
+def _screen_rows(dataset: Any, metric: str) -> _ScreenRows:
+    """The rows the session ranks and checks every prompt on: train.csv as the kernel
+    reads it, in `slices.slice_order` on the run's metric."""
+    from iterate.core import codegen, slices
+    from iterate.core.prompt_runtime import scorer_for
+    from iterate.core.scoring import direction, task_for_metric
+    from iterate.targets.prompt import median_answer, sample_kind
+
+    frame = codegen.kernel_train_frame(dataset)
+    truth = frame[dataset.target].tolist()
+    kind = sample_kind(dataset, metric)
+    order = slices.slice_order(truth, kind=kind)
+    base = slices.base_size(order, truth, kind=kind)
+    check = slices.check_size(base, len(frame))
+    rows = frame.drop(columns=[dataset.target]).iloc[order[:check]].to_dict(orient="records")
+    task_kind = task_for_metric(metric)
+    median = median_answer(dataset) if task_kind == "regression" else None
+    return _ScreenRows(
+        rows=rows,
+        answers=[truth[i] for i in order[:check]],
+        base=base,
+        check=check,
+        score=scorer_for(metric, task_kind, median=median),
+        sign=1.0 if direction(metric) == "maximize" else -1.0,
+    )
+
+
+@dataclass
+class _Searched:
+    """One model as the settings search asks it: its name, how it is asked at the
+    setting it starts at, its price, its cache scope, whether it has no API fees and
+    whether the tuning budget pays for it, the starting setting's probe, its seconds a
+    call at that setting, whether the model screen answered that setting, and whether
+    it asked it the check rows too."""
+
+    name: str
+    asking: _Asking
+    plan: _TuningPlan
+    scope: str
+    free: bool
+    paid: bool
+    probe: _Probe
+    seconds: float | None = None
+    from_screen: bool = False
+    serving: Any = None
+    checked: bool = False
+    # A call at its starting setting, where the screen asked it at another too; and the
+    # settings the screen asked beside the starting one.
+    call_usd: float | None = None
+    screened: tuple[Any, ...] = ()
+
+
+def _searched_seat(
+    seat: _Seat,
+    standing: Any = None,
+    *,
+    call_usd: float | None = None,
+    screened: tuple[Any, ...] = (),
+) -> _Searched:
+    from iterate.core.prompt_runtime import _DEFAULT_WORKERS
+
+    assert seat.verdict is not None
+    assert seat.verdict.probe is not None
+    seconds = (
+        standing.seconds / standing.calls
+        if standing is not None and standing.calls and standing.seconds > 0
+        else None
+    )
+    if standing is None and seat.probe_seconds and seat.verdict.probe.tokens is not None:
+        # A pass asks its records at once on an API; a local server answers one at a time.
+        seconds = seat.probe_seconds / (1 if seat.candidate.free else _DEFAULT_WORKERS)
+    return _Searched(
+        name=seat.name,
+        asking=seat.asking,
+        plan=seat.plan,
+        scope=seat.scope,
+        free=seat.candidate.free,
+        paid=seat.candidate.paid,
+        probe=seat.verdict.probe,
+        seconds=seconds,
+        from_screen=standing is not None,
+        serving=seat.serving,
+        checked=standing is not None and standing.checked,
+        call_usd=call_usd,
+        screened=screened,
+    )
+
+
+def _screened_of(seat: _Seat) -> tuple[Any, ...]:
+    """What the model screen learned of a model's thinking entrant, for the settings
+    search: its probe, price and passes where it was screened, else why it was left out.
+    One the screen's fit left out is not carried: the search weighs it as its own."""
+    from iterate.core import settings_search
+
+    thinking = seat.thinking
+    if thinking is None or thinking.fit_out:
+        return ()
+    found = thinking.setting
+    settings = found.settings if found is not None else thinking.settings
+    if thinking.left_out is not None or found is None or not thinking.entered:
+        why = thinking.left_out or "the model screen did not ask it"
+        return (settings_search.Screened(settings, left_out=f"in the model screen, {why}"),)
+    return (
+        settings_search.Screened(
+            settings,
+            probe=found.probe,
+            call_usd=found.call_usd,
+            seconds=found.seconds,
+            checked=thinking.checked,
+            serving_usd=found.serving_usd,
+            serving_on=found.serving_on,
+            raised=found.raised,
+        ),
+    )
+
+
+def _search_model(searched: _Searched, ledger: SpendLedger) -> Any:
+    from iterate.core import settings_search
+
+    asking = searched.asking
+    return settings_search.Model(
+        name=searched.name,
+        provider=asking.under_test.name,
+        scope=searched.scope,
+        rules=asking.rules,
+        starting=asking.settings,
+        asked=asking.asked,
+        think_cap=asking.think_cap,
+        free=not searched.paid,
+        from_screen=searched.from_screen,
+        call_usd=(
+            searched.call_usd
+            if searched.call_usd is not None
+            else ledger.average_call_usd(searched.scope, asking.model)
+        ),
+        screened=searched.screened,
+    )
+
+
+def _model_rows(ledger: SpendLedger, scope: str, model: str) -> tuple[int, int, int, float | None]:
+    """One model's calls, tokens in and out, and priced dollars so far."""
+    row = next(
+        (r for r in ledger.totals()["by_model"] if r["scope"] == scope and r["model"] == model),
+        None,
+    )
+    if row is None:
+        return 0, 0, 0, (0.0 if ledger._is_priced(scope, model) else None)
+    return (
+        int(row["requests"]),
+        int(row["prompt_tokens"]),
+        int(row["completion_tokens"]),
+        row["usd"],
+    )
+
+
+class _SearchHooks:
+    """What the settings search needs of this run: the probe, the ask, the money and
+    time rules, the serving wall and the spend, each at the setting asked."""
+
+    def __init__(
+        self,
+        models: dict[str, _Searched],
+        *,
+        ledger: SpendLedger,
+        sample: _Sample,
+        cache_path: Path,
+        run: str,
+        records: _Records,
+        wall: Wall,
+        max_iterations: int,
+        patience: int,
+        rows: _ScreenRows,
+    ) -> None:
+        self.models = models
+        self.ledger = ledger
+        self.sample = sample
+        self.cache_path = cache_path
+        self.run = run
+        self.records = records
+        self.wall = wall
+        self.max_iterations = max_iterations
+        self.patience = patience
+        self.rows = rows
+        self.priced: dict[str, Any] = {}
+        self._calls: dict[str, int] = {}
+
+    def _model(self, setting: Any) -> _Searched:
+        return self.models[setting.model.name]
+
+    def _estimate(
+        self,
+        searched: _Searched,
+        settings: CallSettings,
+        answer: AnswerSize,
+        in_factor: float,
+        *,
+        measured: float | None = None,
+        spent: float = 0.0,
+        cached_first: int = 0,
+    ) -> TuningEstimate:
+        return _sized(
+            self.records,
+            asking=dataclasses.replace(searched.asking, settings=settings),
+            plan=searched.plan,
+            sample=self.sample,
+            loop=self.records.loop,
+            rest=self.records.rest,
+            answer=answer,
+            in_factor=in_factor,
+            cache_path=self.cache_path,
+            max_iterations=self.max_iterations,
+            patience=self.patience,
+            spent=spent,
+            measured=measured,
+            cached_first=cached_first,
+        )
+
+    def probe(self, setting: Any) -> Any:
+        from iterate.core import settings_search
+
+        searched = self._model(setting)
+        asking = dataclasses.replace(searched.asking, settings=setting.settings)
+        model = asking.model
+        before = _spend_of(self.ledger, searched.scope, model)[:2]
+        began = time.monotonic()
+        verdict = probe_candidate(
+            asking,
+            self.sample,
+            cache_path=self.cache_path,
+            run=self.run,
+            ledger=self.ledger,
+            who=setting.name,
+            free=searched.free,
+            named=True,
+            settled=frozenset({"effort"}),
+            before=before,
+        )
+        took = time.monotonic() - began
+        if verdict.probe is None:
+            why = None if verdict.cut else str(verdict.why)
+            if verdict.refused is not None and not verdict.cut:
+                why = (
+                    f"{model} refuses the {verdict.refused} it sends (a 400, not billed): "
+                    f"{verdict.why}"
+                )
+            return settings_search.Probed(
+                setting.settings,
+                0.0,
+                1.0,
+                took,
+                verdict.calls,
+                why=why,
+                cut=verdict.cut,
+                usd=verdict.usd,
+            )
+        found = verdict.probe
+        # A refused probe's few tokens say nothing of an answer: it is sized by its level.
+        call_usd = (
+            self.ledger.call_usd_of(
+                found.tokens[0],
+                max(float(found.tokens[1]), found.answer.typical),
+                scope=searched.scope,
+                model=model,
+            )
+            if found.tokens is not None
+            else verdict.usd / verdict.calls
+            if verdict.usd is not None and verdict.calls
+            else None
+        )
+        return settings_search.Probed(
+            settings=found.settings or setting.settings,
+            answer=found.answer.typical,
+            in_factor=found.in_factor,
+            seconds=took,
+            calls=verdict.calls,
+            call_usd=call_usd,
+            tokens=found.tokens,
+            probe=found,
+            usd=verdict.usd,
+        )
+
+    def asker(self, setting: Any) -> Callable[..., list[str]]:
+        from iterate.core.prompt_runtime import make_ask
+        from iterate.llm.factory import NO_KEY
+
+        asking = self._model(setting).asking
+        return make_ask(
+            columns=asking.columns,
+            labels=asking.labels,
+            numeric_range=asking.numeric,
+            backend=asking.backend,
+            model=asking.model,
+            base_url=asking.under_test.base_url,
+            api_key=asking.under_test.api_key or NO_KEY,
+            cache_path=self.cache_path,
+            scoped=True,
+            run=self.run,
+            settings=setting.settings.as_dict(),
+        )
+
+    def carried(self, setting: Any, probed: Any) -> str | None:
+        from iterate.core.tuning import AnswerSize, budget_text, small_money
+
+        searched = self._model(setting)
+        budget = self.ledger.budget()
+        if budget is None or not searched.paid:
+            return None
+        est = self._estimate(
+            searched,
+            probed.settings,
+            AnswerSize(probed.answer, "its probe's reply"),
+            probed.in_factor,
+            measured=probed.call_usd,
+            spent=self.ledger.spent(),
+        )
+        if not est.priced or est.run_fits(budget):
+            return None
+        return (
+            f"were it chosen, what is left of your --tuning-budget of {budget_text(budget)} "
+            "would not carry its baseline and first experiment at its own price: a "
+            f"--tuning-budget of about {small_money(est.needed)} would"
+        )
+
+    def _experiment_calls(self, searched: _Searched) -> int:
+        if searched.name not in self._calls:
+            est = self._estimate(
+                searched,
+                searched.asking.settings,
+                searched.probe.answer,
+                searched.probe.in_factor,
+            )
+            self._calls[searched.name] = est.experiment_calls[1]
+        return self._calls[searched.name]
+
+    def too_slow(self, setting: Any, seconds_a_call: float, *, alone: bool) -> str | None:
+        from iterate.core import codegen, tuning
+        from iterate.core.prompt_runtime import _DEFAULT_WORKERS
+
+        searched = self._model(setting)
+        # A pass asks its records at once on an API; a local server answers one at a time.
+        each = seconds_a_call / _DEFAULT_WORKERS if alone and not searched.free else seconds_a_call
+        calls = self._experiment_calls(searched)
+        wall = codegen.PROMPT_SESSION_SECONDS
+        if tuning.fits_session(each, calls, wall):
+            return None
+        took = tuning.minutes((each * calls, each * calls))
+        return (
+            f"at about {each:,.1f} s a record, one experiment of about {calls:,} calls takes "
+            f"{took}, past the {wall / 60:.0f} minutes of a session"
+        )
+
+    def serving(self, setting: Any, tokens_in: float, tokens_out: float) -> tuple[Any, str, Any]:
+        from iterate.core import serving
+        from iterate.schemas.serving import money
+
+        searched = self._model(setting)
+        prompt = searched.asking.prompt
+        chars = len(prompt.system) + len(prompt.user_template)
+        facts = serving.baseline_facts(
+            "prompt",
+            provider=searched.asking.under_test.name,
+            model=searched.asking.model,
+            prompt_chars=chars,
+            probe=serving.ProbeTokens(
+                tokens_in=tokens_in, tokens_out=tokens_out, prompt_chars=chars
+            ),
+        )
+        priced = self.wall.price(facts)
+        self.priced[setting.name] = priced
+        over: str | None = None
+        if self.wall.budget is not None:
+            if priced.usd_per_month is None:
+                over = (
+                    f"its serving cost cannot be priced ({priced.unpriced_because}), so "
+                    "--serving-budget cannot hold it"
+                )
+            elif not priced.fits:
+                over = (
+                    f"serves for about ${priced.usd_per_month:,.2f} a month at "
+                    f"{self.wall.requests_per_hour:,} requests an hour at the tokens its pass "
+                    f"averaged a record, above your --serving-budget of {money(self.wall.budget)}"
+                )
+        return priced.usd_per_month, priced.host, over
+
+    def spend(self, setting: Any) -> tuple[int, int, int, float | None]:
+        searched = self._model(setting)
+        return _model_rows(self.ledger, searched.scope, searched.asking.model)
+
+    def share(self, setting: Any) -> Any:
+        from iterate.core import call_settings, tuning
+
+        searched = self._model(setting)
+        if setting.kept:
+            probe = searched.probe if setting.starting else setting.probe
+            est = self._estimate(
+                searched,
+                setting.settings,
+                probe.answer,
+                probe.in_factor,
+                measured=setting.model.call_usd if setting.starting else setting.call_usd,
+            )
+            share = tuning.share_of(est, name=setting.name, probe_sent=True, free=True)
+            if not setting.from_screen:
+                return share
+            checked = searched.checked if setting.starting else setting.checked
+            return dataclasses.replace(share, screen=0.0, check=0.0 if checked else share.check)
+        level = call_settings.level_answer(setting.settings, searched.asking.rules)
+        answer = (
+            tuning.AnswerSize(level, "reckoned by its level")
+            if level is not None
+            else searched.probe.answer
+        )
+        est = self._estimate(searched, setting.settings, answer, searched.probe.in_factor)
+        return tuning.share_of(est, name=setting.name, free=not searched.paid)
+
+    def guess_seconds(self, setting: Any) -> Any:
+        from iterate.core import call_settings, tuning
+
+        searched = self._model(setting)
+        each = searched.seconds
+        if setting.screened and setting.seconds is not None:
+            each = setting.seconds
+        if each is None:
+            return tuning.SettingTime(setting.name, 0.0, 0.0)
+        level = call_settings.level_answer(setting.settings, searched.asking.rules)
+        # A reply shorter than the lowest thinking answer is mostly the call's own
+        # overhead, which a longer answer adds to rather than multiplies.
+        start = max(searched.probe.answer.typical, call_settings.LOWEST_THINKING_ANSWER)
+        if not setting.kept and level is not None:
+            each *= max(level / start, 1.0)
+        checked = searched.checked if setting.starting else setting.checked
+        more = 0 if setting.from_screen and checked else self.rows.check - self.rows.base
+        first = 0.0 if setting.from_screen else self.rows.base * each
+        return tuning.SettingTime(setting.name, first, more * each)
+
+    def say(self, line: str) -> None:
+        _dim(line)
+
+
+@dataclass(frozen=True)
+class _Pair:
+    """One (model, setting) the run may go on with: the model, the settings, the probe
+    that sized them, a call's own price, and the base sample's answers the search left
+    in the cache. ``setting`` is the search's own record of it, None for a model the
+    search did not ask."""
+
+    name: str
+    model: _Searched
+    settings: CallSettings
+    probe: _Probe
+    call_usd: float | None
+    cached_first: int
+    setting: Any = None
+
+
+@dataclass
+class _SearchRun:
+    """A settings search that ran: what it found, the hooks that priced it, the models
+    it searched, and the run's spend before and after it."""
+
+    found: Any
+    hooks: _SearchHooks
+    models: dict[str, _Searched]
+    before: dict[str, Any]
+    after: dict[str, Any]
+    metric: str
+    pairs: list[_Pair]
+    # Every setting it compared the model screen had answered, so it made no call.
+    quiet: bool = False
+
+    @property
+    def stands(self) -> bool:
+        """Every other setting was left out: the search chose nothing."""
+        return bool(self.found.stands)
+
+    def asked_beside(self, model: str) -> bool:
+        """Whether the search asked ``model`` anything at a setting but its starting one: a
+        probe, a probe asked again with more room, or a pass, whose calls the model's
+        average and its dearest reply then hold. A setting the model screen answered is
+        not the search's ask."""
+        return any(
+            s.calls or s.probe_calls
+            for s in self.found.settings
+            if s.model.name == model and not s.starting
+        )
+
+
+def _settings_search(
+    models: list[_Searched],
+    *,
+    ledger: SpendLedger,
+    dataset: Any,
+    metric: str,
+    sample: _Sample,
+    cache_path: Path,
+    run: str,
+    records: _Records,
+    wall: Wall,
+    max_iterations: int,
+    patience: int,
+) -> _SearchRun | None:
+    """The settings search on ``models``, in the screen's order, with its lines. The
+    pairs come back ranked, each with the base sample's answers it left in the cache;
+    None where the money leaves nothing to search. While it runs the run's cap holds back
+    what the cheapest starting setting needs to go on, so the search never spends the
+    money the run would go on with. KeyboardInterrupt is not caught."""
+    from iterate.core import screen, settings_search, tuning
+    from iterate.core.prompt_runtime import _DEFAULT_RETRIES, NO_REPLY
+
+    rows = _screen_rows(dataset, metric)
+    by_name = {m.name: m for m in models}
+    hooks = _SearchHooks(
+        by_name,
+        ledger=ledger,
+        sample=sample,
+        cache_path=cache_path,
+        run=run,
+        records=records,
+        wall=wall,
+        max_iterations=max_iterations,
+        patience=patience,
+        rows=rows,
+    )
+    before = ledger.totals()
+    more = rows.check - rows.base
+    seen: dict[str, tuple[int, float]] = {}
+
+    def money_of(setting: Any, calls: int, usd: float | None) -> str:
+        if setting.model.free:
+            word = "free"
+        elif usd is None:
+            word = "no live price"
+        else:
+            word = tuning.small_money(usd)
+        return f"{calls:,} call{'' if calls == 1 else 's'}, {word}"
+
+    def said(setting: Any, standing: Any, chunk: str) -> None:
+        calls, usd = seen.get(setting.name, (0, 0.0))
+        seen[setting.name] = (setting.calls, setting.usd or 0.0)
+        made = setting.calls - calls
+        if standing.left_out and not made and not setting.first_pass_in and not setting.from_screen:
+            probed = (
+                money_of(setting, setting.probe_calls, setting.probe_usd)
+                if setting.probe_calls
+                else "no call"
+            )
+            at = "before its pass" if setting.starting else "at its probe"
+            _dim(f"settings search: {setting.name} left out {at} ({probed}): {standing.left_out}")
+            return
+        if setting.from_screen and not made:
+            money = "answered by the model screen, no call"
+        elif not made:
+            money = "answered from the cache, no call"
+        else:
+            money = money_of(setting, made, None if setting.usd is None else setting.usd - usd)
+        where = f"the first {rows.base:,} records" if chunk == "first" else f"{more:,} more records"
+        tail = (f", {standing.unanswered:,} unanswered" if standing.unanswered else "") + (
+            f"; left out: {standing.left_out}" if standing.left_out else ""
+        )
+        if chunk == "first" and setting.over is not None and not standing.left_out:
+            kept = (
+                "the setting its model starts at"
+                if setting.starting
+                else "a setting the model screen answered"
+            )
+            tail += f"; {setting.over}; it stays in as {kept}, ranked behind every setting under it"
+        _dim(f"settings search of {setting.name} on {where}: {money}{tail}")
+
+    paid = any(m.paid for m in models)
+    to_search = [_search_model(m, ledger) for m in models]
+    cap = ledger.cap()
+    hold = _search_hold(hooks, to_search) if cap is not None else 0.0
+    if cap is not None and hold > 0:
+        ledger.set_cap(cap - hold, held_for="a starting setting's baseline and first experiment")
+    try:
+        found = settings_search.search(
+            to_search,
+            hooks,
+            prompt=models[0].asking.prompt,
+            rows=rows.rows,
+            truth=rows.answers,
+            base=rows.base,
+            check=rows.check,
+            score=rows.score,
+            sign=rows.sign,
+            budget=ledger.budget() if paid else None,
+            spent=ledger.spent(),
+            retried=1 + screen.UNANSWERED_SHARE * _DEFAULT_RETRIES,
+            on_pass=said,
+        )
+    finally:
+        # Also lifts a stop the search's money check left: the run's own test follows.
+        if cap is not None:
+            ledger.set_cap(cap)
+    if found is None:
+        return None
+    if found.stands:
+        return _SearchRun(found, hooks, by_name, before, ledger.totals(), metric, [])
+    after = ledger.totals()
+    if any(m.from_screen for m in models) and after["requests"] == before["requests"]:
+        _dim(
+            "settings search: the model screen had answered every setting not left out, so "
+            "its choice stands"
+        )
+        return _SearchRun(found, hooks, by_name, before, after, metric, [], quiet=True)
+    outcome = found.outcome
+    ranked = outcome.ranked
+    if ranked:
+        line = "; ".join(
+            f"{s.name} {_score(s.first)}" for s in sorted(ranked, key=lambda s: s.order)
+        )
+        _dim(
+            f"settings search, {metric} on the {outcome.paired:,} records every setting "
+            f"answered: {line}"
+        )
+    if _head_to_head(outcome):
+        lead, other = ranked[:2]
+        _dim("settings search " + _top2_line(outcome, metric, lead, other))
+    pairs: list[_Pair] = []
+    for setting in found.ranked:
+        searched = by_name[setting.model.name]
+        held = hooks.asker(setting)(searched.asking.prompt, rows.rows[: rows.base], cached_only=True)
+        pairs.append(
+            _Pair(
+                name=setting.name,
+                model=searched,
+                settings=setting.settings,
+                probe=setting.probe if setting.probe is not None else searched.probe,
+                call_usd=setting.call_usd,
+                cached_first=sum(a != NO_REPLY for a in held),
+                setting=setting,
+            )
+        )
+    return _SearchRun(found, hooks, by_name, before, ledger.totals(), metric, pairs)
+
+
+def _search_hold(hooks: _SearchHooks, models: list[Any]) -> float:
+    """What the settings search leaves for the run to go on with at a starting setting:
+    the cheapest one's baseline and first experiment, less what its pass leaves in the
+    cache; nothing where a model searched has no fees to count."""
+    from iterate.core import settings_search
+
+    if any(model.free for model in models):
+        return 0.0
+    rests = []
+    for model in models:
+        start = settings_search.Setting(
+            model, model.starting, starting=True, call_usd=model.call_usd
+        )
+        share = hooks.share(start)
+        rests.append(max(share.rest - share.cached, 0.0))
+    return min(rests, default=0.0)
+
+
+def _affordable_pair(
+    pairs: list[_Pair],
+    ledger: SpendLedger,
+    *,
+    sample: _Sample,
+    records: _Records,
+    cache_path: Path,
+    max_iterations: int,
+    patience: int,
+) -> tuple[_Pair | None, list[tuple[_Pair, float]]]:
+    """The first pair, in the search's order, that what is left of the tuning budget
+    carries through its baseline and first experiment at its own setting's price, and
+    every better one passed over with the budget it would need. A free model always
+    fits."""
+    budget = ledger.budget()
+    passed: list[tuple[_Pair, float]] = []
+    for pair in pairs:
+        if budget is None or not pair.model.paid:
+            return pair, passed
+        est = _sized(
+            records,
+            asking=dataclasses.replace(pair.model.asking, settings=pair.settings),
+            plan=pair.model.plan,
+            sample=sample,
+            loop=records.loop,
+            rest=records.rest,
+            answer=pair.probe.answer,
+            in_factor=pair.probe.in_factor,
+            cache_path=cache_path,
+            max_iterations=max_iterations,
+            patience=patience,
+            spent=ledger.spent(),
+            measured=pair.call_usd,
+            cached_first=pair.cached_first,
+        )
+        if not est.priced or est.run_fits(budget):
+            return pair, passed
+        passed.append((pair, est.needed))
+    return None, passed
+
+
+@dataclass(frozen=True)
+class _SettingsRow:
+    """One setting on the settings leaderboard."""
+
+    name: str
+    provider: str
+    model: str
+    label: str
+    settings: dict[str, Any]
+    first: float | None
+    both: float | None
+    compared: int
+    compared_both: int
+    unanswered: int
+    cut: int
+    tokens_out_per_record: float | None
+    calls: int
+    tokens_in: int
+    tokens_out: int
+    usd: float | None
+    serving_usd: float | None
+    from_screen: bool
+    free: bool
+    chosen: bool
+
+
+@dataclass(frozen=True)
+class _LeftOutSetting:
+    """One setting the settings search left out, why, and what asking it spent."""
+
+    provider: str
+    model: str
+    label: str
+    why: str
+    calls: int
+    tokens_in: int
+    tokens_out: int
+    usd: float | None
+    free: bool
+
+
+@dataclass(frozen=True)
+class _SettingsBoard:
+    """The settings search's leaderboard, for the end lines and prompts.yaml: every
+    setting tried in its order, the ones left out and why, the pairs passed over for
+    money, the chosen pair, whether it changed the screen's model, what the flags
+    pinned, and the rows."""
+
+    rows: list[_SettingsRow]
+    left_out: list[_LeftOutSetting]
+    passed_over: tuple[tuple[str, str, str, float], ...]
+    searched: tuple[str, ...]
+    metric: str
+    chosen: str
+    chosen_provider: str
+    chosen_model: str
+    chosen_label: str
+    chosen_settings: dict[str, Any]
+    model_changed: bool
+    pinned: dict[str, Any]
+    base_rows: int
+    check_rows: int
+    paired: int
+    checked: bool
+    head_to_head: bool
+    requests_per_hour: int
+    calls: int
+    usd: float | None
+    tie: str | None = None
+    stopped: str | None = None
+    # Every other setting was left out: the line that said so, and no setting was
+    # chosen by the search.
+    stands: str | None = None
+    # The model screen had answered every setting compared: its choice stands.
+    quiet: bool = False
+    # What a search that chose nothing spent asking the settings the models start at.
+    starting: tuple[_LeftOutSetting, ...] = ()
+
+
+def _settings_board(
+    search: _SearchRun,
+    chosen: _Pair,
+    passed: list[tuple[_Pair, float]],
+    *,
+    screen_chosen: str | None,
+    requests_per_hour: int,
+) -> _SettingsBoard:
+    from iterate.core import call_settings
+
+    found = search.found
+    outcome = found.outcome
+    standings = {s.name: s for s in outcome.standings}
+    ledger = search.hooks.ledger
+
+    def spent(setting: Any) -> tuple[int, int, int, float | None]:
+        model = search.models[setting.model.name].asking.model
+        priced = not setting.model.free and ledger._is_priced(setting.model.scope, model)
+        return (
+            setting.calls + setting.probe_calls,
+            setting.tokens_in + setting.probe_tokens_in,
+            setting.tokens_out + setting.probe_tokens_out,
+            (setting.usd or 0.0) + (setting.probe_usd or 0.0) if priced else None,
+        )
+
+    rows: list[_SettingsRow] = []
+    for setting in found.ranked:
+        standing = standings.get(setting.name)
+        served = standing.served if standing is not None else 0
+        calls, tokens_in, tokens_out, usd = spent(setting)
+        rows.append(
+            _SettingsRow(
+                name=setting.name,
+                provider=setting.model.provider,
+                model=search.models[setting.model.name].asking.model,
+                label=setting.label,
+                settings=setting.settings.as_dict(),
+                first=standing.first if standing is not None else None,
+                both=standing.both if standing is not None else None,
+                compared=standing.compared if standing is not None else 0,
+                compared_both=standing.compared_both if standing is not None else 0,
+                unanswered=standing.unanswered if standing is not None else 0,
+                cut=standing.cut if standing is not None else 0,
+                tokens_out_per_record=(
+                    standing.tokens_out / served if standing is not None and served else None
+                ),
+                calls=calls,
+                tokens_in=tokens_in,
+                tokens_out=tokens_out,
+                usd=usd,
+                serving_usd=setting.serving_usd,
+                from_screen=setting.from_screen,
+                free=search.models[setting.model.name].free,
+                chosen=setting.name == chosen.name,
+            )
+        )
+    by_name = found.by_name
+    left = [
+        _LeftOutSetting(
+            by_name[name].model.provider,
+            search.models[by_name[name].model.name].asking.model,
+            by_name[name].label,
+            why,
+            *spent(by_name[name]),
+            free=search.models[by_name[name].model.name].free,
+        )
+        for name, why in found.left_out.items()
+        if name in by_name
+    ]
+    starting = tuple(
+        _LeftOutSetting(
+            setting.model.provider,
+            search.models[setting.model.name].asking.model,
+            setting.label,
+            "",
+            *spent(setting),
+            free=search.models[setting.model.name].free,
+        )
+        for setting in found.settings
+        if setting.starting and setting.calls
+    )
+    before, after = search.before, search.after
+    usd = (
+        None
+        if after["usd"] is None
+        else float(after["usd"]) - float(before["usd"] or 0.0)
+    )
+    head = chosen.model
+    return _SettingsBoard(
+        rows=rows,
+        left_out=left,
+        passed_over=tuple(
+            (
+                pair.model.asking.under_test.name,
+                pair.model.asking.model,
+                call_settings.label(pair.settings),
+                needed,
+            )
+            for pair, needed in passed
+        ),
+        searched=found.searched,
+        metric=search.metric,
+        chosen=chosen.name,
+        chosen_provider=head.asking.under_test.name,
+        chosen_model=head.asking.model,
+        chosen_label=call_settings.label(chosen.settings),
+        chosen_settings=chosen.settings.as_dict(),
+        model_changed=screen_chosen is not None and head.name != screen_chosen,
+        pinned={
+            "effort": head.asking.asked.effort,
+            "max_tokens": head.asking.asked.max_tokens,
+        },
+        base_rows=outcome.base_rows,
+        check_rows=outcome.check_rows,
+        paired=outcome.paired,
+        checked=bool(outcome.checked),
+        head_to_head=_head_to_head(outcome),
+        requests_per_hour=requests_per_hour,
+        calls=int(after["requests"]) - int(before["requests"]),
+        usd=usd,
+        tie=outcome.tie,
+        stopped=outcome.stopped,
+        starting=starting,
+    )
+
+
+def _stands_board(
+    search: _SearchRun, chosen: _Pair, *, requests_per_hour: int
+) -> _SettingsBoard:
+    """The settings leaderboard of a search that chose nothing: the settings it left out,
+    each with why and what asking it spent, and the setting the run goes on with."""
+    from iterate.core import settings_search
+
+    board = _settings_board(
+        search, chosen, [], screen_chosen=None, requests_per_hour=requests_per_hour
+    )
+    models = [_search_model(m, search.hooks.ledger) for m in search.models.values()]
+    return dataclasses.replace(
+        board, rows=[], model_changed=False, stands=settings_search.stands_line(models)
+    )
+
+
+def _settings_choice_lines(
+    search: _SearchRun,
+    chosen: _Pair,
+    passed: list[tuple[_Pair, float]],
+    *,
+    screen_chosen: str | None,
+    wall: Wall,
+    ledger: SpendLedger,
+) -> list[str]:
+    """The search's choice: the pair chosen, its setting in words and its scores, the
+    runner-up, the same-setting spread beside the win, what each costs to serve, the
+    better pairs the tuning budget could not carry, a model the search changed, and a
+    serving budget to pass when there is none."""
+    from iterate.core import settings_search
+    from iterate.core.tuning import budget_text, small_money
+
+    outcome = search.found.outcome
+    by_name = {s.name: s for s in outcome.standings}
+    paired = _head_to_head(outcome)
+
+    def scored(name: str) -> str:
+        standing = by_name.get(name)
+        if standing is None:
+            return "not in the settings search"
+        said = f"{_score(standing.first)} on the first {outcome.base_rows:,} records"
+        if paired and standing.both is not None:
+            said += (
+                f" and {_score(standing.both)} over both chunks"
+                if outcome.checked
+                else f" and {_score(standing.both)} head to head on the "
+                f"{standing.compared_both:,} records both answered"
+            )
+        return said
+
+    lines: list[str] = []
+    for better, usd in passed:
+        lines.append(
+            f"{better.name} scored better, but what is left of your --tuning-budget of "
+            f"{budget_text(ledger.budget() or 0.0)} cannot carry it through its baseline and "
+            f"first experiment at its own price: a --tuning-budget of about {small_money(usd)} "
+            "would carry it"
+        )
+    ranked = [s.name for s in outcome.ranked]
+    runner = next((name for name in ranked if name != chosen.name), None)
+    head = (
+        f"settings: chosen {chosen.name}, {chosen.settings.describe(names_tool=False)}: "
+        f"{scored(chosen.name)}"
+    )
+    if runner is not None:
+        above = any(better.name == runner for better, _ in passed)
+        head += f"; {'above it' if above else 'runner-up'} {runner}, {scored(runner)}"
+    if outcome.tie is not None:
+        head += f"; {outcome.tie}"
+    head += (
+        f"; {settings_search.spread_words(chosen.model.asking.under_test.name, search.metric)}"
+    )
+    lines.append(head)
+    priced = search.hooks.priced
+
+    def serves(name: str) -> str:
+        found = priced.get(name)
+        if found is None or found.usd_per_month is None:
+            return f"{name} not priced"
+        return f"{name} about ${found.usd_per_month:,.2f}"
+
+    shown = [chosen.name] + ([runner] if runner is not None else [])
+    behind = (
+        [s.name for s in search.found.ranked if s.over is not None]
+        if chosen.setting is None or chosen.setting.over is None
+        else []
+    )
+    if passed:
+        why = "Chosen as the best score what is left of your --tuning-budget carries"
+    elif outcome.stopped is not None:
+        why = (
+            "Chosen on score among the settings asked before the tuning budget ran out: cost "
+            "only breaks a tie"
+        )
+    elif behind:
+        why = (
+            "Chosen on score among the settings under your --serving-budget: cost only breaks a tie"
+        )
+    else:
+        why = "Chosen on score alone: cost only breaks a tie"
+    if behind:
+        one = len(behind) == 1
+        why += (
+            f". {' and '.join(behind)} serve{'s' if one else ''} above your --serving-budget at "
+            f"{'its pass' if one else 'their passes'}, so {'it ranks' if one else 'they rank'} "
+            "behind every setting under it"
+        )
+    lines.append(
+        f"serving the starting prompt a month at {wall.requests_per_hour:,} requests an hour: "
+        f"{', '.join(serves(name) for name in shown)}. {why}"
+    )
+    if screen_chosen is not None and chosen.model.name != screen_chosen:
+        lines.append(
+            f"the settings search chose {chosen.name} over the model screen's {screen_chosen}"
+        )
+    found = priced.get(chosen.name)
+    if wall.budget is None and found is not None and found.usd_per_month is not None:
+        lines.append(
+            f"no --serving-budget: --serving-budget {_round_up(found.usd_per_month)} would hold "
+            "every tuned prompt to about what this one costs to serve"
+        )
+    return lines
+
+
+def _settings_board_lines(board: _SettingsBoard) -> list[str]:
+    """The settings leaderboard in a few lines: each setting's score, what it spent, its
+    tokens out a record and what its starting prompt costs to serve, then the settings
+    left out and why."""
+    from iterate.core.tuning import small_money
+
+    both = board.head_to_head
+    said = "both chunks" if board.checked else "head to head"
+    passed = {f"{p} {m} ({label})": usd for p, m, label, usd in board.passed_over}
+    lines = [
+        f"{board.stands}:"
+        if board.stands is not None
+        else f"settings search, {board.metric} on the {board.paired:,} of the first "
+        f"{board.base_rows:,} training records every setting answered"
+        + (f", and for the top 2 {'over ' if board.checked else ''}{said}" if both else "")
+        + ":"
+    ]
+    for row in board.rows:
+        score = (
+            _score(row.first)
+            + (
+                f", {_score(row.both)} {said} on {row.compared_both:,} records"
+                if both and row.both is not None
+                else ""
+            )
+            + (f", {row.unanswered:,} unanswered" if row.unanswered else "")
+            + (f", {row.cut:,} cut at the cap" if row.cut else "")
+        )
+        if row.from_screen and not row.calls:
+            money = "answered by the model screen"
+        elif row.free:
+            money = f"{row.calls:,} call{'' if row.calls == 1 else 's'}, free"
+        elif row.usd is None:
+            money = f"{row.calls:,} call{'' if row.calls == 1 else 's'}, no live price"
+        else:
+            money = f"{row.calls:,} call{'' if row.calls == 1 else 's'}, {small_money(row.usd)}"
+        out = (
+            f"; {row.tokens_out_per_record:,.0f} tokens out a record"
+            if row.tokens_out_per_record is not None
+            else ""
+        )
+        serves = (
+            f"serves for about ${row.serving_usd:,.2f} a month"
+            if row.serving_usd is not None
+            else "serving not priced"
+        )
+        mark = "  (chosen)" if row.chosen else ""
+        if row.name in passed:
+            mark = (
+                f"  (passed over: a --tuning-budget of about {small_money(passed[row.name])} "
+                "would carry it)"
+            )
+        lines.append(f"  {row.name}: {score}; {money}{out}; {serves}{mark}")
+
+    def made(spent: _LeftOutSetting) -> str:
+        said = f"{spent.calls:,} call{'' if spent.calls == 1 else 's'}"
+        if not spent.calls:
+            return "no call"
+        if spent.free:
+            return said + ", free"
+        if spent.usd is None:
+            return said + ", no live price"
+        return said + f", {small_money(spent.usd)}"
+
+    for start in board.starting if board.stands is not None else ():
+        lines.append(
+            f"  {start.provider} {start.model} ({start.label}): {made(start)}, the setting it "
+            "starts at"
+        )
+    for left in board.left_out:
+        lines.append(
+            f"  left out: {left.provider} {left.model} ({left.label}), {made(left)}: {left.why}"
+        )
+    return lines
+
+
+def _settings_block(board: _SettingsBoard) -> dict[str, Any]:
+    """The settings search as prompts.yaml keeps it."""
+    from iterate.core import settings_search
+
+    def dollars(usd: float | None) -> float | None:
+        return round(float(usd), 6) if usd is not None else None
+
+    left_out = [
+        {
+            "provider": left.provider,
+            "model": left.model,
+            "label": left.label,
+            "why": left.why,
+            "spent": {
+                "calls": left.calls,
+                "tokens_in": left.tokens_in,
+                "tokens_out": left.tokens_out,
+                "usd": dollars(left.usd),
+            },
+        }
+        for left in board.left_out
+    ]
+    chosen = {
+        "provider": board.chosen_provider,
+        "model": board.chosen_model,
+        "label": board.chosen_label,
+        "settings": dict(board.chosen_settings),
+    }
+    if board.stands is not None:
+        by_screen = board.stands.endswith("the model screen's choice stands")
+        return {
+            "rule": (
+                f"Every setting of {' and '.join(board.searched)} but "
+                + (
+                    "the ones the model screen answered"
+                    if by_screen
+                    else "the one the model starts at"
+                )
+                + " was left out, each with why, before its probe, at it or in its pass, so "
+                + ("the model screen's choice stands" if by_screen else "it goes on at that one")
+                + ". No setting was chosen by the settings search."
+            ),
+            "metric": board.metric,
+            "searched": list(board.searched),
+            "pinned": dict(board.pinned),
+            "chosen": chosen,
+            "chosen_by": "the model screen" if by_screen else "the setting it starts at",
+            "model_changed": False,
+            "tried": [],
+            **(
+                {
+                    "starting": [
+                        {
+                            "provider": start.provider,
+                            "model": start.model,
+                            "label": start.label,
+                            "spent": {
+                                "calls": start.calls,
+                                "tokens_in": start.tokens_in,
+                                "tokens_out": start.tokens_out,
+                                "usd": dollars(start.usd),
+                            },
+                        }
+                        for start in board.starting
+                    ]
+                }
+                if board.starting
+                else {}
+            ),
+            "left_out": left_out,
+            "spent": {"calls": board.calls, "usd": dollars(board.usd)},
+        }
+    more = board.check_rows - board.base_rows
+    if board.checked:
+        top = f"; the top 2 were asked {more} more, and the higher score over both chunks was chosen"
+    elif more > 0 and board.stopped is not None:
+        top = (
+            f"; the top 2 were to be asked {more} more, but the tuning budget ran out first, "
+            "so the higher score head to head on the records both answered was chosen"
+        )
+    else:
+        top = "; the higher score, the top 2 head to head on the records both answered, was chosen"
+    rule = (
+        f"Each setting of {' and '.join(board.searched)} was asked the starting prompt on "
+        f"the same first {board.base_rows} training records unless it was left out first: each "
+        "level up to high, then xhigh and max one at a time while the level below led its "
+        "model, the settings the flags pinned left alone. The settings were compared on the "
+        f"records every one answered usably{top}. An equal score goes to the cheaper to "
+        "serve, then to the one ranked first. Cost is never a weight on the score. A setting "
+        "was left out, each with why, where what was left of the tuning budget could not "
+        "carry it at the size its level is reckoned at before its probe, or at its own probed "
+        "price; where the model refused it; where its probe was cut at its room and again at "
+        "four times it; where its first pass, at the tokens it averaged a record, serves "
+        "above the serving budget; where it left more than 1 "
+        "record in 5 unanswered, cuts included; or where its seconds a record would not fit "
+        "one experiment in a session. The setting a model starts at is never left out by the "
+        "serving budget: where its first pass serves above it, it ranks behind every setting "
+        "under it."
+        + (
+            " A setting ranked higher that what was left of the tuning budget could not carry "
+            "was passed over for the next one it carries."
+            if board.passed_over
+            else ""
+        )
+    )
+    spread = settings_search.spread(board.chosen_provider, board.metric)
+    block: dict[str, Any] = {
+        "rule": rule,
+        "metric": board.metric,
+        "searched": list(board.searched),
+        "pinned": dict(board.pinned),
+        "base_records": board.base_rows,
+        "check_records": board.check_rows,
+        "paired_records": board.paired,
+        "chosen": chosen,
+        "model_changed": board.model_changed,
+        "same_setting_spread": (
+            {
+                "provider": board.chosen_provider,
+                "metric": spread.metric,
+                "data": spread.data,
+                "on_100_records": spread.on_100,
+                "pairs_100": spread.pairs_100,
+                "on_200_records": spread.on_200,
+                "pairs_200": spread.pairs_200,
+                "source": settings_search.SPREAD_SOURCE,
+            }
+            if spread is not None
+            else {"provider": board.chosen_provider, "metric": board.metric, "measured": False}
+        ),
+    }
+    if board.tie is not None:
+        block["tie"] = board.tie
+    if board.stopped is not None:
+        block["stopped"] = (
+            "the tuning budget ran out during the settings search, so the run chose among the "
+            f"settings asked so far ({board.stopped})"
+        )
+    if board.quiet:
+        block["chosen_by"] = "the model screen"
+    block["requests_per_hour"] = board.requests_per_hour
+
+    def chunks(row: _SettingsRow) -> dict[str, Any]:
+        both = board.checked and row.both is not None
+        said: dict[str, Any] = {
+            "score_both_chunks": round(row.both, 4) if both and row.both is not None else None,
+            "records_compared_both": row.compared_both if both else None,
+        }
+        if not board.checked and row.both is not None:
+            said["score_head_to_head"] = round(row.both, 4)
+            said["records_head_to_head"] = row.compared_both
+        return said
+
+    block["tried"] = [
+        {
+            "provider": row.provider,
+            "model": row.model,
+            "label": row.label,
+            "settings": dict(row.settings),
+            "score_first_chunk": round(row.first, 4) if row.first is not None else None,
+            "records_compared": row.compared,
+            **chunks(row),
+            "unanswered": row.unanswered,
+            "cut": row.cut,
+            "tokens_out_per_record": (
+                round(row.tokens_out_per_record, 1)
+                if row.tokens_out_per_record is not None
+                else None
+            ),
+            "spent": {
+                "calls": row.calls,
+                "tokens_in": row.tokens_in,
+                "tokens_out": row.tokens_out,
+                "usd": dollars(row.usd),
+            },
+            "serving_usd_per_month": (
+                round(row.serving_usd, 2) if row.serving_usd is not None else None
+            ),
+            "from_screen": row.from_screen,
+            "free": row.free,
+        }
+        for row in board.rows
+    ]
+    block["left_out"] = left_out
+    if board.passed_over:
+        block["passed_over"] = [
+            {
+                "provider": provider,
+                "model": model,
+                "label": label,
+                "tuning_budget_needed_usd": dollars(usd),
+            }
+            for provider, model, label, usd in board.passed_over
+        ]
+    block["spent"] = {"calls": board.calls, "usd": dollars(board.usd)}
+    return block
+
+
+def _starting_pair(searched: _Searched, ledger: SpendLedger, cached_first: int = 0) -> _Pair:
+    """A model at the setting it starts at, as the choice weighs it."""
+    from iterate.core import call_settings
+
+    asking = searched.asking
+    return _Pair(
+        name=f"{searched.name} ({call_settings.label(asking.settings)})",
+        model=searched,
+        settings=asking.settings,
+        probe=searched.probe,
+        call_usd=ledger.average_call_usd(searched.scope, asking.model),
+        cached_first=cached_first,
+    )
+
+
+def _one_setting_line(models: list[_Searched]) -> str:
+    """Why no settings search ran: no model in it takes a setting but its first."""
+    if len(models) == 1:
+        return (
+            f"settings search: {models[0].name} takes no setting but the one it starts at, so "
+            "there is none to search"
+        )
+    return (
+        "settings search: neither of the top 2 takes a setting but the one it starts at, so "
+        "there is none to search"
+    )
+
+
+def _search_screened(
+    free: _FreeScreen,
+    outcome: Any,
+    ledger: SpendLedger,
+    *,
+    sample: _Sample,
+    cache_path: Path,
+    run: str,
+    dataset: Any,
+    metric: str,
+    max_iterations: int,
+    patience: int,
+) -> _SearchRun | None:
+    """The settings search on a run that picks its model: the screen's top 2 models, each
+    with the settings the screen asked it, or the one model left after the probes. None
+    where --target-effort pins the effort, or, with one line saying so, where the tuning
+    budget ran out in the model screen or no model in it takes another setting."""
+    from iterate.core import settings_search
+    from iterate.core.prompt_runtime import TuningBudgetSpent
+
+    top = free.seats[:2] if outcome is not None else free.seats[:1]
+    if not top or top[0].asking.asked.effort is not None:
+        return None
+    stop = ledger.stopped()
+    if (outcome is not None and outcome.stopped is not None) or (
+        stop is not None and stop[0] == TuningBudgetSpent.code
+    ):
+        _dim("settings search: off, the tuning budget ran out during the model screen")
+        return None
+    standings = {s.name: s for s in outcome.standings} if outcome is not None else {}
+    models = [
+        _searched_seat(
+            seat,
+            standings.get(seat.start_entrant or seat.name),
+            call_usd=_start_call_usd(seat, ledger) if seat.thinking is not None else None,
+            screened=_screened_of(seat),
+        )
+        for seat in top
+    ]
+    if not settings_search.searchable([_search_model(m, ledger) for m in models]):
+        _dim(_one_setting_line(models))
+        return None
+    return _settings_search(
+        models,
+        ledger=ledger,
+        dataset=dataset,
+        metric=metric,
+        sample=sample,
+        cache_path=cache_path,
+        run=run,
+        records=free.records,
+        wall=free.wall,
+        max_iterations=max_iterations,
+        patience=patience,
+    )
+
+
+def _search_pinned(
+    asking: _Asking,
+    probe: _Probe,
+    *,
+    plan: _TuningPlan,
+    ledger: SpendLedger,
+    run: str,
+    sample: _Sample,
+    cache_path: Path,
+    dataset: Any,
+    metric: str,
+    wall: Wall,
+    in_loop: int,
+    max_iterations: int,
+    patience: int,
+    seconds: float | None,
+) -> tuple[_Asking, _Probe, int, _SettingsBoard, _PassSize | None] | None:
+    """The settings search on the one model a run pins, after its probe and before its
+    estimate: under --tuning-budget on a paid model, always on a free one; with the
+    chosen setting's pass, which the estimate and the run's check of the serving budget
+    are then sized from. None where the model takes one setting, where a paid model has
+    no live price or no budget, or where --serving-budget cannot price the starting
+    setting (one line says which), where the budget cannot carry even the starting
+    setting, which the run's own refusal then says after its one call, or where the money
+    leaves no other setting to try. Ctrl-C stops the run with nothing written."""
+    from iterate.core import serving, settings_search
+    from iterate.core.prompt_runtime import _DEFAULT_WORKERS
+    from iterate.llm import factory
+
+    searched = _Searched(
+        name=f"{plan.provider} {plan.model}",
+        asking=asking,
+        plan=plan,
+        scope=factory.cache_scope(asking.backend, asking.under_test.base_url),
+        free=plan.free,
+        paid=not plan.free,
+        probe=probe,
+        # A pass asks its records at once on an API; a local server answers one at a time.
+        seconds=(
+            None
+            if seconds is None or seconds <= 0
+            else seconds
+            if plan.free
+            else seconds / _DEFAULT_WORKERS
+        ),
+    )
+    [(_, low, high)] = settings_search.asks([_search_model(searched, ledger)])
+    if len(low) + len(high) <= 1:
+        return None
+    if searched.paid and plan.row is None:
+        _dim(
+            f"settings search: off. {plan.model} takes up to {len(low) + len(high)} settings, "
+            "but with no live price the tuning spend cannot bound what a search spends"
+        )
+        return None
+    if searched.paid and plan.budget is None:
+        _dim(
+            f"settings search: off. {plan.model} takes up to {len(low) + len(high)} settings; "
+            "on a paid model the search runs only under --tuning-budget, which bounds what "
+            "it spends, so pass one to search them"
+        )
+        return None
+    records = _Records.of(dataset, asking, in_loop)
+    if searched.paid and plan.budget is not None:
+        est = _sized(
+            records,
+            asking=asking,
+            plan=plan,
+            sample=sample,
+            loop=records.loop,
+            rest=records.rest,
+            answer=probe.answer,
+            in_factor=probe.in_factor,
+            cache_path=cache_path,
+            max_iterations=max_iterations,
+            patience=patience,
+            spent=ledger.spent(),
+            measured=ledger.average_call_usd(),
+            dearest=ledger.dearest_reply_usd(),
+        )
+        if est.priced and not est.run_fits(plan.budget):
+            return None
+    if wall.budget is not None:
+        prompt = asking.prompt
+        priced = wall.price(
+            serving.baseline_facts(
+                "prompt",
+                provider=plan.provider,
+                model=plan.model,
+                prompt_chars=len(prompt.system) + len(prompt.user_template),
+                probe=_probed(probe, asking),
+            )
+        )
+        if priced.usd_per_month is None:
+            _dim(
+                "settings search: off. --serving-budget cannot price the starting setting "
+                f"({priced.unpriced_because}), so it cannot hold the others either"
+            )
+            return None
+    try:
+        search = _settings_search(
+            [searched],
+            ledger=ledger,
+            dataset=dataset,
+            metric=metric,
+            sample=sample,
+            cache_path=cache_path,
+            run=run,
+            records=records,
+            wall=wall,
+            max_iterations=max_iterations,
+            patience=patience,
+        )
+    except KeyboardInterrupt:
+        ledger.stop(_STOPPED_BY_HAND, _STOPPED_BY_HAND_WHY)
+        ledger.close()
+        console.print(
+            "stopped by hand during the settings search; nothing was written. "
+            + _spent_words(ledger, [], "The probe and the settings search"),
+            markup=False,
+            highlight=False,
+        )
+        raise typer.Exit(130) from None
+    if search is None:
+        return None
+    rows = _screen_rows(dataset, metric)
+    if search.stands:
+        # No setting was chosen by the search: the run goes on at the one it starts at,
+        # marked at that setting's own call only where the search asked another setting.
+        if search.asked_beside(searched.name):
+            ledger.mark(
+                searched.scope,
+                asking.model,
+                call_usd=search.found.chosen.call_usd,
+                max_tokens=asking.settings.max_tokens,
+                in_factor=probe.in_factor,
+            )
+        board = _stands_board(
+            search, _starting_pair(searched, ledger), requests_per_hour=wall.requests_per_hour
+        )
+        start = _cached_pass(asking, asking.settings, rows, cache_path=cache_path, run=run)
+        cost = _spent_words(ledger, [], "The probe and the settings search")
+        return (
+            asking,
+            dataclasses.replace(probe, cost=cost, served=_served(start.size, asking)),
+            start.cached,
+            board,
+            start.size,
+        )
+    pair, passed = _affordable_pair(
+        search.pairs,
+        ledger,
+        sample=sample,
+        records=records,
+        cache_path=cache_path,
+        max_iterations=max_iterations,
+        patience=patience,
+    )
+    if pair is None:
+        # Not even the starting setting is carried now: the run's own refusal says so.
+        pair = next(
+            (p for p in search.pairs if p.setting is not None and p.setting.starting),
+            _starting_pair(searched, ledger),
+        )
+    ledger.mark(
+        searched.scope,
+        asking.model,
+        call_usd=pair.call_usd,
+        max_tokens=pair.settings.max_tokens,
+        in_factor=pair.probe.in_factor,
+    )
+    for line in _settings_choice_lines(
+        search, pair, passed, screen_chosen=None, wall=wall, ledger=ledger
+    ):
+        _dim(line)
+    board = _settings_board(
+        search, pair, passed, screen_chosen=None, requests_per_hour=wall.requests_per_hour
+    )
+    cost = _spent_words(ledger, [], "The probe and the settings search")
+    size = _pass_size(asking, pair.settings, rows, cache_path=cache_path, run=run)
+    return (
+        dataclasses.replace(asking, settings=pair.settings),
+        dataclasses.replace(pair.probe, cost=cost, served=_served(size, asking)),
+        pair.cached_first,
+        board,
+        size,
+    )
+
+
+@dataclass(frozen=True)
+class _PassSize:
+    """What the chosen setting's pass measured a record over the base sample: its
+    answer's tokens out, its input tokens over the guess at its characters, and its input
+    tokens as counted, for its serving price. After a settings search the estimate and the
+    ledger's first average are sized from it, not from one record's probe."""
+
+    answer: AnswerSize
+    in_factor: float
+    tokens_in: float | None = None
+
+
+@dataclass(frozen=True)
+class _CachedPass:
+    """A setting's answers to the base sample in the answer cache: how many, and what
+    their replies measured."""
+
+    cached: int
+    size: _PassSize | None
+
+
+def _cached_pass(
+    asking: _Asking, settings: CallSettings, rows: _ScreenRows, *, cache_path: Path, run: str
+) -> _CachedPass:
+    """Reads one setting's base-sample answers from the cache alone, no call. Only the
+    probe's record in it is no pass: nothing is measured."""
+    from iterate.core import tuning
+    from iterate.core.prompt_runtime import NO_REPLY, AskStats, make_ask
+    from iterate.llm.factory import NO_KEY
+
+    at = dataclasses.replace(asking, settings=settings)
+    base = rows.rows[: rows.base]
+    stats = AskStats()
+    held = make_ask(
+        columns=at.columns,
+        labels=at.labels,
+        numeric_range=at.numeric,
+        backend=at.backend,
+        model=at.model,
+        base_url=at.under_test.base_url,
+        api_key=at.under_test.api_key or NO_KEY,
+        cache_path=cache_path,
+        scoped=True,
+        run=run,
+        settings=settings.as_dict(),
+    )(at.prompt, base, stats=stats, cached_only=True)
+    cached = sum(a != NO_REPLY for a in held)
+    n = stats.served_records
+    if n <= 1 or not base:
+        return _CachedPass(cached, None)
+    chars = len(at.prompt.system) + sum(
+        len(at.prompt.rendered_for(row, at.columns)) for row in base
+    ) / len(base)
+    return _CachedPass(
+        cached,
+        _PassSize(
+            tuning.AnswerSize(
+                stats.served_completion_tokens / n,
+                f"the chosen setting's pass on {n:,} training record{'' if n == 1 else 's'}",
+            ),
+            tuning.in_factor_of(stats.served_prompt_tokens / n, chars, at.tool),
+            stats.served_prompt_tokens / n,
+        ),
+    )
+
+
+def _pass_size(
+    asking: _Asking, settings: CallSettings, rows: _ScreenRows, *, cache_path: Path, run: str
+) -> _PassSize | None:
+    return _cached_pass(asking, settings, rows, cache_path=cache_path, run=run).size
+
+
+def _probe_thinking(
+    free: _FreeScreen,
+    ledger: SpendLedger,
+    *,
+    sample: _Sample,
+    cache_path: Path,
+    run: str,
+    dataset: Any,
+    metric: str,
+    max_iterations: int,
+    patience: int,
+) -> None:
+    """Each thinking entrant still in probed once on the probes' record, held to the
+    settings search's own rules for a setting: a probe cut at its room asked once more
+    at four times it, a 400 for its effort, its seconds a record against one experiment
+    in a session, and what is left of the tuning budget at its own probed price. Its
+    passes in the screen go through the same ask, which holds its first to the serving
+    budget at the tokens it averaged a record."""
+    from iterate.core import settings_search
+
+    seats = [seat for seat in free.seats if _thinking_in(seat)]
+    if len(free.seats) < 2 or not seats:
+        return
+    models = {seat.name: _searched_seat(seat) for seat in free.seats}
+    hooks = _SearchHooks(
+        models,
+        ledger=ledger,
+        sample=sample,
+        cache_path=cache_path,
+        run=run,
+        records=free.records,
+        wall=free.wall,
+        max_iterations=max_iterations,
+        patience=patience,
+        rows=_screen_rows(dataset, metric),
+    )
+    left: dict[str, str] = {}
+    for seat in seats:
+        thinking = seat.thinking
+        assert thinking is not None
+        setting = settings_search.Setting(
+            _search_model(models[seat.name], ledger), thinking.settings
+        )
+        ask = settings_search.Ask(setting, hooks, left)
+        why = ask.prepare()
+        thinking.setting = setting
+        if why is not None:
+            thinking.left_out = why
+            continue
+        thinking.ask = ask
 
 
 def _probe_seat(
@@ -4461,18 +6846,26 @@ def _measured_share(
     cache_path: Path,
     max_iterations: int,
     patience: int,
+    thinking: bool = False,
 ) -> Any:
-    """A candidate's share of the rest of the run, at the call its probe measured."""
+    """A candidate's share of the rest of the run, at the call its probe measured;
+    ``thinking`` its thinking entrant's, at that entrant's own probe."""
     from iterate.core import tuning
 
-    if not seat.candidate.paid:
-        return tuning.ScreenShare(seat.name, 0.0, 0.0, 0.0, 0.0, free=True)
+    name, asking = seat.name, seat.asking
     assert seat.verdict is not None
     assert seat.verdict.probe is not None
     probe = seat.verdict.probe
+    if thinking:
+        assert seat.thinking is not None
+        assert seat.thinking.setting is not None
+        name, probe = seat.thinking.name, seat.thinking.setting.probe
+        asking = dataclasses.replace(asking, settings=seat.thinking.setting.settings)
+    if not seat.candidate.paid:
+        return tuning.ScreenShare(name, 0.0, 0.0, 0.0, 0.0, free=True, group=seat.name)
     est = _sized(
         free.records,
-        asking=seat.asking,
+        asking=asking,
         plan=seat.plan,
         sample=sample,
         loop=free.records.loop,
@@ -4483,7 +6876,7 @@ def _measured_share(
         max_iterations=max_iterations,
         patience=patience,
     )
-    return tuning.share_of(est, name=seat.name, probe_sent=True)
+    return tuning.share_of(est, name=name, probe_sent=True, group=seat.name)
 
 
 def _memory_name(provider: str, model: str, card: Mapping[str, Any] | None) -> str:
@@ -4804,6 +7197,7 @@ def _build_prompt_target(
     allow_free_text: bool = False,
     run: str | None,
     settings: CallSettings | None = None,
+    settings_searched: bool = False,
     name: str = "prompt",
 ) -> Any:
     from iterate.targets.prompt import PromptTarget
@@ -4823,6 +7217,7 @@ def _build_prompt_target(
         run=run,
         starting_prompt=_read_starting_prompt(prompt_file) if prompt_file else None,
         settings=settings,
+        settings_searched=settings_searched,
         name=name,
     )
 
@@ -5018,7 +7413,8 @@ def _facts_of(
     probe: ProbeTokens | None = None,
 ) -> Callable[[Experiment], ServingFacts]:
     """How the wall reads a finished experiment, and the end of the run its winner. A
-    prompt that served no measured record is sized from the probe's call."""
+    prompt that served no measured record is sized from ``probe``: the probe's call, or
+    the pass the serving wall held the chosen setting at."""
     from functools import partial
 
     from iterate.core import serving
@@ -5045,6 +7441,21 @@ def _probed(probe: _Probe, asking: _Asking) -> ProbeTokens | None:
         tokens_in=float(probe.tokens[0]),
         tokens_out=probe.answer.typical,
         prompt_chars=len(asking.prompt.system) + len(asking.prompt.user_template),
+    )
+
+
+def _served(measured: _PassSize | None, asking: _Asking) -> ProbeTokens | None:
+    """A setting's pass as the serving price reads it, the tokens it averaged a record,
+    as the serving wall priced it; None with no pass measured."""
+    from iterate.core.serving import ProbeTokens
+
+    if measured is None or measured.tokens_in is None:
+        return None
+    return ProbeTokens(
+        tokens_in=measured.tokens_in,
+        tokens_out=measured.answer.typical,
+        prompt_chars=len(asking.prompt.system) + len(asking.prompt.user_template),
+        source=measured.answer.basis,
     )
 
 
@@ -5081,7 +7492,8 @@ def _refuse_over_budget(
     than the budget, there is no use training anything, and the run is refused like a
     wrong metric is, with the price, the budget and the cheapest machine that could hold
     it. The same facts the wall reads after every experiment, so the two agree. A
-    prompt's is priced from the probe's call."""
+    prompt's is priced from the probe's call, or, for a setting the serving wall held at
+    its pass, from that pass as the wall priced it."""
     from iterate.core import serving
     from iterate.schemas.serving import money
 
@@ -5167,6 +7579,7 @@ class _TuningSpend:
     scope: str | None = None
     # The other models were screened, not only probed.
     screened: bool = False
+    search: _SettingsBoard | None = None
 
     def own(self, row: dict[str, Any]) -> bool:
         """Whether a by-model row of ``totals`` is the model under test's."""
@@ -5215,12 +7628,15 @@ def _live_tiers(under_test: Provider | None, model: str, *, priced: bool) -> Tie
     return api_prices.read_tiers(under_test.name, [model])[model]
 
 
-def _pinned_thinks(settled: UnderTest, *, effort: str | None) -> tuple[Thinks | None, str | None]:
+def _pinned_thinks(
+    settled: UnderTest, *, effort: str | None, named: bool = False
+) -> tuple[Thinks | None, str | None]:
     """How the one model a run pins thinks, read free from its provider's own record,
     and why that record could not be read, where it could not: OpenAI's model page,
     Groq's and Together's reasoning pages, DeepSeek's model list as the key check read
-    it. Ollama's /api/show is read only for a --target-effort, so the Ollama default
-    asks what it always asked."""
+    it. Ollama's /api/show is read for a --target-effort, and for a model the target
+    flags name, whose settings are searched; the Ollama default, named by no flag, asks
+    what it always asked."""
     from iterate.core import api_prices
     from iterate.llm import factory
 
@@ -5232,7 +7648,7 @@ def _pinned_thinks(settled: UnderTest, *, effort: str | None) -> tuple[Thinks | 
         return api_prices.read_thinking(name).get(model), None
     if name == "deepseek":
         return settled.thinks, None
-    if name == "ollama" and effort not in (None, "none"):
+    if name == "ollama" and (effort not in (None, "none") or (effort is None and named)):
         return factory.ollama_thinks(settled.provider.base_url or "", model), None
     return None, None
 
@@ -5314,7 +7730,9 @@ class _Probe:
     """What the probe measured, and what it spent, said for a refusal after it.
     ``settings`` are the ones the run goes on with, where the probe changed them: a
     model that refused the forced answer tool is asked with tool_choice auto and a
-    strict tool. ``tokens`` are its call's (in, out), where the reply said."""
+    strict tool. ``tokens`` are its call's (in, out), where the reply said. ``served`` is
+    what its setting's first pass averaged a record, where the serving wall held that
+    setting at its pass and not at this probe: the baseline's serving check reads it."""
 
     answer: AnswerSize
     in_factor: float
@@ -5323,6 +7741,7 @@ class _Probe:
     tokens: tuple[int, int] | None = None
     # The requests the key has left today, where its provider says (Groq).
     requests_left: int | None = None
+    served: ProbeTokens | None = None
 
 
 def _draw_sample(dataset: Any, *, metric: str | None) -> _Sample:
@@ -5725,6 +8144,7 @@ def _probe_target(
         ledger=ledger,
         who=f"{plan.provider} {plan.model}",
         free=plan.free,
+        pinned=True,
     )
     if verdict.probe is None:
         _refuse_after_probe(ledger, f"{verdict.why} {verdict.cost}")
@@ -5735,7 +8155,7 @@ def _probe_target(
 class _Verdict:
     """What one model's probe found: the probe where it answered, else why it cannot be
     asked, without what it cost; ``cost`` is that, as a sentence. ``cut`` when the answer
-    took the whole cap."""
+    took the whole cap; ``refused`` the field a 400 named that was not settled."""
 
     probe: _Probe | None
     why: str | None
@@ -5744,6 +8164,7 @@ class _Verdict:
     calls: int
     usd: float | None
     cut: bool = False
+    refused: str | None = None
 
 
 def _spend_of(ledger: SpendLedger, scope: str, model: str) -> tuple[int, float | None, bool]:
@@ -5784,17 +8205,22 @@ def probe_candidate(
     free: bool,
     named: bool = False,
     settled: frozenset[str] = frozenset(),
+    before: tuple[int, float | None] = (0, None),
+    pinned: bool = False,
 ) -> _Verdict:
     """The probe of one model, as `_probe_target` makes it, with its verdict and its own
     cost: a model it rules out is left out by the caller, the run's other models asked
-    as before. ``named`` names the model on its line.
+    as before. ``named`` names the model on its line. ``before`` is what the model's
+    calls and dollars stood at before the probe, for one probed after others at another
+    setting. ``pinned`` on the pinned path, where a run that pins its effort sizes an
+    answer as it did before the settings search.
 
     A free 400 that names a field iterate sent (a forced answer tool, a temperature, an
     effort iterate chose) is settled in one more call, with the field changed, and the
     run goes on with what it learned; ``settled`` are the fields already changed, so a
     second 400 for one is reported with the provider's own words. An effort moves one
     level up each time."""
-    from iterate.core import tuning
+    from iterate.core import call_settings, tuning
     from iterate.core.call_settings import SettingsRefused, lower_effort_taken
     from iterate.core.prompt_runtime import (
         NO_REPLY,
@@ -5811,10 +8237,19 @@ def probe_candidate(
     scope = factory.cache_scope(asking.backend, asking.under_test.base_url)
     provider = asking.under_test.name
 
-    def verdict(why: str | None, probe: _Probe | None = None, *, cut: bool = False) -> _Verdict:
+    def verdict(
+        why: str | None,
+        probe: _Probe | None = None,
+        *,
+        cut: bool = False,
+        refused: str | None = None,
+    ) -> _Verdict:
         calls, usd, _ = _spend_of(ledger, scope, asking.model)
+        calls -= before[0]
+        if usd is not None:
+            usd -= before[1] or 0.0
         word, cost = _probe_words(calls, usd, free=free)
-        return _Verdict(probe, why, cost, word, calls, usd, cut)
+        return _Verdict(probe, why, cost, word, calls, usd, cut, refused)
 
     ask = make_ask(
         columns=asking.columns,
@@ -5869,6 +8304,8 @@ def probe_candidate(
             free=free,
             named=named,
             settled=settled | ({refused_setting} - {"effort"}),
+            before=before,
+            pinned=pinned,
         )
     if answer == NO_REPLY:
         why = stats.errors[0] if stats.errors else "no reply"
@@ -5910,19 +8347,25 @@ def probe_candidate(
         )
         return verdict(
             f"probe: {who} gave no usable answer on one training record ({why}){within}."
-            f"{_not_called_yet(provider, why, asking.unread)}"
+            f"{_not_called_yet(provider, why, asking.unread)}",
+            refused=refused_setting,
         )
     text = len(asking.prompt.system) + len(asking.prompt.rendered_for(sample.first, asking.columns))
+    # A run that pins its model and its effort sizes as it did before the search; every
+    # other thinking setting is reckoned by its level.
+    as_before = pinned and asking.asked.effort is not None
+    level = None if as_before else call_settings.level_answer(settings, asking.rules)
     assumed = (
-        tuning.ASSUMED_ANSWER_AUTO
+        tuning.AnswerSize(level, "reckoned by its level")
+        if level is not None
+        else tuning.ASSUMED_ANSWER_AUTO
         if settings.thinking == "adaptive" or settings.tool == "auto"
         else tuning.ASSUMED_ANSWER
     )
     if measured:
-        # A refusal is short, and says nothing of how long an answer runs. Claude's is
-        # sized as on main.
+        # A refusal is short, and says nothing of how long an answer runs.
         size = (
-            (tuning.ASSUMED_ANSWER if claude else assumed)
+            (tuning.ASSUMED_ANSWER if claude and as_before else assumed)
             if refused is not None
             else tuning.AnswerSize(float(tokens_out), "the probe's reply")
         )
@@ -6056,12 +8499,15 @@ def _tuning_estimate(
     patience: int,
     ledger: SpendLedger,
     cached_first: int = 0,
+    measured: _PassSize | None = None,
 ) -> _TuningPlan:
     """What a priced prompt run is likely to spend on the model under test, sized from
     the probe's call and printed, and the refusal of a --tuning-budget that cannot pay
     for the baseline and the first experiment after it, which says what the probe
     cost. A run with no price has no estimate. ``cached_first`` is how many of the first
-    experiment's calls the screen of a run that picked its model cached."""
+    experiment's calls the screen of a run that picked its model cached. ``measured`` is
+    the chosen setting's pass once a settings search ran: the estimate is sized from it,
+    not from the probe's one record."""
     from iterate.core import tuning
 
     row, budget = plan.row, plan.budget
@@ -6069,11 +8515,12 @@ def _tuning_estimate(
         return plan
     records = _Records.of(dataset, asking, in_loop)
     loop_records, rest_records = records.loop, records.rest
-    spent, measured, dearest = (
+    spent, average, dearest = (
         ledger.spent(),
         ledger.average_call_usd(),
         ledger.dearest_reply_usd(),
     )
+    sized_by: _Probe | _PassSize = measured if measured is not None else probe
 
     def sized(loop: list[str], rest: list[str]) -> TuningEstimate:
         return _sized(
@@ -6083,13 +8530,13 @@ def _tuning_estimate(
             sample=sample,
             loop=loop,
             rest=rest,
-            answer=probe.answer,
-            in_factor=probe.in_factor,
+            answer=sized_by.answer,
+            in_factor=sized_by.in_factor,
             cache_path=cache_path,
             max_iterations=max_iterations,
             patience=patience,
             spent=spent,
-            measured=measured,
+            measured=average,
             dearest=dearest,
             cached_first=cached_first,
         )
@@ -6148,7 +8595,11 @@ def _requests_left_line(plan: _TuningPlan, est: TuningEstimate, probe: _Probe) -
 
 
 def _tuning_spend(
-    ledger: SpendLedger | None, plan: _TuningPlan | None, *, screened: bool = False
+    ledger: SpendLedger | None,
+    plan: _TuningPlan | None,
+    *,
+    screened: bool = False,
+    search: _SettingsBoard | None = None,
 ) -> _TuningSpend | None:
     if ledger is None or plan is None:
         return None
@@ -6159,6 +8610,7 @@ def _tuning_spend(
         budget=ledger.budget(),
         scope=ledger.chosen[0],
         screened=screened,
+        search=search,
     )
 
 
@@ -6286,12 +8738,36 @@ def _tuning_lines(
             spent = [row["usd"] for row in others if row["usd"] is not None]
             money = f", {small_money(sum(spent))}," if spent else ""
             whole = f"; {small_money(usd)}{of} in all" if usd is not None else ""
+            searched = spend.search is not None and any(
+                name.split(" ", 1)[-1] == row["model"]
+                for name in spend.search.searched
+                for row in others
+            )
+            if searched:
+                how = "probe, screen and search" if spend.screened else "probe and search"
+            else:
+                how = "probe and screen" if spend.screened else "probe"
             lines.append(
-                f"  and {asked:,} call{'' if asked == 1 else 's'}{money} to probe "
-                f"{'and screen ' if spend.screened else ''}{len(others)} other model"
+                f"  and {asked:,} call{'' if asked == 1 else 's'}{money} to {how} "
+                f"{len(others)} other model"
                 f"{'' if len(others) == 1 else 's'} before this one "
                 f"was chosen{whole}"
             )
+        if spend.search is not None:
+            made = spend.search.calls
+            money = f", {small_money(spend.search.usd)}," if spend.search.usd is not None else ""
+            said = (
+                f"made {made:,} of these call{'' if made == 1 else 's'}{money}"
+                if made
+                else "made no call"
+            )
+            if spend.search.stands is not None:
+                why = " and chose no setting: every other one was left out"
+            elif spend.search.quiet:
+                why = " and chose no setting: the model screen had answered every one compared"
+            else:
+                why = " before the setting was chosen"
+            lines.append(f"  the settings search {said}{why}")
     return lines
 
 
@@ -6315,7 +8791,8 @@ def _tuning_block(spend: _TuningSpend) -> dict[str, Any]:
             + "of the other models before it was chosen"
             if any(not spend.own(row) for row in totals["by_model"])
             else "calls to the model under test only"
-        ),
+        )
+        + (", the settings search among them" if spend.search is not None else ""),
     }
     if totals["usd"] is None:
         block["unpriced"] = (
@@ -6799,6 +9276,7 @@ def _render_summary(
     wall: Wall | None = None,
     tuning: _TuningSpend | None = None,
     board: _Board | None = None,
+    settings_board: _SettingsBoard | None = None,
 ) -> None:
     from iterate.core.agent_loop import COMPARED_ON_COMMON
 
@@ -6852,6 +9330,8 @@ def _render_summary(
     ):
         console.print(line, markup=False, highlight=False)
     for line in _board_lines(board) if board is not None else ():
+        console.print(line, markup=False, highlight=False)
+    for line in _settings_board_lines(settings_board) if settings_board is not None else ():
         console.print(line, markup=False, highlight=False)
     if result.best is not None and result.best.result and result.best.result.metrics:
         improvement = (
