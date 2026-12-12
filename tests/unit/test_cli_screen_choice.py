@@ -299,7 +299,10 @@ def test_one_model_left_goes_on_with_no_screen_call(
     assert "model screen, f1" not in text
     assert gemma.calls == 1
     kept = _yaml(tmp_path)["screen"]
-    assert kept["rule"] == "One model was left after the probes, so there was no screen pass."
+    assert kept["rule"] == (
+        "One model was left after the probes, so there was no screen pass, and its serving "
+        "price is read from its probe's one record."
+    )
     assert kept["top_2"] == ["ollama gemma4:12b"]
     assert [row["model"] for row in kept["ranked"]] == ["gemma4:12b"]
 
@@ -387,7 +390,11 @@ def test_v0_carries_its_serving_price_when_no_prompt_beats_it(
     assert v0["serving"]["usd_per_month"] > 0
     assert v0["serving"]["requests_per_hour"] == 1000
     assert v0["serving"]["on"]
-    assert any("the probe's call" in line for line in v0["serving"]["basis"])
+    assert any(
+        "the chosen setting's pass on 24 training records" in line
+        for line in v0["serving"]["basis"]
+    )
+    assert not any("the probe's call" in line for line in v0["serving"]["basis"])
 
 
 def test_a_pinned_run_keeps_its_prompts_yaml_as_before(
@@ -591,8 +598,9 @@ def test_money_out_mid_screen_on_a_terminal_asks_for_tuning_and_goes_on(
     assert readers["deepseek-flash"].calls == 24
     assert readers["deepseek-v4-pro"].calls == 24
     assert "screen of deepseek deepseek-v4-pro on the first 24 records: 23 calls" in text
-    # All three are right on every record: the equal score goes to the cheapest to serve.
-    assert built["model"] == "deepseek-flash"
+    # All three are right on every record: the equal score goes to the cheapest to serve at
+    # the tokens its pass averaged a record, where flash's 30,000 a record outweigh its probe.
+    assert built["model"] == "deepseek-v4-pro"
 
 
 def test_a_stop_by_hand_mid_screen_closes_the_spend_and_writes_nothing(
@@ -790,8 +798,10 @@ def test_the_screen_block_keeps_the_rule_the_left_out_and_a_money_stop() -> None
         "Every model was asked the starting prompt on the same first 100 training records and "
         "compared on the records every model answered usably; the top 2 were asked 100 more, "
         "and the higher score over both chunks was chosen. An equal score goes to the cheaper "
-        "to serve, then to the one ranked first. Cost is never a weight on the score. A model "
-        "that left more than 1 record in 5 unanswered was left out."
+        "to serve, then to the one ranked first. Each model's serving price is read from its "
+        "first pass, at the tokens it averaged a record; one over --serving-budget there was "
+        "left out before the check. Cost is never a weight on the score. A model that left "
+        "more than 1 record in 5 unanswered was left out."
     )
     assert block["stopped"] == (
         "the tuning budget ran out during the screen, so the run chose among the models "

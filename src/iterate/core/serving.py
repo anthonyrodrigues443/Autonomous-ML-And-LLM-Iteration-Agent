@@ -443,12 +443,19 @@ def experiment_facts(
     """A finished experiment, by what it actually did: the recipe an image session
     submitted, the estimator classes a table session used, the tokens a prompt served per
     record, or the probe's where it served none. The same reading prices the winner at
-    the end of the run."""
+    the end of the run. A prompt experiment that names the pair it ran at
+    (``changes["pair"]``) is priced at that pair's provider and model, and the probe,
+    another model's, no longer sizes it."""
     changes = experiment.candidate.changes
     if family == "vision":
         recipe = changes.get("recipe")
         return facts_from_recipe(recipe if isinstance(recipe, dict) else {})
     if family == "prompt":
+        pair = changes.get("pair")
+        if isinstance(pair, dict) and pair.get("model"):
+            named = (str(pair.get("provider") or provider), str(pair["model"]))
+            if named != (provider, model):
+                provider, model, probe = named[0], named[1], None
         artifacts = experiment.result.artifacts if experiment.result is not None else {}
         return facts_from_prompt(
             artifacts.get(codegen.PROMPT_JSON),

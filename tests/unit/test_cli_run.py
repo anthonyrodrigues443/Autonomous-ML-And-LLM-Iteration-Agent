@@ -3080,7 +3080,7 @@ def test_a_prompt_run_whose_starting_prompt_is_over_the_budget_is_refused(
                 "--target-model",
                 "gpt-4o-mini",
                 "--serving-budget",
-                "1",
+                "100",
                 "--requests-per-hour",
                 "50000",
                 "--plain",
@@ -3099,13 +3099,13 @@ def test_a_prompt_run_whose_starting_prompt_is_over_the_budget_is_refused(
     )
     assert (
         f"the baseline alone (the starting prompt on gpt-4o-mini) costs about ${usd:,.2f} a "
-        f"month at 50,000 requests an hour on {host}, above your --serving-budget of $1. Raise "
-        "the budget, or lower --requests-per-hour"
+        f"month at 50,000 requests an hour on {host}, above your --serving-budget of $100. "
+        "Raise the budget, or lower --requests-per-hour"
     ) in text
     assert "cheapest machine" not in text  # an API has no machine floor to quote
     # Priced once the probe measured the call, so the refusal says what the probe cost,
     # and only the answer cache it was counted in is there.
-    assert "--requests-per-hour The probe made 1 call." in " ".join(text.split())
+    assert "--requests-per-hour. The probe made 1 call." in " ".join(text.split())
     assert not (dot / "runs").exists()
 
 
@@ -3147,7 +3147,7 @@ def test_the_prompt_baseline_is_priced_at_the_size_of_the_starting_prompt(
                 "--target-model",
                 "gpt-4o-mini",
                 "--serving-budget",
-                "1000",
+                "2000",
                 "--requests-per-hour",
                 "50000",
                 "--plain",
@@ -3163,7 +3163,7 @@ def test_the_prompt_baseline_is_priced_at_the_size_of_the_starting_prompt(
         model="gpt-4o-mini",
         prompt_chars=len("say whether the customer churns") + 2000,
     )
-    assert usd > 1000
+    assert usd > 2000
     assert f"costs about ${usd:,.2f} a month" in _plain(result.output)
 
 
@@ -5515,7 +5515,7 @@ def test_the_serving_wall_prices_the_starting_prompt_from_the_probes_tokens(
         monkeypatch,
         [
             *["--target-backend", "openai", "--target-model", "gpt-4o-mini"],
-            *["--serving-budget", "1", "--requests-per-hour", "50000"],
+            *["--serving-budget", "1000", "--requests-per-hour", "50000"],
         ],
         env={"OPENAI_API_KEY": "sk-test"},
         probe_client=client,
@@ -5536,7 +5536,7 @@ def test_the_serving_wall_prices_the_starting_prompt_from_the_probes_tokens(
     assert usd > unmeasured
     assert (
         f"the baseline alone (the starting prompt on gpt-4o-mini) costs about ${usd:,.2f} a "
-        f"month at 50,000 requests an hour on {host}, above your --serving-budget of $1"
+        f"month at 50,000 requests an hour on {host}, above your --serving-budget of $1,000"
     ) in said
     assert said.endswith("counted in this run's tuning spend.")
     assert len(client.requests) == 1

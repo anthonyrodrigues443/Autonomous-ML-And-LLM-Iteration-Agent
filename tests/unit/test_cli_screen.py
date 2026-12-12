@@ -334,8 +334,9 @@ def test_target_backend_alone_picks_among_its_models_with_no_list_saved(
     assert _probes(built, 2) == ["gemma4:12b", "qwen3:14b"]
     assert (
         "records go to 1 provider before the model is chosen: ollama, 24 training records to "
-        "each of its 2 models, the label never sent. The holdout goes only to the model "
-        "chosen. Pin one with --target-model"
+        "each of its 2 models, the label never sent. The holdout goes to the model chosen, "
+        "and to another model the screen kept only when the loop tries the best prompt there. "
+        "Pin one with --target-model"
     ) in text
     assert "narrow with --providers" not in text
     assert "to let iterate pick the model" not in text
@@ -938,19 +939,27 @@ def test_the_serving_floor_leaves_out_a_model_for_free(
         "left out before any probe: openai gpt-4o: even at its fewest tokens it serves for "
         "about $32.85 a month at 1,000 requests an hour, above your --serving-budget of $30"
     ) in text
-    # The ones left were probed; two then were over at the tokens their probes measured.
-    assert [m for _, m, _ in built["models"].built] == ["gpt-4.1-mini", "gpt-4.1", "gpt-4o-mini"]
+    # The ones left were probed and screened; two then served over at the tokens their
+    # passes averaged a record, and were left out before the check.
+    assert _probes(built, 3) == ["gpt-4.1-mini", "gpt-4.1", "gpt-4o-mini"]
+    assert "left out by its probe" not in text
     assert (
-        "left out by its probe: openai gpt-4.1-mini: serves for about $73.58 a month at 1,000 "
-        "requests an hour at the tokens its probe measured, above your --serving-budget of $30"
+        "screen of openai gpt-4.1-mini on the first 24 records: 23 calls, $0.00232; left out: "
+        "serves for about $73.58 a month at 1,000 requests an hour at the tokens its pass "
+        "averaged a record, above your --serving-budget of $30"
+    ) in text
+    assert (
+        "left out by the screen: openai gpt-4.1-mini: serves for about $73.58 a month at 1,000 "
+        "requests an hour at the tokens its pass averaged a record, above your --serving-budget "
+        "of $30"
     ) in text
     assert "chosen: openai gpt-4o-mini" in text
-    # The run's spend line is the chosen model's own; the next says what the probes of the
-    # models not chosen spent, and the run's total.
+    # The run's spend line is the chosen model's own; the next says what the probes and the
+    # screen of the models not chosen spent, and the run's total.
     assert (
-        "tuning spend: $0.0000378 on openai gpt-4o-mini, 1 call, 120 tokens in and 33 out, "
-        "calls to the model under test and 2 calls, $0.000605, to probe 2 other models before "
-        "this one was chosen; $0.000643 of $5 in all"
+        "tuning spend: $0.000907 on openai gpt-4o-mini, 24 calls, 2.9k tokens in and 792 out, "
+        "calls to the model under test and 48 calls, $0.0145, to probe and screen 2 other "
+        "models before this one was chosen; $0.0154 of $5 in all"
     ) in text
 
 
@@ -1021,7 +1030,8 @@ def test_the_notice_names_every_provider_that_gets_records_and_how_many(
     assert (
         "records go to 2 providers before the model is chosen: ollama, 24 training records to "
         "each of its 2 models; deepseek, 24 training records to each of its 2 models, the label "
-        "never sent. The holdout goes only to the model chosen. Pin one with --target-model, "
+        "never sent. The holdout goes to the model chosen, and to another model the screen "
+        "kept only when the loop tries the best prompt there. Pin one with --target-model, "
         "or narrow with --providers"
     ) in text
     # Printed before the first probe is sent.
@@ -1915,7 +1925,8 @@ def test_setup_and_config_say_a_run_with_no_target_model_sends_records_to_each_p
         "under test, and only a provider on this list can be one. With no --target-model, "
         "--target-backend or address for one model under test, it tries every model on the "
         "list that fits your budgets: each one's provider gets training records, and the "
-        "holdout goes only to the model chosen. --target-backend with no --target-model "
+        "holdout goes to the model chosen, and to another model the screen kept only when the "
+        "loop tries the best prompt there. --target-backend with no --target-model "
         "tries that provider's models only, and only it gets records. One --target-model "
         "sends them to its own provider only; --target-model a,b,c tries those names on "
         "every provider here that serves one. The harness, --backend, is apart from this "

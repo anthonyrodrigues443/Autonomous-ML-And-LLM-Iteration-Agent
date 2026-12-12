@@ -119,6 +119,8 @@ def build(
     screen: dict[str, Any] | None = None,
     baseline_serving: dict[str, Any] | None = None,
     settings: dict[str, Any] | None = None,
+    baseline_pair: str | None = None,
+    switches: dict[str, Any] | None = None,
 ) -> str:
     """Render the whole record. Pure, so it is testable without a run.
 
@@ -135,6 +137,10 @@ def build(
     costs to serve on the model under test, kept on v0 whether or not a prompt beat it.
     `settings` is how a settings search chose the setting `call` holds: every setting it
     tried, its scores, spend and serving price, and the ones it left out and why.
+    Where the loop may switch between (model, setting) pairs, `baseline_pair` names the
+    pair v0 was measured at, every version names its own (`pair:`, and `kind: switch`
+    for a switch, the best prompt asked at another pair), `model_under_test` and `call`
+    are the pair the run ended at, and `switches` lists every switch tried.
     """
     entries: list[dict[str, Any]] = [
         {
@@ -150,6 +156,8 @@ def build(
         entries[0]["records"] = baseline_records
     if baseline_serving is not None:
         entries[0]["serving"] = dict(baseline_serving)
+    if baseline_pair is not None:
+        entries[0]["pair"] = baseline_pair
     position_of: dict[int, int] = {}
 
     for position, experiment in enumerate(history, start=1):
@@ -158,13 +166,20 @@ def build(
             continue
         rejected = _rejection(experiment)
         over = _over_budget(experiment)
-        entry: dict[str, Any] = {
-            "version": f"v{position}",
-            "score": _score_of(experiment),
-            "changed": experiment.candidate.description,
-            "system": _Block(prompt.system),
-            "user_template": _Block(prompt.user_template),
-        }
+        entry: dict[str, Any] = {"version": f"v{position}"}
+        changes = experiment.candidate.changes
+        if isinstance(changes.get("switch"), dict):
+            entry["kind"] = "switch"
+        entry.update(
+            {
+                "score": _score_of(experiment),
+                "changed": experiment.candidate.description,
+                "system": _Block(prompt.system),
+                "user_template": _Block(prompt.user_template),
+            }
+        )
+        if isinstance(pair := changes.get("pair"), dict) and pair.get("name"):
+            entry["pair"] = str(pair["name"])
         metrics = experiment.result.metrics if experiment.result is not None else None
         if metrics is not None and metrics.n_samples is not None:
             entry["records"] = metrics.n_samples
@@ -211,6 +226,8 @@ def build(
         document["screen"] = screen
     if settings is not None:
         document["settings"] = settings
+    if switches is not None:
+        document["switches"] = switches
     document["versions"] = entries
     body = str(yaml.safe_dump(document, sort_keys=False, allow_unicode=True, width=100))
     return "".join(f"# {line}\n" for line in _HEADER.splitlines()) + "\n" + body

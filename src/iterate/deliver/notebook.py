@@ -87,6 +87,8 @@ def build_session_notebook(
     findings: Any = None,
     honesty_note: str | None = None,
     setup: str | None = None,
+    pair: str | None = None,
+    switch: str | None = None,
 ) -> NotebookNode:
     """Render a cell-by-cell coding session as a runnable notebook.
 
@@ -97,6 +99,9 @@ def build_session_notebook(
     ``setup`` is one host-written cell placed ahead of the session, for a family that
     needs the folder put back the way the session found it. Without it the notebook is
     the session and nothing else.
+
+    ``pair`` names the (model, setting) a prompt run asked at, where its loop may switch
+    between pairs; ``switch`` is a switch's scores and outcome, said after the header.
     """
     nb = new_notebook()
     head = [f"# {title}", ""]
@@ -105,20 +110,30 @@ def build_session_notebook(
         if baseline_score is not None:
             line += f"  ({score - baseline_score:+.4f} vs baseline {baseline_score:.4f})"
         head.append(line)
+    if pair:
+        head.append(f"\n**Model and settings:** {pair}")
     if honesty_note:
         # The score alone can mislead (a duplicate submission still shows a
         # positive delta vs baseline) — the machine verdict rides the header.
         head.append(f"\n**Note:** _{honesty_note}_")
-    head.append("\n_cell-by-cell session — outputs are the actual execution results_")
-    nb.cells = [new_markdown_cell("\n".join(head))]
-    if hypothesis and hypothesis.strip():
-        nb.cells.append(
-            new_markdown_cell(
-                "## Hypothesis\n\n_The supervisor's brief for this experiment (the run's"
-                " findings so far, then the move under test):_\n\n> "
-                + hypothesis.strip().replace("\n", "\n> ")
-            )
+    if switch:
+        head.append(
+            "\n_a switch, run by the harness with no session: Run All asks its prompt at this "
+            "pair, and the answers come from the cache_"
         )
+    else:
+        head.append("\n_cell-by-cell session — outputs are the actual execution results_")
+    nb.cells = [new_markdown_cell("\n".join(head))]
+    if switch:
+        nb.cells.append(new_markdown_cell(f"## Switch\n\n{switch}"))
+    if hypothesis and hypothesis.strip():
+        said = (
+            "## What the loop asked\n\n> "
+            if switch
+            else "## Hypothesis\n\n_The supervisor's brief for this experiment (the run's"
+            " findings so far, then the move under test):_\n\n> "
+        )
+        nb.cells.append(new_markdown_cell(said + hypothesis.strip().replace("\n", "\n> ")))
     if setup is not None:
         nb.cells.append(new_markdown_cell(_SETUP_MD))
         nb.cells.append(new_code_cell(setup.strip()))

@@ -61,8 +61,10 @@ if TYPE_CHECKING:
     from iterate.core.memory import Memory
     from iterate.core.orchestrator import RunResult
     from iterate.core.prompting import Prompt
-    from iterate.core.serving import ProbeTokens, Wall
+    from iterate.core.serving import Priced, ProbeTokens, Wall
     from iterate.core.spend import SpendLedger
+    from iterate.core.switch import Pair as SwitchPair
+    from iterate.core.switch import Switcher
     from iterate.core.tuning import AnswerSize, TuningEstimate
     from iterate.llm.factory import KeyCheck, Provider, UnderTest
     from iterate.schemas.experiment import Candidate, Experiment, ExperimentResult
@@ -314,7 +316,8 @@ def _ask_prompt_providers(
         "the model under test, and only a provider on this list can be one. With no "
         "--target-model, --target-backend or address for one model under test, it tries "
         "every model on the list that fits your budgets: each one's provider gets training "
-        "records, and the holdout goes only to the model chosen. --target-backend with no "
+        "records, and the holdout goes to the model chosen, and to another model the screen "
+        "kept only when the loop tries the best prompt there. --target-backend with no "
         "--target-model tries that provider's models only, and only it gets records. One "
         "--target-model sends them to its own provider only; --target-model a,b,c tries "
         "those names on every provider here that serves one. The harness, --backend, is "
@@ -1476,7 +1479,16 @@ def run(
         prompt_chars=wall_prompt_chars,
         api_row=live_price,
     )
-    # A prompt's baseline is priced once the probe has measured it.
+    # A prompt's baseline is priced once the probe has measured it; before any call, a
+    # pinned one is held only to the floor a run that picks is held to.
+    if wall.budget is not None and asking is not None:
+        _refuse_under_floor(
+            wall,
+            provider=wall_provider,
+            model=wall_model,
+            prompt=asking.prompt,
+            typical=_typical_record(_Records.of(dataset, asking, in_loop)),
+        )
     if wall.budget is not None and wall_family != "prompt":
         _refuse_over_budget(
             wall,
@@ -1559,6 +1571,11 @@ def run(
     cached_first = 0
     probe_seconds: float | None = None
     measured_pass: _PassSize | None = None
+    # The (model, setting) pairs the loop may switch between, the chosen one named.
+    switch_pool: list[_Pair] = []
+    pool_at = ""
+    switch_hooks: _SwitchHooks | None = None
+    switcher: Switcher | None = None
     if task is not None:
         assert sample is not None
         if free_screen is not None:
@@ -1579,6 +1596,7 @@ def run(
             settings_board, measured_pass = chosen.settings, chosen.measured
             settled, asking, tuning_plan = chosen.settled, chosen.asking, chosen.plan
             run_token, ledger, probe = chosen.run, chosen.ledger, chosen.probe
+            switch_pool, pool_at = list(chosen.pool), chosen.pool_at
             under_test, under_test_model = settled.provider, settled.model
             target_backend = settled.backend
             wall_provider, wall_model = under_test.name, under_test_model
@@ -1593,6 +1611,7 @@ def run(
                 model=wall_model,
                 prompt_chars=wall_prompt_chars,
                 api_row=chosen.plan.row,
+                more_rows=[p.model.plan.row for p in switch_pool if p.model.plan.row is not None],
             )
             console.print(f"[dim]{escape(_under_test_line(settled))}[/dim]")
             _dim(_settings_line(asking))
@@ -1639,7 +1658,8 @@ def run(
                 seconds=probe_seconds if probe.tokens is not None else None,
             )
             if pinned is not None:
-                asking, probe, cached_first, settings_board, measured_pass = pinned
+                asking, probe, cached_first, settings_board, measured_pass, switch_pool = pinned
+                pool_at = switch_pool[0].name if switch_pool else ""
         probed = _probed(probe, asking)
         wall.facts_of = _facts_of(
             family=wall_family,
@@ -1662,6 +1682,19 @@ def run(
             ledger=ledger,
             cached_first=cached_first,
             measured=measured_pass,
+            switches=(
+                (
+                    len(switch_pool),
+                    _switch_calls(
+                        dataset,
+                        metric=run_setup.metric if run_setup is not None else str(metric),
+                        in_loop=in_loop,
+                    ),
+                )
+                if len(switch_pool) > 1
+                else None
+            ),
+            paid_pool=any(pair.model.paid for pair in switch_pool),
         )
         _plan_tuning_ledger(
             ledger,
@@ -1684,7 +1717,7 @@ def run(
                     probe=probe.served or probed,
                 )
             except typer.BadParameter as refused:
-                _refuse_after_probe(ledger, f"{refused.message} {probe.cost}")
+                _refuse_after_probe(ledger, f"{refused.message}. {probe.cost}")
 
     # ─── New chapter? Archive the existing db. ─────────────────────────────
     # Any of --fresh, --source, --baseline+--source means "new chapter." Below every
@@ -1927,10 +1960,14 @@ def run(
                                 wall=wall,
                                 tuning=_tuning_spend(
                                     ledger,
-                                    tuning_plan,
+                                    _plan_at(tuning_plan, switcher, switch_hooks)
+                                    if tuning_plan is not None
+                                    else None,
                                     screened=board is not None and board.screened,
+                                    switched=_switched_away(switcher),
                                 ),
                                 board=board,
+                                switches=switcher,
                             )
                     if ledger is not None:
                         with contextlib.suppress(Exception):
@@ -2010,11 +2047,57 @@ def run(
         # holds the prices and the cap.
         kernel_env = {TUNING_RUN_ENV: run_token} if run_token is not None else None
 
+        # A prompt run whose pool holds more than one (model, setting) pair may switch
+        # between them in the loop. Built after the search and before the baseline: it
+        # reads each model's spend now, so the baseline's calls fall to the chosen pair.
+        if (
+            is_prompt_run
+            and len(switch_pool) > 1
+            and ledger is not None
+            and run_token
+            and sample is not None
+        ):
+            from iterate.core import switch as switch_mod
+
+            switch_hooks = _SwitchHooks(
+                switch_pool,
+                chosen=pool_at,
+                target=model_target,
+                ledger=ledger,
+                wall=wall,
+                dataset=full_dataset,
+                metric=metric,
+                sample=sample,
+                cache_path=answer_cache,
+                run=run_token,
+                in_loop=in_loop,
+                max_iterations=max_iterations,
+                patience=patience,
+            )
+            switcher = switch_mod.make_switcher(
+                switch_hooks.pairs,
+                at=switch_hooks.pair(pool_at),
+                hooks=switch_hooks,
+                chunks=model_target.training_chunks(),
+                starting_prompt=model_target.baseline_prompt,
+                patience=patience,
+                own=switch_hooks.own,
+            )
+
         def make_coder() -> CodingAgent:
+            # Each session runs at the pair the loop is at: its meta.json, an opening line
+            # naming it once a switch moved the run, and only its own provider's key.
+            session_target, session_key, session_meta = model_target, target_key, family_meta
+            if switcher is not None and switch_hooks is not None:
+                opening = switcher.opening()
+                if opening is not None:
+                    session_target = switch_hooks.target(switcher.at, opening=opening)
+                    session_key = switch_hooks.key(switcher.at)
+                    session_meta = session_target.meta_json()
             kernel: StatefulKernel = (
                 E2BKernel(api_key=e2b_api_key)
                 if compute == "e2b"
-                else LocalKernel(confinement=confinement, target_key=target_key, env=kernel_env)
+                else LocalKernel(confinement=confinement, target_key=session_key, env=kernel_env)
             )
             family: dict[str, Any] = {}
             if is_prompt_run:
@@ -2023,8 +2106,8 @@ def run(
                 # which instructions it gets. The agent's job — write cells until
                 # you can submit — is unchanged.
                 family = {
-                    "preamble": model_target.session_preamble(),
-                    "extra_inputs": {codegen.META_JSON: family_meta},
+                    "preamble": session_target.session_preamble(),
+                    "extra_inputs": {codegen.META_JSON: session_meta},
                     "floor_cell": codegen.prompt_fallback_baseline(),
                     "family": "prompt",
                     "cell_prefix": codegen.prompt_cell_prefix,
@@ -2095,7 +2178,7 @@ def run(
                 holdout_path=_absolute(holdout) or None,
                 target=target,
                 metric=metric,
-                inputs=session_inputs,
+                inputs=_inputs_at(session_inputs, experiment, switch_hooks),
             )
 
         def _run_loop() -> RunResult:
@@ -2121,6 +2204,7 @@ def run(
                 tuning_stop=ledger.stopped_code if ledger is not None else None,
                 tuning_check=experiment_stop.start if experiment_stop is not None else None,
                 tuning_top_up=_tuning_top_up(ledger),
+                switcher=switcher,
             )
 
         try:
@@ -2225,26 +2309,31 @@ def run(
                     "score[/dim]"
                 )
         else:
+            # The winner is re-scored at the pair it won at, priced at that model's row.
             final_score = _rescore_winner_on_full_holdout(
                 result,
                 full_dataset,
-                model_target,
+                _target_at(model_target, switcher, switch_hooks),
                 console=console,
                 ledger=ledger,
-                tuning=tuning_plan,
+                tuning=_plan_at(tuning_plan, switcher, switch_hooks),
             )
         tuning_spend = _tuning_spend(
             ledger,
-            tuning_plan,
+            _plan_at(tuning_plan, switcher, switch_hooks),
             screened=board is not None and board.screened,
             search=settings_board,
+            switched=_switched_away(switcher),
         )
+        ended_at = switcher.at if switcher is not None else None
         record = prompt_record.write(
             run_dir,
             task=str(task),
             metric=metric,
             direction=direction,
-            model_under_test=model_target.model_under_test,
+            model_under_test=(
+                ended_at.model if ended_at is not None else model_target.model_under_test
+            ),
             baseline_prompt=model_target.baseline_prompt,
             final_score=final_score,
             baseline_score=(
@@ -2259,9 +2348,17 @@ def run(
                 result.baseline.metrics.n_samples if result.baseline.metrics is not None else None
             ),
             tuning=_tuning_block(tuning_spend) if tuning_spend is not None else None,
-            call=asking.settings.as_dict() if asking is not None else None,
+            call=(
+                ended_at.settings.as_dict()
+                if ended_at is not None and ended_at.settings is not None
+                else asking.settings.as_dict()
+                if asking is not None
+                else None
+            ),
             screen=_screen_block(board) if board is not None else None,
             settings=_settings_block(settings_board) if settings_board is not None else None,
+            baseline_pair=pool_at if switcher is not None else None,
+            switches=_switches_block(switcher) if switcher is not None else None,
             baseline_serving=(
                 _v0_serving(
                     wall,
@@ -2303,7 +2400,11 @@ def run(
             holdout_path=_absolute(holdout) or None,
             target=target,
             metric=metric,
-            inputs=session_inputs,
+            inputs=(
+                _inputs_at(session_inputs, result.best, switch_hooks)
+                if result.best is not None
+                else session_inputs
+            ),
         )
 
     # ─── Summary ───────────────────────────────────────────────────────────
@@ -2315,6 +2416,7 @@ def run(
         tuning=tuning_spend,
         board=board,
         settings_board=settings_board,
+        switches=switcher,
     )
 
 
@@ -3132,7 +3234,6 @@ def _screen_free(
         _refuse_no_candidate(found, alone=screen.alone)
     first = seats[0].asking
     records = _Records.of(dataset, first, in_loop)
-    typical = sorted(records.train, key=len)[len(records.train) // 2] if records.train else ""
     prices = serving.load_prices(clouds, region)
     rows = [seat.candidate.price for seat in seats if seat.candidate.price is not None]
     wall = serving.Wall(
@@ -3140,7 +3241,7 @@ def _screen_free(
         prices=prices.model_copy(update={"api_models": rows}),
         budget=serving_budget,
     )
-    free = _FreeScreen(screen, found, seats, wall, records, typical)
+    free = _FreeScreen(screen, found, seats, wall, records, _typical_record(records))
     if serving_budget is not None:
         _screen_floor(free)
 
@@ -3215,6 +3316,11 @@ def _screen_free(
                 else None
             ),
             twice=sum(_thinking_in(seat) for seat in free.seats),
+            switch_rows=(
+                (sample.size if sample.check + sample.size <= dataset.n_train else 0)
+                if screened
+                else None
+            ),
         )
     )
     return free
@@ -3364,6 +3470,7 @@ def _notice_line(
     searched: bool = False,
     settings_rows: tuple[int, int] | None = None,
     twice: int = 0,
+    switch_rows: int | None = None,
 ) -> str:
     """Who receives the run's records before it chooses, and how many each gets: ``each``
     to every model, and ``more`` to the top 2. ``counted`` when Anthropic's free token
@@ -3372,7 +3479,9 @@ def _notice_line(
     each setting of the settings search; ``settings_rows`` the base and check rows the
     settings search asks the one model of a run, at each setting it tries; ``twice`` the
     most models the screen asks once with thinking off and once thinking, since a probe
-    can still settle a model's start at a level that thinks."""
+    can still settle a model's start at a level that thinks; ``switch_rows`` the fresh
+    training records each switch in the loop sends both pairs, 0 where the training rows
+    hold no fresh chunk and a switch reads the rows the top 2 got."""
     models: dict[str, int] = {}
     for seat in seats:
         models[seat.candidate.provider] = models.get(seat.candidate.provider, 0) + 1
@@ -3407,10 +3516,22 @@ def _notice_line(
             f"; it gets the first {base:,} training records at each setting the settings "
             f"search tries, and its top 2 settings {check:,} more"
         )
+    chunk = ""
+    if switch_rows:
+        chunk = (
+            f"; each such try also sends {switch_rows:,} more training records to that model "
+            "and to the one the run is at"
+        )
+    elif switch_rows == 0 and more > 0:
+        chunk = (
+            f"; each such try also sends that model the {more:,} more the top 2 get, where it "
+            "was not one of them"
+        )
     return (
         f"records go to {len(models)} provider{'' if len(models) == 1 else 's'} before the "
-        f"model is chosen: {'; '.join(parts)}{top2}, the label never sent. The holdout goes only "
-        "to the model chosen. Pin one with --target-model"
+        f"model is chosen: {'; '.join(parts)}{top2}, the label never sent. The holdout goes to "
+        "the model chosen, and to another model the screen kept only when the loop tries the "
+        f"best prompt there{chunk}. Pin one with --target-model"
         + ("" if alone else ", or narrow with --providers")
     )
 
@@ -3432,32 +3553,76 @@ def _refuse_no_candidate(found: Found, spent: str = "", *, alone: bool = False) 
     )
 
 
+def _typical_record(records: _Records) -> str:
+    """The median-length rendered training record, the one the free floor prices."""
+    return sorted(records.train, key=len)[len(records.train) // 2] if records.train else ""
+
+
+def _floor_priced(
+    wall: Wall, *, provider: str, model: str, prompt: Prompt, typical: str
+) -> tuple[Priced, ServingFacts]:
+    """What the starting prompt serves for on a model at its fewest tokens: the prompt
+    and a typical record at 6 characters a token, no tool prompt, and one token out, with
+    the facts it was priced from. Free: before any call."""
+    from iterate.core import serving
+
+    prompt_chars = len(prompt.system) + len(prompt.user_template)
+    chars = len(prompt.system) + len(typical)
+    facts = serving.facts_from_prompt(
+        None,
+        provider=provider,
+        model=model,
+        prompt_chars=prompt_chars,
+        why_estimated="no record is measured before any call",
+        probe=serving.ProbeTokens(
+            tokens_in=max(1.0, chars / _FLOOR_CHARS_PER_TOKEN),
+            tokens_out=1.0,
+            prompt_chars=prompt_chars,
+        ),
+    )
+    return wall.price(facts), facts
+
+
+def _refuse_under_floor(
+    wall: Wall, *, provider: str, model: str, prompt: Prompt, typical: str
+) -> None:
+    """A pinned prompt run held to the free floor a run that picks is held to: refused
+    before the Researcher, the ledger and the probe when even the fewest tokens serve over
+    --serving-budget. A model the wall cannot price passes: the run's own check says so
+    after its probe."""
+    from iterate.schemas.serving import money
+
+    assert wall.budget is not None
+    priced, facts = _floor_priced(
+        wall, provider=provider, model=model, prompt=prompt, typical=typical
+    )
+    if priced.usd_per_month is None or priced.fits:
+        return
+    raise typer.BadParameter(
+        "even at its fewest tokens (the starting prompt and a typical record at "
+        f"{_FLOOR_CHARS_PER_TOKEN:g} characters a token, one token out, no tool prompt), the "
+        f"starting prompt on {model} serves for about ${priced.usd_per_month:,.2f} a month at "
+        f"{wall.requests_per_hour:,} requests an hour, above your --serving-budget of "
+        f"{money(wall.budget)}{_over_budget_tail(wall, facts)}. Nothing was spent."
+    )
+
+
 def _screen_floor(free: _FreeScreen) -> None:
     """Leaves out each model the serving budget rules out even at its fewest tokens: its
     starting prompt and a typical record at 6 characters a token, no tool prompt, and one
     token out. Free: before any call."""
-    from iterate.core import serving
     from iterate.schemas.serving import money
 
     wall = free.wall
     assert wall.budget is not None
     for seat in list(free.seats):
-        prompt = seat.asking.prompt
-        prompt_chars = len(prompt.system) + len(prompt.user_template)
-        chars = len(prompt.system) + len(free.typical)
-        facts = serving.facts_from_prompt(
-            None,
+        priced, _ = _floor_priced(
+            wall,
             provider=seat.candidate.provider,
             model=seat.candidate.model,
-            prompt_chars=prompt_chars,
-            why_estimated="no record is measured before any call",
-            probe=serving.ProbeTokens(
-                tokens_in=max(1.0, chars / _FLOOR_CHARS_PER_TOKEN),
-                tokens_out=1.0,
-                prompt_chars=prompt_chars,
-            ),
+            prompt=seat.asking.prompt,
+            typical=free.typical,
         )
-        priced = wall.price(facts)
         if priced.usd_per_month is None:
             _seat_out(
                 free,
@@ -3629,7 +3794,8 @@ def _fit_tuning(
 @dataclass(frozen=True)
 class _Chosen:
     """The model a run that picks goes on with, what its probe left in hand, the
-    screen's leaderboard, and the settings search's where one ran."""
+    screen's leaderboard, and the settings search's where one ran. ``pool`` is every
+    (model, setting) the loop may switch to, in rank order, the chosen one among them."""
 
     settled: UnderTest
     asking: _Asking
@@ -3641,6 +3807,8 @@ class _Chosen:
     cached_first: int = 0
     settings: _SettingsBoard | None = None
     measured: _PassSize | None = None
+    pool: tuple[_Pair, ...] = ()
+    pool_at: str = ""
 
 
 def _screen_paid(
@@ -3659,9 +3827,10 @@ def _screen_paid(
 ) -> _Chosen:
     """The paid part: the run's ledger opens with every candidate's own price, each is
     probed at its own settings, a probe cut at the default cap asked again with room to
-    think, and the serving and tuning budgets held again at what the probes measured.
-    More than one model left is screened, and the one chosen is the best the tuning
-    budget can still carry through its baseline and first experiment."""
+    think, and the tuning budget held again at what the probes measured. More than one
+    model left is screened, the serving budget held at each entrant's first pass, and the
+    one chosen is the best the tuning budget can still carry through its baseline and
+    first experiment."""
     from iterate.core import call_settings, candidates, tuning
     from iterate.core.prompt_runtime import TuningBudgetSpent
     from iterate.llm import factory
@@ -3849,6 +4018,8 @@ def _screen_paid(
             sample=sample,
             records=free.records,
             cache_path=cache_path,
+            rows=_screen_rows(dataset, metric),
+            run=run,
             max_iterations=max_iterations,
             patience=patience,
         )
@@ -3865,6 +4036,8 @@ def _screen_paid(
             outcome,
             sample=sample,
             cache_path=cache_path,
+            rows=_screen_rows(dataset, metric),
+            run=run,
             max_iterations=max_iterations,
             patience=patience,
             totals=before_search,
@@ -3966,25 +4139,10 @@ def _screen_paid(
             cache_path=cache_path,
             run=run,
         )
-        if search is not None
+        if search is not None or outcome is not None
         else None
     )
-    held = (pair is not None and pair.setting is not None) or seat.chose_thinking
-    served = (
-        _served(
-            measured
-            or _pass_size(
-                seat.asking,
-                chosen_settings,
-                _screen_rows(dataset, metric),
-                cache_path=cache_path,
-                run=run,
-            ),
-            seat.asking,
-        )
-        if held
-        else None
-    )
+    served = _served(measured, seat.asking)
     under_test = seat.asking.under_test
     settled = factory.UnderTest(
         provider=under_test,
@@ -4029,6 +4187,25 @@ def _screen_paid(
         passed=passed,
         at=before_search,
     )
+    standings = {s.name: s for s in outcome.standings} if outcome is not None else {}
+    pool: list[_Pair]
+    if pair is not None:
+        assert search is not None
+        rest_pool = [
+            _pool_seat(s, ledger, before_search, standings)
+            for s in free.seats[len(search.models) :]
+        ]
+        pool = _pool_of([*searched, *rest_pool], ledger, passed=[p.name for p, _ in pairs_passed])
+        pool_at = pair.name
+    elif outcome is not None:
+        pool = _pool_of(
+            _screen_pool(free, outcome, ledger, before_search, passed={name for name, _ in passed}),
+            ledger,
+            passed=[],
+        )
+        pool_at = f"{seat.name} ({_label_of(chosen_settings)})"
+    else:
+        pool, pool_at = [], ""
     return _Chosen(
         settled,
         dataclasses.replace(seat.asking, settings=chosen_settings),
@@ -4040,6 +4217,8 @@ def _screen_paid(
         cached_first,
         settings_board,
         measured,
+        tuple(pool) if any(p.name == pool_at for p in pool) else (),
+        pool_at,
     )
 
 
@@ -4114,7 +4293,9 @@ def _screen_seats(
     session's base sample, the top 2 again on its check rows, through the answer cache
     under the session's keys. A model with a thinking entrant is asked again at that
     setting, an entrant of its own named for its setting, and the top 2 are the top 2
-    models, each by its best entrant. A model the screen leaves out at every setting
+    models, each by its best entrant. Every entrant is priced at the tokens its first pass
+    averaged a record, a tie read at that price, and one serving over the serving budget
+    there is left out before the check. A model the screen leaves out at every setting
     leaves the run, with why."""
     from iterate.core import screen, tuning
     from iterate.core.prompt_runtime import _DEFAULT_RETRIES, NO_REPLY, make_ask
@@ -4141,6 +4322,36 @@ def _screen_seats(
             settings=asking.settings.as_dict(),
         )
 
+    def priced_at_pass(seat: _Seat) -> Callable[..., list[str]]:
+        """A model's starting entrant, priced at the tokens its first pass averaged a
+        record, as the settings search prices a setting, and left out there when that
+        serves over the serving budget."""
+        ask = asks(seat)
+        passes = 0
+
+        def asked(
+            prompt: Any, rows: Any, *, stats: Any = None, cached_only: bool = False, **kw: Any
+        ) -> list[str]:
+            nonlocal passes
+            got = ask(prompt, rows, stats=stats, cached_only=cached_only, **kw)
+            if cached_only:
+                return got
+            passes += 1
+            if passes == 1 and stats is not None and stats.served_records:
+                seat.serving, over = _pass_serving(
+                    free.wall,
+                    provider=seat.candidate.provider,
+                    model=seat.candidate.model,
+                    prompt=seat.asking.prompt,
+                    tokens_in=stats.served_prompt_tokens / stats.served_records,
+                    tokens_out=stats.served_completion_tokens / stats.served_records,
+                )
+                if over is not None:
+                    raise screen.LeftOutError(over)
+            return got
+
+        return asked
+
     entrants: list[Any] = []
     asked: dict[str, _Seat] = {}
     thinking_of: dict[str, _Thinking] = {}
@@ -4157,8 +4368,7 @@ def _screen_seats(
             screen.Entrant(
                 seat.start_entrant,
                 seat.scope,
-                asks(seat),
-                serving_usd=seat.serving.usd_per_month if seat.serving is not None else None,
+                priced_at_pass(seat),
                 free=not seat.candidate.paid,
                 group=seat.name,
             )
@@ -4170,7 +4380,6 @@ def _screen_seats(
                     other.name,
                     seat.scope,
                     other.ask,
-                    serving_usd=other.setting.serving_usd,
                     free=not seat.candidate.paid,
                     group=seat.name,
                 )
@@ -4239,7 +4448,7 @@ def _screen_seats(
         sign=asked_rows.sign,
         more_money=more_money if top_up is not None else None,
         on_pass=said,
-        priced=priced if thinking_of else None,
+        priced=priced,
         by_model=True,
     )
     out: dict[str, str] = {}
@@ -4376,18 +4585,20 @@ def _affordable(
     *,
     sample: _Sample,
     cache_path: Path,
+    rows: _ScreenRows,
+    run: str,
     max_iterations: int,
     patience: int,
     totals: dict[str, Any] | None = None,
     beside: Callable[[str], bool] | None = None,
 ) -> tuple[_Seat | None, list[tuple[str, float]]]:
     """The first entrant, in the screen's order, that what is left of the tuning budget
-    carries through its baseline and first experiment at its own setting, and every
-    better one passed over, by name, with the budget it would need: a model screened at
-    two settings is weighed at each, and goes on at the one carried. A free model always
-    fits. ``totals`` is the ledger's before a settings search spent on the models;
-    ``beside`` names a model a settings search that chose nothing asked at another
-    setting."""
+    carries through its baseline and first experiment at its own setting, sized from
+    the answers and input its screen pass averaged a record, and every better one passed
+    over, by name, with the budget it would need: a model screened at two settings is
+    weighed at each, and goes on at the one carried. A free model always fits.
+    ``totals`` is the ledger's before a settings search spent on the models; ``beside``
+    names a model a settings search that chose nothing asked at another setting."""
     budget = ledger.budget()
     passed: list[tuple[str, float]] = []
     walked = [
@@ -4400,6 +4611,9 @@ def _affordable(
             seat.best_entrant = entrant
             return seat, passed
         settings, probe, call_usd, cached_first = _seat_best(seat, ledger, totals, entrant=entrant)
+        sized_by: _Probe | _PassSize = (
+            _pass_size(seat.asking, settings, rows, cache_path=cache_path, run=run) or probe
+        )
         est = _sized(
             free.records,
             asking=dataclasses.replace(seat.asking, settings=settings),
@@ -4407,8 +4621,8 @@ def _affordable(
             sample=sample,
             loop=free.records.loop,
             rest=free.records.rest,
-            answer=probe.answer,
-            in_factor=probe.in_factor,
+            answer=sized_by.answer,
+            in_factor=sized_by.in_factor,
             cache_path=cache_path,
             max_iterations=max_iterations,
             patience=patience,
@@ -4483,6 +4697,67 @@ def _seat_pair(seat: _Seat, ledger: SpendLedger, totals: dict[str, Any] | None =
         call_usd=call_usd,
         cached_first=cached_first,
     )
+
+
+def _pool_seat(
+    seat: _Seat,
+    ledger: SpendLedger,
+    totals: dict[str, Any] | None,
+    standings: Mapping[str, Any],
+    entrant: str | None = None,
+) -> _Pair:
+    """A screened model at one entrant's setting, as the loop may switch to it: timed by
+    that entrant's own screen pass where one ran."""
+    name = entrant or _entrant_of(seat)
+    settings, probe, call_usd, cached_first = _seat_best(seat, ledger, totals, entrant=name)
+    return _Pair(
+        name=f"{seat.name} ({_label_of(settings)})",
+        model=_searched_seat(seat, standings.get(name)),
+        settings=settings,
+        probe=probe,
+        call_usd=call_usd,
+        cached_first=cached_first,
+    )
+
+
+def _screen_pool(
+    free: _FreeScreen,
+    outcome: Any,
+    ledger: SpendLedger,
+    totals: dict[str, Any] | None,
+    *,
+    passed: set[str],
+) -> list[_Pair]:
+    """Where no settings search chose: every model the screen ranked, at its best entrant
+    the money did not pass over, in the screen's order."""
+    standings = {s.name: s for s in outcome.standings}
+    pool: list[_Pair] = []
+    seen: set[str] = set()
+    for standing in outcome.ranked:
+        seat = free.entrants.get(standing.name)
+        if seat is None or seat not in free.seats or seat.name in seen:
+            continue
+        if standing.name in passed:
+            continue
+        seen.add(seat.name)
+        pool.append(_pool_seat(seat, ledger, totals, standings, entrant=standing.name))
+    return pool
+
+
+def _pool_of(pairs: Sequence[_Pair], ledger: SpendLedger, *, passed: Sequence[str]) -> list[_Pair]:
+    """The pairs the loop may switch to, in rank order: none the money passed over, no
+    starting setting kept only as over the serving budget, and no model of a provider
+    whose spend limit stopped it."""
+    pool: list[_Pair] = []
+    for pair in pairs:
+        if pair.name in passed or any(p.name == pair.name for p in pool):
+            continue
+        if pair.setting is not None and pair.setting.over is not None:
+            continue
+        if ledger.scope_stopped(pair.model.scope):
+            continue
+        pool.append(pair)
+    return pool
 
 
 def _none_carried(passed: Sequence[tuple[str, float]], ledger: SpendLedger) -> str:
@@ -4901,8 +5176,10 @@ def _screen_block(board: _Board) -> dict[str, Any]:
             "training records and compared on the records every model answered usably"
             + top
             + ". An equal score goes to the cheaper to serve, then to the one ranked first. "
-            "Cost is never a weight on the score. A model that left more than 1 record in "
-            "5 unanswered was left out."
+            "Each model's serving price is read from its first pass, at the tokens it "
+            "averaged a record; one over --serving-budget there was left out before the "
+            "check. Cost is never a weight on the score. A model that left more than 1 "
+            "record in 5 unanswered was left out."
             + passed
             + (
                 " A model screened with thinking off that can think was asked again at the "
@@ -4914,7 +5191,10 @@ def _screen_block(board: _Board) -> dict[str, Any]:
             )
         )
     else:
-        rule = "One model was left after the probes, so there was no screen pass."
+        rule = (
+            "One model was left after the probes, so there was no screen pass, and its "
+            "serving price is read from its probe's one record."
+        )
     block: dict[str, Any] = {
         "rule": rule,
         "metric": board.metric,
@@ -5075,12 +5355,13 @@ class _Searched:
     probe: _Probe
     seconds: float | None = None
     from_screen: bool = False
-    serving: Any = None
     checked: bool = False
     # A call at its starting setting, where the screen asked it at another too; and the
     # settings the screen asked beside the starting one.
     call_usd: float | None = None
     screened: tuple[Any, ...] = ()
+    # The provider's model card: memory files this model's history under the ID it gives.
+    card: Mapping[str, Any] | None = None
 
 
 def _searched_seat(
@@ -5112,10 +5393,10 @@ def _searched_seat(
         probe=seat.verdict.probe,
         seconds=seconds,
         from_screen=standing is not None,
-        serving=seat.serving,
         checked=standing is not None and standing.checked,
         call_usd=call_usd,
         screened=screened,
+        card=seat.candidate.card,
     )
 
 
@@ -5184,6 +5465,40 @@ def _model_rows(ledger: SpendLedger, scope: str, model: str) -> tuple[int, int, 
         int(row["completion_tokens"]),
         row["usd"],
     )
+
+
+def _pass_serving(
+    wall: Wall, *, provider: str, model: str, prompt: Prompt, tokens_in: float, tokens_out: float
+) -> tuple[Priced, str | None]:
+    """What the starting prompt serves for a month at the tokens a first pass averaged a
+    record, and why --serving-budget leaves it out, None where it holds it: the one price
+    the model screen and the settings search read for every (model, setting)."""
+    from iterate.core import serving
+    from iterate.schemas.serving import money
+
+    chars = len(prompt.system) + len(prompt.user_template)
+    facts = serving.baseline_facts(
+        "prompt",
+        provider=provider,
+        model=model,
+        prompt_chars=chars,
+        probe=serving.ProbeTokens(tokens_in=tokens_in, tokens_out=tokens_out, prompt_chars=chars),
+    )
+    priced = wall.price(facts)
+    if wall.budget is None:
+        return priced, None
+    if priced.usd_per_month is None:
+        return priced, (
+            f"its serving cost cannot be priced ({priced.unpriced_because}), so "
+            "--serving-budget cannot hold it"
+        )
+    if not priced.fits:
+        return priced, (
+            f"serves for about ${priced.usd_per_month:,.2f} a month at "
+            f"{wall.requests_per_hour:,} requests an hour at the tokens its pass averaged a "
+            f"record, above your --serving-budget of {money(wall.budget)}"
+        )
+    return priced, None
 
 
 class _SearchHooks:
@@ -5383,36 +5698,16 @@ class _SearchHooks:
         )
 
     def serving(self, setting: Any, tokens_in: float, tokens_out: float) -> tuple[Any, str, Any]:
-        from iterate.core import serving
-        from iterate.schemas.serving import money
-
         searched = self._model(setting)
-        prompt = searched.asking.prompt
-        chars = len(prompt.system) + len(prompt.user_template)
-        facts = serving.baseline_facts(
-            "prompt",
+        priced, over = _pass_serving(
+            self.wall,
             provider=searched.asking.under_test.name,
             model=searched.asking.model,
-            prompt_chars=chars,
-            probe=serving.ProbeTokens(
-                tokens_in=tokens_in, tokens_out=tokens_out, prompt_chars=chars
-            ),
+            prompt=searched.asking.prompt,
+            tokens_in=tokens_in,
+            tokens_out=tokens_out,
         )
-        priced = self.wall.price(facts)
         self.priced[setting.name] = priced
-        over: str | None = None
-        if self.wall.budget is not None:
-            if priced.usd_per_month is None:
-                over = (
-                    f"its serving cost cannot be priced ({priced.unpriced_because}), so "
-                    "--serving-budget cannot hold it"
-                )
-            elif not priced.fits:
-                over = (
-                    f"serves for about ${priced.usd_per_month:,.2f} a month at "
-                    f"{self.wall.requests_per_hour:,} requests an hour at the tokens its pass "
-                    f"averaged a record, above your --serving-budget of {money(self.wall.budget)}"
-                )
         return priced.usd_per_month, priced.host, over
 
     def spend(self, setting: Any) -> tuple[int, int, int, float | None]:
@@ -5692,18 +5987,24 @@ def _affordable_pair(
     sample: _Sample,
     records: _Records,
     cache_path: Path,
+    rows: _ScreenRows,
+    run: str,
     max_iterations: int,
     patience: int,
 ) -> tuple[_Pair | None, list[tuple[_Pair, float]]]:
     """The first pair, in the search's order, that what is left of the tuning budget
-    carries through its baseline and first experiment at its own setting's price, and
-    every better one passed over with the budget it would need. A free model always
-    fits."""
+    carries through its baseline and first experiment at its own setting's price, sized
+    from the answers and input its first pass averaged a record, and every better one
+    passed over with the budget it would need. A free model always fits."""
     budget = ledger.budget()
     passed: list[tuple[_Pair, float]] = []
     for pair in pairs:
         if budget is None or not pair.model.paid:
             return pair, passed
+        sized_by: _Probe | _PassSize = (
+            _pass_size(pair.model.asking, pair.settings, rows, cache_path=cache_path, run=run)
+            or pair.probe
+        )
         est = _sized(
             records,
             asking=dataclasses.replace(pair.model.asking, settings=pair.settings),
@@ -5711,8 +6012,8 @@ def _affordable_pair(
             sample=sample,
             loop=records.loop,
             rest=records.rest,
-            answer=pair.probe.answer,
-            in_factor=pair.probe.in_factor,
+            answer=sized_by.answer,
+            in_factor=sized_by.in_factor,
             cache_path=cache_path,
             max_iterations=max_iterations,
             patience=patience,
@@ -5724,6 +6025,247 @@ def _affordable_pair(
             return pair, passed
         passed.append((pair, est.needed))
     return None, passed
+
+
+class _SwitchHooks:
+    """What the loop's switch needs of this run at each (model, setting) of its pool: the
+    loop's target at that pair, with only that pair's provider key, what a pass there
+    would cost, take and serve, the spend so far, and the ledger's mark where the run goes
+    on. ``target`` is the loop's own target, at the chosen pair; ``dataset`` the whole
+    holdout's, which the estimate is sized from."""
+
+    def __init__(
+        self,
+        pool: Sequence[_Pair],
+        *,
+        chosen: str,
+        target: Any,
+        ledger: SpendLedger,
+        wall: Wall,
+        dataset: Any,
+        metric: str,
+        sample: _Sample,
+        cache_path: Path,
+        run: str,
+        in_loop: int,
+        max_iterations: int,
+        patience: int,
+    ) -> None:
+        self._by_name = {pair.name: pair for pair in pool}
+        at = self._by_name[chosen].model.asking
+        self._chosen = (at.under_test.name, at.model)
+        self._target = target
+        self._ledger = ledger
+        self._wall = wall
+        self._dataset = dataset
+        self._rows = _screen_rows(dataset, metric)
+        self._sample = sample
+        self._cache_path = cache_path
+        self._run = run
+        self._in_loop = in_loop
+        self._max_iterations = max_iterations
+        self._patience = patience
+        self._targets: dict[tuple[str, str | None], Any] = {}
+        self._passes: dict[str, _PassSize | None] = {}
+        self._records: dict[str, _Records] = {}
+        self.pairs = [self._pair(pair) for pair in pool]
+        self.own = {pair.name: _own_tally(pair) for pair in pool}
+        # Until a switch the run's average counts the chosen pair's calls after its mark,
+        # or every call of its model with none: a switch that loses marks it there again.
+        self.own[chosen] = ledger.counted(self._by_name[chosen].model.scope, at.model)
+
+    def _pair(self, pair: _Pair) -> SwitchPair:
+        from iterate.core import switch
+
+        asking = pair.model.asking
+        provider = asking.under_test.name
+        same = (provider, asking.model) == self._chosen
+        return switch.Pair(
+            name=pair.name,
+            provider=provider,
+            model=asking.model,
+            scope=pair.model.scope,
+            settings=pair.settings,
+            call_usd=pair.call_usd,
+            free=pair.model.free,
+            memory_name=(
+                self._target.name if same else _memory_name(provider, asking.model, pair.model.card)
+            ),
+        )
+
+    def pair(self, name: str) -> SwitchPair:
+        return next(pair for pair in self.pairs if pair.name == name)
+
+    def of(self, pair: SwitchPair) -> _Pair:
+        """The run's own record of a pair: its model as asked, its probe and settings."""
+        return self._by_name[pair.name]
+
+    def key(self, pair: SwitchPair) -> str | None:
+        """The key of the pair's own provider, and no other's."""
+        key: str | None = self.of(pair).model.asking.under_test.api_key
+        return key
+
+    def target(self, pair: SwitchPair, *, opening: str | None = None) -> Any:
+        """The loop's target at ``pair``: its calls, meta.json and cached answers there."""
+        from iterate.llm.factory import NO_KEY
+
+        if (pair.name, opening) not in self._targets:
+            asking = self.of(pair).model.asking
+            self._targets[pair.name, opening] = self._target.at(
+                backend=asking.backend,
+                model=asking.model,
+                base_url=asking.under_test.base_url,
+                api_key=asking.under_test.api_key or NO_KEY,
+                settings=pair.settings,
+                opening=opening,
+            )
+        return self._targets[pair.name, opening]
+
+    def _pass(self, pair: SwitchPair) -> _PassSize | None:
+        """The starting prompt's pass at ``pair``, read free from the cache."""
+        if self._passes.get(pair.name) is None:
+            asking = self.of(pair).model.asking
+            self._passes[pair.name] = _pass_size(
+                asking,
+                self.of(pair).settings,
+                self._rows,
+                cache_path=self._cache_path,
+                run=self._run,
+            )
+        return self._passes[pair.name]
+
+    def _estimate(self, pair: SwitchPair, measured: float | None) -> TuningEstimate:
+        own = self.of(pair)
+        asking = dataclasses.replace(own.model.asking, settings=own.settings)
+        if pair.name not in self._records:
+            self._records[pair.name] = _Records.of(self._dataset, asking, self._in_loop)
+        records = self._records[pair.name]
+        sized_by: _Probe | _PassSize = self._pass(pair) or own.probe
+        return _sized(
+            records,
+            asking=asking,
+            plan=own.model.plan,
+            sample=self._sample,
+            loop=records.loop,
+            rest=records.rest,
+            answer=sized_by.answer,
+            in_factor=sized_by.in_factor,
+            cache_path=self._cache_path,
+            max_iterations=self._max_iterations,
+            patience=self._patience,
+            measured=measured,
+        )
+
+    def holdout(
+        self, pair: SwitchPair, prompt: Prompt, *, call_usd: float | None, experiment_id: str
+    ) -> ExperimentResult:
+        result: ExperimentResult = self.target(pair).switch_pass(
+            prompt, call_usd=call_usd, experiment_id=experiment_id
+        )
+        return result
+
+    def chunk(
+        self,
+        pair: SwitchPair,
+        prompt: Prompt,
+        rows: Sequence[Mapping[str, Any]],
+        *,
+        call_usd: float | None,
+    ) -> list[str]:
+        answers: list[str] = self.target(pair).chunk_answers(prompt, rows, call_usd=call_usd)
+        return answers
+
+    def uncached(
+        self, pair: SwitchPair, prompt: Prompt, rows: Sequence[Mapping[str, Any]] | None
+    ) -> int:
+        return int(self.target(pair).uncached_for(prompt, rows))
+
+    def spend(self, pair: SwitchPair) -> tuple[int, float]:
+        calls, _, _, usd = _model_rows(self._ledger, pair.scope, pair.model)
+        return calls, float(usd or 0.0)
+
+    def left(self) -> float | None:
+        budget = self._ledger.budget()
+        if budget is None:
+            return None
+        cap = self._ledger.cap()
+        return (cap if cap is not None else budget) - self._ledger.spent()
+
+    def session_usd(self, pair: SwitchPair, call_usd: float | None) -> float | None:
+        if not self.of(pair).model.paid:
+            return 0.0
+        est = self._estimate(pair, call_usd)
+        if not est.priced:
+            return None
+        return float(est.experiment_calls[1] * max(est.call_typ, call_usd or 0.0))
+
+    def pace(self, pair: SwitchPair) -> tuple[float, int] | None:
+        own = self.of(pair)
+        setting = own.setting
+        each = setting.seconds if setting is not None and setting.seconds else own.model.seconds
+        if not each:
+            return None
+        return float(each), int(self._estimate(pair, pair.call_usd).experiment_calls[1])
+
+    def serving_budget(self) -> float | None:
+        return self._wall.budget
+
+    def pass_tokens(self, pair: SwitchPair) -> tuple[float, float] | None:
+        size = self._pass(pair)
+        if size is None or size.tokens_in is None:
+            return None
+        return float(size.tokens_in), float(size.answer.typical)
+
+    def serving_usd(self, pair: SwitchPair, tokens_in: float, tokens_out: float) -> float | None:
+        priced, _ = _pass_serving(
+            self._wall,
+            provider=pair.provider,
+            model=pair.model,
+            prompt=self.of(pair).model.asking.prompt,
+            tokens_in=tokens_in,
+            tokens_out=tokens_out,
+        )
+        return priced.usd_per_month
+
+    def requests_left(self, pair: SwitchPair) -> int | None:
+        """What the pair's key had left today at its probe, less every call to its model
+        since: the provider's own figure is read at each reply, but only the probe's is
+        kept."""
+        probe = self.of(pair).probe
+        if probe.requests_left is None:
+            return None
+        calls = _model_rows(self._ledger, pair.scope, pair.model)[0]
+        since = calls - (probe.calls_at if probe.calls_at is not None else 1)
+        return max(0, int(probe.requests_left) - max(0, since))
+
+    def session_calls(self, pair: SwitchPair) -> int | None:
+        return int(self._estimate(pair, pair.call_usd).experiment_calls[1])
+
+    def moved(self, pair: SwitchPair, *, own: tuple[int, float], call_usd: float | None) -> None:
+        size = self._pass(pair)
+        self._ledger.switch_to(
+            pair.scope,
+            pair.model,
+            own=own,
+            call_usd=call_usd,
+            max_tokens=pair.settings.max_tokens if pair.settings is not None else None,
+            in_factor=size.in_factor if size is not None else self.of(pair).probe.in_factor,
+        )
+
+    def say(self, line: str) -> None:
+        _dim(line)
+
+
+def _own_tally(pair: _Pair) -> tuple[int, float]:
+    """The calls and dollars a pair made before the loop: its probe and passes in the
+    settings search; none for a model the search did not ask."""
+    setting = pair.setting
+    if setting is None or setting.usd is None:
+        return 0, 0.0
+    return (
+        int(setting.calls + setting.probe_calls),
+        float(setting.usd + (setting.probe_usd or 0.0)),
+    )
 
 
 @dataclass(frozen=True)
@@ -6430,11 +6972,11 @@ def _search_pinned(
     max_iterations: int,
     patience: int,
     seconds: float | None,
-) -> tuple[_Asking, _Probe, int, _SettingsBoard, _PassSize | None] | None:
+) -> tuple[_Asking, _Probe, int, _SettingsBoard, _PassSize | None, list[_Pair]] | None:
     """The settings search on the one model a run pins, after its probe and before its
     estimate: under --tuning-budget on a paid model, always on a free one; with the
     chosen setting's pass, which the estimate and the run's check of the serving budget
-    are then sized from. None where the model takes one setting, where a paid model has
+    are then sized from, and the settings the loop may switch between, the chosen first. None where the model takes one setting, where a paid model has
     no live price or no budget, or where --serving-budget cannot price the starting
     setting (one line says which), where the budget cannot carry even the starting
     setting, which the run's own refusal then says after its one call, or where the money
@@ -6562,6 +7104,7 @@ def _search_pinned(
             start.cached,
             board,
             start.size,
+            [],
         )
     pair, passed = _affordable_pair(
         search.pairs,
@@ -6569,6 +7112,8 @@ def _search_pinned(
         sample=sample,
         records=records,
         cache_path=cache_path,
+        rows=rows,
+        run=run,
         max_iterations=max_iterations,
         patience=patience,
     )
@@ -6594,12 +7139,14 @@ def _search_pinned(
     )
     cost = _spent_words(ledger, [], "The probe and the settings search")
     size = _pass_size(asking, pair.settings, rows, cache_path=cache_path, run=run)
+    pool = _pool_of(search.pairs, ledger, passed=[p.name for p, _ in passed])
     return (
         dataclasses.replace(asking, settings=pair.settings),
         dataclasses.replace(pair.probe, cost=cost, served=_served(size, asking)),
         pair.cached_first,
         board,
         size,
+        pool if pool and pool[0].name == pair.name else [],
     )
 
 
@@ -6800,42 +7347,24 @@ def _open_screen_ledger(
 
 
 def _screen_measured(free: _FreeScreen) -> None:
-    """Each probed model's serving cost at the tokens its probe measured; under a
-    serving budget, one over it is left out with its figure."""
+    """Each probed model's serving cost at the tokens its probe measured: the figure of a
+    model no screen pass prices, the one left after the probes. The screen prices the
+    rest from their first passes and holds the serving budget there, never at one
+    record."""
     from iterate.core import serving
-    from iterate.schemas.serving import money
 
-    wall = free.wall
-    for seat in list(free.seats):
+    for seat in free.seats:
         assert seat.verdict is not None
         assert seat.verdict.probe is not None
-        probed = _probed(seat.verdict.probe, seat.asking)
         prompt = seat.asking.prompt
         facts = serving.baseline_facts(
             "prompt",
             provider=seat.candidate.provider,
             model=seat.candidate.model,
             prompt_chars=len(prompt.system) + len(prompt.user_template),
-            probe=probed,
+            probe=_probed(seat.verdict.probe, seat.asking),
         )
-        seat.serving = wall.price(facts)
-        if wall.budget is None:
-            continue
-        if seat.serving.usd_per_month is None:
-            _seat_out(
-                free,
-                seat,
-                f"its serving cost cannot be priced ({seat.serving.unpriced_because}), so "
-                "--serving-budget cannot hold it",
-            )
-        elif not seat.serving.fits:
-            _seat_out(
-                free,
-                seat,
-                f"serves for about ${seat.serving.usd_per_month:,.2f} a month at "
-                f"{wall.requests_per_hour:,} requests an hour at the tokens its probe "
-                f"measured, above your --serving-budget of {money(wall.budget)}",
-            )
+        seat.serving = free.wall.price(facts)
 
 
 def _measured_share(
@@ -7380,15 +7909,21 @@ def _build_wall(
     model: str,
     prompt_chars: int,
     api_row: Host | None = None,
+    more_rows: Sequence[Host] = (),
 ) -> Wall:
     """The one price table this run quotes from, with the budget on it when one was given,
     and the reading of a finished experiment that the loop and the end of the run share.
-    A prompt run's model is priced only by ``api_row``, read live from its provider."""
+    A prompt run's model is priced only by ``api_row``, read live from its provider, and
+    each other model the loop may switch to by its own row in ``more_rows``."""
     from iterate.core import serving
 
     prices = serving.load_prices(clouds, region)
-    if api_row is not None:
-        prices = prices.model_copy(update={"api_models": [api_row]})
+    rows = [api_row] if api_row is not None else list(prices.api_models)
+    for row in more_rows:
+        if all((row.cloud, row.name) != (kept.cloud, kept.name) for kept in rows):
+            rows.append(row)
+    if api_row is not None or more_rows:
+        prices = prices.model_copy(update={"api_models": rows})
     return serving.Wall(
         requests_per_hour=requests_per_hour,
         prices=prices,
@@ -7413,8 +7948,8 @@ def _facts_of(
     probe: ProbeTokens | None = None,
 ) -> Callable[[Experiment], ServingFacts]:
     """How the wall reads a finished experiment, and the end of the run its winner. A
-    prompt that served no measured record is sized from ``probe``: the probe's call, or
-    the pass the serving wall held the chosen setting at."""
+    prompt that served no measured record is sized from ``probe``: the chosen setting's
+    first pass where one was asked, else the probe's call."""
     from functools import partial
 
     from iterate.core import serving
@@ -7492,8 +8027,8 @@ def _refuse_over_budget(
     than the budget, there is no use training anything, and the run is refused like a
     wrong metric is, with the price, the budget and the cheapest machine that could hold
     it. The same facts the wall reads after every experiment, so the two agree. A
-    prompt's is priced from the probe's call, or, for a setting the serving wall held at
-    its pass, from that pass as the wall priced it."""
+    prompt's is priced from the chosen setting's first pass, as the wall priced it, where
+    the model screen or the settings search asked one, else from the probe's call."""
     from iterate.core import serving
     from iterate.schemas.serving import money
 
@@ -7524,20 +8059,26 @@ def _refuse_over_budget(
         "prompt": f"the starting prompt on {model or 'the model under test'}",
         "tabular": f"the default boosting pipeline on {n_features} features",
     }[family]
-    cheapest = wall.cheapest_machine(facts)
-    if cheapest is not None and cheapest[1] > wall.budget:
-        # Under the floor, no request rate helps: one box is the least anything costs.
-        tail = (
-            f"; the cheapest machine that could hold it is {cheapest[0]} at "
-            f"${cheapest[1]:,.2f} a month, so no request rate fits this budget. Raise the budget"
-        )
-    else:
-        tail = ". Raise the budget, or lower --requests-per-hour"
     raise typer.BadParameter(
         f"the baseline alone ({what}) costs about ${priced.usd_per_month:,.2f} a month at "
         f"{wall.requests_per_hour:,} requests an hour on {priced.host}, above your "
-        f"--serving-budget of {money(wall.budget)}{tail}"
+        f"--serving-budget of {money(wall.budget)}{_over_budget_tail(wall, facts)}"
     )
+
+
+def _over_budget_tail(wall: Wall, facts: ServingFacts) -> str:
+    """What a refusal over the serving budget says to do: raise the budget where even the
+    cheapest machine that holds a local model costs more, else raise it or ask fewer
+    requests an hour."""
+    assert wall.budget is not None
+    cheapest = wall.cheapest_machine(facts)
+    if cheapest is not None and cheapest[1] > wall.budget:
+        # Under the floor, no request rate helps: one box is the least anything costs.
+        return (
+            f"; the cheapest machine that could hold it is {cheapest[0]} at "
+            f"${cheapest[1]:,.2f} a month, so no request rate fits this budget. Raise the budget"
+        )
+    return ". Raise the budget, or lower --requests-per-hour"
 
 
 # Training rows the estimate sizes a tuned prompt's examples from.
@@ -7580,6 +8121,8 @@ class _TuningSpend:
     # The other models were screened, not only probed.
     screened: bool = False
     search: _SettingsBoard | None = None
+    # The loop asked another model than the one it ended at, in a switch or before one.
+    switched: bool = False
 
     def own(self, row: dict[str, Any]) -> bool:
         """Whether a by-model row of ``totals`` is the model under test's."""
@@ -7731,17 +8274,19 @@ class _Probe:
     ``settings`` are the ones the run goes on with, where the probe changed them: a
     model that refused the forced answer tool is asked with tool_choice auto and a
     strict tool. ``tokens`` are its call's (in, out), where the reply said. ``served`` is
-    what its setting's first pass averaged a record, where the serving wall held that
-    setting at its pass and not at this probe: the baseline's serving check reads it."""
+    what the chosen setting's first pass averaged a record, where the model screen or the
+    settings search asked one: the baseline's serving check reads it, not this probe."""
 
     answer: AnswerSize
     in_factor: float
     cost: str
     settings: CallSettings | None = None
     tokens: tuple[int, int] | None = None
-    # The requests the key has left today, where its provider says (Groq).
+    # The requests the key has left today, where its provider says (Groq), and the
+    # model's calls in the run when that figure was read.
     requests_left: int | None = None
     served: ProbeTokens | None = None
+    calls_at: int | None = None
 
 
 def _draw_sample(dataset: Any, *, metric: str | None) -> _Sample:
@@ -8397,6 +8942,7 @@ def probe_candidate(
             settings=settings,
             tokens=(tokens_in, tokens_out) if measured else None,
             requests_left=stats.requests_left,
+            calls_at=_spend_of(ledger, scope, asking.model)[0],
         ),
     )
 
@@ -8500,6 +9046,8 @@ def _tuning_estimate(
     ledger: SpendLedger,
     cached_first: int = 0,
     measured: _PassSize | None = None,
+    switches: tuple[int, int] | None = None,
+    paid_pool: bool = False,
 ) -> _TuningPlan:
     """What a priced prompt run is likely to spend on the model under test, sized from
     the probe's call and printed, and the refusal of a --tuning-budget that cannot pay
@@ -8507,11 +9055,16 @@ def _tuning_estimate(
     cost. A run with no price has no estimate. ``cached_first`` is how many of the first
     experiment's calls the screen of a run that picked its model cached. ``measured`` is
     the chosen setting's pass once a settings search ran: the estimate is sized from it,
-    not from the probe's one record."""
+    not from the probe's one record. ``switches`` is the pairs the loop may switch
+    between and the most calls one switch makes, for a run with more than one;
+    ``paid_pool`` when one of them has API fees, which a run with no price of its own
+    still says."""
     from iterate.core import tuning
 
     row, budget = plan.row, plan.budget
     if row is None:
+        if switches is not None and paid_pool:
+            _dim(_switch_clause(*switches))
         return plan
     records = _Records.of(dataset, asking, in_loop)
     loop_records, rest_records = records.loop, records.rest
@@ -8544,6 +9097,8 @@ def _tuning_estimate(
     est = sized(loop_records, rest_records)
     for line in tuning.render(est, budget):
         _dim(line)
+    if switches is not None:
+        _dim(_switch_clause(*switches))
     if (caveat := _premium_caveat(plan.provider, plan.model)) is not None:
         _dim(caveat)
     if (left := _requests_left_line(plan, est, probe)) is not None:
@@ -8578,6 +9133,176 @@ def _tuning_estimate(
     return dataclasses.replace(plan, estimate=est)
 
 
+def _switch_clause(pairs: int, calls: int) -> str:
+    """The estimate's line for a run with a pool: what one switch may spend."""
+    return (
+        f"a switch, in place of an experiment: the best prompt asked at another of the "
+        f"{pairs} (model, setting) pairs the run may go on at, up to {calls:,} calls: the "
+        "holdout and a training chunk at that pair's own price, and the chunk again at the "
+        "pair the run is at, under the same --tuning-budget"
+    )
+
+
+def _target_at(model_target: Any, switcher: Switcher | None, hooks: _SwitchHooks | None) -> Any:
+    """The loop's target at the pair the run ended at, the winner's: the chosen one's own
+    target until a switch moved the run."""
+    if switcher is None or hooks is None or switcher.opening() is None:
+        return model_target
+    return hooks.target(switcher.at)
+
+
+def _plan_at(
+    plan: _TuningPlan, switcher: Switcher | None, hooks: _SwitchHooks | None
+) -> _TuningPlan:
+    """The run's spend plan, its model and price row those of the pair the run ended at."""
+    if switcher is None or hooks is None:
+        return plan
+    there = hooks.of(switcher.at).model.plan
+    if (there.provider, there.model) == (plan.provider, plan.model):
+        return plan
+    return dataclasses.replace(
+        plan,
+        provider=there.provider,
+        model=there.model,
+        free=there.free,
+        row=there.row,
+        tiers=there.tiers,
+    )
+
+
+def _switched_away(switcher: Switcher | None) -> bool:
+    """Whether the loop asked a model other than the one the run ended at."""
+    if switcher is None:
+        return False
+    model = (switcher.at.provider, switcher.at.model)
+    return any(
+        (pair.provider, pair.model) != model
+        for row in switcher.rows
+        for pair in (row.came_from, row.to)
+    )
+
+
+def _inputs_at(
+    inputs: dict[str, bytes] | None, experiment: Experiment, hooks: _SwitchHooks | None
+) -> dict[str, bytes] | None:
+    """The files a delivered notebook re-reads, its meta.json the one of the pair the
+    experiment ran at."""
+    from iterate.core import codegen
+
+    pair = experiment.candidate.changes.get("pair")
+    if inputs is None or hooks is None or not isinstance(pair, dict):
+        return inputs
+    found = next((p for p in hooks.pairs if p.name == pair.get("name")), None)
+    if found is None:
+        return inputs
+    return {**inputs, codegen.META_JSON: hooks.target(found).meta_json()}
+
+
+def _switch_rule(switcher: Switcher) -> str:
+    after = switcher.after_no_gain
+    no_gain = (
+        f", and after {after} experiment{'' if after == 1 else 's'} in a row with no gain at the "
+        "next pair down not yet asked with the best prompt"
+        if after > 0
+        else ""
+    )
+    return (
+        "A switch asks the best prompt so far, unchanged, at another (model, setting) the run "
+        "may go on at, in place of an experiment: after a new best prompt at the first pair "
+        f"not yet asked with it{no_gain}. It wins only when it scores higher on the holdout, on "
+        "the records both pairs answered, then higher alone on a fresh chunk of training rows "
+        "neither pair was picked on (or, with none left, the rows the session ranked and "
+        "checked), and serves under --serving-budget. An equal score goes to the cheaper to "
+        "serve, and at an equal price the run stays. Once, a tuned prompt the wall stamped over "
+        "--serving-budget that out-scored the best is asked in place of the best prompt, at "
+        "the first pair estimated to serve it under the budget, under the same bar. A switch "
+        "counts as an experiment."
+    )
+
+
+def _switches_block(switcher: Switcher) -> dict[str, Any]:
+    """Every switch the loop tried and every pair it passed over before a call, as
+    prompts.yaml keeps them; the rows add up to what the switches spent."""
+    from iterate.core import switch
+
+    tried = []
+    for row in switcher.rows:
+        kept = row.as_dict()
+        kept["usd"] = round(row.usd, 6)
+        if row.serving_usd is not None:
+            kept["serving_usd"] = round(row.serving_usd, 2)
+        tried.append(kept)
+    return {
+        "rule": _switch_rule(switcher),
+        "same_pair_rate": switch.same_pair_rate(),
+        "same_pair_basis": switch.SAME_PAIR_SOURCE,
+        "pool": [pair.name for pair in switcher.pool],
+        "ended_at": switcher.at.name,
+        "tried": tried,
+        "not_asked": [
+            {"iteration": s.iteration, "pair": s.pair, "why": s.why} for s in switcher.skipped
+        ],
+        "spent": {
+            "calls": sum(row.calls for row in switcher.rows),
+            "usd": round(sum(row.usd for row in switcher.rows), 6),
+        },
+    }
+
+
+def _switch_lines(switcher: Switcher | None, metric: str) -> list[str]:
+    """The end lines' switch table: every switch tried with both scores on each pass it
+    made, what it spent and served for, each pair passed over, and where the run ended."""
+    from iterate.core import switch
+    from iterate.core.tuning import small_money
+
+    if switcher is None or not (switcher.rows or switcher.skipped):
+        return []
+    lines = [
+        f"switches, {metric} on the holdout, then alone on a training chunk (in recorded runs "
+        f"replayed free, one pair asked against itself switched in {switch.same_pair_rate()} "
+        "of tries):"
+    ]
+    after = {
+        "new_best": "after a new best prompt",
+        "no_gain": "after experiments with no gain",
+        "over_budget": "the prompt serves over the budget where it was tuned",
+    }
+    for row in switcher.rows:
+        line = (
+            f"  iteration {row.iteration}, {after[row.trigger]}: {row.came_from.name} to "
+            f"{row.to.name}"
+        )
+        if row.holdout is not None:
+            line += f": {row.holdout[0]:.4f} against {row.holdout[1]:.4f} on the holdout"
+        if row.chunk is not None:
+            where = switch.where_read(row.rows)
+            line += f", {row.chunk[0]:.4f} against {row.chunk[1]:.4f} on {where}"
+        line += "; switched" if row.won else f"; stayed: {row.why}"
+        money = "free" if row.to.free and row.came_from.free else small_money(row.usd)
+        line += f"; {row.calls:,} call{'' if row.calls == 1 else 's'}, {money}"
+        if row.serving_usd is not None:
+            line += f"; serves for about ${row.serving_usd:,.2f} a month there"
+        lines.append(line)
+    for skipped in switcher.skipped:
+        lines.append(f"  iteration {skipped.iteration}: {skipped.pair} not asked: {skipped.why}")
+    lines.append(f"the run ended at {switcher.at.name}")
+    return lines
+
+
+def _switch_calls(dataset: Any, *, metric: str, in_loop: int) -> int:
+    """The most calls one switch makes: the holdout the loop judges on at the new pair,
+    then a training chunk at both pairs, a fresh one the base sample's size where the
+    training rows hold one, else the rows the session ranks and checks."""
+    rows = _screen_rows(dataset, metric)
+    return in_loop + 2 * _switch_chunk(rows.base, rows.check, dataset.n_train)
+
+
+def _switch_chunk(base: int, check: int, n_train: int) -> int:
+    """The training rows one switch asks at each pair: a fresh chunk the base sample's
+    size where the training rows hold one, else the rows the session ranks and checks."""
+    return base if check + base <= n_train else check
+
+
 def _requests_left_line(plan: _TuningPlan, est: TuningEstimate, probe: _Probe) -> str | None:
     """A line for a run whose estimated calls pass the requests its key has left today,
     where the probe's reply said (Groq's daily limit): past them the provider refuses
@@ -8600,6 +9325,7 @@ def _tuning_spend(
     *,
     screened: bool = False,
     search: _SettingsBoard | None = None,
+    switched: bool = False,
 ) -> _TuningSpend | None:
     if ledger is None or plan is None:
         return None
@@ -8611,6 +9337,7 @@ def _tuning_spend(
         scope=ledger.chosen[0],
         screened=screened,
         search=search,
+        switched=switched,
     )
 
 
@@ -8747,11 +9474,15 @@ def _tuning_lines(
                 how = "probe, screen and search" if spend.screened else "probe and search"
             else:
                 how = "probe and screen" if spend.screened else "probe"
+            when = (
+                ", and in the loop at a pair it switched from or tried"
+                if spend.switched
+                else " before this one was chosen"
+            )
             lines.append(
                 f"  and {asked:,} call{'' if asked == 1 else 's'}{money} to {how} "
                 f"{len(others)} other model"
-                f"{'' if len(others) == 1 else 's'} before this one "
-                f"was chosen{whole}"
+                f"{'' if len(others) == 1 else 's'}{when}{whole}"
             )
         if spend.search is not None:
             made = spend.search.calls
@@ -8789,6 +9520,7 @@ def _tuning_block(spend: _TuningSpend) -> dict[str, Any]:
             "calls to the model under test, and the probes "
             + ("and the screen " if spend.screened else "")
             + "of the other models before it was chosen"
+            + (", and the loop's at a pair it switched from or tried" if spend.switched else "")
             if any(not spend.own(row) for row in totals["by_model"])
             else "calls to the model under test only"
         )
@@ -9099,6 +9831,17 @@ def _render_experiment(
     from iterate.deliver.notebook import build_notebook, build_session_notebook
 
     cells = exp.candidate.changes.get("cells")
+    pair = exp.candidate.changes.get("pair")
+    switch = exp.candidate.changes.get("switch")
+    switched: str | None = None
+    if isinstance(switch, dict) and isinstance(prompt := exp.candidate.changes.get("prompt"), dict):
+        # A switch ran no session: its notebook asks its prompt at its pair, whose answers
+        # the switch left in the cache, so Run All beside its meta.json makes no call.
+        cells = [
+            _host_cell(codegen.prompt_session_preamble(_pair_line(pair, switch)), "preamble"),
+            *(_host_cell(code, "agent") for code in codegen.switch_cells(prompt)),
+        ]
+        switched = _switch_words(switch)
     if isinstance(cells, list):
         score = exp.result.metrics.primary_value if exp.result and exp.result.metrics else None
         title = ("best: " if is_best else "") + exp.candidate.description
@@ -9131,6 +9874,8 @@ def _render_experiment(
                 if with_setup and isinstance(started_from, dict)
                 else None
             ),
+            pair=str(pair.get("name") or "") if isinstance(pair, dict) else None,
+            switch=switched,
         )
     return build_notebook(
         exp,
@@ -9142,6 +9887,60 @@ def _render_experiment(
         is_best=is_best,
         leaderboard=leaderboard,
     )
+
+
+def _host_cell(code: str, source: str) -> dict[str, Any]:
+    return {
+        "code": code,
+        "stdout": "",
+        "error": None,
+        "source": source,
+        "outputs": [],
+        "thinking": None,
+    }
+
+
+def _pair_line(pair: Any, switch: Mapping[str, Any]) -> str:
+    """A switch notebook's opening line: the model, its settings, and the switch."""
+    from iterate.core.call_settings import CallSettings
+
+    found = pair if isinstance(pair, dict) else {}
+    raw = found.get("settings")
+    settings = (
+        CallSettings.from_dict(raw).describe(names_tool=False)
+        if isinstance(raw, dict)
+        else "as the provider sets them"
+    )
+    return (
+        f"model: {found.get('provider', '')} {found.get('model', '')}; settings: {settings} "
+        f"(the loop asked the best prompt here at iteration {switch.get('iteration')})"
+    )
+
+
+def _switch_words(switch: Mapping[str, Any]) -> str:
+    """A switch's scores, where its prompt was tuned, and its outcome, in words."""
+    from iterate.core.switch import where_read
+
+    came = (switch.get("from") or {}).get("name", "")
+    found = switch.get("prompt_from")
+    whence = f"the prompt tuned at iteration {found}" if found else "the starting prompt"
+    said = [f"The loop asked {whence}, unchanged, here in place of {came}."]
+    if (holdout := switch.get("holdout")) is not None:
+        said.append(f"On the holdout: {holdout[0]:.4f} here against {holdout[1]:.4f} there.")
+    if (chunk := switch.get("chunk")) is not None:
+        where = where_read(str(switch.get("rows") or "the training rows"))
+        said.append(f"On {where}: {chunk[0]:.4f} here against {chunk[1]:.4f} there.")
+    outcome = (
+        f"The run went on here: {switch.get('why')}."
+        if switch.get("outcome") == "switched"
+        else f"The run stayed: {switch.get('why')}."
+    )
+    said.append(outcome)
+    said.append(
+        "In recorded runs replayed free, one pair asked against itself switched in "
+        f"{switch.get('same_pair_rate')} of tries."
+    )
+    return " ".join(said)
 
 
 def _write_experiment_notebook(
@@ -9277,6 +10076,7 @@ def _render_summary(
     tuning: _TuningSpend | None = None,
     board: _Board | None = None,
     settings_board: _SettingsBoard | None = None,
+    switches: Switcher | None = None,
 ) -> None:
     from iterate.core.agent_loop import COMPARED_ON_COMMON
 
@@ -9298,8 +10098,11 @@ def _render_summary(
         model_name = _candidate_model(exp.candidate)
         if exp.id == best_id:
             model_name += "  [bold green]← best[/bold green]"
-        elif over := exp.candidate.changes.get("over_budget"):
-            model_name += f"  [dim]over the serving budget: ${float(over):,.0f} a month[/dim]"
+        else:
+            if over := exp.candidate.changes.get("over_budget"):
+                model_name += f"  [dim]over the serving budget: ${float(over):,.0f} a month[/dim]"
+            if isinstance(switch := exp.candidate.changes.get("switch"), dict):
+                model_name += f"  [dim]{switch.get('outcome') or 'stayed'}[/dim]"
         if exp.result is None or exp.result.metrics is None:
             err = exp.result.error if exp.result else "no result"
             table.add_row(str(exp.iteration), model_name, "[red]FAILED[/red]", str(err)[:40])
@@ -9332,6 +10135,8 @@ def _render_summary(
     for line in _board_lines(board) if board is not None else ():
         console.print(line, markup=False, highlight=False)
     for line in _settings_board_lines(settings_board) if settings_board is not None else ():
+        console.print(line, markup=False, highlight=False)
+    for line in _switch_lines(switches, metric):
         console.print(line, markup=False, highlight=False)
     if result.best is not None and result.best.result and result.best.result.metrics:
         improvement = (

@@ -44,8 +44,9 @@ class Memory(Protocol):
         """Begin a new run; return its id."""
         ...
 
-    def record(self, run_id: str, experiment: Experiment) -> None:
-        """Record one experiment (succeeded or failed at execution)."""
+    def record(self, run_id: str, experiment: Experiment, target_name: str | None = None) -> None:
+        """Record one experiment (succeeded or failed at execution), filed under the run's
+        target name, or ``target_name`` where the run asked it at another model."""
         ...
 
     def record_proposer_failure(
@@ -91,9 +92,9 @@ class InMemoryMemory:
         }
         return run_id
 
-    def record(self, run_id: str, experiment: Experiment) -> None:
-        target_name = self._target_name_for(run_id)
-        self._experiments.append((run_id, target_name, experiment))
+    def record(self, run_id: str, experiment: Experiment, target_name: str | None = None) -> None:
+        run_target = self._target_name_for(run_id)
+        self._experiments.append((run_id, target_name or run_target, experiment))
 
     def record_proposer_failure(
         self, run_id: str, iteration: int, current_model: str, error: str
@@ -189,15 +190,15 @@ class SqliteMemory:
         self._conn.commit()
         return run_id
 
-    def record(self, run_id: str, experiment: Experiment) -> None:
-        target_name = self._target_name_for(run_id)
+    def record(self, run_id: str, experiment: Experiment, target_name: str | None = None) -> None:
+        run_target = self._target_name_for(run_id)
         self._conn.execute(
             "INSERT INTO experiments (id, run_id, target_name, experiment_json, created_at) "
             "VALUES (?, ?, ?, ?, ?)",
             (
                 experiment.id,
                 run_id,
-                target_name,
+                target_name or run_target,
                 experiment.model_dump_json(),
                 _now().isoformat(),
             ),
