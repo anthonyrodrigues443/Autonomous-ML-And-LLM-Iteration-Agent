@@ -55,6 +55,8 @@ TIMM_CSV_URL = (
 DEFAULT_CLOUDS: tuple[str, ...] = ("aws", "gcp")
 CLOUDS: tuple[str, ...] = ("aws", "gcp", "azure")
 DEFAULT_REGIONS: dict[str, str] = {"aws": "us-east-1", "gcp": "us-central1", "azure": "eastus"}
+ALL = "all"
+REGION = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 STALE_AFTER = timedelta(days=1)
 TIMEOUT = httpx.Timeout(120.0, connect=15.0)
 MAX_AZURE_PAGES = 200
@@ -166,6 +168,18 @@ class Cached:
 
 
 @dataclass(frozen=True)
+class InUse:
+    """The clouds a self-hosted model is priced on, and the region. ``clouds`` None
+    compares DEFAULT_CLOUDS. ``saved`` says the cloud came from `iterate setup`, and
+    ``region_saved`` the region."""
+
+    clouds: tuple[str, ...] | None
+    region: str | None = None
+    saved: bool = False
+    region_saved: bool = False
+
+
+@dataclass(frozen=True)
 class TimmRow:
     model: str
     img_size: int
@@ -227,6 +241,60 @@ def shipped() -> Prices:
 
 def region_for(cloud: str, region: str | None) -> str:
     return region or DEFAULT_REGIONS[cloud]
+
+
+def saved_cloud(config: Mapping[str, Any] | None = None) -> tuple[str, str] | None:
+    """The cloud `iterate setup` saved and its region, the cloud's default when none is
+    saved with it; None when no cloud is saved. ``config`` is the saved file, read here
+    when not given. A cloud or a region the file holds that cannot be used is a
+    ConfigError that names the file."""
+    found = userconfig.load_user_config() if config is None else config
+    cloud = str(found.get("cloud") or "").strip().lower()
+    if not cloud:
+        return None
+    if cloud not in CLOUDS:
+        raise userconfig.ConfigError(
+            f"{userconfig.config_path()}: cloud has to be one of {' | '.join(CLOUDS)}, got "
+            f"{found['cloud']!r}. Answer `iterate setup` again, or fix the file"
+        )
+    region = str(found.get("region") or "").strip()
+    if region and not REGION.fullmatch(region):
+        raise userconfig.ConfigError(
+            f"{userconfig.config_path()}: region has to be one word of lowercase letters, "
+            f"digits and dashes, got {found['region']!r}. Answer `iterate setup` again, or "
+            "fix the file"
+        )
+    return cloud, region or DEFAULT_REGIONS[cloud]
+
+
+def in_use(cloud: str | None, region: str | None, saved: tuple[str, str] | None) -> InUse:
+    """The clouds and the region from --cloud and --region over the cloud setup saved:
+    --cloud, then the saved cloud, then none, which compares DEFAULT_CLOUDS; --cloud all
+    compares every cloud. The region is --region, then the saved one when the cloud in
+    use is the saved cloud, then the cloud's default. Raises ValueError for a --cloud
+    outside the list, and for a --region with no one cloud to belong to."""
+    if cloud is not None:
+        name = cloud.strip().lower()
+        if name == ALL:
+            if region is not None:
+                raise ValueError(
+                    "--region needs one cloud, since each cloud names its regions; --cloud "
+                    "all prices every cloud at its default region"
+                )
+            return InUse(CLOUDS)
+        if name not in CLOUDS:
+            raise ValueError(f"--cloud must be {' | '.join(CLOUDS)} | {ALL}, got {cloud!r}")
+        if region is None and saved is not None and saved[0] == name:
+            return InUse((name,), saved[1], region_saved=True)
+        return InUse((name,), region)
+    if saved is not None:
+        return InUse((saved[0],), region or saved[1], saved=True, region_saved=region is None)
+    if region is not None:
+        raise ValueError(
+            "--region needs --cloud, or a cloud saved by `iterate setup`, since each cloud "
+            "names its regions"
+        )
+    return InUse(None)
 
 
 def load(clouds: Sequence[str] | None = None, region: str | None = None) -> Prices:
@@ -950,10 +1018,11 @@ def _by_name(rows: Iterable[TimmRow]) -> dict[str, list[TimmRow]]:
 # ─── the two commands ────────────────────────────────────────────────────
 
 
-def refresh(cloud: str | None, region: str | None, *, log: Log) -> None:
+def refresh(cloud: str | None, region: str | None, *, log: Log, region_saved: bool = False) -> None:
     """`iterate prices refresh`: timm first, then the clouds smallest first (Azure's
     pages, GCP's 45 MB of pages, AWS's 300 MB file), so a failure on a big one never
-    costs the small ones. GCP is read only with a key."""
+    costs the small ones. GCP is read only with a key. ``region_saved`` says the region
+    is the one `iterate setup` saved, not a --region flag."""
     wanted = (cloud,) if cloud else CLOUDS
     failures: list[str] = []
 
@@ -987,11 +1056,11 @@ def refresh(cloud: str | None, region: str | None, *, log: Log) -> None:
             )
         else:
             rows = [h for h in shipped().hosts if h.cloud == "gcp"]
-            note = (
-                f" (--region {region} does not apply; the shipped rows are us-central1)"
-                if region
-                else ""
-            )
+            note = ""
+            if region and not region_saved:
+                note = f" (--region {region} does not apply; the shipped rows are us-central1)"
+            elif region and region != DEFAULT_REGIONS["gcp"]:
+                note = f" (iterate setup saved {region}; the shipped rows are us-central1)"
             log(
                 f"gcp: shipped rows stand ({len(rows)} machines, {shipped().read_on('gcp')}), "
                 f"since no key is set; {GCP_LIVE_HOW}{note}"
@@ -1056,6 +1125,7 @@ def _gb(value: str | None) -> float | None:
 
 
 __all__ = [
+    "ALL",
     "AWS_CSV_URL",
     "AZURE_API_URL",
     "CLOUDS",
@@ -1064,11 +1134,13 @@ __all__ = [
     "GCP_KEY_ENV",
     "GCP_LIVE_HOW",
     "GCP_SKUS_URL",
+    "REGION",
     "TIMM_CSV_URL",
     "AzureSpec",
     "Cached",
     "GcpKeyRefusedError",
     "GcpShape",
+    "InUse",
     "KeyCheck",
     "TimmRow",
     "azure_specs",
@@ -1079,6 +1151,7 @@ __all__ = [
     "gcp_gpu_regions",
     "gcp_key",
     "gcp_shapes",
+    "in_use",
     "is_stale",
     "load",
     "read_cache",
@@ -1093,6 +1166,7 @@ __all__ = [
     "refresh_gcp",
     "refresh_timm",
     "region_for",
+    "saved_cloud",
     "shipped",
     "timm_sizes",
     "write_cache",

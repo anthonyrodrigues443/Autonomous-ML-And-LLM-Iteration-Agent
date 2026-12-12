@@ -60,6 +60,7 @@ if TYPE_CHECKING:
     from iterate.core.linker import Linker
     from iterate.core.memory import Memory
     from iterate.core.orchestrator import RunResult
+    from iterate.core.prices import InUse
     from iterate.core.prompting import Prompt
     from iterate.core.serving import Priced, ProbeTokens, Wall
     from iterate.core.spend import SpendLedger
@@ -162,6 +163,10 @@ def config() -> None:
     gcp_now = prices_mod.gcp_cached() or "the shipped rows"
     typer.echo("")
     typer.echo("machine prices")
+    try:
+        typer.echo(f"  cloud:       {_cloud_said(prices_mod.saved_cloud(cfg))}")
+    except userconfig.ConfigError as exc:
+        typer.echo(f"  cloud:       cannot be used: {exc}")
     typer.echo(
         f"  gcp key:     {_mask(gcp_key)} from {gcp_from}; `iterate prices refresh` reads "
         "GCP's catalog with it"
@@ -194,7 +199,8 @@ def _provider_line(name: str, saved: Any, settings: Any) -> str:
 @app.command()
 def setup() -> None:
     """Save your defaults: the harness, the providers a prompt run may call, the
-    compute venue, install consent and a key for live GCP machine prices.
+    compute venue, install consent, a key for live GCP machine prices, and the cloud
+    and region a model you host is priced on.
 
     Writes ~/.config/iterate/config.toml, readable by you only. Override any of it per
     run with a flag.
@@ -300,6 +306,15 @@ def setup() -> None:
         if sys.stdin.isatty():
             raise
         # And where the questions of before 10d ended: the saved GCP key stays as it is.
+        answers_left = False
+    cloud_now = _setup_saved_cloud(before)
+    try:
+        if answers_left:
+            cloud_now = _ask_cloud(cloud_now)
+    except typer.Abort:
+        if sys.stdin.isatty():
+            raise
+        # And where the questions of 10d ended: the saved cloud and region stay.
 
     values: dict[str, object] = {"backend": backend, "compute": compute, "install": install}
     if model.strip():
@@ -312,6 +327,8 @@ def setup() -> None:
         values["e2b_api_key"] = e2b_api_key
     if gcp_key:
         values[userconfig.GCP_PRICING_KEY] = gcp_key
+    if cloud_now is not None:
+        values["cloud"], values["region"] = cloud_now
     if broken:
         userconfig.keep_beside(userconfig.config_path(), "broken")
     path = userconfig.save_user_config(
@@ -351,6 +368,8 @@ def setup() -> None:
                 )
             )
     said.append(_gcp_line(gcp_key, gcp_said, saved_gcp))
+    for line in _cloud_lines(cloud_now):
+        console.print(line, markup=False, highlight=False, soft_wrap=True)
     console.print("keys")
     for line in said:
         console.print(f"  {line}", markup=False, highlight=False, soft_wrap=True)
@@ -440,6 +459,81 @@ def _gcp_line(new: str | None, note: str, saved: str) -> str:
         return f"gcp: {head}; {reads}" if head else f"gcp: none saved, so {reads}"
     now = prices_mod.gcp_cached() or f"the shipped rows of {prices_mod.shipped().read_on('gcp')}"
     return f"gcp: {head or 'skipped'}, so GCP machine prices are {now}"
+
+
+def _setup_saved_cloud(before: dict[str, Any]) -> tuple[str, str] | None:
+    """The cloud and region saved before this setup, or None, also when the file holds
+    one that cannot be used: setup is how it is put right."""
+    from iterate.core import prices as prices_mod
+
+    try:
+        return prices_mod.saved_cloud(before)
+    except userconfig.ConfigError:
+        return None
+
+
+def _ask_cloud(saved: tuple[str, str] | None) -> tuple[str, str] | None:
+    """The cloud a model you host is priced on and its region, or None to compare AWS
+    and GCP. A cloud or a region that is not one is asked again."""
+    from iterate.core import prices as prices_mod
+
+    console.print(
+        "\n[dim]A model you host (a table model, an image model, an Ollama LLM) is priced "
+        "on your cloud's machines, at one region. An API model is priced per token from "
+        "its provider's page, whatever your cloud.[/dim]"
+    )
+    names = " / ".join(prices_mod.CLOUDS)
+    question = f"Cloud you serve models on ({names}; blank = compare AWS and GCP)"
+    if saved is not None:
+        question = (
+            f"Cloud you serve models on ({names}, or none to compare AWS and GCP; "
+            f"blank = keep {saved[0]})"
+        )
+    while True:
+        answer = str(typer.prompt(question, default="", show_default=False)).strip().lower()
+        if answer == "none" or (not answer and saved is None):
+            return None
+        cloud = answer or (saved[0] if saved is not None else "")
+        if cloud in prices_mod.CLOUDS:
+            break
+        console.print(
+            f"[yellow]{escape(answer)} is not one of {', '.join(prices_mod.CLOUDS)}, or "
+            "none[/yellow]"
+        )
+    kept = saved[1] if saved is not None and saved[0] == cloud else None
+    blank = f"keep {kept}" if kept else prices_mod.DEFAULT_REGIONS[cloud]
+    while True:
+        answer = str(typer.prompt(f"Region (blank = {blank})", default="", show_default=False))
+        region = answer.strip().lower() or kept or prices_mod.DEFAULT_REGIONS[cloud]
+        if prices_mod.REGION.fullmatch(region):
+            return cloud, region
+        console.print(
+            f"[yellow]{escape(answer.strip())} is not a region: one word of lowercase "
+            f"letters, digits and dashes, such as {prices_mod.DEFAULT_REGIONS[cloud]}[/yellow]"
+        )
+
+
+def _cloud_said(saved: tuple[str, str] | None) -> str:
+    if saved is None:
+        return "none saved, so runs compare AWS and GCP"
+    return f"{saved[0]} {saved[1]}, so a self-hosted model is priced only there"
+
+
+def _cloud_lines(saved: tuple[str, str] | None) -> list[str]:
+    """The closing summary's cloud line, and the command that reads its prices when
+    none are cached for it."""
+    from iterate.core import prices as prices_mod
+
+    lines = [f"cloud: {_cloud_said(saved)}"]
+    if saved is not None and prices_mod.read_cache(*saved) is None:
+        cloud, region = saved
+        lines.append(
+            f"  no price list cached for {cloud} {region}: the shipped "
+            f"{prices_mod.DEFAULT_REGIONS[cloud]} rows stand in; run `iterate prices refresh "
+            f"--cloud {cloud} --region {region}` for that region's prices"
+            + ("; it needs the GCP key" if cloud == "gcp" else "")
+        )
+    return lines
 
 
 def _offer_setup_on_a_first_run() -> None:
@@ -953,6 +1047,36 @@ def _link_folder(
     return ws
 
 
+_CLOUD_NUDGE = (
+    "  cloud: none saved, so AWS and GCP were compared; save yours with `iterate setup` to "
+    "price only there"
+)
+
+
+def _clouds_in_use(
+    cloud: str | None, region: str | None, *, unusable: Callable[[str], object] | None = None
+) -> InUse:
+    """The clouds and the region a run or a refresh prices on, from the flags over the
+    cloud `iterate setup` saved; a refusal that says why when they do not go together.
+    A saved cloud that cannot be used is refused too, unless --cloud all, which reads
+    none, or ``unusable`` is given: it is told why, and the flags decide as if none were
+    saved."""
+    from iterate.core import prices as prices_mod
+
+    saved: tuple[str, str] | None = None
+    if cloud is None or cloud.strip().lower() != prices_mod.ALL:
+        try:
+            saved = prices_mod.saved_cloud()
+        except userconfig.ConfigError as exc:
+            if unusable is None:
+                raise typer.BadParameter(str(exc)) from exc
+            unusable(str(exc))
+    try:
+        return prices_mod.in_use(cloud, region, saved)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
 def _saved_config() -> dict[str, Any]:
     """The saved file, or a refusal that names it when it cannot be read."""
     try:
@@ -1220,14 +1344,17 @@ def run(
     cloud: str | None = typer.Option(
         None,
         "--cloud",
-        help="Price the winner on one cloud: aws | gcp | azure. Omitted, the run compares "
-        "AWS and GCP and shows the cheapest first.",
+        help="The cloud a self-hosted winner (a table, an image or an Ollama model) is "
+        "priced on: aws | gcp | azure, or all to compare every cloud for this run. Omitted, "
+        "the cloud `iterate setup` saved; with none saved, the run compares AWS and GCP and "
+        "shows the cheapest first. An API model is priced per token, on no cloud.",
     ),
     region: str | None = typer.Option(
         None,
         "--region",
-        help="The cloud region the prices are for (needs --cloud). Defaults: us-east-1, "
-        "us-central1, eastus.",
+        help="The cloud region the prices are for, on --cloud or the cloud setup saved. "
+        "Defaults: the region setup saved with that cloud, else us-east-1, us-central1, "
+        "eastus.",
     ),
     serving_budget: float | None = typer.Option(
         None,
@@ -1329,10 +1456,7 @@ def run(
         if labels is not None or key is not None or yes:
             raise typer.BadParameter("--labels, --key and --yes describe a folder of images")
 
-    if cloud is not None and cloud.lower() not in ("aws", "gcp", "azure"):
-        raise typer.BadParameter(f"--cloud must be aws | gcp | azure, got {cloud!r}")
-    if region is not None and cloud is None:
-        raise typer.BadParameter("--region needs --cloud, since each cloud names its regions")
+    _clouds_in_use(cloud, region)
     if serving_budget is not None and serving_budget <= 0:
         raise typer.BadParameter(
             f"--serving-budget is dollars a month above zero, got {serving_budget:g}"
@@ -1358,12 +1482,14 @@ def run(
                 f"--target-effort is one of {' | '.join(EFFORTS)}, got {target_effort!r}"
             )
     deadline_seconds = _parse_duration(until) if until is not None else None
-    clouds = (cloud.lower(),) if cloud is not None else None
 
     # ─── First run with no saved config? Offer the setup wizard. ───────────
     _offer_setup_on_a_first_run()
 
     cfg = _saved_config()
+    # Read again after the wizard, which may have saved a cloud.
+    priced_on = _clouds_in_use(cloud, region)
+    clouds, region = priced_on.clouds, priced_on.region
 
     # ─── Resolve: explicit flag > saved config > built-in default ──────────
     backend_saved = backend is None and bool(cfg.get("backend"))
@@ -2447,7 +2573,9 @@ def run(
         _copy_report(dataset, run_dir)
     # What the winner costs to serve, priced once and shown in three places: the
     # summary line, best.json, prompts.yaml.
-    serving_profile = _serving_profile(result, wall, clouds=clouds, region=region)
+    serving_profile = _serving_profile(
+        result, wall, clouds=clouds, region=region, region_saved=priced_on.region_saved
+    )
     tuning_spend: _TuningSpend | None = None
     if is_prompt_run:
         # For a prompt run the artifact is the prompt, and a notebook cannot say
@@ -2576,6 +2704,7 @@ def run(
         board=board,
         settings_board=settings_board,
         switches=switcher,
+        compared=clouds is None,
     )
 
 
@@ -2591,10 +2720,16 @@ app.add_typer(prices_app, name="prices")
 @prices_app.command("refresh")
 def prices_refresh(
     cloud: str | None = typer.Option(
-        None, "--cloud", help="One cloud: aws | gcp | azure. Omitted, all three."
+        None,
+        "--cloud",
+        help="One cloud: aws | gcp | azure, or all. Omitted, the cloud `iterate setup` "
+        "saved, else all three.",
     ),
     region: str | None = typer.Option(
-        None, "--region", help="The region to price (needs --cloud). Defaults per cloud."
+        None,
+        "--region",
+        help="The region to price, on --cloud or the cloud setup saved. Defaults: the "
+        "region setup saved with that cloud, else per cloud.",
     ),
 ) -> None:
     """Fetch the clouds' own price lists into the cache, then timm's network sizes.
@@ -2603,18 +2738,40 @@ def prices_refresh(
     walked page by page; GCP's catalog, about 45 MB, is walked with a free Google key
     (GCP_PRICING_API_KEY, or the one `iterate setup` saves), and with none its shipped
     rows stand. Every row keeps its source and today's date, and the end of a run says
-    which list it used. A first refresh on a terminal, with nothing saved yet, asks
-    setup's questions first.
+    which list it used. With a cloud saved by `iterate setup` and no --cloud, only that
+    cloud is fetched, at its saved region; a saved file it cannot use is named, and the
+    flags decide. A first refresh on a terminal, with nothing saved yet, asks setup's
+    questions first.
     """
     from iterate.core import prices as prices_mod
 
-    if cloud is not None and cloud.lower() not in prices_mod.CLOUDS:
-        raise typer.BadParameter(f"--cloud must be aws | gcp | azure, got {cloud!r}")
-    if region is not None and cloud is None:
-        raise typer.BadParameter("--region needs --cloud, since each cloud names its regions")
+    _clouds_in_use(
+        cloud,
+        region,
+        unusable=lambda why: typer.echo(
+            f"your cloud: the saved one cannot be used, so this refresh goes as if none "
+            f"were saved: {why}"
+        ),
+    )
     _offer_setup_on_a_first_run()
+    # Read again after the wizard, which may have saved a cloud. A file that cannot be
+    # used was named above: the wizard never runs where a file is.
+    priced_on = _clouds_in_use(cloud, region, unusable=lambda why: None)
+    one = priced_on.clouds[0] if priced_on.clouds and len(priced_on.clouds) == 1 else None
+    if priced_on.saved and one is not None:
+        at = (
+            f"{one} {priced_on.region} (saved by iterate setup)"
+            if priced_on.region_saved
+            else f"{one} (saved by iterate setup), at {priced_on.region} from --region"
+        )
+        typer.echo(f"your cloud: {at}, so only it is refreshed; --cloud all refreshes every cloud")
     try:
-        prices_mod.refresh(cloud.lower() if cloud else None, region, log=typer.echo)
+        prices_mod.refresh(
+            one,
+            priced_on.region if one else None,
+            log=typer.echo,
+            region_saved=priced_on.region_saved,
+        )
     except Exception as exc:
         typer.echo(f"refresh stopped: {type(exc).__name__}: {exc}; what was cached so far stands")
         raise typer.Exit(1) from exc
@@ -2622,9 +2779,20 @@ def prices_refresh(
 
 @prices_app.command("show")
 def prices_show() -> None:
-    """What the Pricer would read right now, per cloud: refreshed or shipped, and when."""
+    """What the Pricer would read right now, per cloud: refreshed or shipped, and when,
+    and the cloud `iterate setup` saved."""
     from iterate.core import prices as prices_mod
 
+    try:
+        saved = prices_mod.saved_cloud()
+    except userconfig.ConfigError as exc:
+        typer.echo(f"your cloud: the saved one cannot be used: {exc}")
+    else:
+        typer.echo(
+            f"your cloud: {saved[0]} {saved[1]} (saved by iterate setup)"
+            if saved
+            else "your cloud: none saved; runs compare AWS and GCP"
+        )
     for line in prices_mod.describe():
         typer.echo(line)
 
@@ -9721,11 +9889,13 @@ def _serving_profile(
     *,
     clouds: tuple[str, ...] | None = None,
     region: str | None = None,
+    region_saved: bool = False,
 ) -> ServingProfile | None:
     """What the winner costs to serve, read from the finished experiment the way the loop
     read it, against the wall's own table and budget. None when there is no winner. A
     pricing failure never costs the run its deliverables: it prints one line and the
-    profile is left out."""
+    profile is left out. A region setup saved is said to have no price list only where
+    it matters: a machine priced, and shipped rows of another region in its place."""
     from iterate.core import serving
 
     best = result.best
@@ -9734,10 +9904,16 @@ def _serving_profile(
     try:
         facts = wall.facts_of(best)
         prices = wall.prices
-        if region is not None:
+        priced = serving.profile(facts, wall.requests_per_hour, prices, budget=wall.budget)
+        on_a_machine = priced.chosen is not None and priced.chosen.host.kind != "api"
+        if region is not None and (on_a_machine or not region_saved):
             for cloud in clouds or ():
                 source = prices.sources.get(cloud)
-                if source is not None and source.kind == "shipped":
+                if (
+                    source is not None
+                    and source.kind == "shipped"
+                    and not (region_saved and source.region == region)
+                ):
                     console.print(
                         f"no price list cached for {cloud} {region}: the shipped "
                         f"{source.region} rows stand in; run `iterate prices refresh "
@@ -9746,7 +9922,7 @@ def _serving_profile(
                         markup=False,
                         highlight=False,
                     )
-        return serving.profile(facts, wall.requests_per_hour, prices, budget=wall.budget)
+        return priced
     except Exception as exc:
         console.print(
             f"serving price not computed: {type(exc).__name__}: {exc}",
@@ -10248,7 +10424,10 @@ def _render_summary(
     board: _Board | None = None,
     settings_board: _SettingsBoard | None = None,
     switches: Switcher | None = None,
+    compared: bool = False,
 ) -> None:
+    """``compared`` is a run with no cloud saved or passed, whose machine price compared
+    AWS and GCP."""
     from iterate.core.agent_loop import COMPARED_ON_COMMON
 
     baseline_score = (
@@ -10323,6 +10502,8 @@ def _render_summary(
         if serving is not None:
             for line in serving.render():
                 console.print(line, markup=False, highlight=False)
+            if compared and serving.chosen is not None and serving.chosen.host.kind != "api":
+                console.print(_CLOUD_NUDGE, markup=False, highlight=False)
     elif wall is not None and _over_budget_beat(result):
         console.print(
             "[dim]no candidate within the serving budget beat the baseline; the ones that "
