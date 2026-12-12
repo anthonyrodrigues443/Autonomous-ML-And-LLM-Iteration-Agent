@@ -156,6 +156,18 @@ def config() -> None:
             "of the ones above, whether it pins one model or picks among that provider's; a "
             "run that picks among the providers you allow does not read it"
         )
+    from iterate.core import prices as prices_mod
+
+    gcp_key, gcp_from = prices_mod.gcp_key()
+    gcp_now = prices_mod.gcp_cached() or "the shipped rows"
+    typer.echo("")
+    typer.echo("machine prices")
+    typer.echo(
+        f"  gcp key:     {_mask(gcp_key)} from {gcp_from}; `iterate prices refresh` reads "
+        "GCP's catalog with it"
+        if gcp_key
+        else f"  gcp key:     none, so GCP prices are {gcp_now}; {prices_mod.GCP_LIVE_HOW}"
+    )
     path = userconfig.config_path()
     typer.echo(
         f"\nsaved in {path}" if path.exists() else "\nnothing saved yet: run `iterate setup`"
@@ -182,7 +194,7 @@ def _provider_line(name: str, saved: Any, settings: Any) -> str:
 @app.command()
 def setup() -> None:
     """Save your defaults: the harness, the providers a prompt run may call, the
-    compute venue and install consent.
+    compute venue, install consent and a key for live GCP machine prices.
 
     Writes ~/.config/iterate/config.toml, readable by you only. Override any of it per
     run with a flag.
@@ -196,7 +208,7 @@ def setup() -> None:
     )
     try:
         before = userconfig.load_user_config()
-        userconfig.load_saved_providers()
+        saved_providers = userconfig.load_saved_providers()
         userconfig.load_prompt_settings()
     except userconfig.ConfigError as exc:
         # Setup is how a file that cannot be read is put right. The file stays where it
@@ -206,7 +218,7 @@ def setup() -> None:
             "[yellow]Starting from nothing. What you answer replaces it, and the file as "
             "it is now is kept beside it as config.toml.broken.[/yellow]\n"
         )
-        before, broken = {}, True
+        before, saved_providers, broken = {}, {}, True
     known = factory.known_providers()
     harness = factory.harness_backends()
     backend = _ask_name(
@@ -220,7 +232,7 @@ def setup() -> None:
         default=str(before.get("model") or "") if same else "",
         show_default=same and bool(before.get("model")),
     )
-    api_key = ""
+    api_key = kept = ""
     if backend != "ollama":
         kept = str(before.get("api_key") or "") if same else ""
         api_key = (
@@ -268,6 +280,7 @@ def setup() -> None:
 
     allowed: Any
     providers: Any
+    answers_left = True
     try:
         allowed, providers = _ask_prompt_providers(known, fresh=broken)
     except typer.Abort:
@@ -276,6 +289,17 @@ def setup() -> None:
         # Answers piped in end where the questions of before v0.7 ended: what is saved
         # for prompt runs stays as it is.
         allowed, providers = (None, {}) if broken else (userconfig.KEEP, userconfig.KEEP)
+        answers_left = False
+    saved_gcp = str(before.get(userconfig.GCP_PRICING_KEY) or "")
+    gcp_key: str | None = None
+    gcp_said = ""
+    try:
+        if answers_left:
+            gcp_key, gcp_said = _ask_gcp_key(saved_gcp)
+    except typer.Abort:
+        if sys.stdin.isatty():
+            raise
+        # And where the questions of before 10d ended: the saved GCP key stays as it is.
 
     values: dict[str, object] = {"backend": backend, "compute": compute, "install": install}
     if model.strip():
@@ -286,10 +310,148 @@ def setup() -> None:
         values["base_url"] = base_url
     if e2b_api_key:
         values["e2b_api_key"] = e2b_api_key
+    if gcp_key:
+        values[userconfig.GCP_PRICING_KEY] = gcp_key
     if broken:
         userconfig.keep_beside(userconfig.config_path(), "broken")
-    path = userconfig.save_user_config(values, allowed=allowed, providers=providers)
+    path = userconfig.save_user_config(
+        values, allowed=allowed, providers=providers, keep_gcp=not broken
+    )
     console.print(f"\n[green]saved[/green] → {path} [dim](readable by you only)[/dim]")
+
+    said: list[str] = []
+    if backend != "ollama":
+        said.append(
+            _key_line(
+                f"harness ({backend})",
+                api_key,
+                kept,
+                f"a run reads {_harness_key_variables(backend, base_url or None)} or --api-key",
+            )
+        )
+    if compute == "e2b":
+        said.append(
+            _key_line(
+                "e2b",
+                e2b_api_key,
+                str(before.get("e2b_api_key") or ""),
+                "a run on e2b reads E2B_API_KEY",
+            )
+        )
+    for name in allowed if isinstance(allowed, tuple) else ():
+        if factory.takes_a_key(name):
+            variable = factory.own_key_env(name)
+            old = saved_providers.get(name)
+            said.append(
+                _key_line(
+                    f"{name} (prompt runs)",
+                    providers[name].api_key,
+                    old.api_key if old else None,
+                    f"a prompt run reads {variable}" if variable else "it is called with no key",
+                )
+            )
+    said.append(_gcp_line(gcp_key, gcp_said, saved_gcp))
+    console.print("keys")
+    for line in said:
+        console.print(f"  {line}", markup=False, highlight=False, soft_wrap=True)
+
+
+def _key_line(name: str, now: str | None, before: str | None, skipped: str) -> str:
+    """One key in the closing summary of `iterate setup`, never the key itself."""
+    if now and now == before:
+        return f"{name}: kept the saved one"
+    if now:
+        return f"{name}: saved"
+    return f"{name}: skipped, so {skipped}"
+
+
+def _ask_gcp_key(saved: str) -> tuple[str | None, str]:
+    """A key for Google's price catalog, checked with one free call. Returns the key to
+    save, or None to keep what is saved, and a note: why the key went unchecked, or why
+    Google refused it. A refused key is asked for once more; blank skips."""
+    from iterate.core import prices as prices_mod
+
+    _, where = prices_mod.gcp_key()
+    if saved:
+        blank = "keep the saved one"
+    elif where == prices_mod.GCP_KEY_ENV:
+        blank = f"read {prices_mod.GCP_KEY_ENV}"
+    elif prices_mod.gcp_cached():
+        blank = "keep the cached GCP prices"
+    else:
+        blank = "the shipped GCP prices"
+    console.print(
+        "\n[dim]A free Google API key lets `iterate prices refresh` read GCP's machine prices "
+        "from Google's own catalog: in a Google Cloud project, enable the Cloud Billing API "
+        "and create an API key restricted to it. The key is sent to Google only, in a "
+        "header.[/dim]"
+    )
+    refused = ""
+    for then in ("paste it again, or leave it blank to skip", "not saved"):
+        typed = _ask_secret(f"GCP API key, for live GCP machine prices (blank = {blank})").strip()
+        if not typed:
+            return None, refused
+        console.print("[dim]checking it with one free call to Google's catalog[/dim]")
+        check = prices_mod.check_gcp_key(typed)
+        if check.outcome == "ok":
+            return typed, ""
+        if check.outcome == "unreachable":
+            console.print(
+                f"[yellow]gcp: the key could not be checked ({escape(check.reason)}); saved "
+                "anyway, and `iterate prices refresh` says so if Google refuses it[/yellow]"
+            )
+            return typed, check.reason
+        refused = check.reason
+        console.print(f"[yellow]{escape(check.reason)}; {then}[/yellow]")
+    return None, refused
+
+
+def _ask_secret(question: str) -> str:
+    """A key, hidden as it is typed at a terminal, and read from the pipe when answers
+    are piped in; the pipe running out is an Abort, as for every other question."""
+    if sys.stdin.isatty():
+        return str(typer.prompt(question, default="", hide_input=True, show_default=False))
+    # click reads a hidden answer with getpass, which reads the terminal and not the pipe.
+    typer.echo(f"{question}: ", nl=False)
+    line = sys.stdin.readline()
+    typer.echo("")
+    if not line:
+        raise typer.Abort()
+    return line.rstrip("\r\n")
+
+
+def _gcp_line(new: str | None, note: str, saved: str) -> str:
+    """The closing summary's line for the GCP key, as it stands once saved: a key in
+    GCP_PRICING_API_KEY is read before the saved one."""
+    from iterate.core import prices as prices_mod
+
+    _, where = prices_mod.gcp_key()
+    env = where == prices_mod.GCP_KEY_ENV
+    read_first = f"; {prices_mod.GCP_KEY_ENV} is set, and is read before it" if env else ""
+    if new:
+        checked = f"not checked: {note}" if note else "and Google's catalog took it"
+        return f"gcp: saved, {checked}{read_first}"
+    head = "not saved, since Google refused it" if note else ""
+    if saved:
+        kept = f"{head}; the saved one stands" if head else "kept the saved one"
+        return f"gcp: {kept}{read_first}"
+    if env:
+        reads = f"`iterate prices refresh` reads {prices_mod.GCP_KEY_ENV}"
+        return f"gcp: {head}; {reads}" if head else f"gcp: none saved, so {reads}"
+    now = prices_mod.gcp_cached() or f"the shipped rows of {prices_mod.shipped().read_on('gcp')}"
+    return f"gcp: {head or 'skipped'}, so GCP machine prices are {now}"
+
+
+def _offer_setup_on_a_first_run() -> None:
+    """The setup wizard, once, when nothing is saved and someone is there to answer:
+    this process owns the terminal it reads, since a read from the background stops it
+    (SIGTTIN), and what it prints reaches a terminal, not a file or a pipe. Otherwise
+    not a line is added, so a run in CI or a script prints what it always printed."""
+    if userconfig.exists() or not (_stdin_owns_tty() and sys.stdout.isatty()):
+        return
+    console.print("[dim]No saved config found — let's set your defaults once.[/dim]\n")
+    setup()
+    console.print()
 
 
 def _ask_name(question: str, *, default: str, known: tuple[str, ...]) -> str:
@@ -1199,10 +1361,7 @@ def run(
     clouds = (cloud.lower(),) if cloud is not None else None
 
     # ─── First run with no saved config? Offer the setup wizard. ───────────
-    if not userconfig.exists() and sys.stdin.isatty():
-        console.print("[dim]No saved config found — let's set your defaults once.[/dim]\n")
-        setup()
-        console.print()
+    _offer_setup_on_a_first_run()
 
     cfg = _saved_config()
 
@@ -2441,8 +2600,11 @@ def prices_refresh(
     """Fetch the clouds' own price lists into the cache, then timm's network sizes.
 
     AWS's list is about 300 MB and is streamed and reduced here, once; Azure's API is
-    walked page by page; GCP's catalog needs a key, so its shipped rows stand. Every row
-    keeps its source and today's date, and the end of a run says which list it used.
+    walked page by page; GCP's catalog, about 45 MB, is walked with a free Google key
+    (GCP_PRICING_API_KEY, or the one `iterate setup` saves), and with none its shipped
+    rows stand. Every row keeps its source and today's date, and the end of a run says
+    which list it used. A first refresh on a terminal, with nothing saved yet, asks
+    setup's questions first.
     """
     from iterate.core import prices as prices_mod
 
@@ -2450,6 +2612,7 @@ def prices_refresh(
         raise typer.BadParameter(f"--cloud must be aws | gcp | azure, got {cloud!r}")
     if region is not None and cloud is None:
         raise typer.BadParameter("--region needs --cloud, since each cloud names its regions")
+    _offer_setup_on_a_first_run()
     try:
         prices_mod.refresh(cloud.lower() if cloud else None, region, log=typer.echo)
     except Exception as exc:
@@ -2801,6 +2964,14 @@ def _harness_address(backend: str, base_url: str | None, settings: Any) -> str |
     return address
 
 
+def _harness_key_variables(backend: str, base_url: str | None) -> str:
+    """The variables a harness with no saved key reads its key from."""
+    from iterate.llm import factory
+
+    own = factory.own_key_env(factory.provider_name(backend, base_url))
+    return f"{own} or ITERATE_BACKEND_API_KEY" if own else "ITERATE_BACKEND_API_KEY"
+
+
 def _no_harness_key(
     backend: str, base_url: str | None, cfg: dict[str, Any], saved: dict[str, Any]
 ) -> str:
@@ -2809,7 +2980,7 @@ def _no_harness_key(
     from iterate.llm import factory
 
     own = factory.own_key_env(factory.provider_name(backend, base_url))
-    variables = f"{own} or ITERATE_BACKEND_API_KEY" if own else "ITERATE_BACKEND_API_KEY"
+    variables = _harness_key_variables(backend, base_url)
     text = f"backend {backend!r} requires --api-key, or {variables} in the environment"
     if own is None and factory.is_self_hosted(backend):
         text += " (OPENAI_API_KEY is not read for a server you run)"

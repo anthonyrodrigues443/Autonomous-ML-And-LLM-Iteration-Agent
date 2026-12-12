@@ -52,6 +52,10 @@ class Settings(BaseSettings):
     openai_api_key: str | None = None
     anthropic_api_key: str | None = None
 
+    # ─── Optional live machine prices ──────────────────────────────
+    # Not GOOGLE_API_KEY, which Gemini's library reads first.
+    gcp_pricing_api_key: str | None = None
+
     # ─── Optional logging adapters ─────────────────────────────────
     notion_api_key: str | None = None
     notion_database_id: str | None = None
