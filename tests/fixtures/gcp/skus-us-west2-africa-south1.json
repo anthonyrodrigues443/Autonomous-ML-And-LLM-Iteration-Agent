@@ -1,0 +1,1569 @@
+{
+ "skus": [
+  {
+   "name": "services/6F81-5844-456A/skus/00FD-B743-831B",
+   "skuId": "00FD-B743-831B",
+   "description": "E2 Instance Core running in Los Angeles",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "CPU",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "us-west2"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 26199300
+        }
+       }
+      ],
+      "usageUnitDescription": "hour",
+      "baseUnit": "s",
+      "baseUnitDescription": "second",
+      "baseUnitConversionFactor": 3600
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "REGIONAL",
+    "regions": [
+     "us-west2"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/0298-73DA-B49E",
+   "skuId": "0298-73DA-B49E",
+   "description": "N1 Predefined Instance Ram running in Johannesburg",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "N1Standard",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "africa-south1"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "GiBy.h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 4661000
+        }
+       }
+      ],
+      "usageUnitDescription": "gibibyte hour",
+      "baseUnit": "By.s",
+      "baseUnitDescription": "byte second",
+      "baseUnitConversionFactor": 3865470566400
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "REGIONAL",
+    "regions": [
+     "africa-south1"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/07D3-2C12-0F51",
+   "skuId": "07D3-2C12-0F51",
+   "description": "G2 Instance Core running in Johannesburg",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "CPU",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "africa-south1"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 32684580
+        }
+       }
+      ],
+      "usageUnitDescription": "hour",
+      "baseUnit": "s",
+      "baseUnitDescription": "second",
+      "baseUnitConversionFactor": 3600
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "REGIONAL",
+    "regions": [
+     "africa-south1"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/0D90-CC9E-5C98",
+   "skuId": "0D90-CC9E-5C98",
+   "description": "Nvidia Tesla A100 GPU running in Los Angeles",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "GPU",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "us-west2"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "3",
+         "nanos": 436863684
+        }
+       }
+      ],
+      "usageUnitDescription": "hour",
+      "baseUnit": "s",
+      "baseUnitDescription": "second",
+      "baseUnitConversionFactor": 3600
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "REGIONAL",
+    "regions": [
+     "us-west2"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/1FEE-CE8E-2D35",
+   "skuId": "1FEE-CE8E-2D35",
+   "description": "N2D AMD Instance Ram running in Los Angeles",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "RAM",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "us-west2"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "GiBy.h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 4427000
+        }
+       }
+      ],
+      "usageUnitDescription": "gibibyte hour",
+      "baseUnit": "By.s",
+      "baseUnitDescription": "byte second",
+      "baseUnitConversionFactor": 3865470566400
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "REGIONAL",
+    "regions": [
+     "us-west2"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/2540-FD54-92D3",
+   "skuId": "2540-FD54-92D3",
+   "description": "N2D AMD Instance Core running in Los Angeles",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "CPU",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "us-west2"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 33034000
+        }
+       }
+      ],
+      "usageUnitDescription": "hour",
+      "baseUnit": "s",
+      "baseUnitDescription": "second",
+      "baseUnitConversionFactor": 3600
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "REGIONAL",
+    "regions": [
+     "us-west2"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/2877-22EB-5946",
+   "skuId": "2877-22EB-5946",
+   "description": "N2 Instance Ram running in Johannesburg",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "RAM",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "africa-south1"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "GiBy.h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 4661000
+        }
+       }
+      ],
+      "usageUnitDescription": "gibibyte hour",
+      "baseUnit": "By.s",
+      "baseUnitDescription": "byte second",
+      "baseUnitConversionFactor": 3865470566400
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "REGIONAL",
+    "regions": [
+     "africa-south1"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/28C0-92D5-8DE5",
+   "skuId": "28C0-92D5-8DE5",
+   "description": "N2 Instance Ram running in Los Angeles",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "RAM",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "us-west2"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "GiBy.h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 5089000
+        }
+       }
+      ],
+      "usageUnitDescription": "gibibyte hour",
+      "baseUnit": "By.s",
+      "baseUnitDescription": "byte second",
+      "baseUnitConversionFactor": 3865470566400
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "REGIONAL",
+    "regions": [
+     "us-west2"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/32F1-4005-AF80",
+   "skuId": "32F1-4005-AF80",
+   "description": "N4 Instance Core running in Los Angeles",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "CPU",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "us-west2"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 37493500
+        }
+       }
+      ],
+      "usageUnitDescription": "hour",
+      "baseUnit": "s",
+      "baseUnitDescription": "second",
+      "baseUnitConversionFactor": 3600
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "REGIONAL",
+    "regions": [
+     "us-west2"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/3500-0487-459B",
+   "skuId": "3500-0487-459B",
+   "description": "N1 Predefined Instance Ram running in Los Angeles",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "N1Standard",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "us-west2"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "GiBy.h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 5089000
+        }
+       }
+      ],
+      "usageUnitDescription": "gibibyte hour",
+      "baseUnit": "By.s",
+      "baseUnitDescription": "byte second",
+      "baseUnitConversionFactor": 3865470566400
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "REGIONAL",
+    "regions": [
+     "us-west2"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/3926-DD4A-F51E",
+   "skuId": "3926-DD4A-F51E",
+   "description": "A2 Instance Ram running in Los Angeles",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "RAM",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "us-west2"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "GiBy.h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 5089000
+        }
+       }
+      ],
+      "usageUnitDescription": "gibibyte hour",
+      "baseUnit": "By.s",
+      "baseUnitDescription": "byte second",
+      "baseUnitConversionFactor": 3865470566400
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "REGIONAL",
+    "regions": [
+     "us-west2"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/455E-02FE-F1F8",
+   "skuId": "455E-02FE-F1F8",
+   "description": "Nvidia L4 GPU running in Los Angeles",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "GPU",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "us-west2"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 673224400
+        }
+       }
+      ],
+      "usageUnitDescription": "hour",
+      "baseUnit": "s",
+      "baseUnitDescription": "second",
+      "baseUnitConversionFactor": 3600
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "REGIONAL",
+    "regions": [
+     "us-west2"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/4E64-C68C-198C",
+   "skuId": "4E64-C68C-198C",
+   "description": "Nvidia Tesla T4 GPU running in Johannesburg",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "GPU",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "africa-south1"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 457800000
+        }
+       }
+      ],
+      "usageUnitDescription": "hour",
+      "baseUnit": "s",
+      "baseUnitDescription": "second",
+      "baseUnitConversionFactor": 3600
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "REGIONAL",
+    "regions": [
+     "africa-south1"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/545C-0B0B-55EE",
+   "skuId": "545C-0B0B-55EE",
+   "description": "E2 Instance Ram running in Johannesburg",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "RAM",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "africa-south1"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "GiBy.h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 3216090
+        }
+       }
+      ],
+      "usageUnitDescription": "gibibyte hour",
+      "baseUnit": "By.s",
+      "baseUnitDescription": "byte second",
+      "baseUnitConversionFactor": 3865470566400
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "REGIONAL",
+    "regions": [
+     "africa-south1"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/6771-F6AC-83FE",
+   "skuId": "6771-F6AC-83FE",
+   "description": "N4 Instance Ram running in Los Angeles",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "RAM",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "us-west2"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "GiBy.h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 4255434
+        }
+       }
+      ],
+      "usageUnitDescription": "gibibyte hour",
+      "baseUnit": "By.s",
+      "baseUnitDescription": "byte second",
+      "baseUnitConversionFactor": 3865470566400
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "REGIONAL",
+    "regions": [
+     "us-west2"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/6F4F-446B-3D40",
+   "skuId": "6F4F-446B-3D40",
+   "description": "Nvidia Tesla A100 GPU running in Johannesburg",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "GPU",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "africa-south1"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "3",
+         "nanos": 837552000
+        }
+       }
+      ],
+      "usageUnitDescription": "hour",
+      "baseUnit": "s",
+      "baseUnitDescription": "second",
+      "baseUnitConversionFactor": 3600
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "REGIONAL",
+    "regions": [
+     "africa-south1"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/711F-53E5-6E97",
+   "skuId": "711F-53E5-6E97",
+   "description": "A2 Instance Ram running in Johannesburg",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "RAM",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "africa-south1"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "GiBy.h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 5541996
+        }
+       }
+      ],
+      "usageUnitDescription": "gibibyte hour",
+      "baseUnit": "By.s",
+      "baseUnitDescription": "byte second",
+      "baseUnitConversionFactor": 3865470566400
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "REGIONAL",
+    "regions": [
+     "africa-south1"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/73DD-2955-6A0A",
+   "skuId": "73DD-2955-6A0A",
+   "description": "A2 Instance Core running in Johannesburg",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "CPU",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "africa-south1"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 41347190
+        }
+       }
+      ],
+      "usageUnitDescription": "hour",
+      "baseUnit": "s",
+      "baseUnitDescription": "second",
+      "baseUnitConversionFactor": 3600
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "REGIONAL",
+    "regions": [
+     "africa-south1"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/7550-0EB6-6FA6",
+   "skuId": "7550-0EB6-6FA6",
+   "description": "N4 Instance Core running in Johannesburg",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "CPU",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "africa-south1"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 34343310
+        }
+       }
+      ],
+      "usageUnitDescription": "hour",
+      "baseUnit": "s",
+      "baseUnitDescription": "second",
+      "baseUnitConversionFactor": 3600
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "REGIONAL",
+    "regions": [
+     "africa-south1"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/7785-EEEA-EFBC",
+   "skuId": "7785-EEEA-EFBC",
+   "description": "E2 Instance Ram running in Los Angeles",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "RAM",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "us-west2"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "GiBy.h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 3511410
+        }
+       }
+      ],
+      "usageUnitDescription": "gibibyte hour",
+      "baseUnit": "By.s",
+      "baseUnitDescription": "byte second",
+      "baseUnitConversionFactor": 3865470566400
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "REGIONAL",
+    "regions": [
+     "us-west2"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/7E81-8204-8E6C",
+   "skuId": "7E81-8204-8E6C",
+   "description": "N4 Instance Ram running in Johannesburg",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "RAM",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "africa-south1"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "GiBy.h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 3897890
+        }
+       }
+      ],
+      "usageUnitDescription": "gibibyte hour",
+      "baseUnit": "By.s",
+      "baseUnitDescription": "byte second",
+      "baseUnitConversionFactor": 3865470566400
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "REGIONAL",
+    "regions": [
+     "africa-south1"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/8313-8197-C744",
+   "skuId": "8313-8197-C744",
+   "description": "Nvidia Tesla T4 GPU running in Los Angeles",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "GPU",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "us-west2"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 410000000
+        }
+       }
+      ],
+      "usageUnitDescription": "hour",
+      "baseUnit": "s",
+      "baseUnitDescription": "second",
+      "baseUnitConversionFactor": 3600
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "REGIONAL",
+    "regions": [
+     "us-west2"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/8B1C-33B9-6EF2",
+   "skuId": "8B1C-33B9-6EF2",
+   "description": "A2 Instance Core running in Los Angeles",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "CPU",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "us-west2"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 37970000
+        }
+       }
+      ],
+      "usageUnitDescription": "hour",
+      "baseUnit": "s",
+      "baseUnitDescription": "second",
+      "baseUnitConversionFactor": 3600
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "REGIONAL",
+    "regions": [
+     "us-west2"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/A118-C0E0-D091",
+   "skuId": "A118-C0E0-D091",
+   "description": "N2 Instance Core running in Los Angeles",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "CPU",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "us-west2"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 37970000
+        }
+       }
+      ],
+      "usageUnitDescription": "hour",
+      "baseUnit": "s",
+      "baseUnitDescription": "second",
+      "baseUnitConversionFactor": 3600
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "REGIONAL",
+    "regions": [
+     "us-west2"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/A903-CE02-AD33",
+   "skuId": "A903-CE02-AD33",
+   "description": "N2D AMD Instance Core running in Johannesburg",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "CPU",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "africa-south1"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 30253000
+        }
+       }
+      ],
+      "usageUnitDescription": "hour",
+      "baseUnit": "s",
+      "baseUnitDescription": "second",
+      "baseUnitConversionFactor": 3600
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "REGIONAL",
+    "regions": [
+     "africa-south1"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/ADC5-CFA0-B149",
+   "skuId": "ADC5-CFA0-B149",
+   "description": "N1 Predefined Instance Core running in Los Angeles",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "N1Standard",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "us-west2"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 37970000
+        }
+       }
+      ],
+      "usageUnitDescription": "hour",
+      "baseUnit": "s",
+      "baseUnitDescription": "second",
+      "baseUnitConversionFactor": 3600
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "REGIONAL",
+    "regions": [
+     "us-west2"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/C4F2-0856-E477",
+   "skuId": "C4F2-0856-E477",
+   "description": "G2 Instance Ram running in Johannesburg",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "RAM",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "africa-south1"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "GiBy.h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 3829103
+        }
+       }
+      ],
+      "usageUnitDescription": "gibibyte hour",
+      "baseUnit": "By.s",
+      "baseUnitDescription": "byte second",
+      "baseUnitConversionFactor": 3865470566400
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "REGIONAL",
+    "regions": [
+     "africa-south1"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/D098-F9B5-7DA2",
+   "skuId": "D098-F9B5-7DA2",
+   "description": "Nvidia L4 GPU running in Johannesburg",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "GPU",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "africa-south1"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 732532600
+        }
+       }
+      ],
+      "usageUnitDescription": "hour",
+      "baseUnit": "s",
+      "baseUnitDescription": "second",
+      "baseUnitConversionFactor": 3600
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "REGIONAL",
+    "regions": [
+     "africa-south1"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/D455-945C-A274",
+   "skuId": "D455-945C-A274",
+   "description": "N2D AMD Instance Ram running in Johannesburg",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "RAM",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "africa-south1"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "GiBy.h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 4055000
+        }
+       }
+      ],
+      "usageUnitDescription": "gibibyte hour",
+      "baseUnit": "By.s",
+      "baseUnitDescription": "byte second",
+      "baseUnitConversionFactor": 3865470566400
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "REGIONAL",
+    "regions": [
+     "africa-south1"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/DC64-21B2-0622",
+   "skuId": "DC64-21B2-0622",
+   "description": "E2 Instance Core running in Johannesburg",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "CPU",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "africa-south1"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 23993370
+        }
+       }
+      ],
+      "usageUnitDescription": "hour",
+      "baseUnit": "s",
+      "baseUnitDescription": "second",
+      "baseUnitConversionFactor": 3600
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "REGIONAL",
+    "regions": [
+     "africa-south1"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/E560-4373-83C8",
+   "skuId": "E560-4373-83C8",
+   "description": "G2 Instance Ram running in Los Angeles",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "RAM",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "us-west2"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "GiBy.h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 3519086
+        }
+       }
+      ],
+      "usageUnitDescription": "gibibyte hour",
+      "baseUnit": "By.s",
+      "baseUnitDescription": "byte second",
+      "baseUnitConversionFactor": 3865470566400
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "REGIONAL",
+    "regions": [
+     "us-west2"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/EE46-3F79-CA9D",
+   "skuId": "EE46-3F79-CA9D",
+   "description": "N2 Instance Core running in Johannesburg",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "CPU",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "africa-south1"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 34773000
+        }
+       }
+      ],
+      "usageUnitDescription": "hour",
+      "baseUnit": "s",
+      "baseUnitDescription": "second",
+      "baseUnitConversionFactor": 3600
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "REGIONAL",
+    "regions": [
+     "africa-south1"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/F81A-966F-28CD",
+   "skuId": "F81A-966F-28CD",
+   "description": "G2 Instance Core running in Los Angeles",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "CPU",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "us-west2"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 30038330
+        }
+       }
+      ],
+      "usageUnitDescription": "hour",
+      "baseUnit": "s",
+      "baseUnitDescription": "second",
+      "baseUnitConversionFactor": 3600
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "REGIONAL",
+    "regions": [
+     "us-west2"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/FE0B-E0C0-0034",
+   "skuId": "FE0B-E0C0-0034",
+   "description": "N1 Predefined Instance Core running in Johannesburg",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "N1Standard",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "africa-south1"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 34773000
+        }
+       }
+      ],
+      "usageUnitDescription": "hour",
+      "baseUnit": "s",
+      "baseUnitDescription": "second",
+      "baseUnitConversionFactor": 3600
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "REGIONAL",
+    "regions": [
+     "africa-south1"
+    ]
+   }
+  }
+ ],
+ "nextPageToken": ""
+}

@@ -1,0 +1,999 @@
+{
+ "skus": [
+  {
+   "name": "services/6F81-5844-456A/skus/0086-8707-C3B1",
+   "skuId": "0086-8707-C3B1",
+   "description": "Network Inter Region Data Transfer Out from Americas to Melbourne",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Network",
+    "resourceGroup": "InterregionEgress",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "us-central1",
+    "australia-southeast2",
+    "us-east1",
+    "us-west1"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "GiBy",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 0
+        }
+       },
+       {
+        "startUsageAmount": 1,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 100000000
+        }
+       }
+      ],
+      "usageUnitDescription": "gibibyte",
+      "baseUnit": "By",
+      "baseUnitDescription": "byte",
+      "baseUnitConversionFactor": 1073741824
+     },
+     "aggregationInfo": {
+      "aggregationLevel": "ACCOUNT",
+      "aggregationInterval": "MONTHLY",
+      "aggregationCount": 1
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "MULTI_REGIONAL",
+    "regions": [
+     "us-central1",
+     "us-east1",
+     "us-west1"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/012A-5DBB-1352",
+   "skuId": "012A-5DBB-1352",
+   "description": "E2 Instance Core running in Netherlands",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "CPU",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "europe-west4"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 24013380
+        }
+       }
+      ],
+      "usageUnitDescription": "hour",
+      "baseUnit": "s",
+      "baseUnitDescription": "second",
+      "baseUnitConversionFactor": 3600
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "REGIONAL",
+    "regions": [
+     "europe-west4"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/01A2-03A9-0E80",
+   "skuId": "01A2-03A9-0E80",
+   "description": "Sole Tenancy Premium for M4Ultramem224 Sole Tenancy Instance Ram running in Americas",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "RAM",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "us-west1",
+    "us-central1",
+    "us-east1"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "GBy.h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 567590
+        }
+       }
+      ],
+      "usageUnitDescription": "gigabyte hour",
+      "baseUnit": "By.s",
+      "baseUnitDescription": "byte second",
+      "baseUnitConversionFactor": 3600000000000
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "MULTI_REGIONAL",
+    "regions": [
+     "us-west1",
+     "us-central1",
+     "us-east1"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/0214-F180-B535",
+   "skuId": "0214-F180-B535",
+   "description": "N4 Instance Core running in Netherlands",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "CPU",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "europe-west4"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 32749500
+        }
+       }
+      ],
+      "usageUnitDescription": "hour",
+      "baseUnit": "s",
+      "baseUnitDescription": "second",
+      "baseUnitConversionFactor": 3600
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "REGIONAL",
+    "regions": [
+     "europe-west4"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/039F-D0DA-4055",
+   "skuId": "039F-D0DA-4055",
+   "description": "Nvidia Tesla A100 GPU running in Americas",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "GPU",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "us-central1",
+    "us-east1",
+    "us-west1"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "2",
+         "nanos": 933908000
+        }
+       }
+      ],
+      "usageUnitDescription": "hour",
+      "baseUnit": "s",
+      "baseUnitDescription": "second",
+      "baseUnitConversionFactor": 3600
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "MULTI_REGIONAL",
+    "regions": [
+     "us-central1",
+     "us-east1",
+     "us-west1"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/0450-45CE-C078",
+   "skuId": "0450-45CE-C078",
+   "description": "N2D AMD Instance Core running in Netherlands",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "CPU",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "europe-west4"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 30278000
+        }
+       }
+      ],
+      "usageUnitDescription": "hour",
+      "baseUnit": "s",
+      "baseUnitDescription": "second",
+      "baseUnitConversionFactor": 3600
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "REGIONAL",
+    "regions": [
+     "europe-west4"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/04AB-D481-4CDD",
+   "skuId": "04AB-D481-4CDD",
+   "description": "N2 Sole Tenancy Instance Core running in Americas",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "CPU",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "us-central1",
+    "us-east1",
+    "us-west1"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 31611000
+        }
+       }
+      ],
+      "usageUnitDescription": "hour",
+      "baseUnit": "s",
+      "baseUnitDescription": "second",
+      "baseUnitConversionFactor": 3600
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "MULTI_REGIONAL",
+    "regions": [
+     "us-central1",
+     "us-east1",
+     "us-west1"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/0BF8-622D-CDF7",
+   "skuId": "0BF8-622D-CDF7",
+   "description": "Nvidia Tesla A100 GPU attached to DWS Defined Duration VMs running in Americas",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "GPU",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "us-central1",
+    "us-east1",
+    "us-west1"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "1",
+         "nanos": 936378800
+        }
+       }
+      ],
+      "usageUnitDescription": "hour",
+      "baseUnit": "s",
+      "baseUnitDescription": "second",
+      "baseUnitConversionFactor": 3600
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "MULTI_REGIONAL",
+    "regions": [
+     "us-central1",
+     "us-east1",
+     "us-west1"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/18CE-490D-9D70",
+   "skuId": "18CE-490D-9D70",
+   "description": "Nvidia Tesla T4 GPU attached to DWS Defined Duration VMs running in Netherlands",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "GPU",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "europe-west4"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 367500000
+        }
+       }
+      ],
+      "usageUnitDescription": "hour",
+      "baseUnit": "s",
+      "baseUnitDescription": "second",
+      "baseUnitConversionFactor": 3600
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "REGIONAL",
+    "regions": [
+     "europe-west4"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/19B3-529B-52CC",
+   "skuId": "19B3-529B-52CC",
+   "description": "N4D Instance Ram running in Iowa",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "RAM",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "us-central1"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "GiBy.h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 3310000
+        }
+       }
+      ],
+      "usageUnitDescription": "gibibyte hour",
+      "baseUnit": "By.s",
+      "baseUnitDescription": "byte second",
+      "baseUnitConversionFactor": 3865470566400
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "REGIONAL",
+    "regions": [
+     "us-central1"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/1A25-07A3-AB6D",
+   "skuId": "1A25-07A3-AB6D",
+   "description": "Nvidia Tesla T4 GPU attached to Spot Preemptible VMs running in Americas",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "GPU",
+    "usageType": "Preemptible"
+   },
+   "serviceRegions": [
+    "us-central1",
+    "us-east1",
+    "us-west1"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 210000000
+        }
+       }
+      ],
+      "usageUnitDescription": "hour",
+      "baseUnit": "s",
+      "baseUnitDescription": "second",
+      "baseUnitConversionFactor": 3600
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "MULTI_REGIONAL",
+    "regions": [
+     "us-central1",
+     "us-east1",
+     "us-west1"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/1C3C-9EBD-240F",
+   "skuId": "1C3C-9EBD-240F",
+   "description": "N4 Instance Core running in Americas",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "CPU",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "us-central1",
+    "us-east1",
+    "us-west1"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 31190000
+        }
+       }
+      ],
+      "usageUnitDescription": "hour",
+      "baseUnit": "s",
+      "baseUnitDescription": "second",
+      "baseUnitConversionFactor": 3600
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "MULTI_REGIONAL",
+    "regions": [
+     "us-central1",
+     "us-east1",
+     "us-west1"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/2013-37B4-22EA",
+   "skuId": "2013-37B4-22EA",
+   "description": "Reserved Nvidia Tesla A100 GPU in Americas",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "GPU",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "us-central1",
+    "us-east1",
+    "us-west1"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 0
+        }
+       }
+      ],
+      "usageUnitDescription": "hour",
+      "baseUnit": "s",
+      "baseUnitDescription": "second",
+      "baseUnitConversionFactor": 3600
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "MULTI_REGIONAL",
+    "regions": [
+     "us-central1",
+     "us-east1",
+     "us-west1"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/2390-DCAF-DA38",
+   "skuId": "2390-DCAF-DA38",
+   "description": "A2 Instance Ram running in Americas",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "RAM",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "us-central1",
+    "us-east1",
+    "us-west1"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "GiBy.h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 4237000
+        }
+       }
+      ],
+      "usageUnitDescription": "gibibyte hour",
+      "baseUnit": "By.s",
+      "baseUnitDescription": "byte second",
+      "baseUnitConversionFactor": 3865470566400
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "MULTI_REGIONAL",
+    "regions": [
+     "us-central1",
+     "us-east1",
+     "us-west1"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/2856-91B1-406A",
+   "skuId": "2856-91B1-406A",
+   "description": "Spot Preemptible N2 Instance Core running in Americas",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "CPU",
+    "usageType": "Preemptible"
+   },
+   "serviceRegions": [
+    "us-central1",
+    "us-east1",
+    "us-west1"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 18960000
+        }
+       }
+      ],
+      "usageUnitDescription": "hour",
+      "baseUnit": "s",
+      "baseUnitDescription": "second",
+      "baseUnitConversionFactor": 3600
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "MULTI_REGIONAL",
+    "regions": [
+     "us-central1",
+     "us-east1",
+     "us-west1"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/2922-40C5-B19F",
+   "skuId": "2922-40C5-B19F",
+   "description": "A2 Instance Core running in Americas",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "CPU",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "us-central1",
+    "us-east1",
+    "us-west1"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 31611000
+        }
+       }
+      ],
+      "usageUnitDescription": "hour",
+      "baseUnit": "s",
+      "baseUnitDescription": "second",
+      "baseUnitConversionFactor": 3600
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "MULTI_REGIONAL",
+    "regions": [
+     "us-central1",
+     "us-east1",
+     "us-west1"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/2BC4-B10A-2F24",
+   "skuId": "2BC4-B10A-2F24",
+   "description": "N4 Custom Extended Instance Ram running in Americas",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "RAM",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "us-central1",
+    "us-east1",
+    "us-west1"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "GiBy.h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 8745975
+        }
+       }
+      ],
+      "usageUnitDescription": "gibibyte hour",
+      "baseUnit": "By.s",
+      "baseUnitDescription": "byte second",
+      "baseUnitConversionFactor": 3865470566400
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "MULTI_REGIONAL",
+    "regions": [
+     "us-central1",
+     "us-east1",
+     "us-west1"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/2E27-4F75-95CD",
+   "skuId": "2E27-4F75-95CD",
+   "description": "N1 Predefined Instance Core running in Americas",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "N1Standard",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "us-central1",
+    "us-east1",
+    "us-west1"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 31611000
+        }
+       }
+      ],
+      "usageUnitDescription": "hour",
+      "baseUnit": "s",
+      "baseUnitDescription": "second",
+      "baseUnitConversionFactor": 3600
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "MULTI_REGIONAL",
+    "regions": [
+     "us-central1",
+     "us-east1",
+     "us-west1"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/3213-F150-1ADA",
+   "skuId": "3213-F150-1ADA",
+   "description": "Reserved A2 Ram in Americas",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "RAM",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "us-central1",
+    "us-east1",
+    "us-west1"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "GiBy.h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 0
+        }
+       }
+      ],
+      "usageUnitDescription": "gibibyte hour",
+      "baseUnit": "By.s",
+      "baseUnitDescription": "byte second",
+      "baseUnitConversionFactor": 3865470566400
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "MULTI_REGIONAL",
+    "regions": [
+     "us-central1",
+     "us-east1",
+     "us-west1"
+    ]
+   }
+  },
+  {
+   "name": "services/6F81-5844-456A/skus/36D5-78B0-A4D9",
+   "skuId": "36D5-78B0-A4D9",
+   "description": "N4 Instance Ram running in Americas",
+   "category": {
+    "serviceDisplayName": "Compute Engine",
+    "resourceFamily": "Compute",
+    "resourceGroup": "RAM",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "us-central1",
+    "us-east1",
+    "us-west1"
+   ],
+   "pricingInfo": [
+    {
+     "summary": "",
+     "pricingExpression": {
+      "usageUnit": "GiBy.h",
+      "displayQuantity": 1,
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 3540000
+        }
+       }
+      ],
+      "usageUnitDescription": "gibibyte hour",
+      "baseUnit": "By.s",
+      "baseUnitDescription": "byte second",
+      "baseUnitConversionFactor": 3865470566400
+     },
+     "currencyConversionRate": 1,
+     "effectiveTime": "2026-12-11T08:00:00Z"
+    }
+   ],
+   "serviceProviderName": "Google",
+   "geoTaxonomy": {
+    "type": "MULTI_REGIONAL",
+    "regions": [
+     "us-central1",
+     "us-east1",
+     "us-west1"
+    ]
+   }
+  }
+ ],
+ "nextPageToken": "MjA="
+}

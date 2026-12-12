@@ -87,6 +87,27 @@ def _no_price_page_is_fetched(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _no_gcp_key_and_no_google(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test finds the developer's GCP key, exported or in a project's .env, and none
+    reaches Google's catalog. One that needs a key sets GCP_PRICING_API_KEY or saves
+    one; one that walks the catalog passes its own client."""
+    import httpx
+
+    from iterate.config import Settings
+
+    monkeypatch.delenv("GCP_PRICING_API_KEY", raising=False)
+    monkeypatch.setattr("iterate.core.prices.get_settings", lambda: Settings(_env_file=None))
+
+    def refused(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(418, json={"error": {"message": f"no test reaches {request.url}"}})
+
+    monkeypatch.setattr(
+        "iterate.core.prices._gcp_client",
+        lambda timeout: httpx.Client(transport=httpx.MockTransport(refused)),
+    )
+
+
+@pytest.fixture(autouse=True)
 def _no_wait_before_a_record_is_asked_again(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("iterate.core.prompt_runtime._SECOND_ASK_WAIT", 0.0)
 

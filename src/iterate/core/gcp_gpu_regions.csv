@@ -1,0 +1,8 @@
+# The regions where Google offers each GPU of gcp_shapes.csv, from Google's GPU regions and zones page, read 2026-12-12:
+#   https://docs.cloud.google.com/compute/docs/gpus/gpu-regions-zones
+# A region is listed when one of its zones offers the GPU: T4 on N1, L4 on G2, A100 40GB on A2 Standard.
+# Google's catalog lists a GPU rate in many regions that do not offer that GPU, so a rate alone does not build a box.
+gpu,regions
+T4,asia-east1 asia-east2 asia-northeast1 asia-northeast3 asia-south1 asia-southeast1 asia-southeast2 australia-southeast1 europe-central2 europe-west1 europe-west2 europe-west3 europe-west4 me-west1 northamerica-northeast1 southamerica-east1 us-central1 us-east1 us-east4 us-west1 us-west2 us-west3 us-west4
+L4,asia-east1 asia-northeast1 asia-northeast3 asia-south1 asia-southeast1 europe-west1 europe-west2 europe-west3 europe-west4 europe-west6 me-central2 northamerica-northeast1 northamerica-northeast2 us-central1 us-east1 us-east4 us-west1 us-west4
+A100,asia-northeast1 asia-northeast3 asia-southeast1 europe-west4 me-west1 us-central1 us-east1 us-west1 us-west3 us-west4

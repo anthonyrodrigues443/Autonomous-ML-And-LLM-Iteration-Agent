@@ -34,8 +34,20 @@ if TYPE_CHECKING:
 # The flat keys `load_user_config` returns; load ignores any other. The tables are read
 # by `load_prompt_settings`.
 PERSISTED_KEYS = frozenset(
-    {"backend", "model", "base_url", "api_key", "e2b_api_key", "compute", "install"}
+    {
+        "backend",
+        "model",
+        "base_url",
+        "api_key",
+        "e2b_api_key",
+        "compute",
+        "install",
+        "gcp_pricing_api_key",
+    }
 )
+# The key `iterate prices refresh` reads Google's price catalog with. Setup asks for it
+# apart from the rest, so a save that leaves it out keeps the one saved.
+GCP_PRICING_KEY = "gcp_pricing_api_key"
 # The harness. Kept at the top level, where every version before v0.7 reads them; a
 # [harness] table written by hand is read too, and wins.
 HARNESS_KEYS = ("backend", "model", "base_url", "api_key")
@@ -182,18 +194,29 @@ def save_user_config(
     *,
     allowed: Iterable[str] | _Keep | None = KEEP,
     providers: Mapping[str, SavedProvider] | _Keep = KEEP,
+    keep_gcp: bool = True,
 ) -> Path:
     """Write the recognized, non-empty values to the config file, readable by its
     owner only. ``allowed`` as None saves no list, so each run names its own provider.
-    Either one left out keeps what the file holds."""
+    Either one left out keeps what the file holds, and so do values that leave out the
+    GCP pricing key, unless ``keep_gcp`` is False."""
     listed = load_prompt_settings().allowed if isinstance(allowed, _Keep) else allowed
     entries = load_saved_providers() if isinstance(providers, _Keep) else providers
     kept = {k: v for k, v in values.items() if k in PERSISTED_KEYS and v not in (None, "")}
+    if GCP_PRICING_KEY not in kept and keep_gcp and (saved := _saved_gcp_key()):
+        kept[GCP_PRICING_KEY] = saved
     # Every plain key comes before the first table, or it would belong to that table.
     lines = ["# the harness: the model that runs the loop"]
     lines += [_toml_line(k, kept[k]) for k in HARNESS_KEYS if k in kept]
     lines += ["", "# where generated code runs"]
-    lines += [_toml_line(k, kept[k]) for k in sorted(kept) if k not in HARNESS_KEYS]
+    lines += [
+        _toml_line(k, kept[k])
+        for k in sorted(kept)
+        if k not in HARNESS_KEYS and k != GCP_PRICING_KEY
+    ]
+    if GCP_PRICING_KEY in kept:
+        lines += ["", "# live GCP machine prices: the key Google's price catalog is read with"]
+        lines += [_toml_line(GCP_PRICING_KEY, kept[GCP_PRICING_KEY])]
     if listed is not None:
         names = ", ".join(_quoted(n) for n in _names(listed))
         lines += [
@@ -214,6 +237,15 @@ def save_user_config(
     path = config_path()
     _write_owner_only(path, text)
     return path
+
+
+def _saved_gcp_key() -> str | None:
+    """The GCP pricing key the file holds, or None, also when the file is not TOML."""
+    try:
+        saved = _read().get(GCP_PRICING_KEY)
+    except ConfigError:
+        return None
+    return str(saved) if saved and not isinstance(saved, dict) else None
 
 
 def _provider(name: str, entry: dict[str, Any]) -> SavedProvider:
@@ -300,6 +332,7 @@ def _toml_line(key: str, value: Any) -> str:
 
 
 __all__ = [
+    "GCP_PRICING_KEY",
     "HARNESS_KEYS",
     "KEEP",
     "PERSISTED_KEYS",

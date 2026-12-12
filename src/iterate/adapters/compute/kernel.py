@@ -48,6 +48,7 @@ KERNEL_SECRETS = frozenset(
         "DEEPSEEK_API_KEY",
         "OPENAI_API_KEY",
         "ANTHROPIC_API_KEY",
+        "GCP_PRICING_API_KEY",
         "NOTION_API_KEY",
         "SLACK_WEBHOOK_URL",
         "LANGFUSE_PUBLIC_KEY",
