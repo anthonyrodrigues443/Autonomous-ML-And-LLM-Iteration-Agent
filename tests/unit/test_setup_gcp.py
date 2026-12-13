@@ -556,7 +556,7 @@ def test_a_first_prices_refresh_on_a_terminal_asks_setup_first_and_reads_its_key
     monkeypatch.setattr(sys, "stdin", _Terminal())
     monkeypatch.setattr(sys, "stdout", out)
     monkeypatch.setattr(os, "tcgetpgrp", lambda fd: os.getpgrp())
-    answers = ["ollama", "", "local", "any", KEY]
+    answers = ["ollama", "", "local", "any", KEY, ""]
     asked: list[str] = []
 
     def prompt(text: str, default: Any = None, **kwargs: Any) -> str:
@@ -570,13 +570,14 @@ def test_a_first_prices_refresh_on_a_terminal_asks_setup_first_and_reads_its_key
     monkeypatch.setattr(
         prices,
         "refresh",
-        lambda cloud, region, *, log: refreshed.append((cloud, region, prices.gcp_key())),
+        lambda cloud, region, *, log, **kw: refreshed.append((cloud, region, prices.gcp_key())),
     )
 
     cli_module.prices_refresh(cloud="gcp", region=None)
 
     assert answers == []
-    assert asked[-1].startswith("GCP API key, for live GCP machine prices")
+    assert asked[-2].startswith("GCP API key, for live GCP machine prices")
+    assert asked[-1].startswith("Cloud you serve models on")
     assert len(seen) == 1
     assert refreshed == [("gcp", None, (KEY, "the saved config"))]
     assert "No saved config found" in out.getvalue()

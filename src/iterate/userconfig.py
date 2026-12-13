@@ -43,6 +43,8 @@ PERSISTED_KEYS = frozenset(
         "compute",
         "install",
         "gcp_pricing_api_key",
+        "cloud",
+        "region",
     }
 )
 # The key `iterate prices refresh` reads Google's price catalog with. Setup asks for it
@@ -51,6 +53,7 @@ GCP_PRICING_KEY = "gcp_pricing_api_key"
 # The harness. Kept at the top level, where every version before v0.7 reads them; a
 # [harness] table written by hand is read too, and wins.
 HARNESS_KEYS = ("backend", "model", "base_url", "api_key")
+CLOUD_KEYS = ("cloud", "region")
 _PROVIDER_KEYS = ("api_key", "base_url")
 # Long enough that a draft this old belongs to no save still running.
 _STALE_SECONDS = 60.0
@@ -212,8 +215,11 @@ def save_user_config(
     lines += [
         _toml_line(k, kept[k])
         for k in sorted(kept)
-        if k not in HARNESS_KEYS and k != GCP_PRICING_KEY
+        if k not in HARNESS_KEYS and k not in CLOUD_KEYS and k != GCP_PRICING_KEY
     ]
+    if "cloud" in kept:
+        lines += ["", "# your cloud: a model you host is priced on its machines only"]
+        lines += [_toml_line(k, kept[k]) for k in CLOUD_KEYS if k in kept]
     if GCP_PRICING_KEY in kept:
         lines += ["", "# live GCP machine prices: the key Google's price catalog is read with"]
         lines += [_toml_line(GCP_PRICING_KEY, kept[GCP_PRICING_KEY])]
@@ -332,6 +338,7 @@ def _toml_line(key: str, value: Any) -> str:
 
 
 __all__ = [
+    "CLOUD_KEYS",
     "GCP_PRICING_KEY",
     "HARNESS_KEYS",
     "KEEP",
