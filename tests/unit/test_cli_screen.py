@@ -1366,15 +1366,25 @@ def test_a_pinned_run_prints_what_it_printed_before_but_its_memory_name(
     tests/fixtures/screen as pinned-main-*: the one line that changes names the memory,
     and a run with no list and no target flags gains the hint. A run that pins its model
     and its effort prints what main printed; one that pins the model alone on a paid model
-    under a budget now searches its settings after its probe (pinned-search-*)."""
+    under a budget now searches its settings after its probe (pinned-search-*). A run that
+    reaches its summary ends with the harness's `operating:` line."""
     import re
 
     from iterate.adapters.compute import confine
 
+    def started(loop: dict[str, Any], result: Any) -> None:
+        # The stubbed loop starts no run; the real one hands the tally its run id.
+        loop["operating"].at(result.run_id)
+
     # The golden text was recorded on a machine with a sandbox; CI's Linux has none.
     monkeypatch.setattr(confine, "sandbox_available", lambda: True)
     result, _ = _prompt_run(
-        tmp_path, monkeypatch, extra, env=env, probe_client=_ProbeClient(model="m")
+        tmp_path,
+        monkeypatch,
+        extra,
+        env=env,
+        probe_client=_ProbeClient(model="m"),
+        on_loop=started,
     )
     text = _plain(result.output).replace(str(tmp_path), "<tmp>")
     text = re.sub(r"\d{8}-\d{6}", "<stamp>", text)

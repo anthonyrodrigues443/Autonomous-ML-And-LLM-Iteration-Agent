@@ -115,6 +115,78 @@ def test_archive_memory_db_noop_when_missing(tmp_path: Path) -> None:
     assert _archive_memory_db(tmp_path / "does-not-exist.db") is None
 
 
+def _a_finished_run(db: Path) -> str:
+    """A memory db holding one run that ended at max_iterations; its id."""
+    from iterate.core.memory import SqliteMemory
+
+    memory = SqliteMemory(db)
+    baseline = ExperimentResult(
+        experiment_id="base",
+        metrics=Metrics(values={"f1": 0.5}, primary="f1", direction="maximize"),
+    )
+    run_id = memory.start_run("tabular-model", baseline)
+    memory.finish_run(run_id, "max_iterations")
+    memory.close()
+    return run_id
+
+
+def test_archiving_undoes_a_write_a_dead_run_left_half_done(tmp_path: Path) -> None:
+    """A run killed inside a commit leaves its change in the db file and the way back in
+    a journal beside it. The journal does not move with the db, so the write is undone
+    before the rename: the archive holds the run as it was last saved, not the change that
+    was never saved."""
+    import sqlite3
+    import subprocess
+    import sys
+
+    from iterate.core import operating
+    from iterate.core.memory import SqliteMemory
+
+    db = tmp_path / "memory.db"
+    run_id = _a_finished_run(db)
+    killed_mid_commit = (
+        "import os, sqlite3, sys\n"
+        "conn = sqlite3.connect(sys.argv[1], isolation_level=None)\n"
+        "conn.execute('PRAGMA cache_size=1')\n"
+        "conn.execute('BEGIN IMMEDIATE')\n"
+        "conn.execute(\"UPDATE runs SET stopped_because = 'never-saved'\")\n"
+        "conn.execute('CREATE TABLE filler (x)')\n"
+        "conn.executemany('INSERT INTO filler VALUES (?)', [('x' * 1000,)] * 400)\n"
+        "os._exit(0)\n"
+    )
+    subprocess.run([sys.executable, "-c", killed_mid_commit, str(db)], check=True, timeout=60)
+    journal = db.with_name("memory.db-journal")
+    assert journal.is_file()
+    half = operating.read_run(db)
+    assert isinstance(half, operating.CostError)
+    assert half.kind == "half_written"
+
+    archived = _archive_memory_db(db)
+
+    assert archived is not None
+    assert sorted(path.name for path in tmp_path.iterdir()) == [archived.name]
+    SqliteMemory(db).close()
+    found = operating.read_run(archived)
+    assert isinstance(found, operating.RunCost)
+    assert (found.run_id, found.stopped_because) == (run_id, "max_iterations")
+    conn = sqlite3.connect(archived)
+    assert conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+    assert conn.execute("SELECT name FROM sqlite_master WHERE name = 'filler'").fetchall() == []
+    conn.close()
+
+
+def test_archiving_a_healthy_db_moves_it_byte_for_byte(tmp_path: Path) -> None:
+    db = tmp_path / "memory.db"
+    _a_finished_run(db)
+    before = (db.read_bytes(), db.stat().st_mtime_ns)
+
+    archived = _archive_memory_db(db)
+
+    assert archived is not None
+    assert (archived.read_bytes(), archived.stat().st_mtime_ns) == before
+    assert sorted(path.name for path in tmp_path.iterdir()) == [archived.name]
+
+
 def test_baseline_divergence_warning_threshold(capsys: pytest.CaptureFixture[str]) -> None:
     # Within tolerance — silent.
     _check_baseline_divergence(reported=0.78, measured=0.80)
@@ -669,10 +741,11 @@ def test_think_applies_to_the_coder_only(tmp_path: Path, monkeypatch: pytest.Mon
         ],
     )
     assert result.exit_code == 0, result.stdout
-    # the supervisor must NEVER think (single-tool-call role); only the coder does
-    assert captured["supervisor_client"].think is False
-    assert captured["coder_client"].think is True
-    assert captured["supervisor_client"] is not captured["coder_client"]
+    # the supervisor must NEVER think (single-tool-call role); only the coder does. Each
+    # role holds its own counted wrapper; the client it calls is the wrapper's inner one.
+    assert captured["supervisor_client"].inner.think is False
+    assert captured["coder_client"].inner.think is True
+    assert captured["supervisor_client"].inner is not captured["coder_client"].inner
     # no terminal attached under the test runner -> no interactive controller
     assert captured["controller"] is None
 
@@ -700,8 +773,9 @@ def test_without_think_both_agents_share_one_no_think_client(
         ],
     )
     assert result.exit_code == 0, result.stdout
-    assert captured["coder_client"] is captured["supervisor_client"]  # same instance
-    assert captured["coder_client"].think is False
+    # same instance, inside each role's own counted wrapper
+    assert captured["coder_client"].inner is captured["supervisor_client"].inner
+    assert captured["coder_client"].inner.think is False
 
 
 def test_each_iteration_notebook_is_saved_the_moment_it_finishes(

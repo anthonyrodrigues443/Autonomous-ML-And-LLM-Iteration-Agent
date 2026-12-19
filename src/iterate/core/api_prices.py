@@ -83,6 +83,21 @@ def read(provider: str, model: str, *, client: httpx.Client | None = None) -> Ho
     return _host(provider, model, url, parse(_fetch(url, client), model, url))
 
 
+def unpriced_address(provider: str, base_url: str | None) -> str | None:
+    """Why the provider's page cannot price a model called at ``base_url``: it prices the
+    provider's public host, and a regional or custom one can bill more. None at the public
+    host, or with no address."""
+    from iterate.llm import factory
+
+    public = factory.resolve_base_url(provider, None)
+    if public and base_url and not factory.same_place(base_url, public):
+        return (
+            f"its page prices {factory.shown(public)}, not {factory.shown(base_url)}, "
+            "which can bill more"
+        )
+    return None
+
+
 def _host(provider: str, model: str, url: str, prices: tuple[float, float]) -> Host:
     return Host(
         cloud=provider,
@@ -769,4 +784,5 @@ __all__ = [
     "read_tiers",
     "together_chat",
     "together_thinking",
+    "unpriced_address",
 ]
