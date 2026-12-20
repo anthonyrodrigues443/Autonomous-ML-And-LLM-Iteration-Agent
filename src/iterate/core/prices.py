@@ -1,20 +1,21 @@
 """Live prices: the clouds' own lists, fetched, reduced and cached, with the shipped
 snapshot as the fallback that prints its date.
 
-Three clouds, three truths. AWS publishes its price list per region as a file of some
-300 MB, so it is fetched only by `iterate prices refresh`, streamed line by line and
-reduced on the way to a few kilobytes: on-demand, Linux, shared tenancy, current
-generation. Azure's retail price API is open and small, so it is walked page by page,
-at a refresh or in the background at the start of a run when the cache is a day old;
-it carries no vCPU or memory, so specs are read from the SKU name through Azure's own
-naming convention. GCP's Cloud Billing catalog needs a free API key and gives a rate per
-vCPU, per GB of memory and per GPU, so each machine is built from a shapes table shipped
-with the package; it is walked by `iterate prices refresh` only, never in the background,
-since the whole walk measured 26 seconds and 45 MB on 2026-12-12. With no key the
-shipped GCP rows stand. timm's published benchmark table gives every network's size at
-batch 1 and is fetched the same way. Nothing here asks a model anything; every row keeps
-its source and the day it was read, and `load` says per cloud whether the Pricer is
-reading a refreshed list or the shipped one.
+Three clouds, three truths, each fetched by `iterate prices refresh` and in the
+background at the start of a run once its cache is a day old. AWS publishes its price
+list per region as a file of some 300 MB, streamed line by line and reduced on the way
+to a few kilobytes: on-demand, Linux, shared tenancy, current generation. Azure's retail
+price API is open and small, so it is walked page by page, in a thread at the start of a
+run; it carries no vCPU or memory, so specs are read from the SKU name through Azure's
+own naming convention. GCP's Cloud Billing catalog needs a free API key and gives a rate
+per vCPU, per GB of memory and per GPU, so each machine is built from a shapes table
+shipped with the package. With no key the shipped GCP rows stand. At the start of a run
+GCP's catalog and AWS's file are fetched in one child process at the lowest priority, so
+AWS's reduce, which parses the whole file, yields to the run's own work. timm's published
+benchmark table gives every network's size at batch 1 and is fetched by the command only.
+Nothing here asks a model anything; every row keeps its source and the day it was read,
+and `load` says per cloud whether the Pricer is reading a refreshed list or the shipped
+one.
 """
 
 from __future__ import annotations
@@ -23,6 +24,8 @@ import csv
 import json
 import os
 import re
+import subprocess
+import sys
 import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -318,6 +321,33 @@ def load(clouds: Sequence[str] | None = None, region: str | None = None) -> Pric
                 kind="shipped", date=base.read_on(cloud), region=DEFAULT_REGIONS[cloud]
             )
     return base.model_copy(update={"hosts": hosts, "sources": sources})
+
+
+def reread(
+    clouds: Sequence[str] | None = None, region: str | None = None
+) -> Callable[[], Prices | None]:
+    """`load` for one run's clouds and region, read again only when a refresh has replaced
+    one of their caches: the table on the first call and on the first call after each
+    replacement, None on the calls between, which cost a stat per cloud."""
+    seen: list[tuple[tuple[int, int, int] | None, ...]] = []
+
+    def changed() -> Prices | None:
+        wanted = clouds or DEFAULT_CLOUDS
+        now = tuple(_stamp(cache_path(cloud, region_for(cloud, region))) for cloud in wanted)
+        if seen and seen[0] == now:
+            return None
+        seen[:] = [now]
+        return load(clouds, region)
+
+    return changed
+
+
+def _stamp(path: Path) -> tuple[int, int, int] | None:
+    try:
+        found = path.stat()
+    except OSError:
+        return None
+    return found.st_ino, found.st_size, found.st_mtime_ns
 
 
 # ─── the cache ───────────────────────────────────────────────────────────
@@ -881,8 +911,7 @@ def refresh_gcp(
     log: Log = _quiet,
 ) -> Path:
     """Walk Google's catalog of Compute Engine SKUs and price the shapes table for the
-    region. The key goes in a header only, so no URL, log line, error or cache holds it.
-    By command only: the whole walk measured 26 seconds and 45 MB on 2026-12-12."""
+    region. The key goes in a header only, so no URL, log line, error or cache holds it."""
     where = region_for("gcp", region)
     if not key:
         raise ValueError(f"gcp {where}: no key; {GCP_LIVE_HOW}")
@@ -930,6 +959,72 @@ def check_gcp_key(key: str, *, client: httpx.Client | None = None) -> KeyCheck:
     if response.status_code != 200:
         return KeyCheck("unreachable", f"Google's catalog answered HTTP {response.status_code}")
     return KeyCheck("ok")
+
+
+# ─── GCP and AWS at the start of a run: a child process at the lowest priority ──
+
+_DOWNLOAD = {"gcp": "about 45 MB", "aws": "about 300 MB"}
+# Lowered in the child before it imports anything: a preexec_fn is not safe in a process
+# that runs threads, as a run does.
+_LOWEST_PRIORITY = "import os\nif hasattr(os, 'nice'):\n    os.nice(19)\n"
+_REFRESH = "import sys\nfrom iterate.core import prices\nprices._refresh_in_child(sys.argv[1:])\n"
+
+
+def refresh_aws_and_gcp_in_background(
+    clouds: Sequence[str] | None, region: str | None, *, log: Log = _quiet
+) -> subprocess.Popen[bytes] | None:
+    """Started at the top of a run, beside Azure's thread: GCP's catalog and AWS's file,
+    for the clouds the run prices on, each whose cache for the region is a day old or
+    missing, GCP only with a key. One child process fetches them in turn at the lowest
+    priority, since AWS's reduce parses the whole file and a thread here could not be set
+    below the run's own work. Its output goes nowhere and a failure leaves what was
+    cached. The run never waits for it, and a run that ends first leaves it to finish, so
+    the next run reads what it fetched. ``log`` hears one line for each list it fetches.
+    None when there is nothing to fetch or the child could not start."""
+    jobs: list[tuple[str, str]] = []
+    for cloud in ("gcp", "aws"):
+        where = region_for(cloud, region)
+        if cloud not in (clouds or DEFAULT_CLOUDS) or not is_stale(cloud, where):
+            continue
+        if cloud == "gcp" and gcp_key()[0] is None:
+            continue
+        jobs.append((cloud, where))
+    if not jobs:
+        return None
+    child = _start_refresh(jobs)
+    if child is not None:
+        for cloud, where in jobs:
+            log(f"prices: fetching the {cloud} {where} list in the background, {_DOWNLOAD[cloud]}")
+    return child
+
+
+def _start_refresh(jobs: Sequence[tuple[str, str]]) -> subprocess.Popen[bytes] | None:
+    # -P keeps the working folder off the child's import path, so a folder there named
+    # iterate cannot stand in for the package.
+    argv = [sys.executable, "-P", "-c", _LOWEST_PRIORITY + _REFRESH]
+    try:
+        return subprocess.Popen(
+            [*argv, *(f"{cloud}:{where}" for cloud, where in jobs)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        return None
+
+
+def _refresh_in_child(jobs: Sequence[str]) -> None:
+    """What the child runs: each ``cloud:region`` in turn, GCP with the key `gcp_key`
+    finds, a failure leaving that list's cache as it was and the next list still fetched."""
+    for job in jobs:
+        cloud, _, region = job.partition(":")
+        try:
+            if cloud == "aws":
+                refresh_aws(region)
+            elif cloud == "gcp" and (key := gcp_key()[0]) is not None:
+                refresh_gcp(region, key=key)
+        except Exception:
+            continue
 
 
 # ─── timm: every network's size at batch 1 ───────────────────────────────
@@ -1161,11 +1256,13 @@ __all__ = [
     "reduce_timm",
     "refresh",
     "refresh_aws",
+    "refresh_aws_and_gcp_in_background",
     "refresh_azure",
     "refresh_azure_in_background",
     "refresh_gcp",
     "refresh_timm",
     "region_for",
+    "reread",
     "saved_cloud",
     "shipped",
     "timm_sizes",

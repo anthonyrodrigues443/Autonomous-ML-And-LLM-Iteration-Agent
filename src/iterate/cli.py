@@ -1730,8 +1730,9 @@ def run(
 
     # ─── The serving budget as a wall: the baseline itself has to fit ──────
     # Built here because the refusal below needs it, and kept for the loop and the end
-    # of the run, so every price this run quotes comes from the same table. Above the
-    # archive and the folder, like every other refusal.
+    # of the run, so every price this run quotes comes from the same table, its machine
+    # rows read again when a refresh lands. Above the archive and the folder, like every
+    # other refusal.
     from iterate.core import serving as serving_mod
 
     wall_family = "vision" if prepared is not None else "prompt" if task is not None else "tabular"
@@ -2058,12 +2059,17 @@ def run(
     # ─── The run folder, from here on ──────────────────────────────────────
     # Below every refusal, like the archive: a run that cannot start makes no folder.
     _ignore_run_folder(Path(settings.iterate_runs_dir))
-    # Azure's price list is small enough to fetch while the run works; AWS's is 300 MB and
-    # only `iterate prices refresh` fetches it. Silent, daemon, never blocks.
-    if clouds is not None and "azure" in clouds:
-        from iterate.core import prices as prices_mod
+    # A price list a day old is fetched while the run works, and priced from once it
+    # lands: Azure's small one in a silent thread, GCP's and AWS's in a child process at
+    # the lowest priority, with one line each, for a run that may serve a model on a
+    # machine: an API model is priced on no cloud. Never blocks.
+    from iterate.core import prices as prices_mod
 
+    if clouds is not None and "azure" in clouds:
         prices_mod.refresh_azure_in_background(region)
+    served_by = {wall_provider, *(pair.model.asking.under_test.name for pair in switch_pool)}
+    if wall_family != "prompt" or "ollama" in served_by:
+        prices_mod.refresh_aws_and_gcp_in_background(clouds, region, log=_dim)
 
     # ─── LLM clients + memory ──────────────────────────────────────────────
     # The metric is resolved BEFORE the target is built, since every role is
@@ -3994,6 +4000,7 @@ def _screen_free(
     record costs, and the tuning budget at its share. Every refusal a run that picks can
     earn before a paid call is made here, and the line naming who gets records ends it."""
     from iterate.core import api_prices, candidates, serving
+    from iterate.core import prices as prices_mod
     from iterate.llm import factory
 
     names = ", ".join(p.name for p in screen.providers)
@@ -4065,6 +4072,7 @@ def _screen_free(
         requests_per_hour=requests_per_hour,
         prices=prices.model_copy(update={"api_models": rows}),
         budget=serving_budget,
+        reread=prices_mod.reread(clouds, region),
     )
     free = _FreeScreen(screen, found, seats, wall, records, _typical_record(records))
     if serving_budget is not None:
@@ -6112,7 +6120,9 @@ def _v0_serving(
         facts = serving.baseline_facts(
             "prompt", provider=provider, model=model, prompt_chars=prompt_chars, probe=probe
         )
-        profile = serving.profile(facts, wall.requests_per_hour, wall.prices, budget=wall.budget)
+        profile = serving.profile(
+            facts, wall.requests_per_hour, wall.prices_now(), budget=wall.budget
+        )
     except Exception:
         return None
     if profile.chosen is None:
@@ -8748,10 +8758,12 @@ def _build_wall(
     api_row: Host | None = None,
     more_rows: Sequence[Host] = (),
 ) -> Wall:
-    """The one price table this run quotes from, with the budget on it when one was given,
-    and the reading of a finished experiment that the loop and the end of the run share.
-    A prompt run's model is priced only by ``api_row``, read live from its provider, and
-    each other model the loop may switch to by its own row in ``more_rows``."""
+    """The one price table this run quotes from, its machine rows read again when a
+    refresh lands, with the budget on it when one was given, and the reading of a
+    finished experiment that the loop and the end of the run share. A prompt run's model
+    is priced only by ``api_row``, read live from its provider, and each other model the
+    loop may switch to by its own row in ``more_rows``."""
+    from iterate.core import prices as prices_mod
     from iterate.core import serving
 
     prices = serving.load_prices(clouds, region)
@@ -8772,6 +8784,7 @@ def _build_wall(
             model=model,
             prompt_chars=prompt_chars,
         ),
+        reread=prices_mod.reread(clouds, region),
     )
 
 
@@ -10395,7 +10408,7 @@ def _serving_profile(
         return None
     try:
         facts = wall.facts_of(best)
-        prices = wall.prices
+        prices = wall.prices_now()
         priced = serving.profile(facts, wall.requests_per_hour, prices, budget=wall.budget)
         on_a_machine = priced.chosen is not None and priced.chosen.host.kind != "api"
         if region is not None and (on_a_machine or not region_saved):
