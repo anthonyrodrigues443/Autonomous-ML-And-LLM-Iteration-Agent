@@ -379,8 +379,10 @@ class Supervisor:
                         banked_nudged,
                     )
                     banked_nudged = True
-                elif lost_reason := _recommissions_a_measured_lost_technique(
-                    decision.brief, history, carried_best
+                elif not self._family.startswith("prompt") and (
+                    lost_reason := _recommissions_a_measured_lost_technique(
+                        decision.brief, history, carried_best
+                    )
                 ):
                     violation = (
                         f"measured-lost re-brief — {lost_reason}",
@@ -1229,19 +1231,28 @@ _ASSIGN_TARGET = re.compile(r"\s*([A-Za-z_]\w*)\s*(?:\[[^\]]*\])?\s*=[^=]")
 _FIT_MUTATION = re.compile(r"\s*([A-Za-z_]\w*)\s*\.\s*fit\b")
 
 
-def submit_path_code(code: str) -> str:
+def submit_path_code(code: str, *, from_write: bool = False) -> str:
     """A backward slice of the carried code from its LAST predictions write: only
     lines that assign (or fit) something the submission transitively depends on.
     The whole-code component list credited null probes to the banked pipeline in a
     live run (PowerTransformer, measured a no-op and excluded from the submission,
-    still showed in the 'used:' facts and steered the next brief)."""
+    still showed in the 'used:' facts and steered the next brief). With from_write
+    the slice starts only at a to_csv line and the file name's words do not seed it,
+    so a closing print or a probe's `predictions` variable cannot start it; with no
+    such line it is empty."""
     lines = code.splitlines()
     write_idx = next(
-        (i for i in range(len(lines) - 1, -1, -1) if "predictions.csv" in lines[i]), None
+        (
+            i
+            for i in range(len(lines) - 1, -1, -1)
+            if "predictions.csv" in lines[i] and (not from_write or "to_csv" in lines[i])
+        ),
+        None,
     )
     if write_idx is None:
-        return code
-    needed = set(_IDENT.findall(lines[write_idx]))
+        return "" if from_write else code
+    anchor = lines[write_idx]
+    needed = set(_IDENT.findall(anchor.replace("predictions.csv", "") if from_write else anchor))
     sliced = [lines[write_idx]]
     for i in range(write_idx - 1, -1, -1):
         line = lines[i]
@@ -1260,6 +1271,15 @@ def _submit_components(code: str) -> list[str]:
     the slice is unparseable (multi-line statements defeat line slicing)."""
     components = codegen.components_used(submit_path_code(code))
     return components if components else codegen.components_used(code)
+
+
+def _held_by_best(code: str) -> str:
+    """What the best's final submission uses, lower-cased: its estimator with its
+    arguments, and the classes on the lines its predictions file is written from,
+    when that slice parses. Never the whole-code fallback, which would credit a
+    probe the submission does not use."""
+    used = codegen.components_used(submit_path_code(code, from_write=True))
+    return _neutralize_hgb(" ".join([_carried_config(code) or "", *used]).lower())
 
 
 _PROBA_ASSIGN = re.compile(r"^\s*(\w+)\s*=.*predict_proba")
@@ -1506,15 +1526,17 @@ def _recommissions_a_measured_lost_technique(
     both the move and a prior experiment's HYPOTHESIS (its brief) — hypothesis, not
     code, because every session's code contains the carried pipeline's markers.
     Only strictly-losing priors count: re-refining the winning technique stays
-    legitimate."""
+    legitimate, so a marker the best's own submission holds is skipped."""
     if carried is None or carried.result is None or carried.result.metrics is None:
         return None
     best = carried.result.metrics.primary_value
     minimize = carried.result.metrics.direction == "minimize"
     move = _technique_mentions(brief)
+    best_code = carried.candidate.changes.get("code")
+    held = _held_by_best(best_code) if isinstance(best_code, str) else ""
     for markers in _LEVER_MARKERS.values():
         for marker in markers:
-            if marker not in move:
+            if marker not in move or marker in held:
                 continue
             for exp in reversed(history):
                 if exp is carried or exp.result is None or exp.result.metrics is None:

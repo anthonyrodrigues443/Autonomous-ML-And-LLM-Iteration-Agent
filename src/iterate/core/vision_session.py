@@ -748,7 +748,7 @@ def _ipython() -> Any:
         from IPython.core.getipython import get_ipython
     except ImportError:
         return None
-    return get_ipython()  # type: ignore[no-untyped-call]
+    return get_ipython()  # type: ignore[no-untyped-call, unused-ignore]
 
 
 # ─── shapes the helpers accept ───

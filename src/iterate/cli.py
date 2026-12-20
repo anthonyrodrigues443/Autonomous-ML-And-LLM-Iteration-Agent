@@ -10434,6 +10434,18 @@ def _candidate_model(candidate: Candidate) -> str:
     return candidate.description or "generated code"
 
 
+def _trained(exp: Experiment) -> str:
+    """The network an image try's submitted recipe trained, to print beside a title that
+    can name another one; "" for a table or prompt try."""
+    from iterate.core import vision_levers as vl
+
+    recipe = vl.recipe_of(exp)
+    if not (name := vl.model_name(recipe)):
+        return ""
+    size = recipe.get("image_size")
+    return escape(f" (trained: {name} at {size} px)" if size else f" (trained: {name})")
+
+
 def _resolve_setup(
     *,
     dataset: Any,
@@ -10549,9 +10561,20 @@ def _save_best_model(
     score = best_result.metrics.primary_value if best_result.metrics else None
     path.parent.mkdir(parents=True, exist_ok=True)  # the run dir (the code path skips save_model)
 
+    model, params = spec.get("model"), spec.get("params", {})
     recipe: dict[str, Any] = {}
     if network is not None:
+        from iterate.core import vision_levers as vl
+        from iterate.targets.dl import Recipe
+
         recipe = {"recipe": spec.get("recipe")}
+        submitted = vl.recipe_of(best)
+        settings = (
+            {f.name for f in dataclasses.fields(Recipe)}
+            | {k for keys in vl.MODEL_FIELDS.values() for k in keys}
+        ) - {"backbone"}
+        model = vl.model_name(submitted) or None
+        params = {k: v for k, v in submitted.items() if k in settings}
         artifact = saved_model.deliver(network, path, sha256=_recorded_network(best_result))
         if artifact is not None:
             load_hint = (
@@ -10583,8 +10606,8 @@ def _save_best_model(
         json.dumps(
             {
                 "run_id": result.run_id,
-                "model": spec.get("model"),
-                "params": spec.get("params", {}),
+                "model": model,
+                "params": params,
                 **recipe,
                 "code": spec.get("code"),
                 "description": best.candidate.description,
@@ -10939,7 +10962,7 @@ def _render_summary(
         table.add_row("base", "baseline", f"{baseline_score:.4f}", "—")
 
     for exp in result.history:
-        model_name = _candidate_model(exp.candidate)
+        model_name = _candidate_model(exp.candidate) + _trained(exp)
         if exp.id == best_id:
             model_name += "  [bold green]← best[/bold green]"
         else:
@@ -10992,7 +11015,7 @@ def _render_summary(
             else 0.0
         )
         console.print(
-            f"[bold]best:[/bold] {result.best.candidate.description} "
+            f"[bold]best:[/bold] {result.best.candidate.description}{_trained(result.best)} "
             f"({metric}={result.best.result.metrics.primary_value:.4f}, "
             f"{improvement:+.4f} vs baseline)"
         )

@@ -520,6 +520,90 @@ def test_the_winners_network_lands_in_the_run_folder_with_its_recipe(
     assert not staging.exists()
 
 
+def test_an_image_winners_best_json_names_its_network_and_the_settings_it_trained_with(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    submitted = {
+        **_FIT,
+        "lr": 0.001,
+        "epochs_planned": 3,
+        "epochs_run": 3,
+        "seconds": 40,
+        "val_accuracy": 0.9,
+        "from": {"backbone": "simple_cnn"},
+    }
+    result, _ = _run_with_a_winner(tmp_path, monkeypatch, network=b"weights", recipe=submitted)
+    assert result.exit_code == 0, result.output
+    kept = tmp_path / "dot" / "runs" / "r1" / saved_model.BEST_MODEL
+    best = json.loads(kept.with_name("best.json").read_text())
+    assert best["model"] == "resnet18"
+    assert best["params"] == {"image_size": 64, "epochs": 3, "lr": 0.001}
+    assert best["recipe"] == submitted
+
+
+def test_an_own_network_winners_best_json_keeps_the_settings_its_levers_move(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = {"image_size": 224, "epochs": 3, "dropout": 0.3, "weight_decay": 0.01}
+    own = {"model": "efficientnet_b0", **settings, "trainable": "all", "seconds": 120, "val": 0.9}
+    result, _ = _run_with_a_winner(tmp_path, monkeypatch, network=None, recipe=own)
+    assert result.exit_code == 0, result.output
+    best = json.loads((tmp_path / "dot" / "runs" / "r1" / "best.json").read_text())
+    assert best["model"] == "efficientnet_b0"
+    assert best["params"] == {**settings, "trainable": "all"}
+
+
+def _summary_of(title: str, changes: dict[str, Any]) -> str:
+    """The run summary of a run whose one try, titled ``title``, beat the baseline."""
+    from iterate.core.orchestrator import RunResult
+    from iterate.schemas.experiment import Candidate, Experiment, ExperimentResult, Metrics
+
+    def scored(value: float) -> ExperimentResult:
+        metrics = Metrics(values={"accuracy": value}, primary="accuracy", direction="maximize")
+        return ExperimentResult(experiment_id=title, metrics=metrics)
+
+    tried = Experiment(
+        candidate=Candidate(description=title, changes=changes, rationale="r"),
+        target="t",
+        hypothesis="h",
+        status="completed",
+        iteration=2,
+        result=scored(0.9576),
+    )
+    result = RunResult(
+        baseline=scored(0.5), history=[tried], best=tried, stopped_because="max_iterations"
+    )
+    with cli_module.console.capture() as captured:
+        cli_module._render_summary(result, "accuracy")
+    return _plain(captured.get())
+
+
+def test_the_summary_names_the_network_an_image_try_trained_beside_its_title(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("COLUMNS", "1000")
+    own = {"model": "efficientnet_b0", "image_size": 64, "epochs": 4, "val": 0.9576}
+    said = _summary_of("Switch to ResNet18 Backbone", {"recipe": own})
+    named = "Switch to ResNet18 Backbone (trained: efficientnet_b0 at 64 px)"
+    assert f"2 {named} ← best 0.9576" in said
+    assert f"best: {named} (accuracy=0.9576, +0.4576 vs baseline)" in said
+    fit = _summary_of("a fine-tune", {"recipe": _FIT})
+    assert "2 a fine-tune (trained: resnet18 at 64 px) ← best 0.9576" in fit
+    table = _summary_of("a wide forest", {"model": "sklearn.ensemble.RandomForestClassifier"})
+    assert "2 sklearn.ensemble.RandomForestClassifier ← best 0.9576" in table
+    assert "best: a wide forest (accuracy=0.9576, +0.4576 vs baseline)" in table
+
+
+@pytest.mark.parametrize("name", ["resnet18[pretrained]", "cnn[/]"])
+def test_an_own_networks_name_with_brackets_prints_as_the_coder_wrote_it(
+    monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    monkeypatch.setenv("COLUMNS", "1000")
+    said = _summary_of("Own net", {"recipe": {"model": name, "image_size": 64}})
+    assert f"2 Own net (trained: {name} at 64 px) ← best 0.9576" in said
+    assert f"best: Own net (trained: {name} at 64 px) (accuracy=0.9576" in said
+
+
 def test_output_moves_the_network_and_best_json_goes_beside_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
