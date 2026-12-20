@@ -1,0 +1,730 @@
+"""The int8 copy's host side with no torch: the keep rule and its margin per metric, the
+time the step is planned to take against the cap and --until, the calibration list,
+and the checks on what the child writes."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import pickle
+import signal
+import subprocess
+import sys
+import time
+import zipfile
+from collections import Counter
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from iterate.core import prices, serving
+from iterate.deliver import int8
+from iterate.targets import net
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+pytestmark = pytest.mark.unit
+
+_FLOWERS = 1636
+
+
+def _scores(**values: float) -> dict[str, float]:
+    return dict(values)
+
+
+# ─── the keep rule ───
+
+
+def test_an_accuracy_a_little_under_fp32_is_kept_and_one_further_under_is_not() -> None:
+    kept = int8.judge(
+        "accuracy", _scores(accuracy=0.9731), _scores(accuracy=0.9691), holdout=_FLOWERS
+    )
+    assert kept.kept
+    assert kept.allowed == pytest.approx(0.25 * (1 - 0.9731))
+    assert "accuracy 0.9691 on the CPU, 0.0040 under fp32's 0.9731" in kept.words
+    assert "allowed" not in kept.words
+
+    lost = int8.judge(
+        "accuracy", _scores(accuracy=0.9731), _scores(accuracy=0.9611), holdout=_FLOWERS
+    )
+    assert not lost.kept
+    assert lost.drop == pytest.approx(0.012)
+    assert "accuracy 0.9611 on the CPU, 0.0120 under fp32's 0.9731" in lost.words
+    assert "more than the 0.0067 allowed (a quarter of fp32's errors)" in lost.words
+
+
+def test_at_an_fp32_of_0_99_the_margin_is_a_quarter_of_its_errors() -> None:
+    assert int8.allowed_drop(0.99) == pytest.approx(0.0025)
+    fp32 = _scores(accuracy=0.99)
+    assert int8.judge("accuracy", fp32, _scores(accuracy=0.9876), holdout=10_000).kept
+    # Exactly the margin is kept: scores are counts of images, so the edge is reached.
+    assert int8.judge("accuracy", fp32, _scores(accuracy=0.9875), holdout=10_000).kept
+    lost = int8.judge("accuracy", fp32, _scores(accuracy=0.9870), holdout=10_000)
+    assert not lost.kept
+    assert "more than the 0.0025 allowed (a quarter of fp32's errors)" in lost.words
+
+
+def test_the_margin_is_never_over_one_point_and_nothing_at_a_perfect_fp32() -> None:
+    assert int8.allowed_drop(0.5) == pytest.approx(0.01)
+    assert int8.allowed_drop(0.96) == pytest.approx(0.01)
+    assert int8.allowed_drop(1.0) == pytest.approx(0.0)
+    lost = int8.judge("accuracy", _scores(accuracy=0.8), _scores(accuracy=0.785), holdout=5000)
+    assert not lost.kept
+    assert "more than the 0.0100 allowed (one point, the most allowed)" in lost.words
+    perfect = _scores(accuracy=1.0)
+    assert int8.judge("accuracy", perfect, perfect, holdout=5000).kept
+    assert not int8.judge("accuracy", perfect, _scores(accuracy=0.9998), holdout=5000).kept
+
+
+def test_an_int8_copy_that_scores_higher_is_kept_and_says_by_how_much() -> None:
+    verdict = int8.judge(
+        "accuracy", _scores(accuracy=0.9731), _scores(accuracy=0.9743), holdout=_FLOWERS
+    )
+    assert verdict.kept
+    assert verdict.drop == pytest.approx(-0.0012)
+    assert "accuracy 0.9743 on the CPU, 0.0012 over fp32's 0.9731" in verdict.words
+    same = int8.judge("accuracy", _scores(accuracy=0.9), _scores(accuracy=0.9), holdout=5000)
+    assert same.kept
+    assert "the same as fp32's 0.9000" in same.words
+
+
+def test_the_recorded_score_is_printed_beside_the_cpu_one_and_is_never_the_bar() -> None:
+    verdict = int8.judge(
+        "accuracy",
+        _scores(accuracy=0.9731),
+        _scores(accuracy=0.9700),
+        holdout=_FLOWERS,
+        recorded=0.9900,
+    )
+    assert verdict.kept
+    assert "0.0031 under fp32's 0.9731 (recorded 0.9900; one image of 1,636 is 0.0006)" in (
+        verdict.words
+    )
+
+
+def test_a_holdout_of_two_thousand_images_or_more_does_not_count_images() -> None:
+    small = int8.judge("accuracy", _scores(accuracy=0.9), _scores(accuracy=0.9), holdout=1999)
+    large = int8.judge("accuracy", _scores(accuracy=0.9), _scores(accuracy=0.9), holdout=2000)
+    assert "one image of 1,999 is 0.0005" in small.words
+    assert "one image" not in large.words
+
+
+def test_what_one_image_is_worth_is_said_only_where_it_is_one_over_the_holdout() -> None:
+    """900 'no' and 100 'yes', and the int8 copy gets one more 'yes' wrong. That one image
+    moves accuracy by 1/1,000, and balanced accuracy and f1 by five times as much."""
+    from sklearn.metrics import balanced_accuracy_score, f1_score
+
+    truth = np.array(["no"] * 900 + ["yes"] * 100)
+    fp32 = truth.copy()
+    fp32[:20], fp32[900:910] = "yes", "no"
+    quantized = fp32.copy()
+    quantized[910] = "no"
+
+    def scored(predicted: np.ndarray) -> dict[str, float]:
+        return {
+            "accuracy": float((predicted == truth).mean()),
+            "balanced_accuracy": float(balanced_accuracy_score(truth, predicted)),
+            "f1": float(f1_score(truth, predicted, pos_label="yes")),
+            "log_loss": 0.3,
+        }
+
+    f, q = scored(fp32), scored(quantized)
+    for metric in ("balanced_accuracy", "f1"):
+        verdict = int8.judge(metric, f, q, holdout=1000)
+        assert verdict.drop is not None
+        assert verdict.drop > 0.004
+        assert "one image" not in verdict.words
+    for metric in ("accuracy", "log_loss"):
+        verdict = int8.judge(metric, f, q, holdout=1000)
+        assert verdict.judged_on == "accuracy"
+        assert verdict.drop == pytest.approx(0.001)
+        assert "(one image of 1,000 is 0.0010)" in verdict.words
+
+
+def test_a_drop_under_a_ten_thousandth_is_printed_at_the_places_that_show_it() -> None:
+    kept = int8.judge(
+        "roc_auc", {"roc_auc": 0.99991}, {"roc_auc": 0.999907}, holdout=5000, recorded=0.999
+    )
+    assert kept.kept
+    assert kept.words == (
+        "roc_auc 0.999907 on the CPU, 0.000003 under fp32's 0.999910 (recorded 0.999000)"
+    )
+    lost = int8.judge("roc_auc", {"roc_auc": 0.99999}, {"roc_auc": 0.999986}, holdout=5000)
+    assert not lost.kept
+    assert lost.words == (
+        "roc_auc 0.999986 on the CPU, 0.000004 under fp32's 0.999990, more than the 0.000002 "
+        "allowed (a quarter of fp32's distance from 1)"
+    )
+    noise = int8.judge("roc_auc", {"roc_auc": 0.9731}, {"roc_auc": 0.9731 - 1e-16}, holdout=5000)
+    assert noise.words == "roc_auc 0.9731 on the CPU, the same as fp32's 0.9731"
+
+
+@pytest.mark.parametrize(
+    "metric",
+    [
+        "accuracy",
+        "balanced_accuracy",
+        "f1",
+        "f1_macro",
+        "precision_weighted",
+        "recall_micro",
+        "roc_auc",
+        "roc_auc_ovr",
+        "average_precision",
+    ],
+)
+def test_a_metric_bounded_in_zero_to_one_where_higher_is_better_is_judged_as_it_is(
+    metric: str,
+) -> None:
+    verdict = int8.judge(
+        metric,
+        {"accuracy": 0.5, metric: 0.9},
+        {"accuracy": 0.1, metric: 0.895},
+        holdout=5000,
+    )
+    assert verdict.judged_on == metric
+    assert verdict.kept
+    assert verdict.allowed == pytest.approx(0.01)
+
+
+@pytest.mark.parametrize(
+    "metric", ["log_loss", "brier", "matthews_corrcoef", "jaccard", "top_k_accuracy"]
+)
+def test_any_other_metric_is_judged_on_accuracy(metric: str) -> None:
+    fp32 = {"accuracy": 0.95, metric: 0.5}
+    assert int8.judge(metric, fp32, {"accuracy": 0.948, metric: 0.1}, holdout=5000).kept
+    lost = int8.judge(metric, fp32, {"accuracy": 0.9, metric: 0.5}, holdout=5000)
+    assert lost.judged_on == "accuracy"
+    assert not lost.kept
+
+
+def test_a_log_loss_run_is_judged_on_accuracy_and_prints_both_log_losses() -> None:
+    verdict = int8.judge(
+        "log_loss",
+        {"accuracy": 0.9500, "log_loss": 0.2000},
+        {"accuracy": 0.9480, "log_loss": 0.2500},
+        holdout=5000,
+        recorded=0.1900,
+    )
+    assert verdict.kept
+    assert (verdict.judged_on, verdict.fp32, verdict.int8) == ("accuracy", 0.95, 0.948)
+    assert verdict.words == (
+        "accuracy 0.9480 on the CPU, 0.0020 under fp32's 0.9500, judged on accuracy for a "
+        "log_loss run; log_loss 0.2500 against fp32's 0.2000 (recorded 0.1900)"
+    )
+
+
+@pytest.mark.parametrize(
+    "scored",
+    [None, {}, {"accuracy": math.nan}, {"accuracy": math.inf}, {"f1": 0.9}],
+)
+def test_a_nan_or_missing_int8_score_is_not_kept(scored: dict[str, float] | None) -> None:
+    verdict = int8.judge("accuracy", _scores(accuracy=0.9), scored, holdout=5000)
+    assert not verdict.kept
+    assert verdict.words == "the int8 copy could not be scored"
+    assert (verdict.int8, verdict.drop) == (None, None)
+
+
+def test_an_fp32_that_could_not_be_scored_holds_no_copy() -> None:
+    verdict = int8.judge("accuracy", {"accuracy": math.nan}, _scores(accuracy=0.9), holdout=50)
+    assert not verdict.kept
+    assert "fp32 could not be scored on the CPU" in verdict.words
+
+
+# ─── the time it is planned to take ───
+
+
+def test_the_estimate_is_two_holdout_passes_and_the_calibration_at_the_tables_fp32_rate() -> None:
+    table = prices.shipped().cpu_reference.backbone_ms["resnet18"]
+    seconds = int8.estimate_seconds("resnet18", 224, holdout=_FLOWERS, calibration=512)
+    rate = table["224"] / 1000
+    assert seconds == pytest.approx(
+        int8.STARTUP_SECONDS + int8.HEADROOM * rate * (2 * _FLOWERS + 512)
+    )
+    # A size the table did not measure is read between the two it did, as serving reads it.
+    between = serving._interpolate(table, serving.BACKBONE_SIZES["resnet18"][1], 160)
+    assert int8.estimate_seconds("resnet18", 160, holdout=100, calibration=0) == pytest.approx(
+        int8.STARTUP_SECONDS + int8.HEADROOM * between / 1000 * 200
+    )
+    assert int8.estimate_seconds("efficientnet_b0", 224, holdout=100, calibration=10) is None
+
+
+def test_the_flowers_winner_fits_the_cap_and_a_large_resnet50_holdout_does_not() -> None:
+    flowers = int8.estimate_seconds("resnet18", 224, holdout=_FLOWERS, calibration=512)
+    assert flowers is not None
+    assert int8.time_check(flowers, now=0.0, deadline=None) is None
+    eurosat = int8.estimate_seconds("resnet50", 224, holdout=5400, calibration=512)
+    assert eurosat is not None
+    assert eurosat > int8.CAP_SECONDS
+    said = int8.time_check(eurosat, now=0.0, deadline=None)
+    assert said is not None
+    assert said.startswith("it would take about ")
+    assert said.endswith(" minutes on the CPU, over the 10-minute cap")
+
+
+def test_a_step_that_would_end_past_until_is_skipped() -> None:
+    assert int8.time_check(80.0, now=1000.0, deadline=1200.0) is None
+    assert int8.time_check(80.0, now=1000.0, deadline=1050.0) == (
+        "it would take about 80 seconds on the CPU, and --until ends in about 50 seconds"
+    )
+    assert int8.time_check(80.0, now=1000.0, deadline=990.0) == (
+        "it would take about 80 seconds on the CPU, and --until has passed"
+    )
+    assert int8.time_check(300.0, now=0.0, deadline=200.0) == (
+        "it would take about 5 minutes on the CPU, and --until ends in about 4 minutes"
+    )
+    assert int8.time_check(601.0, now=0.0, deadline=10_000.0) == (
+        "it would take about 11 minutes on the CPU, over the 10-minute cap"
+    )
+
+
+# ─── the calibration list ───
+
+
+def _training(per_class: dict[str, int]) -> tuple[list[str], list[str]]:
+    paths, labels = [], []
+    for label, n in per_class.items():
+        for i in range(n):
+            paths.append(f"/cache/d/{label}{i:04d}")
+            labels.append(label)
+    order = np.random.default_rng(0).permutation(len(paths))
+    return [paths[i] for i in order], [labels[i] for i in order]
+
+
+def test_the_calibration_list_is_training_images_only_at_most_512_stratified_and_seeded() -> None:
+    per_class = {"a": 3000, "b": 1500, "c": 600, "d": 40, "e": 3}
+    paths, labels = _training(per_class)
+    holdout = paths[:50]
+    chosen = int8.calibration_list(paths, labels, seed=7, holdout=holdout)
+    assert len(chosen) == 512
+    assert not set(chosen) & set(holdout)
+    assert set(chosen) <= set(paths)
+    assert chosen == [p for p in paths if p in set(chosen)]  # training order
+    counts = Counter(labels[paths.index(p)] for p in chosen)
+    left = Counter(label for p, label in zip(paths, labels, strict=True) if p not in holdout)
+    total = sum(left.values())
+    for label, n in left.items():
+        # One per class first, the rest in proportion; a largest remainder moves it by one.
+        share = 1 + (512 - len(left)) * (n - 1) / (total - len(left))
+        assert abs(counts[label] - share) < 1, (label, counts[label], share)
+    assert int8.calibration_list(paths, labels, seed=7, holdout=holdout) == chosen
+    assert int8.calibration_list(paths, labels, seed=8, holdout=holdout) != chosen
+
+
+def test_a_small_training_set_is_calibrated_on_whole_less_any_image_the_holdout_holds() -> None:
+    paths, labels = _training({"a": 30, "b": 20})
+    assert int8.calibration_list(paths, labels, seed=1) == paths
+    shared = {paths[0], paths[5]}
+    assert int8.calibration_list(paths, labels, seed=1, holdout=shared) == [
+        p for p in paths if p not in shared
+    ]
+
+
+def test_more_classes_than_the_cap_takes_the_largest_shares_and_never_more_than_the_cap() -> None:
+    paths, labels = _training({f"k{i:03d}": 2 + i % 3 for i in range(600)})
+    chosen = int8.calibration_list(paths, labels, seed=3)
+    assert len(chosen) == 512
+    assert len(set(chosen)) == 512
+
+
+# ─── what the child writes ───
+
+
+_CLASSES = ["cat", "dog", "emu"]
+
+
+def _status(**changes: Any) -> dict[str, Any]:
+    return {
+        "ok": True,
+        "reason": None,
+        "classes": list(_CLASSES),
+        "calibrated_on": 500,
+        "unreadable": {"calibration": 12, "holdout": 0},
+        "bytes": {"fp32": 44_994_827, "int8": 11_300_000},
+        "engine": "qnnpack",
+        "scheme": net.INT8_SCHEME,
+        "torch": "2.14.0",
+        "seconds": {"calibrate": 5.5, "fp32": 20.1, "int8": 3.0},
+        **changes,
+    }
+
+
+def _write_status(tmp_path: Path, status: Any) -> Path:
+    path = tmp_path / "status.json"
+    path.write_text(status if isinstance(status, str) else json.dumps(status), encoding="utf-8")
+    return path
+
+
+def test_a_whole_status_is_read_back_as_written(tmp_path: Path) -> None:
+    status = _status()
+    assert int8.read_status(_write_status(tmp_path, status), classes=_CLASSES) == status
+    # The same classes in another order: read_outputs puts the columns back in the run's.
+    named = _status(classes=["emu", "cat", "dog"])
+    assert int8.read_status(_write_status(tmp_path, named), classes=_CLASSES)["classes"] == [
+        "emu",
+        "cat",
+        "dog",
+    ]
+
+
+def test_a_failed_status_needs_only_its_reason(tmp_path: Path) -> None:
+    failed = {"ok": False, "reason": "this torch has no int8 engine"}
+    assert int8.read_status(_write_status(tmp_path, failed), classes=_CLASSES) == failed
+
+
+@pytest.mark.parametrize(
+    ("status", "said"),
+    [
+        ("{not json", "could not be read"),
+        ([1, 2], "is not an object"),
+        ({"reason": None}, "no true or false 'ok'"),
+        ({"ok": "yes"}, "no true or false 'ok'"),
+        ({"ok": False, "reason": 3}, "'reason' is not text"),
+        (_status(classes=["cat", "dog"]), "names classes"),
+        (_status(classes=[0, 1, 2]), "names classes"),
+        (_status(calibrated_on=0), "calibrated on 0"),
+        (_status(calibrated_on=True), "calibrated on True"),
+        (_status(unreadable={"calibration": -1, "holdout": 0}), "'unreadable'"),
+        (_status(bytes={"fp32": 10, "int8": "11"}), "'bytes'"),
+        (_status(bytes={"fp32": 10}), "'bytes'"),
+        (_status(seconds={"calibrate": math.nan, "fp32": 1, "int8": 1}), "'seconds'"),
+        (_status(engine=""), "no 'engine'"),
+        (_status(scheme=None), "no 'scheme'"),
+        (_status(torch=2.14), "no 'torch'"),
+    ],
+)
+def test_a_status_that_is_garbage_is_refused_with_what_is_wrong(
+    tmp_path: Path, status: Any, said: str
+) -> None:
+    with pytest.raises(ValueError, match=said):
+        int8.read_status(_write_status(tmp_path, status), classes=_CLASSES)
+
+
+def _npy(tmp_path: Path, fp32: Any, quantized: Any) -> None:
+    np.save(tmp_path / int8.FP32_NPY, fp32)
+    np.save(tmp_path / int8.INT8_NPY, quantized)
+
+
+def test_the_outputs_come_back_as_probabilities_in_the_runs_class_order(tmp_path: Path) -> None:
+    written = np.array([[0.7, 0.2, 0.1], [0.1, 0.1, 0.8]], dtype=np.float32)
+    _npy(tmp_path, written, written[:, ::-1])
+    fp32, quantized = int8.read_outputs(
+        tmp_path, rows=2, classes=_CLASSES, named=["emu", "dog", "cat"]
+    )
+    assert fp32.dtype == np.float64
+    np.testing.assert_allclose(fp32, written[:, ::-1], rtol=1e-6)
+    np.testing.assert_allclose(quantized, written, rtol=1e-6)
+
+
+@pytest.mark.parametrize(
+    ("fp32", "said"),
+    [
+        (np.full((3, 3), 1 / 3, dtype=np.float32), r"is \(3, 3\), not \(2, 3\)"),
+        (np.full((2, 2), 0.5, dtype=np.float32), r"is \(2, 2\), not \(2, 3\)"),
+        (np.array([[1, 0, 0], [0, 1, 0]], dtype=np.int64), "does not hold probabilities"),
+        (np.array([[np.nan, 0.5, 0.5], [0.2, 0.3, 0.5]]), "not probabilities"),
+        (np.array([[-0.1, 0.6, 0.5], [0.2, 0.3, 0.5]]), "not probabilities"),
+        (np.array([[0.5, 0.6, 0.5], [0.2, 0.3, 0.5]]), "do not sum to 1"),
+        (np.array(["a", "b"]), "does not hold probabilities"),
+    ],
+)
+def test_outputs_that_are_garbage_are_refused(tmp_path: Path, fp32: Any, said: str) -> None:
+    _npy(tmp_path, fp32, np.full((2, 3), 1 / 3, dtype=np.float32))
+    with pytest.raises(ValueError, match=said):
+        int8.read_outputs(tmp_path, rows=2, classes=_CLASSES, named=_CLASSES)
+
+
+def test_an_output_file_that_is_not_an_array_is_refused(tmp_path: Path) -> None:
+    (tmp_path / int8.FP32_NPY).write_bytes(b"\x93NUMPY garbage")
+    np.save(tmp_path / int8.INT8_NPY, np.full((2, 3), 1 / 3))
+    with pytest.raises(ValueError, match=r"fp32\.npy could not be read"):
+        int8.read_outputs(tmp_path, rows=2, classes=_CLASSES, named=_CLASSES)
+    np.save(tmp_path / int8.FP32_NPY, np.full((2, 3), 1 / 3))
+    (tmp_path / int8.INT8_NPY).unlink()
+    with pytest.raises(ValueError, match=r"int8\.npy could not be read"):
+        int8.read_outputs(tmp_path, rows=2, classes=_CLASSES, named=_CLASSES)
+
+
+def _torch_like(path: Path, saved: Any) -> Path:
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr(f"{path.stem}/data.pkl", pickle.dumps(saved, protocol=2))
+        archive.writestr(f"{path.stem}/data/0", b"\0" * 64)
+    return path
+
+
+_OURS = {"format": 2, "precision": "int8", "quantization": {"scheme": net.INT8_SCHEME}}
+
+
+def test_only_an_int8_file_iterate_saved_reads_as_iterates(tmp_path: Path) -> None:
+    ours = {"iterate_model": _OURS, "state_dict": {}}
+    assert int8.written_by_iterate(_torch_like(tmp_path / "a.int8.pt", ours))
+    fp32 = {"iterate_model": {"format": 1}, "state_dict": {}}
+    assert not int8.written_by_iterate(_torch_like(tmp_path / "b.int8.pt", fp32))
+    # A class may be named anything, so the word int8 alone is not the copy's mark.
+    named = {"iterate_model": {"format": 1, "classes": ["int8", "fp32"]}, "state_dict": {}}
+    assert not int8.written_by_iterate(_torch_like(tmp_path / "e.int8.pt", named))
+    theirs = {"weights": {"precision": "int8"}}
+    assert not int8.written_by_iterate(_torch_like(tmp_path / "c.int8.pt", theirs))
+    (tmp_path / "d.int8.pt").write_bytes(b"not a zip")
+    assert not int8.written_by_iterate(tmp_path / "d.int8.pt")
+    assert not int8.written_by_iterate(tmp_path / "missing.int8.pt")
+
+
+def test_a_stale_copy_goes_only_when_iterate_wrote_it(tmp_path: Path) -> None:
+    ours = _torch_like(tmp_path / "pets.int8.pt", {"iterate_model": _OURS})
+    ours.chmod(0o444)
+    assert int8.remove_stale(ours)
+    assert not ours.exists()
+    theirs = tmp_path / "theirs.int8.pt"
+    theirs.write_bytes(b"the user's own file")
+    assert not int8.remove_stale(theirs)
+    assert theirs.read_bytes() == b"the user's own file"
+    assert not int8.remove_stale(tmp_path / "never.int8.pt")
+
+
+@pytest.mark.parametrize(
+    ("fp32", "copy"),
+    [
+        ("run/best_model.pt", "run/best_model.int8.pt"),
+        ("models/pets.pt", "models/pets.int8.pt"),
+        ("models/pets", "models/pets.int8.pt"),
+        ("models/pets.model", "models/pets.int8.pt"),
+    ],
+)
+def test_the_copy_sits_beside_the_fp32_file_under_its_stem(
+    tmp_path: Path, fp32: str, copy: str
+) -> None:
+    assert int8.copy_path(tmp_path / fp32) == tmp_path / copy
+
+
+# ─── the step, up to where a child would start ───
+
+
+def _step(holdout: int = 10, **changes: Any) -> int8.Step:
+    train = [f"/cache/d/t{i:04d}" for i in range(40)]
+    dataset = SimpleNamespace(
+        train_features=pd.DataFrame({"image": train}),
+        test_features=pd.DataFrame({"image": [f"/cache/d/h{i:05d}" for i in range(holdout)]}),
+        train_target=pd.Series(["a", "b"] * 20),
+        n_test=holdout,
+        seed=42,
+    )
+    meta = {"task": "classification", "classes": ["a", "b"], "image_column": "image", "seed": 42}
+    return int8.Step(dataset=dataset, meta={**meta, **changes.pop("meta", {})}, **changes)
+
+
+def _made(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, step: int8.Step, recipe: dict[str, Any]
+) -> tuple[int8.Outcome, list[str]]:
+    def no_child() -> list[str]:
+        raise AssertionError("no child may start")
+
+    monkeypatch.setattr(int8, "_child_prefix", no_child)
+    fp32 = tmp_path / "best_model.pt"
+    fp32.write_bytes(b"weights")
+    said: list[str] = []
+    outcome = int8.make(fp32, recipe, step=step, metric="accuracy", recorded=0.9, say=said.append)
+    assert outcome.path is None
+    assert not (tmp_path / "best_model.int8.pt").exists()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["best_model.pt"]
+    return outcome, said
+
+
+_RESNET = {"backbone": "resnet18", "image_size": 224, "epochs": 3}
+
+
+@pytest.mark.parametrize(
+    ("step", "torch", "why"),
+    [
+        (
+            _step(meta={"task": "regression", "classes": None}),
+            True,
+            "an int8 copy of a number model is not judged in v0.7",
+        ),
+        (_step(compute="e2b"), True, "an e2b run has no torch on this machine to make it with"),
+        (_step(), False, "torch is not installed in this Python, and the int8 step needs it"),
+    ],
+)
+def test_a_number_model_an_e2b_run_and_a_host_with_no_torch_get_one_line_and_no_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, step: int8.Step, torch: bool, why: str
+) -> None:
+    monkeypatch.setattr(int8, "torch_here", lambda: torch)
+    outcome, said = _made(tmp_path, monkeypatch, step, _RESNET)
+    assert said == []
+    assert outcome.lines == (f"int8 copy skipped: {why}",)
+    assert outcome.block == {"kept": False, "skipped": True, "why": why, "artifact_path": None}
+
+
+def test_a_step_that_would_run_past_until_or_the_cap_is_skipped_before_the_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(int8, "torch_here", lambda: True)
+    soon = _step(deadline=time.monotonic() + 5)
+    outcome, said = _made(tmp_path, monkeypatch, soon, _RESNET)
+    assert said == []
+    (line,) = outcome.lines
+    assert line.startswith("int8 copy skipped: it would take about ")
+    assert ", and --until ends in about " in line
+
+    passed = _step(deadline=time.monotonic() - 1)
+    outcome, _ = _made(tmp_path, monkeypatch, passed, _RESNET)
+    assert outcome.lines[0].endswith("on the CPU, and --until has passed")
+
+    large = _step(holdout=20_000)
+    outcome, said = _made(tmp_path, monkeypatch, large, {**_RESNET, "backbone": "resnet50"})
+    assert said == []
+    assert outcome.lines[0].endswith("on the CPU, over the 10-minute cap")
+    assert outcome.block is not None
+    assert outcome.block["skipped"] is True
+
+
+@pytest.mark.parametrize("brk", ["\n", "\r", "\x0c", "\u2028"])
+def test_a_path_the_childs_list_would_split_is_skipped_before_the_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, brk: str
+) -> None:
+    monkeypatch.setattr(int8, "torch_here", lambda: True)
+    step = _step()
+    held = list(step.dataset.test_features["image"])
+    held[3] = f"/cache/d/odd{brk}name"
+    step.dataset.test_features = pd.DataFrame({"image": held})
+    outcome, said = _made(tmp_path, monkeypatch, step, _RESNET)
+    assert said == []
+    assert outcome.lines == (
+        "int8 copy skipped: an image path holds a line break, which the child's lists cannot carry",
+    )
+
+
+def test_an_own_network_or_a_step_turned_off_is_silent_and_writes_no_block(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(int8, "torch_here", lambda: True)
+    own, said = _made(tmp_path, monkeypatch, _step(), {"model": "timm-vit", "image_size": 224})
+    assert (own, said) == (int8.Outcome(), [])
+    off, said = _made(tmp_path, monkeypatch, _step(on=False), _RESNET)
+    assert (off, said) == (int8.Outcome(), [])
+
+
+# ─── a run stopped or killed while the step runs ───
+
+_SIGNALS = (signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGHUP", signal.SIGTERM))
+posix = pytest.mark.skipif(not hasattr(signal, "SIGHUP"), reason="POSIX signals")
+
+
+@posix
+def test_the_step_unwinds_on_sigterm_and_sighup_and_leaves_one_nohup_ignores_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: dict[int, Any] = {}
+
+    def child(argv: list[str], **kw: Any) -> int:
+        seen.update({sig: signal.getsignal(sig) for sig in _SIGNALS})
+        raise int8._NotMadeError("no child here")
+
+    monkeypatch.setattr(int8, "_child", child)
+    monkeypatch.setattr(int8, "torch_here", lambda: True)
+    fp32 = tmp_path / "best_model.pt"
+    fp32.write_bytes(b"weights")
+    before = {sig: signal.getsignal(sig) for sig in _SIGNALS}
+    try:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        outcome = int8.make(
+            fp32, _RESNET, step=_step(), metric="accuracy", recorded=0.9, say=lambda _: None
+        )
+        after = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGHUP)}
+    finally:
+        for sig, handler in before.items():
+            signal.signal(sig, handler)
+    assert outcome.lines == ("int8 copy not made: no child here",)
+    assert seen[signal.SIGINT] is signal.default_int_handler
+    assert seen[signal.SIGTERM] is int8._killed
+    assert seen[signal.SIGHUP] == signal.SIG_IGN
+    assert after == {signal.SIGTERM: signal.SIG_DFL, signal.SIGHUP: signal.SIG_IGN}
+
+
+_KILLED_HOST = """
+import os, signal, sys, threading, time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pandas as pd
+
+from iterate.deliver import int8
+
+root, child = Path(sys.argv[1]), sys.argv[2]
+int8.torch_here = lambda: True
+int8._child_prefix = lambda: [sys.executable, child]
+images = SimpleNamespace(
+    train_features=pd.DataFrame({"image": [f"/d/t{i}" for i in range(8)]}),
+    test_features=pd.DataFrame({"image": [f"/d/h{i}" for i in range(4)]}),
+    train_target=pd.Series(["a", "b"] * 4),
+)
+meta = {"task": "classification", "classes": ["a", "b"], "image_column": "image", "seed": 1}
+fp32 = root / "pets.pt"
+fp32.write_bytes(b"w" * 4096)
+
+
+def kill_once_the_child_runs():
+    while not (root / "child.pid").exists():
+        time.sleep(0.02)
+    os.kill(os.getpid(), signal.SIGTERM)
+
+
+threading.Thread(target=kill_once_the_child_runs, daemon=True).start()
+step = int8.Step(dataset=images, meta=meta)
+recipe = {"backbone": "resnet18", "image_size": 64}
+int8.make(fp32, recipe, step=step, metric="accuracy", recorded=0.9, say=print)
+print("the run went on")
+"""
+
+_SLEEPING_CHILD = """
+import os, sys, time
+from pathlib import Path
+
+out = Path(sys.argv[sys.argv.index("--out") + 1])
+part = out.parent.parent / "child.pid.part"
+part.write_text(str(os.getpid()))
+part.replace(out.parent.parent / "child.pid")
+time.sleep(60)
+"""
+
+
+@posix
+def test_a_run_killed_while_the_child_runs_stops_it_and_leaves_no_temp_folder(
+    tmp_path: Path,
+) -> None:
+    """SIGTERM, or the SIGHUP of a terminal closing, reaches the run and not its child,
+    which sits in a process group of its own."""
+    (tmp_path / "host.py").write_text(_KILLED_HOST, encoding="utf-8")
+    (tmp_path / "child.py").write_text(_SLEEPING_CHILD, encoding="utf-8")
+    stale = _torch_like(tmp_path / "pets.int8.pt", {"iterate_model": _OURS})
+    pid_file = tmp_path / "child.pid"
+    try:
+        run = subprocess.run(
+            [sys.executable, str(tmp_path / "host.py"), str(tmp_path), str(tmp_path / "child.py")],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+    finally:
+        alive = False
+        if pid_file.exists():
+            pid = int(pid_file.read_text())
+            time.sleep(0.2)
+            try:
+                os.kill(pid, 0)
+                alive = True
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    assert run.returncode == -signal.SIGTERM, run.stderr[-800:]
+    assert "the run went on" not in run.stdout
+    assert pid_file.exists()
+    assert not alive
+    assert not list(tmp_path.glob(".iterate-int8-*"))
+    assert not stale.exists()

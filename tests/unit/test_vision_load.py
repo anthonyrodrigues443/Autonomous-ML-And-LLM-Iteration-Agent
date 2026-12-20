@@ -8,6 +8,7 @@ skipped where torch is absent.
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import subprocess
@@ -160,7 +161,8 @@ def test_a_missing_file_is_still_a_missing_file(torch_: Any) -> None:
 @pytest.mark.parametrize(
     ("change", "said"),
     [
-        ({"format": 2}, "saved-network format 2"),
+        ({"format": 3}, "saved-network format 3 and this iterate reads formats 1 and 2"),
+        ({"format": 2}, "its precision is None, not the int8 a format 2 file holds"),
         ({"recipe": {**_RECIPE, "backbone": "hf_hub:someone/net"}}, "its backbone is not one of"),
         ({"image_size": 100_000}, "its image_size is 100000"),
         ({"classes": ["cat"]}, "it names 1 classes for 3 outputs"),
@@ -183,6 +185,181 @@ def test_weights_that_do_not_fit_are_refused_in_plain_words(
     with pytest.raises(ValueError, match="its weights do not fit the resnet18 it names") as caught:
         vision.load("best_model.pt")
     assert "size mismatch" not in str(caught.value)
+
+
+# ─── an int8 copy ────────────────────────────────────────────────────────────
+
+_INT8 = "runs/r1/best_model.int8.pt"
+
+
+def _int8_file(recipe: dict[str, Any] | None = None, **quantization: Any) -> dict[str, Any]:
+    made = {"scheme": net.INT8_SCHEME, "engine": "qnnpack", "source_sha256": "ab" * 32}
+    meta = net.saved_meta(
+        SimpleNamespace(__version__="2.9.0"),
+        recipe or _RECIPE,
+        task="classification",
+        classes=["cat", "dog", "emu"],
+        outputs=3,
+        int8={**made, **quantization},
+    )
+    return {net.SAVED_KEY: meta, "state_dict": {"body.conv1.weight": np.zeros(2, np.int8)}}
+
+
+@pytest.fixture
+def skeletons(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """quant's torch calls, stood in for: an int8 load needs torch.ao, which the fake
+    torch has none of."""
+    from iterate.targets import quant
+
+    made: list[Any] = []
+
+    def skeleton(torch: Any, meta: Any) -> _Network:
+        made.append((meta, _Network(misfit=bool(meta["recipe"].get("misfit")))))
+        return made[-1][1]  # type: ignore[no-any-return]
+
+    monkeypatch.setattr(quant, "eager_int8_missing", lambda torch: None)
+    monkeypatch.setattr(quant, "pick_engine", lambda torch: made.append("engine") or "qnnpack")
+    monkeypatch.setattr(quant, "skeleton", skeleton)
+    return made
+
+
+def test_an_int8_file_passes_every_check_with_its_scheme() -> None:
+    saved = _int8_file()
+    meta = net.checked_meta(saved, _INT8)
+    assert (meta["format"], meta["precision"]) == (net.INT8_FORMAT, "int8")
+    assert meta["quantization"]["scheme"] == net.INT8_SCHEME
+    assert json.loads(json.dumps(meta)) == meta
+    topped = _int8_file(
+        {**_RECIPE, "backbone": "resnet50", "drop_stages": 2, "head": [["linear", 64]]}
+    )
+    assert net.checked_meta(topped, _INT8) is topped[net.SAVED_KEY]
+
+
+@pytest.mark.parametrize(
+    ("change", "quantization", "said"),
+    [
+        ({"precision": "fp16"}, {}, "its precision is 'fp16', not the int8 a format 2 file holds"),
+        ({"precision": None}, {}, "its precision is None"),
+        ({}, {"scheme": "dynamic int8"}, "its int8 scheme is 'dynamic int8', and this iterate"),
+        ({"quantization": None}, {}, "its int8 scheme is None"),
+        (
+            {"recipe": {**_RECIPE, "backbone": "convnext_tiny"}},
+            {},
+            "its int8 network is convnext_tiny, and only resnet18 and resnet50 have an int8 form",
+        ),
+        ({"recipe": {**_RECIPE, "backbone": "simple_cnn"}}, {}, "its int8 network is simple_cnn"),
+        (
+            {"recipe": {**_RECIPE, "backbone": "layers_net", "layers": [["conv", 16], ["pool"]]}},
+            {},
+            "its int8 network is a layers stack",
+        ),
+        ({"recipe": {**_RECIPE, "backbone": "hf_hub:x/net"}}, {}, "its backbone is not one of"),
+        ({}, {"engine": "tpu"}, "its int8 engine is 'tpu', not one of qnnpack, x86, fbgemm"),
+        ({}, {"source_sha256": "abc"}, "it does not carry the sha256 of the network it was made"),
+        ({}, {"source_sha256": None}, "it does not carry the sha256"),
+    ],
+)
+def test_an_int8_file_that_fails_a_check_is_refused_in_plain_words_before_anything_is_built(
+    torch_: Any,
+    built: list[dict[str, Any]],
+    skeletons: list[Any],
+    change: dict[str, Any],
+    quantization: dict[str, Any],
+    said: str,
+) -> None:
+    saved = _int8_file(**quantization)
+    torch_.file = {**saved, net.SAVED_KEY: {**saved[net.SAVED_KEY], **change}}
+    with pytest.raises(ValueError, match=said) as refused:
+        vision.load(_INT8)
+    assert f"{_INT8} cannot be opened" in str(refused.value)
+    assert built == []
+    assert skeletons == []
+
+
+def test_an_int8_file_opens_on_the_cpu_through_its_skeleton(
+    torch_: Any, built: list[dict[str, Any]], skeletons: list[Any]
+) -> None:
+    torch_.file = _int8_file()
+    model = vision.load(_INT8)
+    assert torch_.asked == [(Path(_INT8), {"map_location": "cpu", "weights_only": True})]
+    assert built == []
+    engine, (meta, network) = skeletons
+    assert engine == "engine"
+    assert meta is torch_.file[net.SAVED_KEY]
+    assert network.loaded is torch_.file["state_dict"]
+    assert (model.device, model.classes) == ("cpu", ["cat", "dog", "emu"])
+    assert repr(model) == "SavedModel(resnet18, 3 classes, 64 px, int8, on cpu)"
+    assert vision.load(_INT8, device="cpu").device == "cpu"
+
+
+def _fp32_beside(path: Path) -> str:
+    """The fp32 file an int8 copy was made from, written; returns its sha256."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"the fp32 network")
+    return hashlib.sha256(b"the fp32 network").hexdigest()
+
+
+@pytest.mark.parametrize("device", ["mps", "cuda", "cuda:0"])
+def test_an_int8_file_is_refused_on_a_gpu_in_plain_words(
+    torch_: Any, built: list[dict[str, Any]], skeletons: list[Any], device: str, tmp_path: Path
+) -> None:
+    fp32 = tmp_path / "models" / "pets.pth"
+    copy = fp32.with_name("pets.int8.pt")
+    torch_.file = _int8_file(source_sha256=_fp32_beside(fp32))
+    with pytest.raises(ValueError, match="runs on the CPU only") as refused:
+        vision.load(copy, device=device)
+    assert str(refused.value) == (
+        f"{copy} is an int8 copy, which runs on the CPU only: load it with device='cpu', "
+        f"or load {fp32} to run on {device}"
+    )
+    assert built == []
+    assert skeletons == []
+
+
+def test_an_int8_file_on_a_torch_with_no_eager_int8_points_at_the_fp32_file(
+    torch_: Any, built: list[dict[str, Any]], tmp_path: Path
+) -> None:
+    fp32 = tmp_path / "runs" / "r1" / "best_model.pt"
+    copy = fp32.with_name("best_model.int8.pt")
+    torch_.file = _int8_file(source_sha256=_fp32_beside(fp32))
+    with pytest.raises(RuntimeError) as refused:
+        vision.load(copy)
+    assert str(refused.value) == (
+        f"{copy} is an int8 copy, and torch 2.9.0 has no eager int8 quantization "
+        f"(torch.ao.quantization) to run it: load {fp32} instead"
+    )
+    fp32.unlink()
+    with pytest.raises(RuntimeError) as gone:
+        vision.load(copy)
+    assert str(gone.value).endswith("load the fp32 best_model.pt it was made from instead")
+    assert built == []
+
+
+class _MissingKeys(_Network):
+    def load_state_dict(self, state: Any) -> None:
+        raise KeyError("body.layer1.0.conv3.weight")
+
+
+def test_int8_weights_that_do_not_fit_are_refused_in_plain_words(
+    torch_: Any, skeletons: list[Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    torch_.file = _int8_file({**_RECIPE, "misfit": True})
+    with pytest.raises(
+        ValueError, match="its weights do not fit the int8 resnet18 it names"
+    ) as one:
+        vision.load(_INT8)
+    from iterate.targets import quant
+
+    monkeypatch.setattr(quant, "skeleton", lambda torch, meta: _MissingKeys())
+    torch_.file = _int8_file()
+    with pytest.raises(
+        ValueError, match="its weights do not fit the int8 resnet18 it names"
+    ) as two:
+        vision.load(_INT8)
+    for caught in (one, two):
+        assert caught.value.__suppress_context__
+        assert "Error(s)" not in str(caught.value)
+        assert "conv3" not in str(caught.value)
 
 
 def _model(

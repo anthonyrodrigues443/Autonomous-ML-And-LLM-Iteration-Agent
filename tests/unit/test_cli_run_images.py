@@ -10,11 +10,16 @@ import hashlib
 import io
 import json
 import os
+import pickle
+import signal
 import subprocess
 import sys
 import textwrap
+import threading
+import time
+import zipfile
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 import pytest
@@ -25,9 +30,13 @@ from iterate.adapters.compute import deps
 from iterate.cli import app
 from iterate.core import codegen
 from iterate.core import researcher as researcher_module
-from iterate.deliver import saved_model
+from iterate.deliver import int8, saved_model
 from iterate.schemas.llm import ChatResponse, ToolCall
+from iterate.targets import net
 from tests.unit.image_fixtures import class_tree, png, stub_image_run
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
 
 pytestmark = pytest.mark.unit
 
@@ -46,6 +55,22 @@ def calls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any
     cli_module.get_settings.cache_clear()
     yield stub_image_run(monkeypatch, tmp_path)  # type: ignore[misc]
     cli_module.get_settings.cache_clear()
+
+
+@pytest.fixture(autouse=True)
+def _no_int8_child_unless_a_test_brings_one(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """The int8 step's child imports torch, which no test here may start: the host reads
+    as having none, and a test of the step brings the fake child instead."""
+    started: list[bool] = []
+
+    def refused() -> list[str]:
+        started.append(True)
+        return [sys.executable, "-c", "raise SystemExit(9)"]
+
+    monkeypatch.setattr(int8, "torch_here", lambda: False)
+    monkeypatch.setattr(int8, "_child_prefix", refused)
+    yield
+    assert not started, "the real int8 child was started"
 
 
 def _csv(root: Path, labels: list[Any], name: str = "data.csv") -> Path:
@@ -451,9 +476,11 @@ def _run_with_a_winner(
     wins: bool = True,
     recorded: dict[str, Any] | None = None,
     extra: tuple[str, ...] = (),
+    on_loop: Callable[[dict[str, Any]], Any] | None = None,
 ) -> tuple[Any, Path]:
     """The real `iterate run` around a loop that stages `network` the way a session's
-    coder does, calls the hook, and returns one finished try."""
+    coder does, calls the hook, and returns one finished try. `on_loop` is handed what
+    the loop was called with, before it returns."""
     from iterate.core import agent_loop
     from iterate.core import coder as coder_module
     from iterate.core.orchestrator import RunResult
@@ -486,6 +513,8 @@ def _run_with_a_winner(
             iteration=1,
             result=scored("e1", 0.9).model_copy(update={"artifacts": artifacts}),
         )
+        if on_loop is not None:
+            on_loop(kw)
         return RunResult(
             baseline=scored("baseline", 0.5),
             history=[tried],
@@ -960,3 +989,715 @@ def test_a_recipe_winner_within_the_budget_says_so(
     assert serving["budget_usd_per_month"] == 40.0
     assert serving["within_budget"] is True
     assert "within the $40 serving budget, prices:" in _plain(result.output)
+
+
+# ─── the int8 copy of a fit() winner (v0.7 Day 13d) ───
+
+# The contract's files, written the way the torch side writes them. The class is read
+# off each holdout image's green channel, where image_fixtures.png folds it.
+_FAKE_QUANT = """
+import json, os, pickle, sys, time, zipfile
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+from iterate.targets.net import INT8_SCHEME
+
+args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
+mode = os.environ["FAKE_INT8_MODE"]
+out = Path(args["--out"])
+calibration = Path(args["--calibration"]).read_text(encoding="utf-8").splitlines()
+holdout = Path(args["--holdout"]).read_text(encoding="utf-8").splitlines()
+with open(os.environ["FAKE_INT8_LOG"], "a", encoding="utf-8") as log:
+    seen = {"argv": sys.argv[1:], "calibration": calibration, "holdout": holdout}
+    log.write(json.dumps({**seen, "cwd": os.getcwd()}) + "\\n")
+if mode == "sleep":
+    Path(os.environ["FAKE_INT8_PID"]).write_text(str(os.getpid()))
+    time.sleep(120)
+if mode == "fail":
+    print("RuntimeError: the fake child broke", file=sys.stderr)
+    sys.exit(1)
+if mode == "cannot":
+    (out / "status.json").write_text(json.dumps({"ok": False, "reason": "no int8 engine here"}))
+    sys.exit(3)
+
+
+def klass(path):
+    with Image.open(path) as im:
+        return round((im.convert("RGB").getpixel((0, 0))[1] - 60) / 40)
+
+
+fp32 = np.full((len(holdout), 3), 0.05, dtype=np.float32)
+for i, path in enumerate(holdout):
+    fp32[i, klass(path)] = 0.9
+quantized = fp32.copy()
+if mode == "drop":
+    quantized[0] = np.roll(quantized[0], 1)
+np.save(out / "fp32.npy", fp32[:-1] if mode == "badnpy" else fp32)
+np.save(out / "int8.npy", quantized)
+made = {"format": 2, "precision": "int8", "quantization": {"scheme": INT8_SCHEME}}
+meta = {"iterate_model": made, "state_dict": {}}
+with zipfile.ZipFile(out / "model.int8.pt", "w") as archive:
+    archive.writestr("model.int8/data.pkl", pickle.dumps(meta, protocol=2))
+status = {
+    "ok": True,
+    "reason": None,
+    "classes": ["cat", "dog", "emu"],
+    "calibrated_on": len(calibration),
+    "unreadable": {"calibration": 0, "holdout": 0},
+    "bytes": {"fp32": os.path.getsize(args["--model"]), "int8": 300},
+    "engine": "qnnpack",
+    "scheme": INT8_SCHEME,
+    "torch": "2.14.0",
+    "seconds": {"calibrate": 0.1, "fp32": 0.1, "int8": 0.1},
+}
+(out / "status.json").write_text("{not json" if mode == "garbage" else json.dumps(status))
+"""
+
+_WEIGHTS = b"an fp32 network " * 4096
+_PINNED = {**_FIT, "model_sha256": hashlib.sha256(_WEIGHTS).hexdigest()}
+_RUN = Path("dot") / "runs" / "r1"
+
+
+def _fake_child(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: str = "ok") -> Path:
+    """The fake child in place of `python -m iterate.targets.quant`, on a host that has
+    torch; returns the log each start of it appends to."""
+    script = tmp_path / "fake_quant.py"
+    script.write_text(_FAKE_QUANT, encoding="utf-8")
+    log = tmp_path / "children.jsonl"
+    monkeypatch.setenv("FAKE_INT8_MODE", mode)
+    monkeypatch.setenv("FAKE_INT8_LOG", str(log))
+    monkeypatch.setenv("FAKE_INT8_PID", str(tmp_path / "child.pid"))
+    monkeypatch.setattr(int8, "torch_here", lambda: True)
+    monkeypatch.setattr(int8, "_child_prefix", lambda: [sys.executable, str(script)])
+    return log
+
+
+def _children(log: Path) -> list[dict[str, Any]]:
+    if not log.exists():
+        return []
+    return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+
+
+def _iterate_copy(path: Path) -> Path:
+    """An int8 copy an earlier run left: read-only, with iterate's format 2 metadata."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    made = {"format": 2, "precision": "int8", "quantization": {"scheme": net.INT8_SCHEME}}
+    meta = {net.SAVED_KEY: made, "state_dict": {}}
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr(f"{path.stem}/data.pkl", pickle.dumps(meta, protocol=2))
+    path.chmod(0o444)
+    return path
+
+
+def _outcomes(text: str) -> int:
+    """How many lines say what became of the int8 copy."""
+    kinds = ("int8 copy:", "int8 copy not made:", "int8 copy not kept:", "int8 copy skipped:")
+    return sum(text.count(kind) for kind in (*kinds, "int8 copy not saved:"))
+
+
+def _gone(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
+
+
+def test_a_fit_winner_gets_an_int8_copy_beside_best_model_pt_and_said_after_serving(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_dir = tmp_path / _RUN
+    before, _ = _run_with_a_winner(
+        tmp_path, monkeypatch, network=_WEIGHTS, recorded=_PINNED, extra=("--no-int8",)
+    )
+    assert before.exit_code == 0, before.output
+    fp32_fields = json.loads((run_dir / "best.json").read_text())
+
+    log = _fake_child(monkeypatch, tmp_path)
+    seen: dict[str, Any] = {}
+    result, _ = _run_with_a_winner(
+        tmp_path, monkeypatch, network=_WEIGHTS, recorded=_PINNED, on_loop=seen.update
+    )
+    assert result.exit_code == 0, result.output
+    kept, copy = run_dir / saved_model.BEST_MODEL, run_dir / "best_model.int8.pt"
+    assert hashlib.sha256(kept.read_bytes()).hexdigest() == _PINNED["model_sha256"]
+    assert int8.written_by_iterate(copy)
+    assert not os.access(copy, os.W_OK) or os.geteuid() == 0
+    assert not list(run_dir.glob(".iterate-int8-*"))
+    best = json.loads((run_dir / "best.json").read_text())
+    block = best.pop("int8")
+    assert best == fp32_fields
+    assert (block["kept"], block["skipped"], block["artifact_path"]) == (True, False, str(copy))
+    assert (block["judged_on"], block["score"], block["fp32_score"], block["drop"]) == (
+        "accuracy",
+        1.0,
+        1.0,
+        0.0,
+    )
+    assert block["priced_as"] == "fp32"
+    assert block["bytes"] == {"fp32": len(_WEIGHTS), "int8": copy.stat().st_size}
+    # The two holdout passes ran on this machine's engine, not the x86 one the prices
+    # are for, so their seconds side by side would read as an int8 speed.
+    assert sorted(block["seconds"]) == ["calibrate", "step"]
+
+    dataset = seen["dataset"]
+    column = json.loads(seen["target"].meta_json())["image_column"]
+    holdout = [os.path.abspath(p) for p in dataset.test_features[column]]
+    training = {os.path.abspath(p) for p in dataset.train_features[column]}
+    (child,) = _children(log)
+    assert child["holdout"] == holdout
+    assert set(child["calibration"]) <= training
+    assert not set(child["calibration"]) & set(holdout)
+    assert len(child["calibration"]) == min(dataset.n_train, int8.CALIBRATION_IMAGES)
+    argv = child["argv"]
+    assert argv[argv.index("--model") + 1] == str(kept.resolve())
+    assert argv[argv.index("--seed") + 1] == str(dataset.seed)
+    assert Path(argv[argv.index("--out") + 1]).parent == Path(child["cwd"])
+
+    text = _plain(result.output)
+    n = dataset.n_test
+    working = (
+        f"making an int8 copy of resnet18 at 64 px: calibrating on {len(training)} training "
+        f"images, then scoring {n} holdout images on the CPU twice"
+    )
+    said = (
+        f"int8 copy: accuracy 1.0000 on the CPU, the same as fp32's 1.0000 (recorded 0.9000; "
+        f"one image of {n} is {1 / n:.4f}); 0.0 MB against 0.1 MB; runs on the CPU only; priced "
+        "as fp32, since no int8 speed was measured on the x86 boxes the prices are for"
+    )
+    order = [
+        "saved best model",
+        working,
+        "Run summary",
+        "serving: about $",
+        said,
+        f"saved int8 copy → {copy}",
+    ]
+    assert [text.index(part) for part in order] == sorted(text.index(part) for part in order)
+
+
+def test_no_int8_runs_no_child_writes_no_file_and_leaves_best_json_as_it_was(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = _fake_child(monkeypatch, tmp_path)
+    result, _ = _run_with_a_winner(tmp_path, monkeypatch, network=_WEIGHTS, extra=("--no-int8",))
+    assert result.exit_code == 0, result.output
+    assert _children(log) == []
+    run_dir = tmp_path / _RUN
+    assert (run_dir / saved_model.BEST_MODEL).read_bytes() == _WEIGHTS
+    assert not (run_dir / "best_model.int8.pt").exists()
+    assert "int8" not in json.loads((run_dir / "best.json").read_text())
+    assert "int8 copy" not in _plain(result.output)
+
+
+def test_an_own_network_a_layers_stack_and_a_convnext_winner_start_no_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = _fake_child(monkeypatch, tmp_path)
+    run_dir = tmp_path / _RUN
+    own = {"model": "timm-vit", "epochs": 4, "val": 0.9}
+    result, _ = _run_with_a_winner(tmp_path, monkeypatch, network=None, recipe=own)
+    assert result.exit_code == 0, result.output
+    assert "no network was saved: the winner is the agent's own network" in _plain(result.output)
+    assert "int8 copy" not in _plain(result.output)
+    assert "int8" not in json.loads((run_dir / "best.json").read_text())
+
+    for recipe, said in (
+        (
+            {"backbone": "layers_net", "layers": "conv(16) pool conv(32) pool", "image_size": 64},
+            "the layers= network is trained from zero, and v0.7 makes int8 copies of resnet18 "
+            "and resnet50 only",
+        ),
+        (
+            {"backbone": "convnext_tiny", "image_size": 64, "epochs": 3, "val": 0.9},
+            "convnext_tiny has no static int8 path in torch's eager mode",
+        ),
+    ):
+        result, _ = _run_with_a_winner(tmp_path, monkeypatch, network=_WEIGHTS, recipe=recipe)
+        assert result.exit_code == 0, result.output
+        text = _plain(result.output)
+        assert _outcomes(text) == text.count("int8 copy") == 1, text
+        assert f"int8 copy skipped: {said}" in text
+        best = json.loads((run_dir / "best.json").read_text())
+        assert best["int8"] == {"kept": False, "skipped": True, "why": said, "artifact_path": None}
+        assert (run_dir / saved_model.BEST_MODEL).read_bytes() == _WEIGHTS
+        assert not (run_dir / "best_model.int8.pt").exists()
+    assert _children(log) == []
+
+
+@pytest.mark.parametrize(
+    ("mode", "said"),
+    [
+        ("fail", "the int8 step failed with exit code 1: RuntimeError: the fake child broke"),
+        ("sleep", "the int8 step ran past its "),
+        ("garbage", "what the int8 step wrote could not be read: status.json could not be read"),
+        ("badnpy", "what the int8 step wrote could not be read: fp32.npy is ("),
+        ("cannot", "no int8 engine here"),
+    ],
+)
+def test_a_child_that_fails_times_out_or_writes_garbage_leaves_the_fp32_run_as_it_was(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, said: str
+) -> None:
+    log = _fake_child(monkeypatch, tmp_path, mode)
+    if mode == "sleep":
+        monkeypatch.setattr(int8, "CAP_SECONDS", 1.0)
+        monkeypatch.setattr(int8, "estimate_seconds", lambda *a, **kw: 0.1)
+    result, _ = _run_with_a_winner(tmp_path, monkeypatch, network=_WEIGHTS, recorded=_PINNED)
+    assert result.exit_code == 0, result.output
+    assert len(_children(log)) == 1
+    run_dir = tmp_path / _RUN
+    kept = run_dir / saved_model.BEST_MODEL
+    assert hashlib.sha256(kept.read_bytes()).hexdigest() == _PINNED["model_sha256"]
+    assert not (run_dir / "best_model.int8.pt").exists()
+    assert not list(run_dir.glob(".iterate-int8-*"))
+    best = json.loads((run_dir / "best.json").read_text())
+    assert (best["score"], best["artifact_path"], best["recipe"]) == (0.9, str(kept), _FIT)
+    assert best["serving"]["basis"][0] == "resnet18 at 64 px"
+    assert (best["int8"]["kept"], best["int8"]["skipped"]) == (False, False)
+    assert best["int8"]["why"].startswith(said)
+    text = _plain(result.output)
+    assert _outcomes(text) == 1
+    assert f"int8 copy not made: {said}" in text
+    if mode == "sleep":
+        assert _gone(int((tmp_path / "child.pid").read_text()))
+
+
+def test_output_elsewhere_puts_the_copy_beside_it_under_its_stem(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_child(monkeypatch, tmp_path)
+    out = tmp_path / "models" / "pets.pt"
+    result, _ = _run_with_a_winner(
+        tmp_path, monkeypatch, network=_WEIGHTS, extra=("--output", str(out))
+    )
+    assert result.exit_code == 0, result.output
+    copy = tmp_path / "models" / "pets.int8.pt"
+    assert int8.written_by_iterate(copy)
+    assert out.read_bytes() == _WEIGHTS
+    assert not (tmp_path / _RUN / "best_model.int8.pt").exists()
+    assert json.loads(out.with_name("best.json").read_text())["int8"]["artifact_path"] == str(copy)
+    assert f"saved int8 copy → {copy}" in _plain(result.output)
+
+
+@pytest.mark.parametrize(("mode", "flags"), [("drop", ()), ("fail", ()), ("ok", ("--no-int8",))])
+def test_an_earlier_runs_copy_beside_the_output_goes_when_this_run_keeps_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, flags: tuple[str, ...]
+) -> None:
+    out = tmp_path / "models" / "pets.pt"
+    stale = _iterate_copy(tmp_path / "models" / "pets.int8.pt")
+    _fake_child(monkeypatch, tmp_path, mode)
+    result, _ = _run_with_a_winner(
+        tmp_path, monkeypatch, network=_WEIGHTS, extra=("--output", str(out), *flags)
+    )
+    assert result.exit_code == 0, result.output
+    assert out.read_bytes() == _WEIGHTS
+    assert not stale.exists()
+    text = _plain(result.output)
+    assert (
+        f"removed {stale}: the int8 copy an earlier run made of the network this run replaced"
+        in (text)
+    )
+    if mode == "drop":
+        n = json.loads(out.with_name("best.json").read_text())["int8"]["holdout_images"]
+        assert (
+            f"int8 copy not kept: accuracy {1 - 1 / n:.4f} on the CPU, {1 / n:.4f} under fp32's "
+            f"1.0000 (recorded 0.9000; one image of {n} is {1 / n:.4f}), more than the 0.0000 "
+            "allowed (a quarter of fp32's errors)"
+        ) in text
+
+
+def test_a_file_iterate_did_not_write_where_the_copy_goes_is_left_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = tmp_path / "models" / "pets.pt"
+    theirs = tmp_path / "models" / "pets.int8.pt"
+    theirs.parent.mkdir(parents=True)
+    theirs.write_bytes(b"the user's own file")
+    _fake_child(monkeypatch, tmp_path)
+    for flags in ((), ("--no-int8",)):
+        result, _ = _run_with_a_winner(
+            tmp_path, monkeypatch, network=_WEIGHTS, extra=("--output", str(out), *flags)
+        )
+        assert result.exit_code == 0, result.output
+        assert theirs.read_bytes() == b"the user's own file"
+    block = json.loads(out.with_name("best.json").read_text())
+    assert "int8" not in block
+    said = f"int8 copy not saved: a file iterate did not write is at {theirs}"
+    assert said not in _plain(result.output)
+    first, _ = _run_with_a_winner(
+        tmp_path, monkeypatch, network=_WEIGHTS, extra=("--output", str(out))
+    )
+    assert said in _plain(first.output)
+    assert json.loads(out.with_name("best.json").read_text())["int8"]["kept"] is False
+
+
+def _ctrl_c_once_the_child_runs(pid_file: Path) -> threading.Thread:
+    """A Ctrl-C at this process once the fake child has started, as a terminal sends it:
+    to the host's process group, which the child is not in."""
+
+    def press() -> None:
+        until = time.monotonic() + 60
+        while not pid_file.exists() and time.monotonic() < until:
+            time.sleep(0.02)
+        if pid_file.exists():
+            time.sleep(0.2)
+            os.kill(os.getpid(), signal.SIGINT)
+
+    pressing = threading.Thread(target=press, daemon=True)
+    pressing.start()
+    return pressing
+
+
+def test_a_ctrl_c_during_the_step_stops_the_child_and_the_run_goes_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_child(monkeypatch, tmp_path, "sleep")
+    pid_file = tmp_path / "child.pid"
+    pressing = _ctrl_c_once_the_child_runs(pid_file)
+    result, _ = _run_with_a_winner(tmp_path, monkeypatch, network=_WEIGHTS)
+    pressing.join(timeout=5)
+    assert result.exit_code == 0, result.output
+    assert _gone(int(pid_file.read_text()))
+    run_dir = tmp_path / _RUN
+    assert (run_dir / saved_model.BEST_MODEL).read_bytes() == _WEIGHTS
+    assert not (run_dir / "best_model.int8.pt").exists()
+    assert not list(run_dir.glob(".iterate-int8-*"))
+    assert json.loads((run_dir / "best.json").read_text())["int8"] == {
+        "kept": False,
+        "skipped": True,
+        "why": "stopped by hand",
+        "artifact_path": None,
+    }
+    text = _plain(result.output)
+    stopped = "int8 copy skipped: stopped by hand"
+    # Said as the press lands, so a second press is not needed to see the first worked,
+    # and again in the summary.
+    order = [text.index("making an int8 copy"), text.index(stopped), text.index("Run summary")]
+    assert order == sorted(order)
+    assert text.rindex(stopped) > text.index("Run summary")
+
+
+def test_a_ctrl_c_in_the_step_after_one_in_the_loop_stops_only_the_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On a terminal the run's own handler quits the process at a second Ctrl-C, which
+    would leave the child running and its temp folder behind; a press during the step is
+    the step's, whatever came before it."""
+    monkeypatch.setattr(cli_module, "_stdin_owns_tty", lambda: True)
+
+    def quit_here(code: int) -> None:
+        raise SystemExit(77)
+
+    monkeypatch.setattr(os, "_exit", quit_here)
+    _fake_child(monkeypatch, tmp_path, "sleep")
+    pid_file = tmp_path / "child.pid"
+
+    def first_press_in_the_loop(kw: dict[str, Any]) -> None:
+        with contextlib.suppress(KeyboardInterrupt):
+            signal.getsignal(signal.SIGINT)(signal.SIGINT, None)  # type: ignore[operator]
+
+    handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTTIN)}
+    try:
+        pressing = _ctrl_c_once_the_child_runs(pid_file)
+        result, _ = _run_with_a_winner(
+            tmp_path, monkeypatch, network=_WEIGHTS, on_loop=first_press_in_the_loop
+        )
+        pressing.join(timeout=5)
+    finally:
+        for sig, handler in handlers.items():
+            signal.signal(sig, handler)
+    assert result.exit_code == 0, result.output
+    assert _gone(int(pid_file.read_text()))
+    run_dir = tmp_path / _RUN
+    assert not list(run_dir.glob(".iterate-int8-*"))
+    assert json.loads((run_dir / "best.json").read_text())["int8"]["why"] == "stopped by hand"
+    assert "int8 copy skipped: stopped by hand" in _plain(result.output)
+
+
+_TERMINAL_HANDLERS = (signal.SIGINT, signal.SIGTTIN)
+
+
+def test_a_typed_stop_during_the_step_ends_it_on_the_main_thread_and_the_run_finishes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A typed stop quits through os._exit, which runs no finally and would race the main
+    thread, so during the step it stops the child and the main thread ends the step and
+    the run. The copy an earlier run left beside --output is gone before the child
+    starts, so no exit, kill or crash during the step can leave it beside the new fp32."""
+    monkeypatch.setattr(cli_module, "_stdin_owns_tty", lambda: True)
+    exited: list[int] = []
+    monkeypatch.setattr(os, "_exit", exited.append)
+    _fake_child(monkeypatch, tmp_path, "sleep")
+    out = tmp_path / "models" / "pets.pt"
+    stale = _iterate_copy(out.with_name("pets.int8.pt"))
+    pid_file = tmp_path / "child.pid"
+    controllers: list[Any] = []
+    during: list[Any] = []
+
+    def stop_once_the_child_runs() -> None:
+        until = time.monotonic() + 60
+        while not pid_file.exists() and time.monotonic() < until:
+            time.sleep(0.02)
+        during.extend([stale.exists(), len(list(out.parent.glob(".iterate-int8-*")))])
+        controllers[0].submit_line("stop")
+
+    handlers = {sig: signal.getsignal(sig) for sig in _TERMINAL_HANDLERS}
+    typing = threading.Thread(target=stop_once_the_child_runs, daemon=True)
+    try:
+        typing.start()
+        result, _ = _run_with_a_winner(
+            tmp_path,
+            monkeypatch,
+            network=_WEIGHTS,
+            extra=("--output", str(out)),
+            on_loop=lambda kw: controllers.append(kw["controller"]),
+        )
+        typing.join(timeout=10)
+    finally:
+        for sig, handler in handlers.items():
+            signal.signal(sig, handler)
+    assert result.exit_code == 0, result.output
+    assert exited == []
+    assert during == [False, 1]
+    assert _gone(int(pid_file.read_text()))
+    assert not list(out.parent.glob(".iterate-int8-*"))
+    assert out.read_bytes() == _WEIGHTS
+    assert not stale.exists()
+    assert json.loads(out.with_name("best.json").read_text())["int8"] == {
+        "kept": False,
+        "skipped": True,
+        "why": "stopped by hand",
+        "artifact_path": None,
+    }
+    text = _plain(result.output)
+    assert "exit code" not in text
+    assert text.count("Run summary") == 1
+    assert f"removed {stale}: the int8 copy an earlier run made" in text
+    assert text.rindex("int8 copy skipped: stopped by hand") > text.index("Run summary")
+
+
+def test_a_stop_typed_as_the_step_begins_starts_no_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The stop lands before the temp folder is made, so nothing may start after it."""
+    monkeypatch.setattr(cli_module, "_stdin_owns_tty", lambda: True)
+    exited: list[int] = []
+    monkeypatch.setattr(os, "_exit", exited.append)
+    log = _fake_child(monkeypatch, tmp_path)
+    controllers: list[Any] = []
+    real_mkdtemp = int8.tempfile.mkdtemp
+
+    def stop_then_make(*args: Any, **kwargs: Any) -> str:
+        if kwargs.get("prefix") == ".iterate-int8-":
+            controllers[0].submit_line("stop")
+        return real_mkdtemp(*args, **kwargs)
+
+    monkeypatch.setattr(int8.tempfile, "mkdtemp", stop_then_make)
+    handlers = {sig: signal.getsignal(sig) for sig in _TERMINAL_HANDLERS}
+    try:
+        result, _ = _run_with_a_winner(
+            tmp_path,
+            monkeypatch,
+            network=_WEIGHTS,
+            on_loop=lambda kw: controllers.append(kw["controller"]),
+        )
+    finally:
+        for sig, handler in handlers.items():
+            signal.signal(sig, handler)
+    assert result.exit_code == 0, result.output
+    assert exited == []
+    assert _children(log) == []
+    run_dir = tmp_path / _RUN
+    assert not list(run_dir.glob(".iterate-int8-*"))
+    assert not (run_dir / "best_model.int8.pt").exists()
+    assert json.loads((run_dir / "best.json").read_text())["int8"]["why"] == "stopped by hand"
+
+
+def test_on_a_terminal_a_ctrl_c_after_the_steps_own_quits_now_with_the_scoreboard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The step's press counts as the run's first, so the next one is a second press: it
+    quits now and shows the scoreboard, as a terminal run promises."""
+    monkeypatch.setattr(cli_module, "_stdin_owns_tty", lambda: True)
+    exited: list[int] = []
+    monkeypatch.setattr(os, "_exit", exited.append)
+    _fake_child(monkeypatch, tmp_path, "sleep")
+    real_summary = cli_module._render_summary
+
+    def summary_after_a_second_press(*args: Any, **kwargs: Any) -> None:
+        os.kill(os.getpid(), signal.SIGINT)
+        time.sleep(0.05)
+        real_summary(*args, **kwargs)
+
+    monkeypatch.setattr(cli_module, "_render_summary", summary_after_a_second_press)
+    handlers = {sig: signal.getsignal(sig) for sig in _TERMINAL_HANDLERS}
+    try:
+        pressing = _ctrl_c_once_the_child_runs(tmp_path / "child.pid")
+        result, _ = _run_with_a_winner(tmp_path, monkeypatch, network=_WEIGHTS)
+        pressing.join(timeout=5)
+    finally:
+        for sig, handler in handlers.items():
+            signal.signal(sig, handler)
+    assert result.exit_code == 0, result.output
+    assert exited == [0]
+    assert "everything already saved is under .iterate/" in _plain(result.output)
+
+
+@pytest.mark.parametrize(("paused", "kept"), [(True, True), (False, False)])
+def test_until_is_spent_on_the_loops_clock_less_setup_and_pauses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, paused: bool, kept: bool
+) -> None:
+    """--until 30m. Forty minutes pass before the loop starts, and forty more inside it,
+    either paused or working: the loop counts only the working ones, and so does the
+    int8 step."""
+    monkeypatch.setattr(cli_module, "_stdin_owns_tty", lambda: True)
+    _fake_child(monkeypatch, tmp_path)
+    shift = [0.0]
+    real_monotonic = time.monotonic
+    monkeypatch.setattr(time, "monotonic", lambda: real_monotonic() + shift[0])
+    real_inputs = codegen.build_inputs
+
+    def forty_minutes_of_setup(*args: Any, **kwargs: Any) -> Any:
+        shift[0] += 2400.0
+        return real_inputs(*args, **kwargs)
+
+    def forty_minutes_in_the_loop(kw: dict[str, Any]) -> None:
+        shift[0] += 2400.0
+        if paused:
+            kw["controller"].paused_seconds_total += 2400.0
+
+    monkeypatch.setattr(codegen, "build_inputs", forty_minutes_of_setup)
+    handlers = {sig: signal.getsignal(sig) for sig in _TERMINAL_HANDLERS}
+    try:
+        result, _ = _run_with_a_winner(
+            tmp_path,
+            monkeypatch,
+            network=_WEIGHTS,
+            extra=("--until", "30m"),
+            on_loop=forty_minutes_in_the_loop,
+        )
+    finally:
+        for sig, handler in handlers.items():
+            signal.signal(sig, handler)
+    assert result.exit_code == 0, result.output
+    block = json.loads((tmp_path / _RUN / "best.json").read_text())["int8"]
+    if kept:
+        assert (block["kept"], block["skipped"]) == (True, False)
+    else:
+        assert (block["kept"], block["skipped"]) == (False, True)
+        assert block["why"].endswith("on the CPU, and --until has passed")
+
+
+def test_a_ctrl_c_once_the_copy_is_in_place_keeps_it_read_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_child(monkeypatch, tmp_path)
+
+    def placed_then_pressed(src: Path, dst: Path) -> None:
+        os.replace(src, dst)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(int8, "_place", placed_then_pressed)
+    result, _ = _run_with_a_winner(tmp_path, monkeypatch, network=_WEIGHTS)
+    assert result.exit_code == 0, result.output
+    run_dir = tmp_path / _RUN
+    copy = run_dir / "best_model.int8.pt"
+    assert int8.written_by_iterate(copy)
+    assert not os.access(copy, os.W_OK) or os.geteuid() == 0
+    block = json.loads((run_dir / "best.json").read_text())["int8"]
+    assert (block["kept"], block["artifact_path"]) == (True, str(copy))
+    text = _plain(result.output)
+    assert "stopped by hand" not in text
+    assert "an earlier run made" not in text
+    assert f"saved int8 copy → {copy}" in text
+
+
+def test_a_hard_quit_makes_no_int8_copy_and_leaves_no_stale_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli_module, "_stdin_owns_tty", lambda: True)
+    monkeypatch.setattr(signal, "signal", lambda *a, **kw: None)
+    log = _fake_child(monkeypatch, tmp_path)
+    out = tmp_path / "models" / "pets.pt"
+    stale = _iterate_copy(tmp_path / "models" / "pets.int8.pt")
+
+    def quit_now(kw: dict[str, Any]) -> None:
+        kw["controller"].quit_now = True
+
+    result, _ = _run_with_a_winner(
+        tmp_path, monkeypatch, network=_WEIGHTS, extra=("--output", str(out)), on_loop=quit_now
+    )
+    assert result.exit_code == 0, result.output
+    assert _children(log) == []
+    assert out.read_bytes() == _WEIGHTS
+    assert not stale.exists()
+    assert "int8" not in json.loads(out.with_name("best.json").read_text())
+    assert _outcomes(_plain(result.output)) == 0
+
+
+def test_a_table_run_and_a_prompt_run_never_reach_the_int8_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from iterate.core import agent_loop, tuning
+    from iterate.core.orchestrator import RunResult
+    from iterate.schemas.experiment import Candidate, Experiment, ExperimentResult, Metrics
+    from tests.unit.test_cli_run import _prompt_run
+
+    log = _fake_child(monkeypatch, tmp_path)
+    reached: list[str] = []
+    monkeypatch.setattr(int8, "make", lambda *a, **kw: reached.append("make") or int8.Outcome())
+    monkeypatch.setattr(int8, "off", lambda *a, **kw: reached.append("off") or int8.Outcome())
+
+    def scored(value: float) -> ExperimentResult:
+        metrics = Metrics(values={"accuracy": value}, primary="accuracy", direction="maximize")
+        return ExperimentResult(experiment_id="e", metrics=metrics)
+
+    def table_loop(**kw: Any) -> RunResult:
+        won = Experiment(
+            candidate=Candidate(description="a forest", changes={"code": "fit()"}, rationale="r"),
+            target="tabular-model",
+            hypothesis="h",
+            status="completed",
+            iteration=1,
+            result=scored(0.9),
+        )
+        return RunResult(
+            baseline=scored(0.5), history=[won], best=won, stopped_because="supervisor"
+        )
+
+    monkeypatch.setattr(agent_loop, "run_supervised", table_loop)
+    table = tmp_path / "table.csv"
+    pd.DataFrame({"x": range(60), "label": ["a", "b", "c"] * 20}).to_csv(table, index=False)
+    argv = ["run", "--data", str(table), "--target", "label", "--metric", "accuracy", "--plain"]
+    result = runner.invoke(app, argv)
+    assert result.exit_code == 0, result.output
+    assert "the winning approach is in best.ipynb" in _plain(result.output)
+
+    monkeypatch.setattr(
+        cli_module,
+        "_probe_target",
+        lambda *a, **kw: cli_module._Probe(
+            answer=tuning.AnswerSize(16.0, "the probe's reply"),
+            in_factor=1.0,
+            cost="The probe made 1 call.",
+        ),
+    )
+    (tmp_path / "prompt").mkdir()
+    prompt, _ = _prompt_run(
+        tmp_path / "prompt",
+        monkeypatch,
+        [],
+        winner_prompt={"tokens_in_per_record": 1000, "tokens_out_per_record": 10},
+        answer="toxic",
+    )
+    assert prompt.exit_code == 0, prompt.output
+    assert "prompts written to" in _plain(prompt.output)
+    assert reached == []
+    assert _children(log) == []
+
+    # An image run's winner is where the step is reached, so the spy above is not blind.
+    image, _ = _run_with_a_winner(tmp_path / "images", monkeypatch, network=_WEIGHTS)
+    assert image.exit_code == 0, image.output
+    assert reached == ["make"]
