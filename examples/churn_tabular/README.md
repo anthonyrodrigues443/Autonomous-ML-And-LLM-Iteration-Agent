@@ -51,6 +51,18 @@ notebook.ipynb` (reconstruct a baseline from your own approach, read as text and
 never executed), `--backend groq --api-key ...` (cloud model), `--fresh` (new
 chapter), `--spec` (the v0.1 allow-list path).
 
+## A serving budget seldom changes the pick here
+
+`--serving-budget` holds the winner to what it costs a month to serve at
+`--requests-per-hour` (1,000 by default). A table model is priced by its estimator
+family, and on the prices shipped in the package one 2-vCPU box serves 147,540
+requests an hour for a tree ensemble, 400,000 for boosting and 620,689 for a linear
+model. So at 1,000 an hour every churn winner costs the same box, $12.26 a month on
+gcp e2-small with no cloud saved, and a churn run gives one recommendation, budget or
+not: a budget at or over that box's price keeps every winner, and one under it is
+refused before the loop starts. Seen live:
+RUNS-PENDING(the churn run at --serving-budget 20 and the refusal at --serving-budget 5, with their serving and refusal lines).
+
 ## What v0.2 does, and doesn't
 
 The agent **writes its own training code**: any model, any preprocessing, its

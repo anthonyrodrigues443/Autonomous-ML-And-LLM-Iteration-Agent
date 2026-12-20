@@ -266,17 +266,34 @@ generator here.
 ## Layout
 
 ```
-config.py     conditions + version list, read from config.toml
-corpus.py     dataset discovery and content hashing
-store.py      the accumulating sqlite ledger: sweeps, cells, ceilings
-ceilings.py   the no-LLM brute-force sweep
-runner.py     runs one isolated cell and reads it back
-readout.py    parses a memory db with raw SQL so ANY version's db is readable
-score.py      headroom-normalised capture
-report.py     RESULTS.md, built only from the store
-shapes.py     the adversarial shape corpus
-run.py        the entrypoint behind the make targets
+config.py           conditions + version list, read from config.toml
+corpus.py           dataset discovery and content hashing
+store.py            the accumulating sqlite ledger: sweeps, cells, ceilings
+ceilings.py         the no-LLM brute-force sweep
+treatments.py       the second tabular sweep: feature treatments through the code path
+prompt_ceilings.py  the prompt ceiling: standard prompt techniques on the same records
+vision_ceilings.py  the vision ceiling: a fixed ladder of recipes, no LLM
+runner.py           runs one isolated cell and reads it back
+readout.py          parses a memory db with raw SQL so ANY version's db is readable
+score.py            headroom-normalised capture
+report.py           RESULTS.md, built only from the store
+shapes.py           the adversarial shape corpus
+run.py              the entrypoint behind the make targets
+replay_slices.py    the rules for ranking prompts on a sample, replayed on recorded sessions
+replay_screen.py    the model screen's choice, replayed on recorded runs
+replay_settings.py  how far one setting moves from itself, replayed on recorded runs
+replay_switch.py    how often a switch between two tied (model, setting) pairs wins
 ```
 
 `.work/` (per-cell memory dbs and logs) and `results.db` are gitignored. `RESULTS.md`
-is committed.
+is committed. `CLAIMS.md`, README's claims beside their proof, is written by hand and
+committed; `make eval-report` rebuilds only `RESULTS.md`.
+
+The four `replay_*.py` scripts are run by hand, for example
+`python -m evals.replay_screen RUN_DIR [RUN_DIR ...]`; no make target calls them. They
+call no model: they open the recorded answer caches and memory dbs read-only. Those
+recorded runs are not in the repo, so a replay runs again only where they are kept.
+`replay_slices.py` finds its sessions through `--evidence` and `--demo`, whose defaults
+are folders on the machine that recorded them, and the other three take the run folders
+as arguments. Each one's numbers are in the BUILD_LOG.md entry that built it, with the
+runs it read.
