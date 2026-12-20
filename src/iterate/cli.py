@@ -61,7 +61,7 @@ if TYPE_CHECKING:
     from iterate.core.candidates import Found
     from iterate.core.interactive import RunController
     from iterate.core.linker import Linker
-    from iterate.core.memory import Memory
+    from iterate.core.memory import Memory, RunRecord
     from iterate.core.operating import (
         CostError,
         IterationCost,
@@ -754,17 +754,66 @@ def _corrected(
     return out, whys
 
 
-def _combined(plans: list[LinkPlan], inventories: list[Inventory]) -> tuple[LinkedFrames, LinkPlan]:
+def _read_as(plan_: LinkPlan, labels_as: str | None) -> LinkPlan:
+    """The plan with the task --labels-as names, for the block, the split and the checks;
+    link.json and a remembered plan keep the task the link read."""
+    from iterate.adapters.data.tabular import LABELS_AS
+
+    if labels_as is None:
+        return plan_
+    return plan_.model_copy(update={"task": LABELS_AS[labels_as]})
+
+
+def _whole_numbers(frames: LinkedFrames) -> bool:
+    """Whether every linked label is a whole number, the only labels --labels-as settles.
+    Folder names are text here and numbers once train.csv is read back."""
+    import pandas as pd
+
+    parts = [frames.train["label"]]
+    if frames.holdout is not None:
+        parts.append(frames.holdout["label"])
+    numbers = pd.to_numeric(pd.concat(parts), errors="coerce")
+    if pd.api.types.is_bool_dtype(numbers):
+        return False
+    return bool(numbers.notna().all() and (numbers % 1 == 0).all())
+
+
+def _labels_as_holds(frames: LinkedFrames, labels_as: str | None) -> None:
+    """A LinkError, before the block, the pause and the copy, when --labels-as names a
+    reading the linked labels cannot take, said as the read-back of train.csv says it."""
+    import io
+
+    import pandas as pd
+
+    from iterate.adapters.data import linking
+    from iterate.adapters.data.tabular import LabelsAsError, task_for_labels
+
+    if labels_as is None:
+        return
+    for part in (frames.train, frames.holdout):
+        if part is None or part.empty:
+            continue
+        labels = pd.read_csv(io.StringIO(part[["label"]].to_csv(index=False)))["label"]
+        try:
+            task_for_labels(labels, labels_as)
+        except LabelsAsError as exc:
+            raise linking.LinkError(str(exc)) from exc
+
+
+def _combined(
+    plans: list[LinkPlan], inventories: list[Inventory], labels_as: str | None = None
+) -> tuple[LinkedFrames, LinkPlan]:
     """The frames the plans build, and the one plan shown for them: for two folders
-    the first plan carrying the user's split and the lower coverage."""
+    the first plan carrying the user's split and the lower coverage. Two folders read
+    as two tasks are refused, unless --labels-as names the task and every label is a
+    whole number."""
     from iterate.adapters.data import linking
 
     if len(plans) == 1:
         return linking.apply(plans[0], inventories[0]), plans[0]
-    if plans[0].task != plans[1].task:
-        raise linking.LinkError(
-            f"--train reads as {plans[0].task} and --holdout as {plans[1].task}"
-        )
+    apart = f"--train reads as {plans[0].task} and --holdout as {plans[1].task}"
+    if labels_as is None and plans[0].task != plans[1].task:
+        raise linking.LinkError(apart)
     for plan_, flag in zip(plans, ("--train", "--holdout"), strict=True):
         if plan_.split == "column":
             raise linking.LinkError(
@@ -776,6 +825,8 @@ def _combined(plans: list[LinkPlan], inventories: list[Inventory]) -> tuple[Link
         linking.apply(plans[0], inventories[0]).train,
         linking.apply(plans[1], inventories[1]).train,
     )
+    if plans[0].task != plans[1].task and not _whole_numbers(frames):
+        raise linking.LinkError(f"{apart}; --labels-as settles whole-number labels only")
     notes = [*plans[0].notes, *(n for n in plans[1].notes if n not in plans[0].notes)]
     shown = plans[0].model_copy(
         update={
@@ -830,6 +881,7 @@ def _link_folder(
     target: str | None,
     yes: bool,
     make_linker: Callable[[], Linker],
+    labels_as: str | None = None,
 ) -> Any:
     """Link a folder of images to its labels before the run: rules first, a plan
     remembered from an earlier yes, the Linker where the rules could only say "one
@@ -837,7 +889,9 @@ def _link_folder(
     on the rows the folder will be written with. The pause is a conversation: yes,
     no, drop to take byte twins out of a holdout the person gave, or what to change
     in plain English, `MAX_ROUNDS` corrections at most. Nothing the Linker says is
-    shown before it was measured. Returns the workspace."""
+    shown before it was measured. With ``labels_as`` the block, the split and the
+    checks read whole-number labels as it says, and labels it cannot name are refused
+    before the block. Returns the workspace."""
     from iterate.adapters.data import linking, monitor, workspace
     from iterate.core.linker import MAX_ROUNDS
 
@@ -897,11 +951,13 @@ def _link_folder(
             whys.append(why)
             refusals.append(refusal)
     try:
-        frames, shown = _combined(plans, inventories)
+        frames, shown = _combined(plans, inventories, labels_as)
+        _labels_as_holds(frames, labels_as)
     except linking.LinkError as exc:
         raise _refused(exc) from exc
+    read_as = labels_as if labels_as is not None and _whole_numbers(frames) else None
 
-    both, refused_split = split(shown, frames)
+    both, refused_split = split(_read_as(shown, read_as), frames)
     if recalled and both is not None and workspace.recall_drop(sources, out=out_root):
         # The earlier yes came with a drop of the twins; the same folders get the same.
         holdout = both.frames.holdout
@@ -919,11 +975,12 @@ def _link_folder(
     rounds = 0
     notes: list[str] = []
     while True:
+        seen = _read_as(shown, read_as)
         console.print(
             escape(
-                linking.render(shown, inventories[0], frames)
+                linking.render(seen, inventories[0], frames)
                 if both is None
-                else linking.render(shown, inventories[0], both.frames, dropped=len(both.dropped))
+                else linking.render(seen, inventories[0], both.frames, dropped=len(both.dropped))
             )
         )
         for why in whys:
@@ -933,7 +990,7 @@ def _link_folder(
             report = None
             console.print(f"[dim]{escape(refused_split)}[/dim]")
         else:
-            report = checker.check(plans, inventories, both)
+            report = checker.check([_read_as(p, read_as) for p in plans], inventories, both)
             console.print(escape(report.render()))
         if recalled:
             console.print(
@@ -1024,7 +1081,8 @@ def _link_folder(
             new_plans, new_whys = _corrected(
                 inventories, plans, refusals, notes=notes, linker=linker
             )
-            new_frames, new_shown = _combined(new_plans, inventories)
+            new_frames, new_shown = _combined(new_plans, inventories, labels_as)
+            _labels_as_holds(new_frames, labels_as)
         except (_NoPlanError, linking.LinkError) as exc:
             console.print(
                 f"[dim]the Linker could not turn that into a plan: {escape(str(exc))}; say it "
@@ -1032,7 +1090,8 @@ def _link_folder(
             )
             continue
         frames, shown, plans, whys = new_frames, new_shown, new_plans, new_whys
-        both, refused_split = split(shown, frames)
+        read_as = labels_as if labels_as is not None and _whole_numbers(frames) else None
+        both, refused_split = split(_read_as(shown, read_as), frames)
 
     assert both is not None  # every break above has a split
     assert report is not None
@@ -1170,6 +1229,15 @@ def run(
         help="Primary metric: f1 | accuracy | roc_auc | average_precision | rmse | r2 | … "
         "Omit it and the agent picks one from your data profile and the literature, "
         "then states why. An explicit choice always wins.",
+    ),
+    labels_as: str | None = typer.Option(
+        None,
+        "--labels-as",
+        help="classes | numbers: how to read whole-number labels. Without it, up to 20 "
+        "distinct values read as classes and more as numbers, and a folder of images keeps "
+        "what its link read. It sets the task only, and the metric is still picked for you "
+        "when --metric is left out. Text and true/false labels are only ever classes, and "
+        "fractional numbers only numbers.",
     ),
     task: str | None = typer.Option(
         None,
@@ -1539,6 +1607,7 @@ def run(
     if baseline is not None and source is None:
         raise typer.BadParameter("--baseline requires --source")
     metric, average = _checked_names(metric, average)
+    labels_as = _checked_labels_as(labels_as, metric)
     _need_key()
     under_test: Provider | None = None
     under_test_model = ""
@@ -1621,6 +1690,7 @@ def run(
             target=target,
             yes=yes,
             make_linker=_make_linker,
+            labels_as=labels_as,
         )
         # The linker's plan decided the task; re-reading numbered class folders as a
         # frame would lose it.
@@ -1640,18 +1710,23 @@ def run(
         _configure_logging()
 
     # ─── Load data ─────────────────────────────────────────────────────────
-    # An explicit metric names the task; only without one does the loader guess.
-    from iterate.adapters.data.tabular import describe_target
+    # An explicit metric or --labels-as names the task; only without either does the
+    # loader guess.
+    from iterate.adapters.data.tabular import LabelsAsError, describe_target
     from iterate.core.scoring import task_for_metric as _task_for_metric
 
     named_task = _task_for_metric(metric) if metric is not None else None
     try:
         if data is not None:
-            dataset = load_csv(data, target=target, task=named_task)
+            dataset = load_csv(data, target=target, task=named_task, labels_as=labels_as)
         else:
             assert train is not None  # validated above
             assert holdout is not None
-            dataset = load_split(train, holdout, target=target, task=named_task or linked_task)
+            dataset = load_split(
+                train, holdout, target=target, task=named_task or linked_task, labels_as=labels_as
+            )
+    except LabelsAsError as exc:
+        raise typer.BadParameter(str(exc)) from None
     except ValueError as exc:
         # A split that cannot be made is a message, not a scikit-learn traceback.
         raise typer.BadParameter(f"the data could not be split as given: {exc}") from None
@@ -1677,7 +1752,18 @@ def run(
             raise typer.BadParameter(refusal)
         if not folders:
             _ensure_torch(install)
-    if named_task is None:
+    if labels_as is not None:
+        how = describe_target(dataset.train_target)
+        line = (
+            f"labels read as {labels_as} ({how}), from --labels-as"
+            if found is not None
+            else f"target {target!r} read as {dataset.task} ({how}), from --labels-as"
+        )
+        if linked_task is not None and linked_task != dataset.task:
+            other = "numbers" if labels_as == "classes" else "classes"
+            line += f", where the link read them as {other}"
+        _dim(line)
+    elif named_task is None:
         how = describe_target(dataset.train_target)
         console.print(
             f"[dim]labels read as {'classes' if dataset.task == 'classification' else 'numbers'} "
@@ -1730,7 +1816,8 @@ def run(
 
     # ─── The serving budget as a wall: the baseline itself has to fit ──────
     # Built here because the refusal below needs it, and kept for the loop and the end
-    # of the run, so every price this run quotes comes from the same table. Above the
+    # of the run: one table whose machine rows are read again when a refresh lands, and
+    # the winner's serving line priced on the rows the wall held it against. Above the
     # archive and the folder, like every other refusal.
     from iterate.core import serving as serving_mod
 
@@ -2058,12 +2145,17 @@ def run(
     # ─── The run folder, from here on ──────────────────────────────────────
     # Below every refusal, like the archive: a run that cannot start makes no folder.
     _ignore_run_folder(Path(settings.iterate_runs_dir))
-    # Azure's price list is small enough to fetch while the run works; AWS's is 300 MB and
-    # only `iterate prices refresh` fetches it. Silent, daemon, never blocks.
-    if clouds is not None and "azure" in clouds:
-        from iterate.core import prices as prices_mod
+    # A price list a day old is fetched while the run works, and priced from once it
+    # lands: Azure's small one in a silent thread, GCP's and AWS's in a child process at
+    # the lowest priority, with one line each, for a run that may serve a model on a
+    # machine: an API model is priced on no cloud. Never blocks.
+    from iterate.core import prices as prices_mod
 
-        prices_mod.refresh_azure_in_background(region)
+    served_by = {wall_provider, *(pair.model.asking.under_test.name for pair in switch_pool)}
+    if wall_family != "prompt" or "ollama" in served_by:
+        if clouds is not None and "azure" in clouds:
+            prices_mod.refresh_azure_in_background(region)
+        prices_mod.refresh_aws_and_gcp_in_background(clouds, region, log=_dim)
 
     # ─── LLM clients + memory ──────────────────────────────────────────────
     # The metric is resolved BEFORE the target is built, since every role is
@@ -2137,6 +2229,13 @@ def run(
         # An image run's first model is fixed: the plain CNN baseline, never a proposal.
         if run_setup.starting_model and prepared is None:
             console.print(f"[dim]starting model: {run_setup.starting_model}[/dim]")
+    run_record = _run_record(
+        given,
+        full_dataset if is_prompt_run else dataset,
+        target=target,
+        metric=metric,
+        direction=direction,
+    )
 
     # NOTE: the sqlite Memory is deliberately NOT constructed here. A sqlite
     # connection can only be used on the thread that created it, and in TUI mode
@@ -2517,6 +2616,7 @@ def run(
                 target=target,
                 metric=metric,
                 inputs=_inputs_at(session_inputs, experiment, switch_hooks),
+                data_task=dataset.task,
             )
 
         def _run_loop() -> RunResult:
@@ -2544,6 +2644,7 @@ def run(
                 tuning_top_up=_tuning_top_up(ledger),
                 switcher=switcher,
                 operating=tally,
+                run_record=run_record,
             )
 
         try:
@@ -2592,14 +2693,18 @@ def run(
                 f"[bold]baseline from source[/bold] ({source.name}): "
                 f"{baseline_candidate.description}"
             )
-        elif not fresh and (prior := _prior_best(memory, model_target.name, direction)) is not None:
+        elif (
+            not fresh
+            and (prior := _prior_best(memory, model_target.name, dataset.task)) is not None
+        ):
             assert prior.result is not None
             assert prior.result.metrics is not None
             baseline_candidate = prior.candidate
             baseline_model = _candidate_model(prior.candidate)
             console.print(
                 f"[bold]baseline from memory[/bold]: {prior.candidate.description} "
-                f"({metric}={prior.result.metrics.primary_value:.4f}); re-measuring"
+                f"({prior.result.metrics.primary}={prior.result.metrics.primary_value:.4f} on "
+                "that run's data); re-measuring on this run's data"
             )
         else:
             baseline_candidate = None
@@ -2616,6 +2721,7 @@ def run(
             baseline_candidate=baseline_candidate,
             wall=wall,
             operating=tally,
+            run_record=run_record,
         )
         result = orchestrator.run()
 
@@ -2751,6 +2857,7 @@ def run(
                 if result.best is not None
                 else session_inputs
             ),
+            data_task=dataset.task,
         )
 
     # ─── Summary ───────────────────────────────────────────────────────────
@@ -3305,6 +3412,28 @@ def _checked_names(metric: str | None, average: str | None) -> tuple[str | None,
                 f"unknown average {average!r}; expected one of {list(AVERAGES)}"
             )
     return metric, average
+
+
+def _checked_labels_as(labels_as: str | None, metric: str | None) -> str | None:
+    """--labels-as is a name too, checked as early; a --metric that scores the other task
+    contradicts it."""
+    from iterate.adapters.data.tabular import LABELS_AS
+    from iterate.core.scoring import task_for_metric
+
+    if labels_as is None:
+        return None
+    labels_as = labels_as.strip().lower()
+    if labels_as not in LABELS_AS:
+        raise typer.BadParameter(
+            f"--labels-as is one of {' | '.join(LABELS_AS)}, got {labels_as!r}"
+        )
+    if metric is not None and task_for_metric(metric) != LABELS_AS[labels_as]:
+        other = "numbers" if labels_as == "classes" else "classes"
+        raise typer.BadParameter(
+            f"--metric {metric} scores {other} and --labels-as {labels_as} reads the labels "
+            f"as {labels_as}; drop --metric and the run picks a metric for {labels_as}"
+        )
+    return labels_as
 
 
 def _refuse_for_images(*, compute: str, task: str | None, code: bool) -> None:
@@ -3994,6 +4123,7 @@ def _screen_free(
     record costs, and the tuning budget at its share. Every refusal a run that picks can
     earn before a paid call is made here, and the line naming who gets records ends it."""
     from iterate.core import api_prices, candidates, serving
+    from iterate.core import prices as prices_mod
     from iterate.llm import factory
 
     names = ", ".join(p.name for p in screen.providers)
@@ -4065,6 +4195,7 @@ def _screen_free(
         requests_per_hour=requests_per_hour,
         prices=prices.model_copy(update={"api_models": rows}),
         budget=serving_budget,
+        reread=prices_mod.reread(clouds, region),
     )
     free = _FreeScreen(screen, found, seats, wall, records, _typical_record(records))
     if serving_budget is not None:
@@ -6112,7 +6243,9 @@ def _v0_serving(
         facts = serving.baseline_facts(
             "prompt", provider=provider, model=model, prompt_chars=prompt_chars, probe=probe
         )
-        profile = serving.profile(facts, wall.requests_per_hour, wall.prices, budget=wall.budget)
+        profile = serving.profile(
+            facts, wall.requests_per_hour, wall.prices_now(), budget=wall.budget
+        )
     except Exception:
         return None
     if profile.chosen is None:
@@ -8748,10 +8881,12 @@ def _build_wall(
     api_row: Host | None = None,
     more_rows: Sequence[Host] = (),
 ) -> Wall:
-    """The one price table this run quotes from, with the budget on it when one was given,
-    and the reading of a finished experiment that the loop and the end of the run share.
-    A prompt run's model is priced only by ``api_row``, read live from its provider, and
-    each other model the loop may switch to by its own row in ``more_rows``."""
+    """The one price table this run quotes from, its machine rows read again when a
+    refresh lands, with the budget on it when one was given, and the reading of a
+    finished experiment that the loop and the end of the run share. A prompt run's model
+    is priced only by ``api_row``, read live from its provider, and each other model the
+    loop may switch to by its own row in ``more_rows``."""
+    from iterate.core import prices as prices_mod
     from iterate.core import serving
 
     prices = serving.load_prices(clouds, region)
@@ -8772,6 +8907,7 @@ def _build_wall(
             model=model,
             prompt_chars=prompt_chars,
         ),
+        reread=prices_mod.reread(clouds, region),
     )
 
 
@@ -10384,10 +10520,13 @@ def _serving_profile(
     region_saved: bool = False,
 ) -> ServingProfile | None:
     """What the winner costs to serve, read from the finished experiment the way the loop
-    read it, against the wall's own table and budget. None when there is no winner. A
-    pricing failure never costs the run its deliverables: it prints one line and the
-    profile is left out. A region setup saved is said to have no price list only where
-    it matters: a machine priced, and shipped rows of another region in its place."""
+    read it, against the wall's budget and the table the wall held it against, so the
+    line never says other than the wall decided; a winner the wall never held, as on a
+    run with no budget, prices on the table as the cache holds it now. Every price the
+    end of the run makes after this one reads the same table. None when there is no
+    winner. A pricing failure never costs the run its deliverables: it prints one line
+    and the profile is left out. A region setup saved is said to have no price list only
+    where it matters: a machine priced, and shipped rows of another region in its place."""
     from iterate.core import serving
 
     best = result.best
@@ -10395,7 +10534,10 @@ def _serving_profile(
         return None
     try:
         facts = wall.facts_of(best)
-        prices = wall.prices
+        prices = wall.held_on.get(best.id)
+        if prices is None:
+            prices = wall.prices_now()
+        wall.prices, wall.reread = prices, None
         priced = serving.profile(facts, wall.requests_per_hour, prices, budget=wall.budget)
         on_a_machine = priced.chosen is not None and priced.chosen.host.kind != "api"
         if region is not None and (on_a_machine or not region_saved):
@@ -10506,19 +10648,52 @@ def _default_baseline_model(metric: str) -> str:
     return "sklearn.ensemble.HistGradientBoostingRegressor"
 
 
-def _prior_best(memory: Memory, target_name: str, direction: str) -> Experiment | None:
-    """Return the best succeeded experiment for this target across memory, or None."""
-    history = memory.history(target_name)
-    succeeded = [e for e in history if e.result and e.result.succeeded and e.result.metrics]
-    if not succeeded:
-        return None
+def _prior_best(memory: Memory, target_name: str, task: str) -> Experiment | None:
+    """The best estimator of the latest earlier run on this target that ran ``task`` and
+    scored one, by that run's own metric, or None: a starting point this run re-measures
+    on its own data. Only a spec try names an estimator; a run recorded before records
+    were kept ran the task its best's metric scores. Runs are never weighed against each
+    other, since each scored its own data."""
+    from iterate.core.scoring import task_for_metric
+    from iterate.core.supervisor import best_of_run
 
-    def _score(experiment: Experiment) -> float:
-        assert experiment.result is not None
-        assert experiment.result.metrics is not None
-        return experiment.result.metrics.primary_value
+    for run in memory.earlier_runs(target_name):
+        specs = [e for e in run.experiments if isinstance(e.candidate.changes.get("model"), str)]
+        if (best := best_of_run(specs)) is None:
+            continue
+        assert best.result is not None
+        assert best.result.metrics is not None
+        if run.record is not None:
+            ran = run.record.task
+        else:
+            try:
+                ran = task_for_metric(best.result.metrics.primary)
+            except ValueError:
+                continue
+        if ran == task:
+            return best
+    return None
 
-    return min(succeeded, key=_score) if direction == "minimize" else max(succeeded, key=_score)
+
+def _run_record(
+    given: Sequence[Path], dataset: Any, *, target: str, metric: str, direction: str
+) -> RunRecord:
+    """What this run ran on, for memory: the files as the user named them, the training
+    rows' fingerprint, the columns and the target, the task, the metric, the row counts."""
+    from iterate.adapters.data.tabular import train_fingerprint
+    from iterate.core.memory import RunRecord
+
+    return RunRecord(
+        data_file=" + ".join(p.name for p in given),
+        fingerprint=train_fingerprint(dataset),
+        columns=tuple(str(c) for c in dataset.features),
+        target=target,
+        task=dataset.task,
+        metric=metric,
+        direction=direction,
+        rows=dataset.n_train,
+        holdout_rows=dataset.n_test,
+    )
 
 
 def _check_baseline_divergence(
@@ -10679,6 +10854,7 @@ def _render_experiment(
     holdout_path: str | None = None,
     target: str,
     leaderboard: list[Experiment] | None = None,
+    data_task: str | None = None,
 ) -> Any:
     """Render ONE experiment to a notebook node — shared by the incremental
     per-iteration save and the end-of-run write, so both produce identical files.
@@ -10748,6 +10924,7 @@ def _render_experiment(
         baseline_score=baseline_score,
         is_best=is_best,
         leaderboard=leaderboard,
+        task=data_task,
     )
 
 
@@ -10817,6 +10994,7 @@ def _write_experiment_notebook(
     target: str,
     metric: str,
     inputs: dict[str, bytes] | None = None,
+    data_task: str | None = None,
 ) -> None:
     """Save one finished iteration's notebook the moment it completes (and keep
     best.ipynb pointing at the best-so-far), so a crash or Ctrl-C mid-run still
@@ -10836,6 +11014,7 @@ def _write_experiment_notebook(
                 data_path=data_path,
                 holdout_path=holdout_path,
                 target=target,
+                data_task=data_task,
             ),
             run_dir / "notebooks" / name,
         )
@@ -10850,6 +11029,7 @@ def _write_experiment_notebook(
                 data_path=data_path,
                 holdout_path=holdout_path,
                 target=target,
+                data_task=data_task,
             ),
             run_dir / "best.ipynb",
         )
@@ -10867,6 +11047,7 @@ def _write_notebooks(
     target: str,
     metric: str,
     inputs: dict[str, bytes] | None = None,
+    data_task: str | None = None,
 ) -> None:
     """Render the run as runnable notebooks: the winner (`best`) or one per
     experiment (`all`). The full record is already in Memory; this just renders it.
@@ -10895,6 +11076,7 @@ def _write_notebooks(
                         data_path=data_path,
                         holdout_path=holdout_path,
                         target=target,
+                        data_task=data_task,
                     ),
                     run_dir / "notebooks" / name,
                 )
@@ -10913,6 +11095,7 @@ def _write_notebooks(
                     holdout_path=holdout_path,
                     target=target,
                     leaderboard=result.history,
+                    data_task=data_task,
                 ),
                 run_dir / "best.ipynb",
             )
@@ -10945,7 +11128,7 @@ def _render_summary(
     """``compared`` is a run with no cloud saved or passed, whose machine price compared
     AWS and GCP. ``operating`` holds the run's harness calls as they stand, never read
     back from the db, so a stop typed mid-run prints them too."""
-    from iterate.core.agent_loop import COMPARED_ON_COMMON
+    from iterate.core.supervisor import COMPARED_ON_COMMON
 
     baseline_score = (
         result.baseline.metrics.primary_value if result.baseline.metrics is not None else None

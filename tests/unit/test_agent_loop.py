@@ -576,6 +576,9 @@ class _QASupervisor(_FakeSupervisor):
         self.seen_summaries: list[str] = []
         self.seen_live: list[object] = []
 
+    def decide(self, *, earlier_runs: str = "", **kwargs: object) -> SupervisorDecision:
+        return super().decide(**kwargs)  # type: ignore[arg-type]
+
     def route_message(self, text: str, *, live_session: bool) -> str:
         return "question"
 

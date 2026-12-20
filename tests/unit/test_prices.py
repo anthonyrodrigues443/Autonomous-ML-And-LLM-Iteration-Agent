@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import csv
 import json
+import os
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -841,7 +842,34 @@ def test_cache_writes_are_atomic() -> None:
     path = prices.write_cache("aws", "us-east-1", [], "u")
 
     assert path.exists()
-    assert not path.with_suffix(".json.part").exists()
+    assert list(path.parent.glob("*.part")) == []
+
+
+def test_two_writers_of_one_list_never_move_each_others_part_file(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = prices.cache_path("aws", "us-east-1")
+    real = os.replace
+    raced: list[str] = []
+
+    def second_writer_first(src: Any, dst: Any) -> None:
+        if not raced:
+            raced.append(str(src))
+            prices._write_atomic(path, '{"second": true}')
+        real(src, dst)
+
+    monkeypatch.setattr(prices.os, "replace", second_writer_first)
+    prices._write_atomic(path, '{"first": true}')
+    assert path.read_text(encoding="utf-8") == '{"first": true}'
+
+    def refused(src: Any, dst: Any) -> None:
+        raise OSError("the disk is full")
+
+    monkeypatch.setattr(prices.os, "replace", refused)
+    with pytest.raises(OSError, match="the disk is full"):
+        prices._write_atomic(path, '{"third": true}')
+    assert [p.name for p in path.parent.iterdir()] == [path.name]
+    assert path.read_text(encoding="utf-8") == '{"first": true}'
 
 
 def test_the_background_refresh_runs_when_the_cache_is_stale_and_swallows_any_error(

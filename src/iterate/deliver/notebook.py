@@ -53,11 +53,15 @@ def build_notebook(
     is_best: bool = False,
     leaderboard: list[Experiment] | None = None,
     holdout_path: str | None = None,
+    task: str | None = None,
 ) -> NotebookNode:
     """Render one experiment into a self-reproducing notebook.
 
     ``leaderboard`` (the full run history) adds a "what was tried" table at the top
     — used for the winner notebook so one file tells the whole story.
+
+    ``task`` is the task the run read its labels as, which the load cell names so the
+    split is the run's even where --labels-as or --metric read the labels the other way.
     """
     candidate = experiment.candidate
     nb = new_notebook()
@@ -66,7 +70,7 @@ def build_notebook(
     ]
     if leaderboard:
         nb.cells.append(new_markdown_cell(_leaderboard_md(leaderboard, metric, baseline_score)))
-    nb.cells.append(new_code_cell(_load_cell(data_path, target, holdout_path)))
+    nb.cells.append(new_code_cell(_load_cell(data_path, target, holdout_path, task)))
     if is_code_candidate(candidate.changes):
         nb.cells.append(new_code_cell(str(candidate.changes["code"]).strip()))
         nb.cells.append(new_code_cell(_score_code_cell(metric)))
@@ -359,19 +363,22 @@ def _leaderboard_md(
     return "\n".join(rows)
 
 
-def _load_cell(data_path: str, target: str, holdout_path: str | None = None) -> str:
+def _load_cell(
+    data_path: str, target: str, holdout_path: str | None = None, task: str | None = None
+) -> str:
+    read_as = f", task={task!r}" if task is not None else ""
     if holdout_path is not None:
         return (
             "# Load the split you supplied, the holdout sealed exactly as iterate measured it.\n"
             "from iterate.adapters.data.tabular import load_split\n\n"
-            f"ds = load_split({data_path!r}, {holdout_path!r}, target={target!r})\n"
+            f"ds = load_split({data_path!r}, {holdout_path!r}, target={target!r}{read_as})\n"
             "X_train, y_train = ds.train_features, ds.train_target\n"
             "X_holdout, y_holdout = ds.test_features, ds.test_target"
         )
     return (
         "# Load the data with the exact split iterate measured on (same seed/stratify).\n"
         "from iterate.adapters.data.tabular import load_csv\n\n"
-        f"ds = load_csv({data_path!r}, target={target!r})\n"
+        f"ds = load_csv({data_path!r}, target={target!r}{read_as})\n"
         "X_train, y_train = ds.train_features, ds.train_target\n"
         "X_holdout, y_holdout = ds.test_features, ds.test_target"
     )
