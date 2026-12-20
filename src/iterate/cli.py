@@ -11128,7 +11128,7 @@ def _render_summary(
     """``compared`` is a run with no cloud saved or passed, whose machine price compared
     AWS and GCP. ``operating`` holds the run's harness calls as they stand, never read
     back from the db, so a stop typed mid-run prints them too."""
-    from iterate.core.agent_loop import COMPARED_ON_COMMON
+    from iterate.core.supervisor import COMPARED_ON_COMMON
 
     baseline_score = (
         result.baseline.metrics.primary_value if result.baseline.metrics is not None else None
