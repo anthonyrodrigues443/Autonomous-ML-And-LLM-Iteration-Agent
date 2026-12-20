@@ -754,17 +754,44 @@ def _corrected(
     return out, whys
 
 
-def _combined(plans: list[LinkPlan], inventories: list[Inventory]) -> tuple[LinkedFrames, LinkPlan]:
+def _read_as(plan_: LinkPlan, labels_as: str | None) -> LinkPlan:
+    """The plan with the task --labels-as names, for the block, the split and the checks;
+    link.json and a remembered plan keep the task the link read."""
+    from iterate.adapters.data.tabular import LABELS_AS
+
+    if labels_as is None:
+        return plan_
+    return plan_.model_copy(update={"task": LABELS_AS[labels_as]})
+
+
+def _whole_numbers(frames: LinkedFrames) -> bool:
+    """Whether every linked label is a whole number, the only labels --labels-as settles.
+    Folder names are text here and numbers once train.csv is read back."""
+    import pandas as pd
+
+    parts = [frames.train["label"]]
+    if frames.holdout is not None:
+        parts.append(frames.holdout["label"])
+    numbers = pd.to_numeric(pd.concat(parts), errors="coerce")
+    if pd.api.types.is_bool_dtype(numbers):
+        return False
+    return bool(numbers.notna().all() and (numbers % 1 == 0).all())
+
+
+def _combined(
+    plans: list[LinkPlan], inventories: list[Inventory], labels_as: str | None = None
+) -> tuple[LinkedFrames, LinkPlan]:
     """The frames the plans build, and the one plan shown for them: for two folders
-    the first plan carrying the user's split and the lower coverage."""
+    the first plan carrying the user's split and the lower coverage. Two folders read
+    as two tasks are refused, unless --labels-as names the task and every label is a
+    whole number."""
     from iterate.adapters.data import linking
 
     if len(plans) == 1:
         return linking.apply(plans[0], inventories[0]), plans[0]
-    if plans[0].task != plans[1].task:
-        raise linking.LinkError(
-            f"--train reads as {plans[0].task} and --holdout as {plans[1].task}"
-        )
+    apart = f"--train reads as {plans[0].task} and --holdout as {plans[1].task}"
+    if labels_as is None and plans[0].task != plans[1].task:
+        raise linking.LinkError(apart)
     for plan_, flag in zip(plans, ("--train", "--holdout"), strict=True):
         if plan_.split == "column":
             raise linking.LinkError(
@@ -776,6 +803,8 @@ def _combined(plans: list[LinkPlan], inventories: list[Inventory]) -> tuple[Link
         linking.apply(plans[0], inventories[0]).train,
         linking.apply(plans[1], inventories[1]).train,
     )
+    if plans[0].task != plans[1].task and not _whole_numbers(frames):
+        raise linking.LinkError(f"{apart}; --labels-as settles whole-number labels only")
     notes = [*plans[0].notes, *(n for n in plans[1].notes if n not in plans[0].notes)]
     shown = plans[0].model_copy(
         update={
@@ -830,6 +859,7 @@ def _link_folder(
     target: str | None,
     yes: bool,
     make_linker: Callable[[], Linker],
+    labels_as: str | None = None,
 ) -> Any:
     """Link a folder of images to its labels before the run: rules first, a plan
     remembered from an earlier yes, the Linker where the rules could only say "one
@@ -837,7 +867,8 @@ def _link_folder(
     on the rows the folder will be written with. The pause is a conversation: yes,
     no, drop to take byte twins out of a holdout the person gave, or what to change
     in plain English, `MAX_ROUNDS` corrections at most. Nothing the Linker says is
-    shown before it was measured. Returns the workspace."""
+    shown before it was measured. With ``labels_as`` the block, the split and the
+    checks read whole-number labels as it says. Returns the workspace."""
     from iterate.adapters.data import linking, monitor, workspace
     from iterate.core.linker import MAX_ROUNDS
 
@@ -897,11 +928,12 @@ def _link_folder(
             whys.append(why)
             refusals.append(refusal)
     try:
-        frames, shown = _combined(plans, inventories)
+        frames, shown = _combined(plans, inventories, labels_as)
     except linking.LinkError as exc:
         raise _refused(exc) from exc
+    read_as = labels_as if labels_as is not None and _whole_numbers(frames) else None
 
-    both, refused_split = split(shown, frames)
+    both, refused_split = split(_read_as(shown, read_as), frames)
     if recalled and both is not None and workspace.recall_drop(sources, out=out_root):
         # The earlier yes came with a drop of the twins; the same folders get the same.
         holdout = both.frames.holdout
@@ -919,11 +951,12 @@ def _link_folder(
     rounds = 0
     notes: list[str] = []
     while True:
+        seen = _read_as(shown, read_as)
         console.print(
             escape(
-                linking.render(shown, inventories[0], frames)
+                linking.render(seen, inventories[0], frames)
                 if both is None
-                else linking.render(shown, inventories[0], both.frames, dropped=len(both.dropped))
+                else linking.render(seen, inventories[0], both.frames, dropped=len(both.dropped))
             )
         )
         for why in whys:
@@ -933,7 +966,7 @@ def _link_folder(
             report = None
             console.print(f"[dim]{escape(refused_split)}[/dim]")
         else:
-            report = checker.check(plans, inventories, both)
+            report = checker.check([_read_as(p, read_as) for p in plans], inventories, both)
             console.print(escape(report.render()))
         if recalled:
             console.print(
@@ -1024,7 +1057,7 @@ def _link_folder(
             new_plans, new_whys = _corrected(
                 inventories, plans, refusals, notes=notes, linker=linker
             )
-            new_frames, new_shown = _combined(new_plans, inventories)
+            new_frames, new_shown = _combined(new_plans, inventories, labels_as)
         except (_NoPlanError, linking.LinkError) as exc:
             console.print(
                 f"[dim]the Linker could not turn that into a plan: {escape(str(exc))}; say it "
@@ -1032,7 +1065,8 @@ def _link_folder(
             )
             continue
         frames, shown, plans, whys = new_frames, new_shown, new_plans, new_whys
-        both, refused_split = split(shown, frames)
+        read_as = labels_as if labels_as is not None and _whole_numbers(frames) else None
+        both, refused_split = split(_read_as(shown, read_as), frames)
 
     assert both is not None  # every break above has a split
     assert report is not None
@@ -1170,6 +1204,15 @@ def run(
         help="Primary metric: f1 | accuracy | roc_auc | average_precision | rmse | r2 | … "
         "Omit it and the agent picks one from your data profile and the literature, "
         "then states why. An explicit choice always wins.",
+    ),
+    labels_as: str | None = typer.Option(
+        None,
+        "--labels-as",
+        help="classes | numbers: how to read whole-number labels. Without it, up to 20 "
+        "distinct values read as classes and more as numbers, and a folder of images keeps "
+        "what its link read. It sets the task only, and the metric is still picked for you "
+        "when --metric is left out. Text and true/false labels are only ever classes, and "
+        "fractional numbers only numbers.",
     ),
     task: str | None = typer.Option(
         None,
@@ -1539,6 +1582,7 @@ def run(
     if baseline is not None and source is None:
         raise typer.BadParameter("--baseline requires --source")
     metric, average = _checked_names(metric, average)
+    labels_as = _checked_labels_as(labels_as, metric)
     _need_key()
     under_test: Provider | None = None
     under_test_model = ""
@@ -1621,6 +1665,7 @@ def run(
             target=target,
             yes=yes,
             make_linker=_make_linker,
+            labels_as=labels_as,
         )
         # The linker's plan decided the task; re-reading numbered class folders as a
         # frame would lose it.
@@ -1640,18 +1685,23 @@ def run(
         _configure_logging()
 
     # ─── Load data ─────────────────────────────────────────────────────────
-    # An explicit metric names the task; only without one does the loader guess.
-    from iterate.adapters.data.tabular import describe_target
+    # An explicit metric or --labels-as names the task; only without either does the
+    # loader guess.
+    from iterate.adapters.data.tabular import LabelsAsError, describe_target
     from iterate.core.scoring import task_for_metric as _task_for_metric
 
     named_task = _task_for_metric(metric) if metric is not None else None
     try:
         if data is not None:
-            dataset = load_csv(data, target=target, task=named_task)
+            dataset = load_csv(data, target=target, task=named_task, labels_as=labels_as)
         else:
             assert train is not None  # validated above
             assert holdout is not None
-            dataset = load_split(train, holdout, target=target, task=named_task or linked_task)
+            dataset = load_split(
+                train, holdout, target=target, task=named_task or linked_task, labels_as=labels_as
+            )
+    except LabelsAsError as exc:
+        raise typer.BadParameter(str(exc)) from None
     except ValueError as exc:
         # A split that cannot be made is a message, not a scikit-learn traceback.
         raise typer.BadParameter(f"the data could not be split as given: {exc}") from None
@@ -1677,7 +1727,18 @@ def run(
             raise typer.BadParameter(refusal)
         if not folders:
             _ensure_torch(install)
-    if named_task is None:
+    if labels_as is not None:
+        how = describe_target(dataset.train_target)
+        line = (
+            f"labels read as {labels_as} ({how}), from --labels-as"
+            if found is not None
+            else f"target {target!r} read as {dataset.task} ({how}), from --labels-as"
+        )
+        if linked_task is not None and linked_task != dataset.task:
+            other = "numbers" if labels_as == "classes" else "classes"
+            line += f", where the link read them as {other}"
+        _dim(line)
+    elif named_task is None:
         how = describe_target(dataset.train_target)
         console.print(
             f"[dim]labels read as {'classes' if dataset.task == 'classification' else 'numbers'} "
@@ -3305,6 +3366,28 @@ def _checked_names(metric: str | None, average: str | None) -> tuple[str | None,
                 f"unknown average {average!r}; expected one of {list(AVERAGES)}"
             )
     return metric, average
+
+
+def _checked_labels_as(labels_as: str | None, metric: str | None) -> str | None:
+    """--labels-as is a name too, checked as early; a --metric that scores the other task
+    contradicts it."""
+    from iterate.adapters.data.tabular import LABELS_AS
+    from iterate.core.scoring import task_for_metric
+
+    if labels_as is None:
+        return None
+    labels_as = labels_as.strip().lower()
+    if labels_as not in LABELS_AS:
+        raise typer.BadParameter(
+            f"--labels-as is one of {' | '.join(LABELS_AS)}, got {labels_as!r}"
+        )
+    if metric is not None and task_for_metric(metric) != LABELS_AS[labels_as]:
+        other = "numbers" if labels_as == "classes" else "classes"
+        raise typer.BadParameter(
+            f"--metric {metric} scores {other} and --labels-as {labels_as} reads the labels "
+            f"as {labels_as}; drop --metric and the run picks a metric for {labels_as}"
+        )
+    return labels_as
 
 
 def _refuse_for_images(*, compute: str, task: str | None, code: bool) -> None:

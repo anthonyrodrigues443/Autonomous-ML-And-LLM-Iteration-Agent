@@ -364,3 +364,74 @@ def test_an_explicit_task_overrides_the_guess_and_the_stratify(tmp_path: Path) -
     assert load_split(path, holdout, target="rating", task="regression").task == "regression"
     with pytest.raises(ValueError, match="task must be"):
         load_csv(path, target="rating", task="ordinal")
+
+
+def test_labels_as_settles_whole_number_labels_either_way_and_the_dataset_keeps_it(
+    tmp_path: Path,
+) -> None:
+    from iterate.adapters.data.tabular import load_split
+
+    ids = tmp_path / "ids.csv"
+    pd.DataFrame({"f1": range(125), "y": [i % 25 for i in range(125)]}).to_csv(ids, index=False)
+    assert load_csv(ids, target="y").task == "regression"
+    classes = load_csv(ids, target="y", labels_as="classes")
+    assert (classes.task, classes.labels_as) == ("classification", "classes")
+    assert sorted(classes.test_target) == list(range(25))  # stratified: one of each held out
+    speeds = tmp_path / "speeds.csv"
+    frame = pd.DataFrame({"f1": range(75), "y": [5 * (i % 15) for i in range(75)]})
+    frame.to_csv(speeds, index=False)
+    frame.head(12).to_csv(tmp_path / "held.csv", index=False)
+    assert load_csv(speeds, target="y").task == "classification"
+    assert load_csv(speeds, target="y", labels_as="numbers").task == "regression"
+    pair = load_split(speeds, tmp_path / "held.csv", target="y", labels_as="numbers")
+    assert (pair.task, pair.labels_as) == ("regression", "numbers")
+    assert load_csv(speeds, target="y").labels_as is None
+    with pytest.raises(ValueError, match="labels_as must be classes or numbers"):
+        load_csv(speeds, target="y", labels_as="ordinal")
+
+
+def test_labels_as_refuses_labels_it_cannot_honestly_read_on_either_side_of_a_split(
+    tmp_path: Path,
+) -> None:
+    from iterate.adapters.data.tabular import LabelsAsError, load_split
+
+    for column, values, labels_as, says in (
+        ("species", ["cat", "dog", "emu"] * 20, "numbers", "'species' (3 text labels) as numbers"),
+        ("spam", [True, False] * 30, "numbers", "'spam' (a boolean column) as numbers"),
+        (
+            "price",
+            [0.25 + 0.5 * i for i in range(60)],
+            "classes",
+            "'price' (60 distinct numbers with fractional values) as classes: a number with a "
+            "fractional part is a measurement, never a class",
+        ),
+    ):
+        path = tmp_path / f"{column}.csv"
+        pd.DataFrame({"f1": range(60), column: values}).to_csv(path, index=False)
+        with pytest.raises(LabelsAsError) as refused:
+            load_csv(path, target=column, labels_as=labels_as)
+        assert f"--labels-as {labels_as} cannot read {says}" in str(refused.value)
+    train = tmp_path / "train.csv"
+    pd.DataFrame({"f1": range(40), "y": [i % 30 for i in range(40)]}).to_csv(train, index=False)
+    held = tmp_path / "held.csv"
+    pd.DataFrame({"f1": range(4), "y": ["7", "8", "unknown", "9"]}).to_csv(held, index=False)
+    with pytest.raises(LabelsAsError, match="as numbers: text and true/false labels are classes"):
+        load_split(train, held, target="y", labels_as="numbers")
+    pd.DataFrame({"f1": range(40), "y": ["low", "high"] * 20}).to_csv(train, index=False)
+    pd.DataFrame({"f1": range(6), "y": [0.5, 1.5, 2.5] * 2}).to_csv(held, index=False)
+    with pytest.raises(LabelsAsError) as refused:
+        load_split(train, held, target="y", labels_as="classes")
+    assert "'y' (3 distinct numbers with fractional values) as classes" in str(refused.value)
+
+
+def test_labels_as_that_agrees_with_text_or_fractional_labels_reads_them_as_they_are(
+    tmp_path: Path,
+) -> None:
+    text = tmp_path / "text.csv"
+    pd.DataFrame({"f1": range(60), "y": ["cat", "dog", "emu"] * 20}).to_csv(text, index=False)
+    assert load_csv(text, target="y", labels_as="classes").task == "classification"
+    floats = tmp_path / "floats.csv"
+    pd.DataFrame({"f1": range(60), "y": [0.25 + 0.5 * i for i in range(60)]}).to_csv(
+        floats, index=False
+    )
+    assert load_csv(floats, target="y", labels_as="numbers").task == "regression"
