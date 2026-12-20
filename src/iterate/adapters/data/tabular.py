@@ -67,6 +67,11 @@ def _content_hash(frame: pd.DataFrame) -> str:
     return hashlib.sha256(row_hashes.tobytes()).hexdigest()[:16]
 
 
+def train_fingerprint(dataset: TabularDataset) -> str:
+    """The content fingerprint of the training rows, their features and target."""
+    return _content_hash(pd.concat([dataset.train_features, dataset.train_target], axis=1))
+
+
 def looks_like_classification(target: pd.Series) -> bool:
     """Discrete target: classification. Continuous target: regression.
 
@@ -344,5 +349,6 @@ __all__ = [
     "load_split",
     "split_frame",
     "task_for_labels",
+    "train_fingerprint",
     "with_smaller_holdout",
 ]

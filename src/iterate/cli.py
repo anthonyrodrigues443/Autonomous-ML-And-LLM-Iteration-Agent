@@ -61,7 +61,7 @@ if TYPE_CHECKING:
     from iterate.core.candidates import Found
     from iterate.core.interactive import RunController
     from iterate.core.linker import Linker
-    from iterate.core.memory import Memory
+    from iterate.core.memory import Memory, RunRecord
     from iterate.core.operating import (
         CostError,
         IterationCost,
@@ -2204,6 +2204,13 @@ def run(
         # An image run's first model is fixed: the plain CNN baseline, never a proposal.
         if run_setup.starting_model and prepared is None:
             console.print(f"[dim]starting model: {run_setup.starting_model}[/dim]")
+    run_record = _run_record(
+        given,
+        full_dataset if is_prompt_run else dataset,
+        target=target,
+        metric=metric,
+        direction=direction,
+    )
 
     # NOTE: the sqlite Memory is deliberately NOT constructed here. A sqlite
     # connection can only be used on the thread that created it, and in TUI mode
@@ -2611,6 +2618,7 @@ def run(
                 tuning_top_up=_tuning_top_up(ledger),
                 switcher=switcher,
                 operating=tally,
+                run_record=run_record,
             )
 
         try:
@@ -2659,14 +2667,15 @@ def run(
                 f"[bold]baseline from source[/bold] ({source.name}): "
                 f"{baseline_candidate.description}"
             )
-        elif not fresh and (prior := _prior_best(memory, model_target.name, direction)) is not None:
+        elif not fresh and (prior := _prior_best(memory, model_target.name)) is not None:
             assert prior.result is not None
             assert prior.result.metrics is not None
             baseline_candidate = prior.candidate
             baseline_model = _candidate_model(prior.candidate)
             console.print(
                 f"[bold]baseline from memory[/bold]: {prior.candidate.description} "
-                f"({metric}={prior.result.metrics.primary_value:.4f}); re-measuring"
+                f"({prior.result.metrics.primary}={prior.result.metrics.primary_value:.4f} on "
+                "that run's data); re-measuring on this run's data"
             )
         else:
             baseline_candidate = None
@@ -2683,6 +2692,7 @@ def run(
             baseline_candidate=baseline_candidate,
             wall=wall,
             operating=tally,
+            run_record=run_record,
         )
         result = orchestrator.run()
 
@@ -10602,19 +10612,37 @@ def _default_baseline_model(metric: str) -> str:
     return "sklearn.ensemble.HistGradientBoostingRegressor"
 
 
-def _prior_best(memory: Memory, target_name: str, direction: str) -> Experiment | None:
-    """Return the best succeeded experiment for this target across memory, or None."""
-    history = memory.history(target_name)
-    succeeded = [e for e in history if e.result and e.result.succeeded and e.result.metrics]
-    if not succeeded:
-        return None
+def _prior_best(memory: Memory, target_name: str) -> Experiment | None:
+    """The best experiment of the latest earlier run on this target that scored one, by
+    that run's own metric, or None: a starting point this run re-measures on its own
+    data. Runs are never weighed against each other, since each scored its own data."""
+    from iterate.core.supervisor import best_of_run
 
-    def _score(experiment: Experiment) -> float:
-        assert experiment.result is not None
-        assert experiment.result.metrics is not None
-        return experiment.result.metrics.primary_value
+    for run in memory.earlier_runs(target_name):
+        if (best := best_of_run(run.experiments)) is not None:
+            return best
+    return None
 
-    return min(succeeded, key=_score) if direction == "minimize" else max(succeeded, key=_score)
+
+def _run_record(
+    given: Sequence[Path], dataset: Any, *, target: str, metric: str, direction: str
+) -> RunRecord:
+    """What this run ran on, for memory: the files as the user named them, the training
+    rows' fingerprint, the columns and the target, the task, the metric, the row counts."""
+    from iterate.adapters.data.tabular import train_fingerprint
+    from iterate.core.memory import RunRecord
+
+    return RunRecord(
+        data_file=" + ".join(p.name for p in given),
+        fingerprint=train_fingerprint(dataset),
+        columns=tuple(str(c) for c in dataset.features),
+        target=target,
+        task=dataset.task,
+        metric=metric,
+        direction=direction,
+        rows=dataset.n_train,
+        holdout_rows=dataset.n_test,
+    )
 
 
 def _check_baseline_divergence(
