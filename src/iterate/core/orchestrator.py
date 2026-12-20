@@ -3,8 +3,8 @@
 Drives ``baseline → propose → execute → score → record → decide → repeat`` over
 the Week-2 substrate. History and proposer failures land in a `Memory` (Day 4,
 sqlite or in-memory); stop logic is delegated to a `Terminator` (Day 3). The
-Proposer reads cross-run history straight from Memory so previous sessions inform
-the next proposal.
+Proposer reads this run's history from Memory: an earlier run's scores were measured
+on other data, so they never sit beside this run's.
 
 `current_model` follows the best-so-far candidate (so the Proposer's prompt always
 reflects "what's currently in use"). On the first iteration it's the model the
@@ -25,7 +25,7 @@ from iterate.schemas.experiment import Experiment
 
 if TYPE_CHECKING:
     from iterate.adapters.compute.base import ComputeBackend
-    from iterate.core.memory import Memory
+    from iterate.core.memory import Memory, RunRecord
     from iterate.core.operating import OperatingTally
     from iterate.core.proposer import SupportsPropose
     from iterate.core.serving import Wall
@@ -95,6 +95,8 @@ class Orchestrator:
         # The run's harness calls, as on the code path: told the run id and each
         # iteration, and read for each experiment's cost_usd. Reported only.
         operating: OperatingTally | None = None,
+        # What this run ran on, kept in memory for the runs after it to read.
+        run_record: RunRecord | None = None,
     ) -> None:
         self._target = target
         self._proposer = proposer
@@ -106,6 +108,7 @@ class Orchestrator:
         self._baseline_candidate = baseline_candidate
         self._wall = wall
         self._operating = operating
+        self._run_record = run_record
 
     def run(self) -> RunResult:
         baseline = (
@@ -123,6 +126,8 @@ class Orchestrator:
             )
 
         run_id = self._memory.start_run(self._target.name, baseline)
+        if self._run_record is not None:
+            self._memory.describe_run(run_id, self._run_record)
         if self._operating is not None:
             self._operating.at(run_id)
         direction = baseline.metrics.direction
@@ -146,7 +151,7 @@ class Orchestrator:
                     data_summary=self._data_summary,
                     baseline=baseline,
                     current_model=current_model,
-                    history=self._memory.history(self._target.name),
+                    history=self._memory.history(self._target.name, run_id),
                 )
             except ProposerError as exc:
                 log.warning("orchestrator: iteration %d proposer failed: %s", iteration, exc)

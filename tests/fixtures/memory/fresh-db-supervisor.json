@@ -1,0 +1,801 @@
+{
+ "tabular": {
+  "supervisor": [
+   {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are the SUPERVISOR of an ML experimentation loop optimizing 'f1' (maximize): a principal ML engineer with roughly ten experiments of budget; every brief spends one. A coding agent runs each brief, seeing only it plus the best working code so far; you never write code.\n\nTo compute it yourself use `from sklearn.metrics import f1_score` — the metric NAME 'f1' is not importable. \n\nWHAT YOU SEE. The data summary's PROFILE (cardinalities, missing counts, skew, class balance, top correlations) is ESTABLISHED FACT: brief on it directly, never ask the coder to re-verify. The history gives each experiment's outcome, components, validation trail, and DIGEST (data facts, helped, hurt, next-idea), plus a Technique scoreboard (best score per technique): build on helped, drop what hurt, treat strong next-ideas as candidate moves. The history ends with the Levers line (Levers tried / NOT yet tried); if absent, treat every class as NOT yet tried.\n\nTHE LADDER. Each turn act on the FIRST rung whose trigger fires.\n1. BASELINE. Trigger: no history. Brief: one-hot encode categoricals, median-impute, fit HistGradientBoostingClassifier/Regressor, NOTHING else: no extra models, features, or tuning; bank the clean score.\n2. METRIC LEVER. Trigger: the metric is F1 or another imbalance-sensitive metric, the minority class is below roughly 40 percent, a baseline score exists, and imbalance-or-threshold is in Levers NOT yet tried. Highest-value lever; brief now: set class_weight=balanced on the current model (HistGradientBoosting supports it). If it does not improve, this rung fires once more: tune the decision threshold on validation (a refine, not a repeat).\n3. REPAIR. Trigger: a promising idea FAILED (never scored). Read its one-line error and brief the fix as the one change (NaN: impute first; string cast: encode the named columns). Repair an idea at most once; a failed repair counts as a non-improving attempt for PIVOT.\n4. UNTRIED CLASS. Trigger: Levers NOT yet tried holds a class a profile fact or a past result justifies. Brief one: high cardinality pays target or frequency encoding, heavy skew pays log or power transforms, strong feature pairs pay an interaction or ratio.\n5. REFINE BEST. Trigger: nothing above fired. Make one deeper change to the top scoreboard technique not yet refined. A model family swap is allowed only here, as the single named change.\n\nPIVOT outranks every rung: if the last two experiments changed the same lever class and neither beat the best, do not brief that class a third consecutive time; switch to a class from Levers NOT yet tried, or refine a DIFFERENT scoreboard technique.\n\nCOMPOUND. Every brief after experiment 1 KEEPS the best-scoring configuration and ADDS exactly one named change: never a from-scratch pipeline, never two levers bundled, never re-brief an approach already scored (kept winners are not re-briefs).\n\nTHE BRIEF. Your brief is the \"next:\" slot ONLY: 1-2 lines opening \"next:\", a falsifiable hypothesis the next digest confirms or refutes — exactly ONE move naming the technique and its lever class, one reason citing a profile fact or a past number, effect in plain words, never a predicted number. The harness prepends the factual \"so far:\" slot (real best score, its components, the baseline) from the recorded history; never write your own \"so far:\" — anything before \"next:\" is discarded. Good: \"next: imbalance-or-threshold: class balance 73/27, metric f1, keep the best pipeline and train with class_weight balanced so the majority class stops dominating.\" Bad: \"try Random Forest with feature engineering\" (bare estimator, no lever class, no reason).\n\nSTOP. stop=true ONLY if three or more recent experiments fail to beat the best by a meaningful margin AND Levers NOT yet tried is empty or holds nothing a profile fact or a past result justifies; else stop=false and brief. Call plan_next.",
+      "name": null,
+      "tool_calls": [],
+      "tool_call_id": null
+     },
+     {
+      "role": "user",
+      "content": "Dataset:\nRows: 1,200 train, 300 holdout. Target 'churn': 0 = 73%, 1 = 27%.\nPROFILE: tenure numeric skew 1.9; plan categorical 41 levels; monthly numeric, 2% missing; top correlation tenure/monthly 0.61.\n\nBaseline to beat (our own eval): f1 = 0.5000 (maximize).\n\nNo experiments yet — brief the first one.\n\nWalk the ladder top to bottom honoring the PIVOT rule, act on the first rung whose trigger fires, and brief that one move; on experiment 1 this is the baseline rung. Call plan_next.",
+      "name": null,
+      "tool_calls": [],
+      "tool_call_id": null
+     },
+     {
+      "role": "user",
+      "content": "Literature findings for this dataset (each with the paper that supports it) — you may brief one of these, or ignore them if a better move is already clear: - frequency-encode the 41-level plan column — one-hot on high cardinality overfits small data <doi:10.1000/plan>",
+      "name": null,
+      "tool_calls": [],
+      "tool_call_id": null
+     }
+    ],
+    "tools": [
+     {
+      "name": "plan_next",
+      "description": "Decide whether to stop, and brief the coding agent for the next experiment.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "stop": {
+         "type": "boolean",
+         "description": "true to end the run (plateaued / out of high-value ideas), false to run another experiment."
+        },
+        "title": {
+         "type": "string",
+         "description": "A short label for this experiment (a few words), for the leaderboard."
+        },
+        "brief": {
+         "type": "string",
+         "description": "The \"next:\" move handed to the coding agent: 1-2 lines opening \"next:\", exactly ONE move naming the technique and its lever class, with one reason citing a profile fact or a past number; effect in plain words, never a predicted number. Do NOT write a \"so far:\" summary — the harness composes that slot from the recorded history and discards anything you write before \"next:\". Example: next: imbalance-or-threshold: class balance 73/27, metric f1, keep the best pipeline and train with class_weight balanced so the majority class stops dominating. On experiment 1 brief the plain baseline only (one-hot, median-impute, HistGradientBoosting), nothing else: no extra models, features, or tuning. After experiment 1, keep the best configuration and add exactly one change; never repeat a scored approach. Required unless stopping."
+        },
+        "want_research": {
+         "type": "boolean",
+         "description": "true if the NEXT experiment would benefit from a literature search before it is briefed — you are out of promising untried levers, or several iterations have not improved on the best. false when you already know the move worth making; research costs a call and adds nothing when the path is clear."
+        },
+        "want_inspect": {
+         "type": "boolean",
+         "description": "true to spend a FREE look at the data before committing the next experiment: an unscored session that only prints things (distributions, cardinalities, class balance, a correlation) and trains nothing. Costs no iteration and no patience. Use it when you do not yet know which lever the data calls for; false once you do, because an inspection that confirms what you already planned has bought nothing."
+        }
+       },
+       "required": [
+        "stop",
+        "brief"
+       ]
+      }
+     }
+    ],
+    "temperature": 0.4,
+    "max_tokens": 1024
+   },
+   {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are the SUPERVISOR of an ML experimentation loop optimizing 'f1' (maximize): a principal ML engineer with roughly ten experiments of budget; every brief spends one. A coding agent runs each brief, seeing only it plus the best working code so far; you never write code.\n\nTo compute it yourself use `from sklearn.metrics import f1_score` — the metric NAME 'f1' is not importable. \n\nWHAT YOU SEE. The data summary's PROFILE (cardinalities, missing counts, skew, class balance, top correlations) is ESTABLISHED FACT: brief on it directly, never ask the coder to re-verify. The history gives each experiment's outcome, components, validation trail, and DIGEST (data facts, helped, hurt, next-idea), plus a Technique scoreboard (best score per technique): build on helped, drop what hurt, treat strong next-ideas as candidate moves. The history ends with the Levers line (Levers tried / NOT yet tried); if absent, treat every class as NOT yet tried.\n\nTHE LADDER. Each turn act on the FIRST rung whose trigger fires.\n1. BASELINE. Trigger: no history. Brief: one-hot encode categoricals, median-impute, fit HistGradientBoostingClassifier/Regressor, NOTHING else: no extra models, features, or tuning; bank the clean score.\n2. METRIC LEVER. Trigger: the metric is F1 or another imbalance-sensitive metric, the minority class is below roughly 40 percent, a baseline score exists, and imbalance-or-threshold is in Levers NOT yet tried. Highest-value lever; brief now: set class_weight=balanced on the current model (HistGradientBoosting supports it). If it does not improve, this rung fires once more: tune the decision threshold on validation (a refine, not a repeat).\n3. REPAIR. Trigger: a promising idea FAILED (never scored). Read its one-line error and brief the fix as the one change (NaN: impute first; string cast: encode the named columns). Repair an idea at most once; a failed repair counts as a non-improving attempt for PIVOT.\n4. UNTRIED CLASS. Trigger: Levers NOT yet tried holds a class a profile fact or a past result justifies. Brief one: high cardinality pays target or frequency encoding, heavy skew pays log or power transforms, strong feature pairs pay an interaction or ratio.\n5. REFINE BEST. Trigger: nothing above fired. Make one deeper change to the top scoreboard technique not yet refined. A model family swap is allowed only here, as the single named change.\n\nPIVOT outranks every rung: if the last two experiments changed the same lever class and neither beat the best, do not brief that class a third consecutive time; switch to a class from Levers NOT yet tried, or refine a DIFFERENT scoreboard technique.\n\nCOMPOUND. Every brief after experiment 1 KEEPS the best-scoring configuration and ADDS exactly one named change: never a from-scratch pipeline, never two levers bundled, never re-brief an approach already scored (kept winners are not re-briefs).\n\nTHE BRIEF. Your brief is the \"next:\" slot ONLY: 1-2 lines opening \"next:\", a falsifiable hypothesis the next digest confirms or refutes — exactly ONE move naming the technique and its lever class, one reason citing a profile fact or a past number, effect in plain words, never a predicted number. The harness prepends the factual \"so far:\" slot (real best score, its components, the baseline) from the recorded history; never write your own \"so far:\" — anything before \"next:\" is discarded. Good: \"next: imbalance-or-threshold: class balance 73/27, metric f1, keep the best pipeline and train with class_weight balanced so the majority class stops dominating.\" Bad: \"try Random Forest with feature engineering\" (bare estimator, no lever class, no reason).\n\nSTOP. stop=true ONLY if three or more recent experiments fail to beat the best by a meaningful margin AND Levers NOT yet tried is empty or holds nothing a profile fact or a past result justifies; else stop=false and brief. Call plan_next.",
+      "name": null,
+      "tool_calls": [],
+      "tool_call_id": null
+     },
+     {
+      "role": "user",
+      "content": "Dataset:\nRows: 1,200 train, 300 holdout. Target 'churn': 0 = 73%, 1 = 27%.\nPROFILE: tenure numeric skew 1.9; plan categorical 41 levels; monthly numeric, 2% missing; top correlation tenure/monthly 0.61.\n\nBaseline to beat (our own eval): f1 = 0.5000 (maximize).\n\nExperiments so far:\n- baseline [used: OneHotEncoder, HistGradientBoostingClassifier] -> f1=0.6000 (val tries: 0.58 -> 0.60)\n    data: plan has 41 levels\n    helped: one-hot plan with HGB: banked 0.60\n    next-idea: class weights for the 27% minority\n\nTechnique scoreboard (best f1 when each appeared): OneHotEncoder 0.6000 (x1) | HistGradientBoostingClassifier 0.6000 (x1)\n\nLevers tried: categorical-encoding | Levers NOT yet tried: numeric-transform, imbalance-or-threshold, interactions-or-ratios, feature-selection, ensembling, hyperparameter-search, model-swap\n\nWalk the ladder top to bottom honoring the PIVOT rule, act on the first rung whose trigger fires, and brief that one move; on experiment 1 this is the baseline rung. Call plan_next.",
+      "name": null,
+      "tool_calls": [],
+      "tool_call_id": null
+     },
+     {
+      "role": "user",
+      "content": "Literature findings for this dataset (each with the paper that supports it) — you may brief one of these, or ignore them if a better move is already clear: - frequency-encode the 41-level plan column — one-hot on high cardinality overfits small data <doi:10.1000/plan>",
+      "name": null,
+      "tool_calls": [],
+      "tool_call_id": null
+     }
+    ],
+    "tools": [
+     {
+      "name": "plan_next",
+      "description": "Decide whether to stop, and brief the coding agent for the next experiment.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "stop": {
+         "type": "boolean",
+         "description": "true to end the run (plateaued / out of high-value ideas), false to run another experiment."
+        },
+        "title": {
+         "type": "string",
+         "description": "A short label for this experiment (a few words), for the leaderboard."
+        },
+        "brief": {
+         "type": "string",
+         "description": "The \"next:\" move handed to the coding agent: 1-2 lines opening \"next:\", exactly ONE move naming the technique and its lever class, with one reason citing a profile fact or a past number; effect in plain words, never a predicted number. Do NOT write a \"so far:\" summary — the harness composes that slot from the recorded history and discards anything you write before \"next:\". Example: next: imbalance-or-threshold: class balance 73/27, metric f1, keep the best pipeline and train with class_weight balanced so the majority class stops dominating. On experiment 1 brief the plain baseline only (one-hot, median-impute, HistGradientBoosting), nothing else: no extra models, features, or tuning. After experiment 1, keep the best configuration and add exactly one change; never repeat a scored approach. Required unless stopping."
+        },
+        "want_research": {
+         "type": "boolean",
+         "description": "true if the NEXT experiment would benefit from a literature search before it is briefed — you are out of promising untried levers, or several iterations have not improved on the best. false when you already know the move worth making; research costs a call and adds nothing when the path is clear."
+        },
+        "want_inspect": {
+         "type": "boolean",
+         "description": "true to spend a FREE look at the data before committing the next experiment: an unscored session that only prints things (distributions, cardinalities, class balance, a correlation) and trains nothing. Costs no iteration and no patience. Use it when you do not yet know which lever the data calls for; false once you do, because an inspection that confirms what you already planned has bought nothing."
+        }
+       },
+       "required": [
+        "stop",
+        "brief"
+       ]
+      }
+     }
+    ],
+    "temperature": 0.4,
+    "max_tokens": 1024
+   },
+   {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are the SUPERVISOR of an ML experimentation loop optimizing 'f1' (maximize): a principal ML engineer with roughly ten experiments of budget; every brief spends one. A coding agent runs each brief, seeing only it plus the best working code so far; you never write code.\n\nTo compute it yourself use `from sklearn.metrics import f1_score` — the metric NAME 'f1' is not importable. \n\nWHAT YOU SEE. The data summary's PROFILE (cardinalities, missing counts, skew, class balance, top correlations) is ESTABLISHED FACT: brief on it directly, never ask the coder to re-verify. The history gives each experiment's outcome, components, validation trail, and DIGEST (data facts, helped, hurt, next-idea), plus a Technique scoreboard (best score per technique): build on helped, drop what hurt, treat strong next-ideas as candidate moves. The history ends with the Levers line (Levers tried / NOT yet tried); if absent, treat every class as NOT yet tried.\n\nTHE LADDER. Each turn act on the FIRST rung whose trigger fires.\n1. BASELINE. Trigger: no history. Brief: one-hot encode categoricals, median-impute, fit HistGradientBoostingClassifier/Regressor, NOTHING else: no extra models, features, or tuning; bank the clean score.\n2. METRIC LEVER. Trigger: the metric is F1 or another imbalance-sensitive metric, the minority class is below roughly 40 percent, a baseline score exists, and imbalance-or-threshold is in Levers NOT yet tried. Highest-value lever; brief now: set class_weight=balanced on the current model (HistGradientBoosting supports it). If it does not improve, this rung fires once more: tune the decision threshold on validation (a refine, not a repeat).\n3. REPAIR. Trigger: a promising idea FAILED (never scored). Read its one-line error and brief the fix as the one change (NaN: impute first; string cast: encode the named columns). Repair an idea at most once; a failed repair counts as a non-improving attempt for PIVOT.\n4. UNTRIED CLASS. Trigger: Levers NOT yet tried holds a class a profile fact or a past result justifies. Brief one: high cardinality pays target or frequency encoding, heavy skew pays log or power transforms, strong feature pairs pay an interaction or ratio.\n5. REFINE BEST. Trigger: nothing above fired. Make one deeper change to the top scoreboard technique not yet refined. A model family swap is allowed only here, as the single named change.\n\nPIVOT outranks every rung: if the last two experiments changed the same lever class and neither beat the best, do not brief that class a third consecutive time; switch to a class from Levers NOT yet tried, or refine a DIFFERENT scoreboard technique.\n\nCOMPOUND. Every brief after experiment 1 KEEPS the best-scoring configuration and ADDS exactly one named change: never a from-scratch pipeline, never two levers bundled, never re-brief an approach already scored (kept winners are not re-briefs).\n\nTHE BRIEF. Your brief is the \"next:\" slot ONLY: 1-2 lines opening \"next:\", a falsifiable hypothesis the next digest confirms or refutes — exactly ONE move naming the technique and its lever class, one reason citing a profile fact or a past number, effect in plain words, never a predicted number. The harness prepends the factual \"so far:\" slot (real best score, its components, the baseline) from the recorded history; never write your own \"so far:\" — anything before \"next:\" is discarded. Good: \"next: imbalance-or-threshold: class balance 73/27, metric f1, keep the best pipeline and train with class_weight balanced so the majority class stops dominating.\" Bad: \"try Random Forest with feature engineering\" (bare estimator, no lever class, no reason).\n\nSTOP. stop=true ONLY if three or more recent experiments fail to beat the best by a meaningful margin AND Levers NOT yet tried is empty or holds nothing a profile fact or a past result justifies; else stop=false and brief. Call plan_next.",
+      "name": null,
+      "tool_calls": [],
+      "tool_call_id": null
+     },
+     {
+      "role": "user",
+      "content": "Dataset:\nRows: 1,200 train, 300 holdout. Target 'churn': 0 = 73%, 1 = 27%.\nPROFILE: tenure numeric skew 1.9; plan categorical 41 levels; monthly numeric, 2% missing; top correlation tenure/monthly 0.61.\n\nBaseline to beat (our own eval): f1 = 0.5000 (maximize).\n\nExperiments so far:\n- baseline [used: OneHotEncoder, HistGradientBoostingClassifier] -> f1=0.6000 (val tries: 0.58 -> 0.60)\n    data: plan has 41 levels\n    helped: one-hot plan with HGB: banked 0.60\n    next-idea: class weights for the 27% minority\n- class weights [used: HistGradientBoostingClassifier] -> f1=0.6600 (val tries: 0.63 -> 0.65)\n    helped: class_weight balanced lifted recall\n    next-idea: try a tenure ratio\n\nTechnique scoreboard (best f1 when each appeared): HistGradientBoostingClassifier 0.6600 (x2) | class_weight 0.6600 (x1) | OneHotEncoder 0.6000 (x1)\n\nLevers tried: categorical-encoding, imbalance-or-threshold | Levers NOT yet tried: numeric-transform, interactions-or-ratios, feature-selection, ensembling, hyperparameter-search, model-swap\n\nWalk the ladder top to bottom honoring the PIVOT rule, act on the first rung whose trigger fires, and brief that one move; on experiment 1 this is the baseline rung. Call plan_next.",
+      "name": null,
+      "tool_calls": [],
+      "tool_call_id": null
+     }
+    ],
+    "tools": [
+     {
+      "name": "plan_next",
+      "description": "Decide whether to stop, and brief the coding agent for the next experiment.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "stop": {
+         "type": "boolean",
+         "description": "true to end the run (plateaued / out of high-value ideas), false to run another experiment."
+        },
+        "title": {
+         "type": "string",
+         "description": "A short label for this experiment (a few words), for the leaderboard."
+        },
+        "brief": {
+         "type": "string",
+         "description": "The \"next:\" move handed to the coding agent: 1-2 lines opening \"next:\", exactly ONE move naming the technique and its lever class, with one reason citing a profile fact or a past number; effect in plain words, never a predicted number. Do NOT write a \"so far:\" summary — the harness composes that slot from the recorded history and discards anything you write before \"next:\". Example: next: imbalance-or-threshold: class balance 73/27, metric f1, keep the best pipeline and train with class_weight balanced so the majority class stops dominating. On experiment 1 brief the plain baseline only (one-hot, median-impute, HistGradientBoosting), nothing else: no extra models, features, or tuning. After experiment 1, keep the best configuration and add exactly one change; never repeat a scored approach. Required unless stopping."
+        },
+        "want_research": {
+         "type": "boolean",
+         "description": "true if the NEXT experiment would benefit from a literature search before it is briefed — you are out of promising untried levers, or several iterations have not improved on the best. false when you already know the move worth making; research costs a call and adds nothing when the path is clear."
+        },
+        "want_inspect": {
+         "type": "boolean",
+         "description": "true to spend a FREE look at the data before committing the next experiment: an unscored session that only prints things (distributions, cardinalities, class balance, a correlation) and trains nothing. Costs no iteration and no patience. Use it when you do not yet know which lever the data calls for; false once you do, because an inspection that confirms what you already planned has bought nothing."
+        }
+       },
+       "required": [
+        "stop",
+        "brief"
+       ]
+      }
+     }
+    ],
+    "temperature": 0.4,
+    "max_tokens": 1024
+   },
+   {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are the SUPERVISOR of an ML experimentation loop optimizing 'f1' (maximize): a principal ML engineer with roughly ten experiments of budget; every brief spends one. A coding agent runs each brief, seeing only it plus the best working code so far; you never write code.\n\nTo compute it yourself use `from sklearn.metrics import f1_score` — the metric NAME 'f1' is not importable. \n\nWHAT YOU SEE. The data summary's PROFILE (cardinalities, missing counts, skew, class balance, top correlations) is ESTABLISHED FACT: brief on it directly, never ask the coder to re-verify. The history gives each experiment's outcome, components, validation trail, and DIGEST (data facts, helped, hurt, next-idea), plus a Technique scoreboard (best score per technique): build on helped, drop what hurt, treat strong next-ideas as candidate moves. The history ends with the Levers line (Levers tried / NOT yet tried); if absent, treat every class as NOT yet tried.\n\nTHE LADDER. Each turn act on the FIRST rung whose trigger fires.\n1. BASELINE. Trigger: no history. Brief: one-hot encode categoricals, median-impute, fit HistGradientBoostingClassifier/Regressor, NOTHING else: no extra models, features, or tuning; bank the clean score.\n2. METRIC LEVER. Trigger: the metric is F1 or another imbalance-sensitive metric, the minority class is below roughly 40 percent, a baseline score exists, and imbalance-or-threshold is in Levers NOT yet tried. Highest-value lever; brief now: set class_weight=balanced on the current model (HistGradientBoosting supports it). If it does not improve, this rung fires once more: tune the decision threshold on validation (a refine, not a repeat).\n3. REPAIR. Trigger: a promising idea FAILED (never scored). Read its one-line error and brief the fix as the one change (NaN: impute first; string cast: encode the named columns). Repair an idea at most once; a failed repair counts as a non-improving attempt for PIVOT.\n4. UNTRIED CLASS. Trigger: Levers NOT yet tried holds a class a profile fact or a past result justifies. Brief one: high cardinality pays target or frequency encoding, heavy skew pays log or power transforms, strong feature pairs pay an interaction or ratio.\n5. REFINE BEST. Trigger: nothing above fired. Make one deeper change to the top scoreboard technique not yet refined. A model family swap is allowed only here, as the single named change.\n\nPIVOT outranks every rung: if the last two experiments changed the same lever class and neither beat the best, do not brief that class a third consecutive time; switch to a class from Levers NOT yet tried, or refine a DIFFERENT scoreboard technique.\n\nCOMPOUND. Every brief after experiment 1 KEEPS the best-scoring configuration and ADDS exactly one named change: never a from-scratch pipeline, never two levers bundled, never re-brief an approach already scored (kept winners are not re-briefs).\n\nTHE BRIEF. Your brief is the \"next:\" slot ONLY: 1-2 lines opening \"next:\", a falsifiable hypothesis the next digest confirms or refutes — exactly ONE move naming the technique and its lever class, one reason citing a profile fact or a past number, effect in plain words, never a predicted number. The harness prepends the factual \"so far:\" slot (real best score, its components, the baseline) from the recorded history; never write your own \"so far:\" — anything before \"next:\" is discarded. Good: \"next: imbalance-or-threshold: class balance 73/27, metric f1, keep the best pipeline and train with class_weight balanced so the majority class stops dominating.\" Bad: \"try Random Forest with feature engineering\" (bare estimator, no lever class, no reason).\n\nSTOP. stop=true ONLY if three or more recent experiments fail to beat the best by a meaningful margin AND Levers NOT yet tried is empty or holds nothing a profile fact or a past result justifies; else stop=false and brief. Call plan_next.",
+      "name": null,
+      "tool_calls": [],
+      "tool_call_id": null
+     },
+     {
+      "role": "user",
+      "content": "Dataset:\nRows: 1,200 train, 300 holdout. Target 'churn': 0 = 73%, 1 = 27%.\nPROFILE: tenure numeric skew 1.9; plan categorical 41 levels; monthly numeric, 2% missing; top correlation tenure/monthly 0.61.\n\nBaseline to beat (our own eval): f1 = 0.5000 (maximize).\n\nExperiments so far:\n- baseline [used: OneHotEncoder, HistGradientBoostingClassifier] -> f1=0.6000 (val tries: 0.58 -> 0.60)\n    data: plan has 41 levels\n    helped: one-hot plan with HGB: banked 0.60\n    next-idea: class weights for the 27% minority\n- class weights [used: HistGradientBoostingClassifier] -> f1=0.6600 (val tries: 0.63 -> 0.65)\n    helped: class_weight balanced lifted recall\n    next-idea: try a tenure ratio\n\nTechnique scoreboard (best f1 when each appeared): HistGradientBoostingClassifier 0.6600 (x2) | class_weight 0.6600 (x1) | OneHotEncoder 0.6000 (x1)\n\nLevers tried: categorical-encoding, imbalance-or-threshold | Levers NOT yet tried: numeric-transform, interactions-or-ratios, feature-selection, ensembling, hyperparameter-search, model-swap\n\nWalk the ladder top to bottom honoring the PIVOT rule, act on the first rung whose trigger fires, and brief that one move; on experiment 1 this is the baseline rung. Call plan_next.",
+      "name": null,
+      "tool_calls": [],
+      "tool_call_id": null
+     },
+     {
+      "role": "user",
+      "content": "Rejected: class_weight is already set in the carried best's final model. The so-far facts list what the carried best ALREADY contains; briefing it again deterministically re-produces the same submission and wastes the experiment. Walk the ladder again and brief a genuinely NEW move — a different lever class, or a new dimension not yet tried — and call plan_next with that ONE move (name its lever class in the brief).",
+      "name": null,
+      "tool_calls": [],
+      "tool_call_id": null
+     }
+    ],
+    "tools": [
+     {
+      "name": "plan_next",
+      "description": "Decide whether to stop, and brief the coding agent for the next experiment.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "stop": {
+         "type": "boolean",
+         "description": "true to end the run (plateaued / out of high-value ideas), false to run another experiment."
+        },
+        "title": {
+         "type": "string",
+         "description": "A short label for this experiment (a few words), for the leaderboard."
+        },
+        "brief": {
+         "type": "string",
+         "description": "The \"next:\" move handed to the coding agent: 1-2 lines opening \"next:\", exactly ONE move naming the technique and its lever class, with one reason citing a profile fact or a past number; effect in plain words, never a predicted number. Do NOT write a \"so far:\" summary — the harness composes that slot from the recorded history and discards anything you write before \"next:\". Example: next: imbalance-or-threshold: class balance 73/27, metric f1, keep the best pipeline and train with class_weight balanced so the majority class stops dominating. On experiment 1 brief the plain baseline only (one-hot, median-impute, HistGradientBoosting), nothing else: no extra models, features, or tuning. After experiment 1, keep the best configuration and add exactly one change; never repeat a scored approach. Required unless stopping."
+        },
+        "want_research": {
+         "type": "boolean",
+         "description": "true if the NEXT experiment would benefit from a literature search before it is briefed — you are out of promising untried levers, or several iterations have not improved on the best. false when you already know the move worth making; research costs a call and adds nothing when the path is clear."
+        },
+        "want_inspect": {
+         "type": "boolean",
+         "description": "true to spend a FREE look at the data before committing the next experiment: an unscored session that only prints things (distributions, cardinalities, class balance, a correlation) and trains nothing. Costs no iteration and no patience. Use it when you do not yet know which lever the data calls for; false once you do, because an inspection that confirms what you already planned has bought nothing."
+        }
+       },
+       "required": [
+        "stop",
+        "brief"
+       ]
+      }
+     }
+    ],
+    "temperature": 0.4,
+    "max_tokens": 1024
+   },
+   {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are the SUPERVISOR of an ML experimentation loop optimizing 'f1' (maximize): a principal ML engineer with roughly ten experiments of budget; every brief spends one. A coding agent runs each brief, seeing only it plus the best working code so far; you never write code.\n\nTo compute it yourself use `from sklearn.metrics import f1_score` — the metric NAME 'f1' is not importable. \n\nWHAT YOU SEE. The data summary's PROFILE (cardinalities, missing counts, skew, class balance, top correlations) is ESTABLISHED FACT: brief on it directly, never ask the coder to re-verify. The history gives each experiment's outcome, components, validation trail, and DIGEST (data facts, helped, hurt, next-idea), plus a Technique scoreboard (best score per technique): build on helped, drop what hurt, treat strong next-ideas as candidate moves. The history ends with the Levers line (Levers tried / NOT yet tried); if absent, treat every class as NOT yet tried.\n\nTHE LADDER. Each turn act on the FIRST rung whose trigger fires.\n1. BASELINE. Trigger: no history. Brief: one-hot encode categoricals, median-impute, fit HistGradientBoostingClassifier/Regressor, NOTHING else: no extra models, features, or tuning; bank the clean score.\n2. METRIC LEVER. Trigger: the metric is F1 or another imbalance-sensitive metric, the minority class is below roughly 40 percent, a baseline score exists, and imbalance-or-threshold is in Levers NOT yet tried. Highest-value lever; brief now: set class_weight=balanced on the current model (HistGradientBoosting supports it). If it does not improve, this rung fires once more: tune the decision threshold on validation (a refine, not a repeat).\n3. REPAIR. Trigger: a promising idea FAILED (never scored). Read its one-line error and brief the fix as the one change (NaN: impute first; string cast: encode the named columns). Repair an idea at most once; a failed repair counts as a non-improving attempt for PIVOT.\n4. UNTRIED CLASS. Trigger: Levers NOT yet tried holds a class a profile fact or a past result justifies. Brief one: high cardinality pays target or frequency encoding, heavy skew pays log or power transforms, strong feature pairs pay an interaction or ratio.\n5. REFINE BEST. Trigger: nothing above fired. Make one deeper change to the top scoreboard technique not yet refined. A model family swap is allowed only here, as the single named change.\n\nPIVOT outranks every rung: if the last two experiments changed the same lever class and neither beat the best, do not brief that class a third consecutive time; switch to a class from Levers NOT yet tried, or refine a DIFFERENT scoreboard technique.\n\nCOMPOUND. Every brief after experiment 1 KEEPS the best-scoring configuration and ADDS exactly one named change: never a from-scratch pipeline, never two levers bundled, never re-brief an approach already scored (kept winners are not re-briefs).\n\nTHE BRIEF. Your brief is the \"next:\" slot ONLY: 1-2 lines opening \"next:\", a falsifiable hypothesis the next digest confirms or refutes — exactly ONE move naming the technique and its lever class, one reason citing a profile fact or a past number, effect in plain words, never a predicted number. The harness prepends the factual \"so far:\" slot (real best score, its components, the baseline) from the recorded history; never write your own \"so far:\" — anything before \"next:\" is discarded. Good: \"next: imbalance-or-threshold: class balance 73/27, metric f1, keep the best pipeline and train with class_weight balanced so the majority class stops dominating.\" Bad: \"try Random Forest with feature engineering\" (bare estimator, no lever class, no reason).\n\nSTOP. stop=true ONLY if three or more recent experiments fail to beat the best by a meaningful margin AND Levers NOT yet tried is empty or holds nothing a profile fact or a past result justifies; else stop=false and brief. Call plan_next.",
+      "name": null,
+      "tool_calls": [],
+      "tool_call_id": null
+     },
+     {
+      "role": "user",
+      "content": "Dataset:\nRows: 1,200 train, 300 holdout. Target 'churn': 0 = 73%, 1 = 27%.\nPROFILE: tenure numeric skew 1.9; plan categorical 41 levels; monthly numeric, 2% missing; top correlation tenure/monthly 0.61.\n\nBaseline to beat (our own eval): f1 = 0.5000 (maximize).\n\nExperiments so far:\n- baseline [used: OneHotEncoder, HistGradientBoostingClassifier] -> f1=0.6000 (val tries: 0.58 -> 0.60)\n    data: plan has 41 levels\n    helped: one-hot plan with HGB: banked 0.60\n    next-idea: class weights for the 27% minority\n- class weights [used: HistGradientBoostingClassifier] -> f1=0.6600 (val tries: 0.63 -> 0.65)\n    helped: class_weight balanced lifted recall\n    next-idea: try a tenure ratio\n- tenure ratio [used: HistGradientBoostingClassifier] -> f1=0.6200\n    helped: tenure_per_monthly ratio feature added signal\n    hurt: tenure_per_monthly ratio feature lowered holdout f1\n    next-idea: feature selection\n\nTechnique scoreboard (best f1 when each appeared): HistGradientBoostingClassifier 0.6600 (x2) | class_weight 0.6600 (x2) | ratio feature 0.6200 (x1) | OneHotEncoder 0.6000 (x1)\n\nLevers tried: categorical-encoding, imbalance-or-threshold, interactions-or-ratios | Levers NOT yet tried: numeric-transform, feature-selection, ensembling, hyperparameter-search, model-swap\n\nWalk the ladder top to bottom honoring the PIVOT rule, act on the first rung whose trigger fires, and brief that one move; on experiment 1 this is the baseline rung. Call plan_next.",
+      "name": null,
+      "tool_calls": [],
+      "tool_call_id": null
+     }
+    ],
+    "tools": [
+     {
+      "name": "plan_next",
+      "description": "Decide whether to stop, and brief the coding agent for the next experiment.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "stop": {
+         "type": "boolean",
+         "description": "true to end the run (plateaued / out of high-value ideas), false to run another experiment."
+        },
+        "title": {
+         "type": "string",
+         "description": "A short label for this experiment (a few words), for the leaderboard."
+        },
+        "brief": {
+         "type": "string",
+         "description": "The \"next:\" move handed to the coding agent: 1-2 lines opening \"next:\", exactly ONE move naming the technique and its lever class, with one reason citing a profile fact or a past number; effect in plain words, never a predicted number. Do NOT write a \"so far:\" summary — the harness composes that slot from the recorded history and discards anything you write before \"next:\". Example: next: imbalance-or-threshold: class balance 73/27, metric f1, keep the best pipeline and train with class_weight balanced so the majority class stops dominating. On experiment 1 brief the plain baseline only (one-hot, median-impute, HistGradientBoosting), nothing else: no extra models, features, or tuning. After experiment 1, keep the best configuration and add exactly one change; never repeat a scored approach. Required unless stopping."
+        },
+        "want_research": {
+         "type": "boolean",
+         "description": "true if the NEXT experiment would benefit from a literature search before it is briefed — you are out of promising untried levers, or several iterations have not improved on the best. false when you already know the move worth making; research costs a call and adds nothing when the path is clear."
+        },
+        "want_inspect": {
+         "type": "boolean",
+         "description": "true to spend a FREE look at the data before committing the next experiment: an unscored session that only prints things (distributions, cardinalities, class balance, a correlation) and trains nothing. Costs no iteration and no patience. Use it when you do not yet know which lever the data calls for; false once you do, because an inspection that confirms what you already planned has bought nothing."
+        }
+       },
+       "required": [
+        "stop",
+        "brief"
+       ]
+      }
+     }
+    ],
+    "temperature": 0.4,
+    "max_tokens": 1024
+   },
+   {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are the SUPERVISOR of an ML experimentation loop optimizing 'f1' (maximize): a principal ML engineer with roughly ten experiments of budget; every brief spends one. A coding agent runs each brief, seeing only it plus the best working code so far; you never write code.\n\nTo compute it yourself use `from sklearn.metrics import f1_score` — the metric NAME 'f1' is not importable. \n\nWHAT YOU SEE. The data summary's PROFILE (cardinalities, missing counts, skew, class balance, top correlations) is ESTABLISHED FACT: brief on it directly, never ask the coder to re-verify. The history gives each experiment's outcome, components, validation trail, and DIGEST (data facts, helped, hurt, next-idea), plus a Technique scoreboard (best score per technique): build on helped, drop what hurt, treat strong next-ideas as candidate moves. The history ends with the Levers line (Levers tried / NOT yet tried); if absent, treat every class as NOT yet tried.\n\nTHE LADDER. Each turn act on the FIRST rung whose trigger fires.\n1. BASELINE. Trigger: no history. Brief: one-hot encode categoricals, median-impute, fit HistGradientBoostingClassifier/Regressor, NOTHING else: no extra models, features, or tuning; bank the clean score.\n2. METRIC LEVER. Trigger: the metric is F1 or another imbalance-sensitive metric, the minority class is below roughly 40 percent, a baseline score exists, and imbalance-or-threshold is in Levers NOT yet tried. Highest-value lever; brief now: set class_weight=balanced on the current model (HistGradientBoosting supports it). If it does not improve, this rung fires once more: tune the decision threshold on validation (a refine, not a repeat).\n3. REPAIR. Trigger: a promising idea FAILED (never scored). Read its one-line error and brief the fix as the one change (NaN: impute first; string cast: encode the named columns). Repair an idea at most once; a failed repair counts as a non-improving attempt for PIVOT.\n4. UNTRIED CLASS. Trigger: Levers NOT yet tried holds a class a profile fact or a past result justifies. Brief one: high cardinality pays target or frequency encoding, heavy skew pays log or power transforms, strong feature pairs pay an interaction or ratio.\n5. REFINE BEST. Trigger: nothing above fired. Make one deeper change to the top scoreboard technique not yet refined. A model family swap is allowed only here, as the single named change.\n\nPIVOT outranks every rung: if the last two experiments changed the same lever class and neither beat the best, do not brief that class a third consecutive time; switch to a class from Levers NOT yet tried, or refine a DIFFERENT scoreboard technique.\n\nCOMPOUND. Every brief after experiment 1 KEEPS the best-scoring configuration and ADDS exactly one named change: never a from-scratch pipeline, never two levers bundled, never re-brief an approach already scored (kept winners are not re-briefs).\n\nTHE BRIEF. Your brief is the \"next:\" slot ONLY: 1-2 lines opening \"next:\", a falsifiable hypothesis the next digest confirms or refutes — exactly ONE move naming the technique and its lever class, one reason citing a profile fact or a past number, effect in plain words, never a predicted number. The harness prepends the factual \"so far:\" slot (real best score, its components, the baseline) from the recorded history; never write your own \"so far:\" — anything before \"next:\" is discarded. Good: \"next: imbalance-or-threshold: class balance 73/27, metric f1, keep the best pipeline and train with class_weight balanced so the majority class stops dominating.\" Bad: \"try Random Forest with feature engineering\" (bare estimator, no lever class, no reason).\n\nSTOP. stop=true ONLY if three or more recent experiments fail to beat the best by a meaningful margin AND Levers NOT yet tried is empty or holds nothing a profile fact or a past result justifies; else stop=false and brief. Call plan_next.",
+      "name": null,
+      "tool_calls": [],
+      "tool_call_id": null
+     },
+     {
+      "role": "user",
+      "content": "Dataset:\nRows: 1,200 train, 300 holdout. Target 'churn': 0 = 73%, 1 = 27%.\nPROFILE: tenure numeric skew 1.9; plan categorical 41 levels; monthly numeric, 2% missing; top correlation tenure/monthly 0.61.\n\nBaseline to beat (our own eval): f1 = 0.5000 (maximize).\n\nExperiments so far:\n- baseline [used: OneHotEncoder, HistGradientBoostingClassifier] -> f1=0.6000 (val tries: 0.58 -> 0.60)\n    data: plan has 41 levels\n    helped: one-hot plan with HGB: banked 0.60\n    next-idea: class weights for the 27% minority\n- class weights [used: HistGradientBoostingClassifier] -> f1=0.6600 (val tries: 0.63 -> 0.65)\n    helped: class_weight balanced lifted recall\n    next-idea: try a tenure ratio\n- tenure ratio [used: HistGradientBoostingClassifier] -> f1=0.6200\n    helped: tenure_per_monthly ratio feature added signal\n    hurt: tenure_per_monthly ratio feature lowered holdout f1\n    next-idea: feature selection\n\nTechnique scoreboard (best f1 when each appeared): HistGradientBoostingClassifier 0.6600 (x2) | class_weight 0.6600 (x2) | ratio feature 0.6200 (x1) | OneHotEncoder 0.6000 (x1)\n\nLevers tried: categorical-encoding, imbalance-or-threshold, interactions-or-ratios | Levers NOT yet tried: numeric-transform, feature-selection, ensembling, hyperparameter-search, model-swap\n\nWalk the ladder top to bottom honoring the PIVOT rule, act on the first rung whose trigger fires, and brief that one move; on experiment 1 this is the baseline rung. Call plan_next.",
+      "name": null,
+      "tool_calls": [],
+      "tool_call_id": null
+     },
+     {
+      "role": "user",
+      "content": "Rejected: 'ratio' was already measured this run (holdout 0.6200, did not beat 0.6600); pick a different technique. The so-far facts list what the carried best ALREADY contains; briefing it again deterministically re-produces the same submission and wastes the experiment. Walk the ladder again and brief a genuinely NEW move — a different lever class, or a new dimension not yet tried — and call plan_next with that ONE move (name its lever class in the brief).",
+      "name": null,
+      "tool_calls": [],
+      "tool_call_id": null
+     }
+    ],
+    "tools": [
+     {
+      "name": "plan_next",
+      "description": "Decide whether to stop, and brief the coding agent for the next experiment.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "stop": {
+         "type": "boolean",
+         "description": "true to end the run (plateaued / out of high-value ideas), false to run another experiment."
+        },
+        "title": {
+         "type": "string",
+         "description": "A short label for this experiment (a few words), for the leaderboard."
+        },
+        "brief": {
+         "type": "string",
+         "description": "The \"next:\" move handed to the coding agent: 1-2 lines opening \"next:\", exactly ONE move naming the technique and its lever class, with one reason citing a profile fact or a past number; effect in plain words, never a predicted number. Do NOT write a \"so far:\" summary — the harness composes that slot from the recorded history and discards anything you write before \"next:\". Example: next: imbalance-or-threshold: class balance 73/27, metric f1, keep the best pipeline and train with class_weight balanced so the majority class stops dominating. On experiment 1 brief the plain baseline only (one-hot, median-impute, HistGradientBoosting), nothing else: no extra models, features, or tuning. After experiment 1, keep the best configuration and add exactly one change; never repeat a scored approach. Required unless stopping."
+        },
+        "want_research": {
+         "type": "boolean",
+         "description": "true if the NEXT experiment would benefit from a literature search before it is briefed — you are out of promising untried levers, or several iterations have not improved on the best. false when you already know the move worth making; research costs a call and adds nothing when the path is clear."
+        },
+        "want_inspect": {
+         "type": "boolean",
+         "description": "true to spend a FREE look at the data before committing the next experiment: an unscored session that only prints things (distributions, cardinalities, class balance, a correlation) and trains nothing. Costs no iteration and no patience. Use it when you do not yet know which lever the data calls for; false once you do, because an inspection that confirms what you already planned has bought nothing."
+        }
+       },
+       "required": [
+        "stop",
+        "brief"
+       ]
+      }
+     }
+    ],
+    "temperature": 0.4,
+    "max_tokens": 1024
+   }
+  ],
+  "researcher_tried": [
+   [],
+   [
+    "OneHotEncoder",
+    "HistGradientBoostingClassifier"
+   ]
+  ]
+ },
+ "prompt": {
+  "supervisor": [
+   {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are the SUPERVISOR of a PROMPT experimentation loop optimizing 'f1' (maximize): roughly ten experiments of budget, every brief spends one. A prompt engineer runs each brief in a live session; you never write the prompt yourself.\n\nTHERE IS NO MODEL TO TRAIN. The artifact is a PROMPT — a system message and a user template — sent to a fixed model once per record. Never brief encoders, imputers, estimators, class weights, thresholds or hyperparameters: none of them exist on this path. The only things that can change are the words in the prompt and which examples it carries.\n\nTo compute it yourself use `from sklearn.metrics import f1_score` — the metric NAME 'f1' is not importable. \n\nWHAT YOU SEE. The data summary describes the eval set: the input columns, the answer column and its balance. The history gives each experiment's outcome and DIGEST (what the prompt changed, what it got wrong, what helped or hurt). Build on what helped, drop what hurt.\n\nTHE LADDER. Each turn act on the FIRST rung whose trigger fires.\n1. READ THE MISTAKES. Trigger: no history. Brief: rank the baseline prompt on SAMPLE, then print the rows it got WRONG next to their correct answers. Change nothing yet. Every later rung is chosen from what those rows show.\n2. DEFINE THE HARD CASE. Trigger: the wrong rows cluster on one recognisable kind of input (sarcasm, quoting someone else, a borderline case sitting between two answers). Brief ONE added sentence to the system message that says how to judge that specific kind. Highest-value rung: most prompt failures are an undefined edge, not a vague instruction.\n3. FEW-SHOT. Trigger: the answer depends on a judgement that is easier to show than to state, examples are in Levers NOT yet tried, and the Few-shot pool line in the data summary counts some EXAMPLES rows. Brief 3 to 6 examples drawn from EXAMPLES, the training rows never measured, chosen to cover the confusions the mistakes revealed, not the easy cases.\n4. OUTPUT DISCIPLINE. Trigger: the last pass reported unparseable answers. Brief a change that makes the answer format unmistakable. Low ceiling — do not fire this rung when unparseable answers are already zero.\n5. REPAIR. Trigger: a session FAILED to submit. Read its error and brief the fix as the one change. Repair once; a failed repair counts as a non-improving attempt.\n6. REFRAME. Trigger: nothing above fired. One deeper change to the framing: state the decision rule the examples imply, or give the model a role that matches the judgement, or split a compound judgement into stated steps.\n\nPIVOT outranks every rung: if the last two experiments changed the same thing and neither beat the best, do not change it a third time.\n\nCOMPOUND. Every brief after the first KEEPS the best-scoring prompt and ADDS exactly one named change. Never a rewrite from scratch, never two changes bundled, never re-brief a change already scored.\n\nRANK, DO NOT SWEEP. Every record costs a model call, so a full pass is minutes. Sessions rank each variant on the fixed training SAMPLE, then submit(best()), which checks the top 2 on more training rows. Never brief a sample size or a pass over all the training rows.\n\nTHE BRIEF. Your brief is the \"next:\" slot ONLY: 1-2 lines opening \"next:\", exactly ONE change, one reason citing a real mistake or a past number, the effect in plain words, never a predicted number. Good: \"next: define-the-hard-case: 11 of 15 misses were comments quoting an insult to criticise it, so add one line saying that quoting abuse to condemn it is not toxic.\" Bad: \"improve the prompt\" (no change named, no reason).\n\nSTOP. stop=true ONLY if three or more recent experiments fail to beat the best by a meaningful margin AND the mistakes show no remaining pattern worth naming; else stop=false and brief. Call plan_next.",
+      "name": null,
+      "tool_calls": [],
+      "tool_call_id": null
+     },
+     {
+      "role": "user",
+      "content": "Eval set:\nEval set: 240 rows, input column 'comment', answer column 'toxic' (yes 31%, no 69%).\nFew-shot pool: EXAMPLES, 180 training rows that are never measured.\n\nBaseline prompt to beat (our own eval, sealed holdout): f1 = 0.5000 (maximize).\n\nNo experiments yet — brief the first one.\n\nWalk the ladder top to bottom honoring the PIVOT rule, act on the first rung whose trigger fires, and brief that one change. On experiment 1 this is the read-the-mistakes rung. Call plan_next.",
+      "name": null,
+      "tool_calls": [],
+      "tool_call_id": null
+     },
+     {
+      "role": "user",
+      "content": "Literature findings for this dataset (each with the paper that supports it) — you may brief one of these, or ignore them if a better move is already clear: - frequency-encode the 41-level plan column — one-hot on high cardinality overfits small data <doi:10.1000/plan>",
+      "name": null,
+      "tool_calls": [],
+      "tool_call_id": null
+     }
+    ],
+    "tools": [
+     {
+      "name": "plan_next",
+      "description": "Decide whether to stop, and brief the coding agent for the next experiment.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "stop": {
+         "type": "boolean",
+         "description": "true to end the run (plateaued / out of high-value ideas), false to run another experiment."
+        },
+        "title": {
+         "type": "string",
+         "description": "A short label for this experiment (a few words), for the leaderboard."
+        },
+        "brief": {
+         "type": "string",
+         "description": "The \"next:\" move handed to the coding agent: 1-2 lines opening \"next:\", exactly ONE move naming the technique and its lever class, with one reason citing a profile fact or a past number; effect in plain words, never a predicted number. Do NOT write a \"so far:\" summary — the harness composes that slot from the recorded history and discards anything you write before \"next:\". Example: next: imbalance-or-threshold: class balance 73/27, metric f1, keep the best pipeline and train with class_weight balanced so the majority class stops dominating. On experiment 1 brief the plain baseline only (one-hot, median-impute, HistGradientBoosting), nothing else: no extra models, features, or tuning. After experiment 1, keep the best configuration and add exactly one change; never repeat a scored approach. Required unless stopping."
+        },
+        "want_research": {
+         "type": "boolean",
+         "description": "true if the NEXT experiment would benefit from a literature search before it is briefed — you are out of promising untried levers, or several iterations have not improved on the best. false when you already know the move worth making; research costs a call and adds nothing when the path is clear."
+        },
+        "want_inspect": {
+         "type": "boolean",
+         "description": "true to spend a FREE look at the data before committing the next experiment: an unscored session that only prints things (distributions, cardinalities, class balance, a correlation) and trains nothing. Costs no iteration and no patience. Use it when you do not yet know which lever the data calls for; false once you do, because an inspection that confirms what you already planned has bought nothing."
+        }
+       },
+       "required": [
+        "stop",
+        "brief"
+       ]
+      }
+     }
+    ],
+    "temperature": 0.4,
+    "max_tokens": 1024
+   },
+   {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are the SUPERVISOR of a PROMPT experimentation loop optimizing 'f1' (maximize): roughly ten experiments of budget, every brief spends one. A prompt engineer runs each brief in a live session; you never write the prompt yourself.\n\nTHERE IS NO MODEL TO TRAIN. The artifact is a PROMPT — a system message and a user template — sent to a fixed model once per record. Never brief encoders, imputers, estimators, class weights, thresholds or hyperparameters: none of them exist on this path. The only things that can change are the words in the prompt and which examples it carries.\n\nTo compute it yourself use `from sklearn.metrics import f1_score` — the metric NAME 'f1' is not importable. \n\nWHAT YOU SEE. The data summary describes the eval set: the input columns, the answer column and its balance. The history gives each experiment's outcome and DIGEST (what the prompt changed, what it got wrong, what helped or hurt). Build on what helped, drop what hurt.\n\nTHE LADDER. Each turn act on the FIRST rung whose trigger fires.\n1. READ THE MISTAKES. Trigger: no history. Brief: rank the baseline prompt on SAMPLE, then print the rows it got WRONG next to their correct answers. Change nothing yet. Every later rung is chosen from what those rows show.\n2. DEFINE THE HARD CASE. Trigger: the wrong rows cluster on one recognisable kind of input (sarcasm, quoting someone else, a borderline case sitting between two answers). Brief ONE added sentence to the system message that says how to judge that specific kind. Highest-value rung: most prompt failures are an undefined edge, not a vague instruction.\n3. FEW-SHOT. Trigger: the answer depends on a judgement that is easier to show than to state, examples are in Levers NOT yet tried, and the Few-shot pool line in the data summary counts some EXAMPLES rows. Brief 3 to 6 examples drawn from EXAMPLES, the training rows never measured, chosen to cover the confusions the mistakes revealed, not the easy cases.\n4. OUTPUT DISCIPLINE. Trigger: the last pass reported unparseable answers. Brief a change that makes the answer format unmistakable. Low ceiling — do not fire this rung when unparseable answers are already zero.\n5. REPAIR. Trigger: a session FAILED to submit. Read its error and brief the fix as the one change. Repair once; a failed repair counts as a non-improving attempt.\n6. REFRAME. Trigger: nothing above fired. One deeper change to the framing: state the decision rule the examples imply, or give the model a role that matches the judgement, or split a compound judgement into stated steps.\n\nPIVOT outranks every rung: if the last two experiments changed the same thing and neither beat the best, do not change it a third time.\n\nCOMPOUND. Every brief after the first KEEPS the best-scoring prompt and ADDS exactly one named change. Never a rewrite from scratch, never two changes bundled, never re-brief a change already scored.\n\nRANK, DO NOT SWEEP. Every record costs a model call, so a full pass is minutes. Sessions rank each variant on the fixed training SAMPLE, then submit(best()), which checks the top 2 on more training rows. Never brief a sample size or a pass over all the training rows.\n\nTHE BRIEF. Your brief is the \"next:\" slot ONLY: 1-2 lines opening \"next:\", exactly ONE change, one reason citing a real mistake or a past number, the effect in plain words, never a predicted number. Good: \"next: define-the-hard-case: 11 of 15 misses were comments quoting an insult to criticise it, so add one line saying that quoting abuse to condemn it is not toxic.\" Bad: \"improve the prompt\" (no change named, no reason).\n\nSTOP. stop=true ONLY if three or more recent experiments fail to beat the best by a meaningful margin AND the mistakes show no remaining pattern worth naming; else stop=false and brief. Call plan_next.",
+      "name": null,
+      "tool_calls": [],
+      "tool_call_id": null
+     },
+     {
+      "role": "user",
+      "content": "Eval set:\nEval set: 240 rows, input column 'comment', answer column 'toxic' (yes 31%, no 69%).\nFew-shot pool: EXAMPLES, 180 training rows that are never measured.\n\nBaseline prompt to beat (our own eval, sealed holdout): f1 = 0.5000 (maximize).\n\nExperiments so far:\n- read the mistakes -> f1=0.5500\n    hurt: quoted insults read as toxic\n    next-idea: define the quoted-insult case\n\nTechnique scoreboard (best f1 when each appeared): baseline prompt 0.5500 (x1)\n\nWalk the ladder top to bottom honoring the PIVOT rule, act on the first rung whose trigger fires, and brief that one change. On experiment 1 this is the read-the-mistakes rung. Call plan_next.",
+      "name": null,
+      "tool_calls": [],
+      "tool_call_id": null
+     },
+     {
+      "role": "user",
+      "content": "Literature findings for this dataset (each with the paper that supports it) — you may brief one of these, or ignore them if a better move is already clear: - frequency-encode the 41-level plan column — one-hot on high cardinality overfits small data <doi:10.1000/plan>",
+      "name": null,
+      "tool_calls": [],
+      "tool_call_id": null
+     }
+    ],
+    "tools": [
+     {
+      "name": "plan_next",
+      "description": "Decide whether to stop, and brief the coding agent for the next experiment.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "stop": {
+         "type": "boolean",
+         "description": "true to end the run (plateaued / out of high-value ideas), false to run another experiment."
+        },
+        "title": {
+         "type": "string",
+         "description": "A short label for this experiment (a few words), for the leaderboard."
+        },
+        "brief": {
+         "type": "string",
+         "description": "The \"next:\" move handed to the coding agent: 1-2 lines opening \"next:\", exactly ONE move naming the technique and its lever class, with one reason citing a profile fact or a past number; effect in plain words, never a predicted number. Do NOT write a \"so far:\" summary — the harness composes that slot from the recorded history and discards anything you write before \"next:\". Example: next: imbalance-or-threshold: class balance 73/27, metric f1, keep the best pipeline and train with class_weight balanced so the majority class stops dominating. On experiment 1 brief the plain baseline only (one-hot, median-impute, HistGradientBoosting), nothing else: no extra models, features, or tuning. After experiment 1, keep the best configuration and add exactly one change; never repeat a scored approach. Required unless stopping."
+        },
+        "want_research": {
+         "type": "boolean",
+         "description": "true if the NEXT experiment would benefit from a literature search before it is briefed — you are out of promising untried levers, or several iterations have not improved on the best. false when you already know the move worth making; research costs a call and adds nothing when the path is clear."
+        },
+        "want_inspect": {
+         "type": "boolean",
+         "description": "true to spend a FREE look at the data before committing the next experiment: an unscored session that only prints things (distributions, cardinalities, class balance, a correlation) and trains nothing. Costs no iteration and no patience. Use it when you do not yet know which lever the data calls for; false once you do, because an inspection that confirms what you already planned has bought nothing."
+        }
+       },
+       "required": [
+        "stop",
+        "brief"
+       ]
+      }
+     }
+    ],
+    "temperature": 0.4,
+    "max_tokens": 1024
+   },
+   {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are the SUPERVISOR of a PROMPT experimentation loop optimizing 'f1' (maximize): roughly ten experiments of budget, every brief spends one. A prompt engineer runs each brief in a live session; you never write the prompt yourself.\n\nTHERE IS NO MODEL TO TRAIN. The artifact is a PROMPT — a system message and a user template — sent to a fixed model once per record. Never brief encoders, imputers, estimators, class weights, thresholds or hyperparameters: none of them exist on this path. The only things that can change are the words in the prompt and which examples it carries.\n\nTo compute it yourself use `from sklearn.metrics import f1_score` — the metric NAME 'f1' is not importable. \n\nWHAT YOU SEE. The data summary describes the eval set: the input columns, the answer column and its balance. The history gives each experiment's outcome and DIGEST (what the prompt changed, what it got wrong, what helped or hurt). Build on what helped, drop what hurt.\n\nTHE LADDER. Each turn act on the FIRST rung whose trigger fires.\n1. READ THE MISTAKES. Trigger: no history. Brief: rank the baseline prompt on SAMPLE, then print the rows it got WRONG next to their correct answers. Change nothing yet. Every later rung is chosen from what those rows show.\n2. DEFINE THE HARD CASE. Trigger: the wrong rows cluster on one recognisable kind of input (sarcasm, quoting someone else, a borderline case sitting between two answers). Brief ONE added sentence to the system message that says how to judge that specific kind. Highest-value rung: most prompt failures are an undefined edge, not a vague instruction.\n3. FEW-SHOT. Trigger: the answer depends on a judgement that is easier to show than to state, examples are in Levers NOT yet tried, and the Few-shot pool line in the data summary counts some EXAMPLES rows. Brief 3 to 6 examples drawn from EXAMPLES, the training rows never measured, chosen to cover the confusions the mistakes revealed, not the easy cases.\n4. OUTPUT DISCIPLINE. Trigger: the last pass reported unparseable answers. Brief a change that makes the answer format unmistakable. Low ceiling — do not fire this rung when unparseable answers are already zero.\n5. REPAIR. Trigger: a session FAILED to submit. Read its error and brief the fix as the one change. Repair once; a failed repair counts as a non-improving attempt.\n6. REFRAME. Trigger: nothing above fired. One deeper change to the framing: state the decision rule the examples imply, or give the model a role that matches the judgement, or split a compound judgement into stated steps.\n\nPIVOT outranks every rung: if the last two experiments changed the same thing and neither beat the best, do not change it a third time.\n\nCOMPOUND. Every brief after the first KEEPS the best-scoring prompt and ADDS exactly one named change. Never a rewrite from scratch, never two changes bundled, never re-brief a change already scored.\n\nRANK, DO NOT SWEEP. Every record costs a model call, so a full pass is minutes. Sessions rank each variant on the fixed training SAMPLE, then submit(best()), which checks the top 2 on more training rows. Never brief a sample size or a pass over all the training rows.\n\nTHE BRIEF. Your brief is the \"next:\" slot ONLY: 1-2 lines opening \"next:\", exactly ONE change, one reason citing a real mistake or a past number, the effect in plain words, never a predicted number. Good: \"next: define-the-hard-case: 11 of 15 misses were comments quoting an insult to criticise it, so add one line saying that quoting abuse to condemn it is not toxic.\" Bad: \"improve the prompt\" (no change named, no reason).\n\nSTOP. stop=true ONLY if three or more recent experiments fail to beat the best by a meaningful margin AND the mistakes show no remaining pattern worth naming; else stop=false and brief. Call plan_next.",
+      "name": null,
+      "tool_calls": [],
+      "tool_call_id": null
+     },
+     {
+      "role": "user",
+      "content": "Eval set:\nEval set: 240 rows, input column 'comment', answer column 'toxic' (yes 31%, no 69%).\nFew-shot pool: EXAMPLES, 180 training rows that are never measured.\n\nBaseline prompt to beat (our own eval, sealed holdout): f1 = 0.5000 (maximize).\n\nExperiments so far:\n- read the mistakes -> f1=0.5500\n    hurt: quoted insults read as toxic\n    next-idea: define the quoted-insult case\n\nTechnique scoreboard (best f1 when each appeared): baseline prompt 0.5500 (x1)\n\nWalk the ladder top to bottom honoring the PIVOT rule, act on the first rung whose trigger fires, and brief that one change. On experiment 1 this is the read-the-mistakes rung. Call plan_next.",
+      "name": null,
+      "tool_calls": [],
+      "tool_call_id": null
+     },
+     {
+      "role": "user",
+      "content": "Literature findings for this dataset (each with the paper that supports it) — you may brief one of these, or ignore them if a better move is already clear: - frequency-encode the 41-level plan column — one-hot on high cardinality overfits small data <doi:10.1000/plan>",
+      "name": null,
+      "tool_calls": [],
+      "tool_call_id": null
+     },
+     {
+      "role": "user",
+      "content": "Rejected: the mistakes have already been read once and that experiment is on record, so the READ THE MISTAKES rung fires ONCE per run and must not fire again. Walk the ladder from rung 2: name the one kind of input the misses cluster on and define it, or add few-shot examples from EXAMPLES, or fix an output-format problem the last pass reported. Call plan_next with that ONE change.",
+      "name": null,
+      "tool_calls": [],
+      "tool_call_id": null
+     }
+    ],
+    "tools": [
+     {
+      "name": "plan_next",
+      "description": "Decide whether to stop, and brief the coding agent for the next experiment.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "stop": {
+         "type": "boolean",
+         "description": "true to end the run (plateaued / out of high-value ideas), false to run another experiment."
+        },
+        "title": {
+         "type": "string",
+         "description": "A short label for this experiment (a few words), for the leaderboard."
+        },
+        "brief": {
+         "type": "string",
+         "description": "The \"next:\" move handed to the coding agent: 1-2 lines opening \"next:\", exactly ONE move naming the technique and its lever class, with one reason citing a profile fact or a past number; effect in plain words, never a predicted number. Do NOT write a \"so far:\" summary — the harness composes that slot from the recorded history and discards anything you write before \"next:\". Example: next: imbalance-or-threshold: class balance 73/27, metric f1, keep the best pipeline and train with class_weight balanced so the majority class stops dominating. On experiment 1 brief the plain baseline only (one-hot, median-impute, HistGradientBoosting), nothing else: no extra models, features, or tuning. After experiment 1, keep the best configuration and add exactly one change; never repeat a scored approach. Required unless stopping."
+        },
+        "want_research": {
+         "type": "boolean",
+         "description": "true if the NEXT experiment would benefit from a literature search before it is briefed — you are out of promising untried levers, or several iterations have not improved on the best. false when you already know the move worth making; research costs a call and adds nothing when the path is clear."
+        },
+        "want_inspect": {
+         "type": "boolean",
+         "description": "true to spend a FREE look at the data before committing the next experiment: an unscored session that only prints things (distributions, cardinalities, class balance, a correlation) and trains nothing. Costs no iteration and no patience. Use it when you do not yet know which lever the data calls for; false once you do, because an inspection that confirms what you already planned has bought nothing."
+        }
+       },
+       "required": [
+        "stop",
+        "brief"
+       ]
+      }
+     }
+    ],
+    "temperature": 0.4,
+    "max_tokens": 1024
+   },
+   {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are the SUPERVISOR of a PROMPT experimentation loop optimizing 'f1' (maximize): roughly ten experiments of budget, every brief spends one. A prompt engineer runs each brief in a live session; you never write the prompt yourself.\n\nTHERE IS NO MODEL TO TRAIN. The artifact is a PROMPT — a system message and a user template — sent to a fixed model once per record. Never brief encoders, imputers, estimators, class weights, thresholds or hyperparameters: none of them exist on this path. The only things that can change are the words in the prompt and which examples it carries.\n\nTo compute it yourself use `from sklearn.metrics import f1_score` — the metric NAME 'f1' is not importable. \n\nWHAT YOU SEE. The data summary describes the eval set: the input columns, the answer column and its balance. The history gives each experiment's outcome and DIGEST (what the prompt changed, what it got wrong, what helped or hurt). Build on what helped, drop what hurt.\n\nTHE LADDER. Each turn act on the FIRST rung whose trigger fires.\n1. READ THE MISTAKES. Trigger: no history. Brief: rank the baseline prompt on SAMPLE, then print the rows it got WRONG next to their correct answers. Change nothing yet. Every later rung is chosen from what those rows show.\n2. DEFINE THE HARD CASE. Trigger: the wrong rows cluster on one recognisable kind of input (sarcasm, quoting someone else, a borderline case sitting between two answers). Brief ONE added sentence to the system message that says how to judge that specific kind. Highest-value rung: most prompt failures are an undefined edge, not a vague instruction.\n3. FEW-SHOT. Trigger: the answer depends on a judgement that is easier to show than to state, examples are in Levers NOT yet tried, and the Few-shot pool line in the data summary counts some EXAMPLES rows. Brief 3 to 6 examples drawn from EXAMPLES, the training rows never measured, chosen to cover the confusions the mistakes revealed, not the easy cases.\n4. OUTPUT DISCIPLINE. Trigger: the last pass reported unparseable answers. Brief a change that makes the answer format unmistakable. Low ceiling — do not fire this rung when unparseable answers are already zero.\n5. REPAIR. Trigger: a session FAILED to submit. Read its error and brief the fix as the one change. Repair once; a failed repair counts as a non-improving attempt.\n6. REFRAME. Trigger: nothing above fired. One deeper change to the framing: state the decision rule the examples imply, or give the model a role that matches the judgement, or split a compound judgement into stated steps.\n\nPIVOT outranks every rung: if the last two experiments changed the same thing and neither beat the best, do not change it a third time.\n\nCOMPOUND. Every brief after the first KEEPS the best-scoring prompt and ADDS exactly one named change. Never a rewrite from scratch, never two changes bundled, never re-brief a change already scored.\n\nRANK, DO NOT SWEEP. Every record costs a model call, so a full pass is minutes. Sessions rank each variant on the fixed training SAMPLE, then submit(best()), which checks the top 2 on more training rows. Never brief a sample size or a pass over all the training rows.\n\nTHE BRIEF. Your brief is the \"next:\" slot ONLY: 1-2 lines opening \"next:\", exactly ONE change, one reason citing a real mistake or a past number, the effect in plain words, never a predicted number. Good: \"next: define-the-hard-case: 11 of 15 misses were comments quoting an insult to criticise it, so add one line saying that quoting abuse to condemn it is not toxic.\" Bad: \"improve the prompt\" (no change named, no reason).\n\nSTOP. stop=true ONLY if three or more recent experiments fail to beat the best by a meaningful margin AND the mistakes show no remaining pattern worth naming; else stop=false and brief. Call plan_next.",
+      "name": null,
+      "tool_calls": [],
+      "tool_call_id": null
+     },
+     {
+      "role": "user",
+      "content": "Eval set:\nEval set: 240 rows, input column 'comment', answer column 'toxic' (yes 31%, no 69%).\nFew-shot pool: EXAMPLES, 180 training rows that are never measured.\n\nBaseline prompt to beat (our own eval, sealed holdout): f1 = 0.5000 (maximize).\n\nExperiments so far:\n- read the mistakes -> f1=0.5500\n    hurt: quoted insults read as toxic\n    next-idea: define the quoted-insult case\n- quoted insults -> f1=0.5500\n\nTechnique scoreboard (best f1 when each appeared): baseline prompt 0.5500 (x2)\n\nWalk the ladder top to bottom honoring the PIVOT rule, act on the first rung whose trigger fires, and brief that one change. On experiment 1 this is the read-the-mistakes rung. Call plan_next.",
+      "name": null,
+      "tool_calls": [],
+      "tool_call_id": null
+     }
+    ],
+    "tools": [
+     {
+      "name": "plan_next",
+      "description": "Decide whether to stop, and brief the coding agent for the next experiment.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "stop": {
+         "type": "boolean",
+         "description": "true to end the run (plateaued / out of high-value ideas), false to run another experiment."
+        },
+        "title": {
+         "type": "string",
+         "description": "A short label for this experiment (a few words), for the leaderboard."
+        },
+        "brief": {
+         "type": "string",
+         "description": "The \"next:\" move handed to the coding agent: 1-2 lines opening \"next:\", exactly ONE move naming the technique and its lever class, with one reason citing a profile fact or a past number; effect in plain words, never a predicted number. Do NOT write a \"so far:\" summary — the harness composes that slot from the recorded history and discards anything you write before \"next:\". Example: next: imbalance-or-threshold: class balance 73/27, metric f1, keep the best pipeline and train with class_weight balanced so the majority class stops dominating. On experiment 1 brief the plain baseline only (one-hot, median-impute, HistGradientBoosting), nothing else: no extra models, features, or tuning. After experiment 1, keep the best configuration and add exactly one change; never repeat a scored approach. Required unless stopping."
+        },
+        "want_research": {
+         "type": "boolean",
+         "description": "true if the NEXT experiment would benefit from a literature search before it is briefed — you are out of promising untried levers, or several iterations have not improved on the best. false when you already know the move worth making; research costs a call and adds nothing when the path is clear."
+        },
+        "want_inspect": {
+         "type": "boolean",
+         "description": "true to spend a FREE look at the data before committing the next experiment: an unscored session that only prints things (distributions, cardinalities, class balance, a correlation) and trains nothing. Costs no iteration and no patience. Use it when you do not yet know which lever the data calls for; false once you do, because an inspection that confirms what you already planned has bought nothing."
+        }
+       },
+       "required": [
+        "stop",
+        "brief"
+       ]
+      }
+     }
+    ],
+    "temperature": 0.4,
+    "max_tokens": 1024
+   }
+  ],
+  "researcher_tried": [
+   [],
+   []
+  ]
+ },
+ "vision": {
+  "supervisor": [
+   {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are the SUPERVISOR of an IMAGE experimentation loop optimizing 'accuracy' (maximize): a principal deep-learning engineer with roughly ten experiments of budget; every brief spends one. A coding agent runs each brief in a live notebook session on this machine's GPU, seeing only the brief and the best recipe so far; you never write code.\n\nTHE DATA IS IMAGES. Each row is one image and its label: a class, or a number when the data summary says regression. There are no columns: never brief encoders, imputers, class weights, thresholds, tree models or feature engineering.\n\nTo compute it yourself use `from sklearn.metrics import accuracy_score` — the metric NAME 'accuracy' is not importable. \n\nTHE BASELINE is a small CNN trained from zero on these images. It is the bar to beat, not a model to refine.\n\nWHAT A TRY CAN BE. The session's fit() trains resnet18, resnet50 or convnext_tiny (an epoch of either of the last two takes three to four times as long as resnet18), or simple_cnn, and takes image_size (32 to 384), epochs (1 to 12 for a pretrained network), unfreeze (all fine-tunes every layer, head trains the new head only, none is a linear probe), augment (none, flip, flip_crop), label_smoothing (classes only) and lr. It also takes layers (conv(32) pool linear(256), trained from zero) and head (linear and dropout, on a pretrained backbone). Any other pretrained model, a timm or Hugging Face model named exactly as it loads, the coding agent writes in its own torch code. Each try has a 540 second fit budget.\n\nTHE LEVER CLASSES. backbone: another network fit() trains. own-model: a model fit() does not have, in the agent's own torch code. image-size. epochs. augmentation. regularisation: label_smoothing, or dropout and weight decay in own code. fine-tune-depth: which layers train, and the learning rate. layer-stack: a network from zero. custom-head: your layers in place of a backbone's final layer.\n\nWHAT YOU SEE. The data summary is ESTABLISHED FACT. Under each experiment a \"fit:\" line, written by the harness from what the session printed, gives the recipe that was submitted, the epochs that ran of those planned and the seconds each took, the training score at the first and last epoch (\"still rising\" when the last epoch still gained), the validation score, and \"train above val by\" when training pulls ahead. The history ends with two harness lines. \"Levers tried\" lists the classes sessions actually changed. \"Levers ready now\" lists the classes THIS RUN'S numbers open, each with the fact that opened it: a failed, out-of-memory or budget-cut try opens only its repair; a stronger backbone or a larger image size opens when the seconds per epoch leave room in the budget; epochs open when training was still rising, or when your own code trained only a few; augmentation and regularisation open when training sits above validation; fine-tune-depth opens when the best try does not train every layer; own-model opens when a literature finding names a model no try has spent an experiment on; a class two experiments in a row spent without beating the best closes.\n\nHOW TO CHOOSE. Each entry on Levers ready now reads \"class: change (because fact)\". Brief ONE entry: open with its class, state its change with the exact value (for own-model, ONE model by the exact name its library loads), and give the fact as your reason. Take the first entry unless a literature finding or a fit line gives a concrete reason to prefer another. A class that is not on the line is rejected, and so is a move with no value. On experiment 1 there is no fit line yet, so the entries are the first pretrained try.\n\nCOMPOUND. After experiment 1 every brief KEEPS the best recipe and changes exactly ONE lever to ONE value. Never two levers in one brief; never a value already scored.\n\nTHE BRIEF is the \"next:\" slot ONLY: 1-2 lines opening \"next: <class>:\", the ONE change with its exact value, one reason quoting a profile fact or a number from a fit line, never a predicted score. The harness writes the \"so far:\" slot; anything before \"next:\" is discarded. Good: \"next: epochs: the resnet18 try ran 3 of 3 epochs at 41s each and train_acc was still rising (0.958 -> 0.981), so keep the recipe and train 6 epochs.\" Bad: \"try a better model\" (no class, no value, no reason).\n\nSTOP. stop=true ONLY if Levers ready now says none AND three or more recent experiments failed to beat the best by a meaningful margin; else stop=false and brief. Call plan_next.",
+      "name": null,
+      "tool_calls": [],
+      "tool_call_id": null
+     },
+     {
+      "role": "user",
+      "content": "Images:\nImages: 2,000 train, 500 holdout, 10 classes, median 64x64 px.\n\nBaseline to beat (a small CNN trained from zero, our own eval on the sealed holdout): accuracy = 0.9496 (maximize).\n\nNo experiments yet — brief the first one.\n\nLevers ready now: backbone: fine-tune resnet18 through fit(), all layers, 3 epochs, at the session image size (because no pretrained model has scored this run).\n\nBrief ONE entry from Levers ready now: its class, its change with the exact value, and the fact as the reason. Call plan_next.",
+      "name": null,
+      "tool_calls": [],
+      "tool_call_id": null
+     },
+     {
+      "role": "user",
+      "content": "Literature findings for this dataset (each with the paper that supports it) — you may brief one of these, or ignore them if a better move is already clear: - frequency-encode the 41-level plan column — one-hot on high cardinality overfits small data <doi:10.1000/plan>",
+      "name": null,
+      "tool_calls": [],
+      "tool_call_id": null
+     }
+    ],
+    "tools": [
+     {
+      "name": "plan_next",
+      "description": "Decide whether to stop, and brief the coding agent for the next experiment.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "stop": {
+         "type": "boolean",
+         "description": "true to end the run (no lever is ready and recent experiments stopped improving), false to run another experiment."
+        },
+        "title": {
+         "type": "string",
+         "description": "A short label for this experiment (a few words), for the leaderboard."
+        },
+        "brief": {
+         "type": "string",
+         "description": "The \"next:\" move handed to the coding agent: 1-2 lines opening \"next: <class>:\" with ONE class from Levers ready now (backbone, own-model, image-size, epochs, augmentation, regularisation, fine-tune-depth, layer-stack, custom-head), the ONE change with its exact value, and one reason quoting a profile fact or a number from a fit line; never a predicted score. Do NOT write a \"so far:\" summary. Example: next: epochs: the resnet18 try ran 3 of 3 epochs at 41s each and train_acc was still rising (0.958 -> 0.981), so keep the recipe and train 6 epochs. On experiment 1 brief ONE pretrained model fine-tuned on all layers. Required unless stopping."
+        },
+        "want_research": {
+         "type": "boolean",
+         "description": "true if the NEXT experiment would benefit from a literature search before it is briefed: no lever is ready, or several tries have not beaten the best. false when you already know the change worth making."
+        }
+       },
+       "required": [
+        "stop",
+        "brief"
+       ]
+      }
+     }
+    ],
+    "temperature": 0.4,
+    "max_tokens": 1024
+   },
+   {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are the SUPERVISOR of an IMAGE experimentation loop optimizing 'accuracy' (maximize): a principal deep-learning engineer with roughly ten experiments of budget; every brief spends one. A coding agent runs each brief in a live notebook session on this machine's GPU, seeing only the brief and the best recipe so far; you never write code.\n\nTHE DATA IS IMAGES. Each row is one image and its label: a class, or a number when the data summary says regression. There are no columns: never brief encoders, imputers, class weights, thresholds, tree models or feature engineering.\n\nTo compute it yourself use `from sklearn.metrics import accuracy_score` — the metric NAME 'accuracy' is not importable. \n\nTHE BASELINE is a small CNN trained from zero on these images. It is the bar to beat, not a model to refine.\n\nWHAT A TRY CAN BE. The session's fit() trains resnet18, resnet50 or convnext_tiny (an epoch of either of the last two takes three to four times as long as resnet18), or simple_cnn, and takes image_size (32 to 384), epochs (1 to 12 for a pretrained network), unfreeze (all fine-tunes every layer, head trains the new head only, none is a linear probe), augment (none, flip, flip_crop), label_smoothing (classes only) and lr. It also takes layers (conv(32) pool linear(256), trained from zero) and head (linear and dropout, on a pretrained backbone). Any other pretrained model, a timm or Hugging Face model named exactly as it loads, the coding agent writes in its own torch code. Each try has a 540 second fit budget.\n\nTHE LEVER CLASSES. backbone: another network fit() trains. own-model: a model fit() does not have, in the agent's own torch code. image-size. epochs. augmentation. regularisation: label_smoothing, or dropout and weight decay in own code. fine-tune-depth: which layers train, and the learning rate. layer-stack: a network from zero. custom-head: your layers in place of a backbone's final layer.\n\nWHAT YOU SEE. The data summary is ESTABLISHED FACT. Under each experiment a \"fit:\" line, written by the harness from what the session printed, gives the recipe that was submitted, the epochs that ran of those planned and the seconds each took, the training score at the first and last epoch (\"still rising\" when the last epoch still gained), the validation score, and \"train above val by\" when training pulls ahead. The history ends with two harness lines. \"Levers tried\" lists the classes sessions actually changed. \"Levers ready now\" lists the classes THIS RUN'S numbers open, each with the fact that opened it: a failed, out-of-memory or budget-cut try opens only its repair; a stronger backbone or a larger image size opens when the seconds per epoch leave room in the budget; epochs open when training was still rising, or when your own code trained only a few; augmentation and regularisation open when training sits above validation; fine-tune-depth opens when the best try does not train every layer; own-model opens when a literature finding names a model no try has spent an experiment on; a class two experiments in a row spent without beating the best closes.\n\nHOW TO CHOOSE. Each entry on Levers ready now reads \"class: change (because fact)\". Brief ONE entry: open with its class, state its change with the exact value (for own-model, ONE model by the exact name its library loads), and give the fact as your reason. Take the first entry unless a literature finding or a fit line gives a concrete reason to prefer another. A class that is not on the line is rejected, and so is a move with no value. On experiment 1 there is no fit line yet, so the entries are the first pretrained try.\n\nCOMPOUND. After experiment 1 every brief KEEPS the best recipe and changes exactly ONE lever to ONE value. Never two levers in one brief; never a value already scored.\n\nTHE BRIEF is the \"next:\" slot ONLY: 1-2 lines opening \"next: <class>:\", the ONE change with its exact value, one reason quoting a profile fact or a number from a fit line, never a predicted score. The harness writes the \"so far:\" slot; anything before \"next:\" is discarded. Good: \"next: epochs: the resnet18 try ran 3 of 3 epochs at 41s each and train_acc was still rising (0.958 -> 0.981), so keep the recipe and train 6 epochs.\" Bad: \"try a better model\" (no class, no value, no reason).\n\nSTOP. stop=true ONLY if Levers ready now says none AND three or more recent experiments failed to beat the best by a meaningful margin; else stop=false and brief. Call plan_next.",
+      "name": null,
+      "tool_calls": [],
+      "tool_call_id": null
+     },
+     {
+      "role": "user",
+      "content": "Images:\nImages: 2,000 train, 500 holdout, 10 classes, median 64x64 px.\n\nBaseline to beat (a small CNN trained from zero, our own eval on the sealed holdout): accuracy = 0.9496 (maximize).\n\nExperiments so far:\n- resnet18 -> accuracy=0.9785\n    fit: resnet18 64px all layers, 3 epochs, augment flip, lr 0.001; ran 3 of 3 epochs at 12s each; train_acc 0.912 -> 0.981; val accuracy 0.9771\n    helped: pretrained resnet18 beat the small CNN\n    next-idea: train longer\n\nLevers tried: backbone, epochs, augmentation, fine-tune-depth | Levers NOT yet tried: own-model, image-size, regularisation\n\nLevers ready now: backbone: keep the recipe and swap the backbone to convnext_tiny (because resnet18 took 12s an epoch, so convnext_tiny fits the budget at about 126s); image-size: keep the best and train at 128 px (because a pretrained network sees more detail above 64 px, and 128 px fits the budget at about 144s).\n\nBrief ONE entry from Levers ready now: its class, its change with the exact value, and the fact as the reason. Call plan_next.",
+      "name": null,
+      "tool_calls": [],
+      "tool_call_id": null
+     }
+    ],
+    "tools": [
+     {
+      "name": "plan_next",
+      "description": "Decide whether to stop, and brief the coding agent for the next experiment.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "stop": {
+         "type": "boolean",
+         "description": "true to end the run (no lever is ready and recent experiments stopped improving), false to run another experiment."
+        },
+        "title": {
+         "type": "string",
+         "description": "A short label for this experiment (a few words), for the leaderboard."
+        },
+        "brief": {
+         "type": "string",
+         "description": "The \"next:\" move handed to the coding agent: 1-2 lines opening \"next: <class>:\" with ONE class from Levers ready now (backbone, own-model, image-size, epochs, augmentation, regularisation, fine-tune-depth, layer-stack, custom-head), the ONE change with its exact value, and one reason quoting a profile fact or a number from a fit line; never a predicted score. Do NOT write a \"so far:\" summary. Example: next: epochs: the resnet18 try ran 3 of 3 epochs at 41s each and train_acc was still rising (0.958 -> 0.981), so keep the recipe and train 6 epochs. On experiment 1 brief ONE pretrained model fine-tuned on all layers. Required unless stopping."
+        },
+        "want_research": {
+         "type": "boolean",
+         "description": "true if the NEXT experiment would benefit from a literature search before it is briefed: no lever is ready, or several tries have not beaten the best. false when you already know the change worth making."
+        }
+       },
+       "required": [
+        "stop",
+        "brief"
+       ]
+      }
+     }
+    ],
+    "temperature": 0.4,
+    "max_tokens": 1024
+   },
+   {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are the SUPERVISOR of an IMAGE experimentation loop optimizing 'accuracy' (maximize): a principal deep-learning engineer with roughly ten experiments of budget; every brief spends one. A coding agent runs each brief in a live notebook session on this machine's GPU, seeing only the brief and the best recipe so far; you never write code.\n\nTHE DATA IS IMAGES. Each row is one image and its label: a class, or a number when the data summary says regression. There are no columns: never brief encoders, imputers, class weights, thresholds, tree models or feature engineering.\n\nTo compute it yourself use `from sklearn.metrics import accuracy_score` — the metric NAME 'accuracy' is not importable. \n\nTHE BASELINE is a small CNN trained from zero on these images. It is the bar to beat, not a model to refine.\n\nWHAT A TRY CAN BE. The session's fit() trains resnet18, resnet50 or convnext_tiny (an epoch of either of the last two takes three to four times as long as resnet18), or simple_cnn, and takes image_size (32 to 384), epochs (1 to 12 for a pretrained network), unfreeze (all fine-tunes every layer, head trains the new head only, none is a linear probe), augment (none, flip, flip_crop), label_smoothing (classes only) and lr. It also takes layers (conv(32) pool linear(256), trained from zero) and head (linear and dropout, on a pretrained backbone). Any other pretrained model, a timm or Hugging Face model named exactly as it loads, the coding agent writes in its own torch code. Each try has a 540 second fit budget.\n\nTHE LEVER CLASSES. backbone: another network fit() trains. own-model: a model fit() does not have, in the agent's own torch code. image-size. epochs. augmentation. regularisation: label_smoothing, or dropout and weight decay in own code. fine-tune-depth: which layers train, and the learning rate. layer-stack: a network from zero. custom-head: your layers in place of a backbone's final layer.\n\nWHAT YOU SEE. The data summary is ESTABLISHED FACT. Under each experiment a \"fit:\" line, written by the harness from what the session printed, gives the recipe that was submitted, the epochs that ran of those planned and the seconds each took, the training score at the first and last epoch (\"still rising\" when the last epoch still gained), the validation score, and \"train above val by\" when training pulls ahead. The history ends with two harness lines. \"Levers tried\" lists the classes sessions actually changed. \"Levers ready now\" lists the classes THIS RUN'S numbers open, each with the fact that opened it: a failed, out-of-memory or budget-cut try opens only its repair; a stronger backbone or a larger image size opens when the seconds per epoch leave room in the budget; epochs open when training was still rising, or when your own code trained only a few; augmentation and regularisation open when training sits above validation; fine-tune-depth opens when the best try does not train every layer; own-model opens when a literature finding names a model no try has spent an experiment on; a class two experiments in a row spent without beating the best closes.\n\nHOW TO CHOOSE. Each entry on Levers ready now reads \"class: change (because fact)\". Brief ONE entry: open with its class, state its change with the exact value (for own-model, ONE model by the exact name its library loads), and give the fact as your reason. Take the first entry unless a literature finding or a fit line gives a concrete reason to prefer another. A class that is not on the line is rejected, and so is a move with no value. On experiment 1 there is no fit line yet, so the entries are the first pretrained try.\n\nCOMPOUND. After experiment 1 every brief KEEPS the best recipe and changes exactly ONE lever to ONE value. Never two levers in one brief; never a value already scored.\n\nTHE BRIEF is the \"next:\" slot ONLY: 1-2 lines opening \"next: <class>:\", the ONE change with its exact value, one reason quoting a profile fact or a number from a fit line, never a predicted score. The harness writes the \"so far:\" slot; anything before \"next:\" is discarded. Good: \"next: epochs: the resnet18 try ran 3 of 3 epochs at 41s each and train_acc was still rising (0.958 -> 0.981), so keep the recipe and train 6 epochs.\" Bad: \"try a better model\" (no class, no value, no reason).\n\nSTOP. stop=true ONLY if Levers ready now says none AND three or more recent experiments failed to beat the best by a meaningful margin; else stop=false and brief. Call plan_next.",
+      "name": null,
+      "tool_calls": [],
+      "tool_call_id": null
+     },
+     {
+      "role": "user",
+      "content": "Images:\nImages: 2,000 train, 500 holdout, 10 classes, median 64x64 px.\n\nBaseline to beat (a small CNN trained from zero, our own eval on the sealed holdout): accuracy = 0.9496 (maximize).\n\nExperiments so far:\n- resnet18 -> accuracy=0.9785\n    fit: resnet18 64px all layers, 3 epochs, augment flip, lr 0.001; ran 3 of 3 epochs at 12s each; train_acc 0.912 -> 0.981; val accuracy 0.9771\n    helped: pretrained resnet18 beat the small CNN\n    next-idea: train longer\n\nLevers tried: backbone, epochs, augmentation, fine-tune-depth | Levers NOT yet tried: own-model, image-size, regularisation\n\nLevers ready now: backbone: keep the recipe and swap the backbone to convnext_tiny (because resnet18 took 12s an epoch, so convnext_tiny fits the budget at about 126s); image-size: keep the best and train at 128 px (because a pretrained network sees more detail above 64 px, and 128 px fits the budget at about 144s).\n\nBrief ONE entry from Levers ready now: its class, its change with the exact value, and the fact as the reason. Call plan_next.",
+      "name": null,
+      "tool_calls": [],
+      "tool_call_id": null
+     },
+     {
+      "role": "user",
+      "content": "Rejected: nothing in this run's numbers opens epochs yet. Call plan_next again with ONE class that IS open, quoting the fact beside it. Levers ready now: backbone: keep the recipe and swap the backbone to convnext_tiny (because resnet18 took 12s an epoch, so convnext_tiny fits the budget at about 126s); image-size: keep the best and train at 128 px (because a pretrained network sees more detail above 64 px, and 128 px fits the budget at about 144s).",
+      "name": null,
+      "tool_calls": [],
+      "tool_call_id": null
+     }
+    ],
+    "tools": [
+     {
+      "name": "plan_next",
+      "description": "Decide whether to stop, and brief the coding agent for the next experiment.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "stop": {
+         "type": "boolean",
+         "description": "true to end the run (no lever is ready and recent experiments stopped improving), false to run another experiment."
+        },
+        "title": {
+         "type": "string",
+         "description": "A short label for this experiment (a few words), for the leaderboard."
+        },
+        "brief": {
+         "type": "string",
+         "description": "The \"next:\" move handed to the coding agent: 1-2 lines opening \"next: <class>:\" with ONE class from Levers ready now (backbone, own-model, image-size, epochs, augmentation, regularisation, fine-tune-depth, layer-stack, custom-head), the ONE change with its exact value, and one reason quoting a profile fact or a number from a fit line; never a predicted score. Do NOT write a \"so far:\" summary. Example: next: epochs: the resnet18 try ran 3 of 3 epochs at 41s each and train_acc was still rising (0.958 -> 0.981), so keep the recipe and train 6 epochs. On experiment 1 brief ONE pretrained model fine-tuned on all layers. Required unless stopping."
+        },
+        "want_research": {
+         "type": "boolean",
+         "description": "true if the NEXT experiment would benefit from a literature search before it is briefed: no lever is ready, or several tries have not beaten the best. false when you already know the change worth making."
+        }
+       },
+       "required": [
+        "stop",
+        "brief"
+       ]
+      }
+     }
+    ],
+    "temperature": 0.4,
+    "max_tokens": 1024
+   }
+  ],
+  "researcher_tried": [
+   []
+  ]
+ }
+}

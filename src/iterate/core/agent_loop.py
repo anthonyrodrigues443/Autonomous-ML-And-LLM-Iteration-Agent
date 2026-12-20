@@ -30,6 +30,8 @@ from iterate.core.orchestrator import RunResult
 from iterate.core.researcher import credited
 from iterate.core.supervisor import (
     SupervisorError,
+    earlier_runs_index,
+    earlier_runs_read,
     lever_markers_for_brief,
     render_live_cells,
     run_ledger,
@@ -44,7 +46,7 @@ if TYPE_CHECKING:
     from iterate.core.coder import CodingAgent
     from iterate.core.critic import Critic
     from iterate.core.interactive import RunController
-    from iterate.core.memory import Memory
+    from iterate.core.memory import Memory, RunRecord
     from iterate.core.operating import OperatingTally
     from iterate.core.researcher import Findings, Researcher
     from iterate.core.serving import Wall
@@ -195,6 +197,8 @@ def run_supervised(
     # The run's harness calls, told the run id and each iteration, and each experiment's
     # cost_usd read from it. Reported only: nothing here decides on it.
     operating: OperatingTally | None = None,
+    # What this run ran on, kept in memory for the runs after it to read.
+    run_record: RunRecord | None = None,
 ) -> RunResult:
     """Run the Supervisor + Coder loop until the terminator (or supervisor) stops.
 
@@ -212,7 +216,11 @@ def run_supervised(
     seam: checkpoints at every iteration boundary, deadline suspended while paused,
     drained guidance and rules folded into ``decide``. ``switcher`` runs a switch
     iteration with no Supervisor, Coder, Critic or Summarizer: it counts as an experiment,
-    and one that wins is the best, its outcome "improved"."""
+    and one that wins is the best, its outcome "improved".
+
+    Everything the loop weighs is this run's own. When memory holds earlier runs of the
+    same kind, ``decide`` is also handed their index until the Supervisor names the ones
+    to read, once a run; those runs' records then ride every later ``decide``, as text."""
     baseline = run_in_process(target)  # spec default = the bar to beat
     if not baseline.succeeded or baseline.metrics is None:
         log.warning("agent loop: baseline failed (%s); aborting", baseline.error)
@@ -220,6 +228,11 @@ def run_supervised(
         return RunResult(baseline=baseline, history=[], best=None, stopped_because=stopped_because)
 
     run_id = memory.start_run(target.name, baseline)
+    if run_record is not None:
+        memory.describe_run(run_id, run_record)
+    earlier = memory.earlier_runs(target.name, exclude=run_id)
+    earlier_index = earlier_runs_index(earlier, run_record, target.name) if earlier else ""
+    earlier_read = ""
     if operating is not None:
         operating.at(run_id)
     vision = _vision_refs(baseline, target) if family == "vision" else None
@@ -347,7 +360,9 @@ def run_supervised(
                                 vl.tried_components(current_run)
                                 if vision is not None
                                 else run_ledger(
-                                    _seen_history(memory, target.name, current_run, switcher)
+                                    _seen_history(
+                                        memory, target.name, current_run, switcher, run_id
+                                    )
                                 ).tried_components
                             ),
                         )
@@ -377,24 +392,27 @@ def run_supervised(
                     if last_inspection:
                         extra["inspection"] = last_inspection
                     if vision is not None:
-                        # Every image run is named "vision-model", so memory can hold an
-                        # earlier run's rows; the levers open and close on this run alone.
                         extra["this_run"] = list(current_run)
                         if last_findings is not None:
                             extra["known_findings"] = last_findings.render()
+                    if earlier_index:
+                        extra["earlier_runs"] = earlier_index
+                    if earlier_read:
+                        extra["earlier_learnings"] = earlier_read
                     # Memory already holds every recorded experiment (line below records each
                     # one) — adding current_run would feed this run's experiments in twice.
                     decide = partial(
                         supervisor.decide,
                         data_summary=data_summary,
                         baseline=baseline,
-                        history=_seen_history(memory, target.name, current_run, switcher),
+                        history=_seen_history(memory, target.name, current_run, switcher, run_id),
                         # the loop's ACTUAL carried best — the brief's "so far:" slot is
                         # grounded on this so it describes the code the coder receives,
                         # never a cross-run best the coder does not hold.
                         carried_best=best,
                     )
-                    decision, budget_rounds, last_findings = _decide_within_the_wall(
+                    within_the_wall = partial(
+                        _decide_within_the_wall,
                         decide,
                         extra,
                         guidance,
@@ -403,10 +421,19 @@ def run_supervised(
                         controller=controller,
                         profile=data_summary,
                         this_run=current_run,
-                        findings=last_findings,
                         max_rounds=max_budget_rounds,
                         iteration=iteration,
                     )
+                    decision, budget_rounds, last_findings = within_the_wall(findings=last_findings)
+                    if earlier_index and decision.read_runs:
+                        earlier_read = earlier_runs_read(earlier, decision.read_runs, family)
+                        earlier_index = ""
+                        del extra["earlier_runs"]
+                        if earlier_read:
+                            extra["earlier_learnings"] = earlier_read
+                        decision, budget_rounds, last_findings = within_the_wall(
+                            findings=last_findings
+                        )
                     if controller is not None:
                         rules = controller.rules
                     # The budget this brief was judged under, read after the last decide. A
@@ -574,16 +601,19 @@ def run_supervised(
 
 
 def _seen_history(
-    memory: Memory, name: str, current_run: list[Experiment], switcher: Switcher | None
+    memory: Memory,
+    name: str,
+    current_run: list[Experiment],
+    switcher: Switcher | None,
+    run_id: str,
 ) -> list[Experiment]:
-    """What the Supervisor and the Researcher read: memory under the run's name; with a
-    switcher, earlier runs at the current pair's model, then this whole run in order,
-    since memory files each experiment under its own pair's model."""
+    """What the Supervisor and the Researcher read: this run's experiments alone, in
+    order. An earlier run in the same db ran on other data, so nothing that compares or
+    refuses ever reads it. With a switcher, the run's own list, since memory files each
+    experiment under its own pair's model."""
     if switcher is None:
-        return memory.history(name)
-    mine = {experiment.id for experiment in current_run}
-    earlier = memory.history(switcher.at.memory_name or name)
-    return [e for e in earlier if e.id not in mine] + list(current_run)
+        return memory.history(name, run_id)
+    return list(current_run)
 
 
 def _settle(
