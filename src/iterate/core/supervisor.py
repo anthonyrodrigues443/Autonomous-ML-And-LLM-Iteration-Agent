@@ -1807,7 +1807,7 @@ def _prompt_dead_lever_reason(
             continue
         if score is None or changes.get("critic_rejected") or changes.get("over_budget"):
             continue
-        new, bar = changes.get("compared_on_common_records") or (score, high)
+        new, bar = changes.get(COMPARED_ON_COMMON) or (score, high)
         if (new < bar) if minimize else (new > bar):
             if _prompt_class(exp.hypothesis) == lever:
                 return None

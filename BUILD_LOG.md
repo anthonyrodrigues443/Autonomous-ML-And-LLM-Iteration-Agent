@@ -628,7 +628,7 @@ The discovery agent is what makes the demo wow. It does:
 - A pass the provider left records out of stores its score over the records it got, and the loop weighs it against the best on the records both answered (the `compared_on_common_records` stamp). The guard read the stored score, so a class that won on the common records with a lower stored score was refused after two later losses, and one that lost there with a higher stored score was never refused. The guard now reads the stamp where the loop wrote one.
 
 **Left open.**
-- The fallback reads every earlier run memory files under the same name, as every prompt and table fallback does, so once those runs have named all five prompt moves, the model's repeat of the refused class goes through. Shown in a scratch run, not on record.
+- Built on main, the fallback read every earlier run memory files under the same name, as every prompt and table fallback did, so once those runs had named all five prompt moves the model's repeat of the refused class went through (shown in a scratch run, not on record). Day 13b, merged under this branch, makes the Supervisor's history this run's alone, so now only this run's own five moves can run it out.
 - The mapping of Tony's 8, 9, 10 and 12 to carry-ins 2, 3 and 4 comes from the brief; no file read in the build or the review states it.
 
 GATES: filled by the main session after the gates run.
