@@ -29,7 +29,9 @@ from iterate.core.critic import was_rejected
 from iterate.core.orchestrator import RunResult
 from iterate.core.researcher import credited
 from iterate.core.supervisor import (
+    COMPARED_ON_COMMON,
     SupervisorError,
+    earlier_runs_chosen,
     earlier_runs_index,
     earlier_runs_read,
     lever_markers_for_brief,
@@ -46,7 +48,7 @@ if TYPE_CHECKING:
     from iterate.core.coder import CodingAgent
     from iterate.core.critic import Critic
     from iterate.core.interactive import RunController
-    from iterate.core.memory import Memory, RunRecord
+    from iterate.core.memory import EarlierRun, Memory, RunRecord
     from iterate.core.operating import OperatingTally
     from iterate.core.researcher import Findings, Researcher
     from iterate.core.serving import Wall
@@ -134,11 +136,6 @@ def _improves(
     if new != new or bar != bar:
         return False
     return new < bar if direction == "minimize" else new > bar
-
-
-# On an experiment the loop weighed on the records both it and the best so far got
-# answers for: [its score, the best's], over those records.
-COMPARED_ON_COMMON = "compared_on_common_records"
 
 
 def _stamp_pairing(
@@ -426,6 +423,7 @@ def run_supervised(
                     )
                     decision, budget_rounds, last_findings = within_the_wall(findings=last_findings)
                     if earlier_index and decision.read_runs:
+                        log.info("agent loop: %s", _runs_read(earlier, decision.read_runs))
                         earlier_read = earlier_runs_read(earlier, decision.read_runs, family)
                         earlier_index = ""
                         del extra["earlier_runs"]
@@ -600,6 +598,15 @@ def run_supervised(
     )
 
 
+def _runs_read(earlier: Sequence[EarlierRun], asked: Sequence[str]) -> str:
+    """Which earlier runs the Supervisor chose to read, and any id it named that no earlier
+    run has."""
+    read = ", ".join(run.run_id[:8] for run in earlier_runs_chosen(earlier, asked))
+    line = f"the supervisor read earlier runs {read}" if read else "the supervisor read none"
+    unknown = [a for a in asked if not any(run.run_id.startswith(a) for run in earlier)]
+    return line + (f"; {', '.join(unknown)} matched no earlier run" if unknown else "")
+
+
 def _seen_history(
     memory: Memory,
     name: str,
@@ -642,6 +649,9 @@ def _settle(
         experiment.result = experiment.result.model_copy(
             update={"cost_usd": operating.usd(iteration)}
         )
+    assert baseline.metrics is not None
+    # Before the record: a later run reads the pairing back to replay which pass won.
+    _stamp_pairing(experiment, best, baseline, paired)
     if filed_as is None:
         memory.record(run_id, experiment)
     else:
@@ -658,8 +668,6 @@ def _settle(
         )
     else:
         log.info("agent loop: iteration %d %r -> failed (%s)", iteration, title, result.error)
-    assert baseline.metrics is not None
-    _stamp_pairing(experiment, best, baseline, paired)
     if won is None:
         won = (
             result.succeeded

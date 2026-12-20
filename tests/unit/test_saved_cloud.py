@@ -116,6 +116,14 @@ def test_a_cloud_outside_the_list_is_refused() -> None:
         prices.in_use("ibm", None, None)
 
 
+@pytest.mark.parametrize("region", ["../../outside", "eu/west-1", "EU-WEST-1"])
+def test_a_region_that_is_not_one_word_is_refused_before_it_names_a_cache_file(
+    region: str,
+) -> None:
+    with pytest.raises(ValueError, match="--region has to be one word"):
+        prices.in_use("aws", region, None)
+
+
 def test_the_saved_cloud_is_read_with_its_region_or_the_default() -> None:
     assert prices.saved_cloud() is None
     _save_cloud("AWS")

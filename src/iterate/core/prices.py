@@ -275,7 +275,12 @@ def in_use(cloud: str | None, region: str | None, saved: tuple[str, str] | None)
     --cloud, then the saved cloud, then none, which compares DEFAULT_CLOUDS; --cloud all
     compares every cloud. The region is --region, then the saved one when the cloud in
     use is the saved cloud, then the cloud's default. Raises ValueError for a --cloud
-    outside the list, and for a --region with no one cloud to belong to."""
+    outside the list, for a --region with no one cloud to belong to, and for a --region
+    that is not one word, since it names the cache file."""
+    if region and not REGION.fullmatch(region):
+        raise ValueError(
+            f"--region has to be one word of lowercase letters, digits and dashes, got {region!r}"
+        )
     if cloud is not None:
         name = cloud.strip().lower()
         if name == ALL:
@@ -380,11 +385,17 @@ def write_cache(cloud: str, region: str, hosts: Sequence[Host], url: str) -> Pat
 
 def _write_atomic(path: Path, text: str) -> Path:
     """A reader in another thread, or a run ending mid-write, sees the old file or the
-    new one and never a truncated one."""
+    new one and never a truncated one. Each writer writes a part file of its own, so two
+    writers of one list, a run's child and `iterate prices refresh` say, never move each
+    other's half-written file into place, and a write that fails leaves no part file."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    part = path.with_suffix(path.suffix + ".part")
-    part.write_text(text, encoding="utf-8")
-    os.replace(part, path)
+    part = path.with_name(f"{path.name}.{os.getpid()}-{os.urandom(4).hex()}.part")
+    try:
+        part.write_text(text, encoding="utf-8")
+        os.replace(part, path)
+    except BaseException:
+        part.unlink(missing_ok=True)
+        raise
     return path
 
 
@@ -1000,7 +1011,8 @@ def refresh_aws_and_gcp_in_background(
 
 def _start_refresh(jobs: Sequence[tuple[str, str]]) -> subprocess.Popen[bytes] | None:
     # -P keeps the working folder off the child's import path, so a folder there named
-    # iterate cannot stand in for the package.
+    # iterate cannot stand in for the package. A session of its own keeps the Ctrl-C a
+    # terminal sends the run's whole process group, the run's graceful stop, off it.
     argv = [sys.executable, "-P", "-c", _LOWEST_PRIORITY + _REFRESH]
     try:
         return subprocess.Popen(
@@ -1008,6 +1020,7 @@ def _start_refresh(jobs: Sequence[tuple[str, str]]) -> subprocess.Popen[bytes] |
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            start_new_session=True,
         )
     except OSError:
         return None

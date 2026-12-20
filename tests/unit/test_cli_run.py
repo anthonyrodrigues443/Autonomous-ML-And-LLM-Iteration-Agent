@@ -469,6 +469,52 @@ def test_run_uses_prior_best_from_memory_as_baseline(
     assert "memory" in result.stdout.lower()
 
 
+def test_a_spec_run_never_starts_from_an_earlier_run_of_the_other_task(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from iterate.core.memory import RunRecord, SqliteMemory
+    from iterate.schemas.experiment import Experiment
+
+    data = tmp_path / "d.csv"
+    _write_tiny_csv(data)
+    memory_db = tmp_path / "memory.db"
+    seed_mem = SqliteMemory(memory_db)
+
+    def rmse(value: float) -> Metrics:
+        return Metrics(values={"rmse": value}, primary="rmse", direction="minimize", n_samples=9)
+
+    rid = seed_mem.start_run("tabular-model", ExperimentResult(experiment_id="b", metrics=rmse(2)))
+    seed_mem.describe_run(
+        rid,
+        RunRecord("d.csv", "f" * 16, ("feat",), "churn", "regression", "rmse", "minimize", 48, 12),
+    )
+    regressor = Candidate(
+        description="forest",
+        changes={"model": "sklearn.ensemble.RandomForestRegressor"},
+        rationale="r",
+    )
+    seed_mem.record(
+        rid,
+        Experiment(
+            candidate=regressor,
+            target="tabular-model",
+            hypothesis="h",
+            status="completed",
+            result=ExperimentResult(experiment_id="e", metrics=rmse(1)),
+        ),
+    )
+    seed_mem.finish_run(rid, "max_iterations")
+    seed_mem.close()
+    captured = _stub_run_orchestrator(monkeypatch)
+    argv = ["--data", str(data), "--target", "churn", "--metric", "f1", "--spec"]
+
+    result = runner.invoke(app, ["run", *argv, "--memory", str(memory_db)])
+
+    assert result.exit_code == 0, result.stdout
+    assert captured["baseline_candidate"] is None
+    assert "baseline from memory" not in result.stdout
+
+
 def test_a_spec_run_hands_the_orchestrator_what_it_ran_on(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

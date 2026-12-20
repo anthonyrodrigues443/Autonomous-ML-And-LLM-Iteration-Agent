@@ -48,6 +48,9 @@ log = logging.getLogger(__name__)
 
 _PROMPTS = PROMPTS["supervisor"]
 _HISTORY_LIMIT = 12  # most recent experiments shown
+# On an experiment the loop weighed on the records both it and the best so far got
+# answers for: [its score, the best's], over those records.
+COMPARED_ON_COMMON = "compared_on_common_records"
 
 
 @dataclass(frozen=True)
@@ -2000,44 +2003,51 @@ def _technique_table(history: list[Experiment], metric: str) -> str:
 
 _EARLIER_SHOWN = 10
 _EARLIER_READ = 3
+# A record read rides every decide after, beside this run's own history: three stay
+# well inside Ollama's 16,384-token context, whose overflow drops the system prompt.
+_EARLIER_RECORD_CHARS = 4000
+_DIGEST_LINES = ("    data:", "    helped:", "    hurt:", "    fit:")
 
 
-def best_of_run(experiments: Sequence[Experiment]) -> Experiment | None:
-    """The best-scoring experiment of ONE run, on that run's own metric and data: of the
-    scored ones it could keep, never one the Critic rejected, the serving budget stamped,
-    or a switch the run did not take. None when none scored."""
-
-    def score(exp: Experiment) -> float:
-        value = _holdout_score(exp)
-        assert value is not None
-        return value
-
-    def stayed(exp: Experiment) -> bool:
-        switch = exp.candidate.changes.get("switch")
-        return isinstance(switch, dict) and switch.get("outcome") != "switched"
-
-    kept = [
-        e
-        for e in experiments
-        if _holdout_score(e) is not None
-        and not e.candidate.changes.get("critic_rejected")
-        and "over_budget" not in e.candidate.changes
-        and not stayed(e)
-    ]
-    if not kept:
-        return None
-    assert kept[0].result is not None
-    assert kept[0].result.metrics is not None
-    if kept[0].result.metrics.direction == "minimize":
-        return min(kept, key=score)
-    return max(kept, key=score)
+def best_of_run(
+    experiments: Sequence[Experiment], baseline: ExperimentResult | None = None
+) -> Experiment | None:
+    """The best of ONE run, on that run's own metric and data, replayed in order as its
+    loop chose it: a switch the run took, or a scored try it could keep (never one the
+    Critic rejected or the serving budget stamped) that beat the best so far, else
+    ``baseline``, on the records both got answers for where the loop stamped that
+    pairing. None when nothing did."""
+    best: Experiment | None = None
+    for exp in experiments:
+        changes = exp.candidate.changes
+        new = _holdout_score(exp)
+        if new is None or changes.get("critic_rejected") or "over_budget" in changes:
+            continue
+        if isinstance(switch := changes.get("switch"), dict):
+            if switch.get("outcome") == "switched":
+                best = exp
+            continue
+        against = best.result if best is not None else baseline
+        if against is None or against.metrics is None:
+            best = exp
+            continue
+        bar = against.metrics.primary_value
+        if isinstance(pair := changes.get(COMPARED_ON_COMMON), list) and len(pair) == 2:
+            new, bar = pair
+        assert exp.result is not None
+        assert exp.result.metrics is not None
+        lower = exp.result.metrics.direction == "minimize"
+        if new == new and bar == bar and (new < bar if lower else new > bar):
+            best = exp
+    return best
 
 
 def earlier_runs_index(runs: Sequence[EarlierRun], this: RunRecord | None, name: str) -> str:
     """One line per earlier run, newest first: its date and data, its rows beside this
     run's, its target and metric, its best score marked as measured on its own data and
-    what won it, how many experiments it ran, and whether it trained on this run's rows.
-    Nothing more of a run is read until the Supervisor names it."""
+    what won it, how many experiments it ran, whether it trained on this run's rows, and
+    the columns this run adds or drops. Nothing more of a run is read until the
+    Supervisor names it."""
     lines = [_earlier_line(run, this, name) for run in runs[:_EARLIER_SHOWN]]
     if len(runs) > _EARLIER_SHOWN:
         lines.append(f"- and {len(runs) - _EARLIER_SHOWN} older runs, not listed")
@@ -2045,12 +2055,17 @@ def earlier_runs_index(runs: Sequence[EarlierRun], this: RunRecord | None, name:
 
 
 def earlier_runs_read(runs: Sequence[EarlierRun], asked: Sequence[str], family: str) -> str:
-    """The full record of each earlier run the Supervisor named by the id the index
-    shows, at most three: its data, its baseline, what won and how, and what it tried
-    with every score and digest, all marked as measured on that run's data."""
+    """The record of each earlier run the Supervisor named by the id the index shows, at
+    most three: its data, its baseline, what won and how, and what it tried with every
+    score and digest, all marked as measured on that run's data. A record longer than
+    `_EARLIER_RECORD_CHARS` keeps each try's line and next idea, then the lines alone."""
+    return "\n\n".join(_earlier_record(run, family) for run in earlier_runs_chosen(runs, asked))
+
+
+def earlier_runs_chosen(runs: Sequence[EarlierRun], asked: Sequence[str]) -> list[EarlierRun]:
+    """The earlier runs a reply named by the ids the index shows, at most three."""
     wanted = [a.lower() for a in asked if len(a) >= 4]
-    chosen = [run for run in runs if any(run.run_id.startswith(a) for a in wanted)]
-    return "\n\n".join(_earlier_record(run, family) for run in chosen[:_EARLIER_READ])
+    return [run for run in runs if any(run.run_id.startswith(a) for a in wanted)][:_EARLIER_READ]
 
 
 def _earlier_line(run: EarlierRun, this: RunRecord | None, name: str) -> str:
@@ -2066,6 +2081,14 @@ def _earlier_line(run: EarlierRun, this: RunRecord | None, name: str) -> str:
     if run.record is not None and this is not None:
         same = run.record.fingerprint == this.fingerprint
         line += "; same training rows as this run" if same else "; other training rows"
+        then, now = run.record.columns, this.columns
+        gained = [c for c in now if c not in then]
+        lost = [c for c in then if c not in now]
+        for verb, names in (("adds", gained), ("drops", lost)):
+            if names:
+                said = f"{len(names)} column{'s' if len(names) > 1 else ''}"
+                more = f" and {len(names) - 3} more" if len(names) > 3 else ""
+                line += f"; this run {verb} {said}: {', '.join(names[:3])}{more}"
     return line
 
 
@@ -2078,10 +2101,13 @@ def _earlier_record(run: EarlierRun, family: str) -> str:
         f"its baseline: {metric}={base.primary_value:.4f}" if base else "its baseline: no score",
         _earlier_winner(run, metric, family),
     ]
-    if run.experiments:
-        lines.append("what it tried:")
-        lines.extend(_format_history(list(run.experiments[-_HISTORY_LIMIT:]), metric, family))
-    return "\n".join(lines)
+    tried = _format_history(list(run.experiments[-_HISTORY_LIMIT:]), metric, family)
+    for dropped in ((), _DIGEST_LINES, (*_DIGEST_LINES, "    next-idea:")):
+        kept = [line for line in tried if not line.startswith(dropped)]
+        text = "\n".join([*lines, *(["what it tried:", *kept] if kept else [])])
+        if len(text) <= _EARLIER_RECORD_CHARS:
+            return text
+    return _word_cut(text, _EARLIER_RECORD_CHARS)
 
 
 def _earlier_data(record: RunRecord | None, this: RunRecord | None = None) -> str:
@@ -2102,16 +2128,7 @@ def _earlier_metric(run: EarlierRun) -> str:
 
 def _earlier_won(run: EarlierRun) -> Experiment | None:
     """That run's best when it beat that run's baseline: both measured on its data."""
-    best = best_of_run(run.experiments)
-    base = run.baseline.metrics
-    if best is None or base is None:
-        return best
-    score = _holdout_score(best)
-    assert score is not None
-    beat = (
-        score < base.primary_value if base.direction == "minimize" else score > base.primary_value
-    )
-    return best if beat else None
+    return best_of_run(run.experiments, run.baseline)
 
 
 def _earlier_outcome(run: EarlierRun, metric: str) -> str:
@@ -2166,11 +2183,13 @@ def _winning_recipe(won: Experiment, family: str) -> str:
 
 
 __all__ = [
+    "COMPARED_ON_COMMON",
     "PLAN_NEXT",
     "Supervisor",
     "SupervisorDecision",
     "SupervisorError",
     "best_of_run",
+    "earlier_runs_chosen",
     "earlier_runs_index",
     "earlier_runs_read",
     "lever_markers_for_brief",

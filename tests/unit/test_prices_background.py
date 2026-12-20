@@ -179,6 +179,7 @@ def test_the_run_never_waits_for_the_child_which_runs_at_the_lowest_priority_and
             time.sleep(0.05)
         assert spoke.exists()
         assert os.getpriority(os.PRIO_PROCESS, child.pid) >= 19
+        assert os.getsid(child.pid) == child.pid
         assert "the child speaks" not in "".join(capfd.readouterr())
     finally:
         child.kill()
@@ -317,6 +318,61 @@ def test_the_end_of_run_line_reads_a_list_that_landed_after_the_wall_was_built()
     assert profile.prices_as_of.startswith(f"aws refreshed {prices.today()} (us-east-1)")
 
 
+def _land_aws_t3_small_at(usd_per_hour: float) -> None:
+    shipped = next(h for h in prices.shipped().hosts if h.name == "t3.small")
+    landed = shipped.model_copy(update={"usd_per_hour": usd_per_hour, "read_on": prices.today()})
+    prices.write_cache("aws", "us-east-1", [landed], prices.AWS_CSV_URL.format(region="us-east-1"))
+
+
+def _tabular_wall(budget: float | None) -> serving.Wall:
+    return cli_module._build_wall(
+        family="tabular",
+        budget=budget,
+        requests_per_hour=1000,
+        clouds=("aws",),
+        region=None,
+        n_features=1,
+        provider="ollama",
+        model="",
+        prompt_chars=0,
+    )
+
+
+def test_the_end_line_prices_the_winner_on_the_list_the_wall_held_it_on() -> None:
+    won = _won_by("sklearn.linear_model.LogisticRegression")
+    assert won.best is not None
+    wall = _tabular_wall(16.0)
+    assert wall.stamp(won.best) is None
+    _land_aws_t3_small_at(0.03)
+
+    profile = cli_module._serving_profile(won, wall, clouds=("aws",))
+
+    assert profile is not None
+    assert profile.chosen is not None
+    assert profile.within_budget is True
+    assert profile.chosen.usd_per_month <= 16.0
+    assert profile.prices_as_of.startswith("aws shipped ")
+    later = cli_module._serving_profile(won, _tabular_wall(16.0), clouds=("aws",))
+    assert later is not None
+    assert later.within_budget is False
+    assert later.prices_as_of.startswith(f"aws refreshed {prices.today()}")
+
+
+def test_every_price_the_end_of_a_run_makes_reads_the_table_the_end_line_read() -> None:
+    wall = _tabular_wall(None)
+    assert cli_module._serving_profile(_won_by("sklearn.linear_model.LogisticRegression"), wall)
+    shipped = next(h for h in prices.shipped().hosts if h.name == "g4dn.xlarge")
+    fresh = shipped.model_copy(update={"name": "g4dn.fresh", "usd_per_hour": 0.1})
+    prices.write_cache("aws", "us-east-1", [fresh], "u")
+
+    v0 = cli_module._v0_serving(
+        wall, provider="ollama", model="gemma4:12b", prompt_chars=100, probe=None
+    )
+
+    assert v0 is not None
+    assert v0["on"] == "aws g4dn.xlarge"
+
+
 def test_the_starting_prompt_is_priced_from_a_list_that_landed_after_the_wall_was_built() -> None:
     asked: dict[str, Any] = {"provider": "ollama", "model": "gemma4:12b", "prompt_chars": 100}
     wall = cli_module._build_wall(
@@ -413,6 +469,46 @@ def test_a_prompt_run_fetches_machine_prices_only_for_a_model_served_on_a_machin
     assert result.exit_code == 0, result.output
     assert started == jobs
     assert (AWS_LINE in result.output) == bool(jobs)
+
+
+@pytest.mark.parametrize(
+    ("flags", "env", "fetched"),
+    [
+        pytest.param([*_QWEN, "--tuning-budget", "5"], _GROQ_KEY, [], id="api"),
+        pytest.param(
+            ["--target-backend", "ollama", "--target-model", "gemma4:12b"],
+            None,
+            [None],
+            id="ollama",
+        ),
+    ],
+)
+def test_azures_list_is_fetched_only_by_a_run_that_may_serve_a_model_on_a_machine(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    started: list[list[tuple[str, str]]],
+    flags: list[str],
+    env: dict[str, str] | None,
+    fetched: list[str | None],
+) -> None:
+    from iterate.core import tuning
+
+    monkeypatch.setattr(
+        cli_module,
+        "_probe_target",
+        lambda *a, **kw: cli_module._Probe(
+            answer=tuning.AnswerSize(16.0, "the probe's reply"), in_factor=1.0, cost="1 call."
+        ),
+    )
+    asked: list[str | None] = []
+    monkeypatch.setattr(prices, "refresh_azure_in_background", asked.append)
+
+    result, _ = _prompt_run(
+        tmp_path, monkeypatch, [*flags, "--cloud", "azure"], env=env, answer="toxic"
+    )
+
+    assert result.exit_code == 0, result.output
+    assert asked == fetched
 
 
 def test_a_run_on_an_api_model_fetches_machine_prices_when_it_may_switch_to_ollama(

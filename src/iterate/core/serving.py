@@ -506,9 +506,11 @@ class Wall:
     the end of the run reads the winner, so the two never disagree. `refused` keeps what
     the wall turned away this run, for the line that says so and for the Researcher to
     read. `reread`, when set, gives the table again once a refresh has replaced a cache,
-    and every pricing takes its machine rows from then on. Pricing never raises out of
-    here: a row the arithmetic cannot take leaves the thing unpriced, and unpriced is
-    never refused."""
+    and every pricing takes its machine rows from then on. `held_on` keeps the table
+    each finished experiment was held against, by its id, so the end of the run prices
+    the winner on the list its verdict came from. Pricing never raises out of here: a
+    row the arithmetic cannot take leaves the thing unpriced, and unpriced is never
+    refused."""
 
     requests_per_hour: int
     prices: Prices
@@ -519,6 +521,7 @@ class Wall:
     # included: a wait on the wall ends when the user answers, not when the number changes.
     moves: int = 0
     reread: Callable[[], Prices | None] | None = None
+    held_on: dict[str, Prices] = field(default_factory=dict)
 
     def prices_now(self) -> Prices:
         """The table with the machine rows and their sources as the cache holds them now;
@@ -577,6 +580,7 @@ class Wall:
         if result is None or not result.succeeded:
             return None
         priced = self.price_experiment(experiment, budget=limit)
+        self.held_on[experiment.id] = self.prices
         if priced.usd_per_month is None or priced.fits:
             return None
         experiment.candidate.changes["over_budget"] = round(priced.usd_per_month, 2)

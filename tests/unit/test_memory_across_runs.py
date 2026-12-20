@@ -5,6 +5,7 @@ scoreboards and bests that only ever weigh this run's own experiments."""
 from __future__ import annotations
 
 import json
+import logging
 import shutil
 import sqlite3
 from pathlib import Path
@@ -339,6 +340,20 @@ def test_an_index_line_says_what_an_earlier_run_ran_on_beside_this_run(memory: M
     )
 
 
+def test_an_index_line_names_the_columns_this_run_adds_or_drops(memory: Memory) -> None:
+    then = ("tenure", "plan", "fee", "a", "b", "c", "d")
+    _earlier(memory, [_experiment("class weights", 0.81)], record=_record(columns=then))
+    now = memory.start_run("tabular-model", _scored(0.5))
+    this = _record(columns=("tenure", "plan", "age", "region"))
+
+    line = earlier_runs_index(memory.earlier_runs("tabular-model", now), this, "tabular-model")
+
+    assert line.endswith(
+        "; same training rows as this run; this run adds 2 columns: age, region; this run "
+        "drops 5 columns: fee, a, b and 2 more"
+    )
+
+
 def test_an_earlier_runs_best_is_a_switch_only_when_the_run_took_it(memory: Memory) -> None:
     name = "prompt ollama/gemma4:12b"
     lines = []
@@ -351,6 +366,46 @@ def test_an_earlier_runs_best_is_a_switch_only_when_the_run_took_it(memory: Memo
     stayed, switched = lines
     assert "best f1 0.7000 on that run's data, by 'quoted insults'" in stayed
     assert "best f1 0.7400 on that run's data, by 'switch to openai/gpt-4.1-mini'" in switched
+
+
+def test_an_earlier_prompt_runs_best_is_the_pass_its_loop_kept_on_the_records_both_answered(
+    tmp_path: Path,
+) -> None:
+    from iterate.core.agent_loop import _settle
+
+    memory = SqliteMemory(tmp_path / "memory.db")
+    name = "prompt ollama/gemma4:12b"
+    baseline = _scored(0.50)
+    run_id = memory.start_run(name, baseline)
+    kept = _experiment("A: define the hard case", 0.70, target=name)
+    timed_out = _experiment("B: terse prompt that timed out", 0.90, target=name)
+
+    def paired(result: ExperimentResult, bar: ExperimentResult) -> tuple[float, float] | None:
+        return (0.69, 0.72) if result is timed_out.result else None
+
+    best = None
+    for iteration, experiment in enumerate((kept, timed_out), start=1):
+        best, _ = _settle(
+            experiment,
+            title=experiment.candidate.description,
+            won=None,
+            best=best,
+            baseline=baseline,
+            paired=paired,
+            memory=memory,
+            run_id=run_id,
+            filed_as=None,
+            iteration=iteration,
+            controller=None,
+            on_experiment=None,
+        )
+    assert best is kept
+    memory.finish_run(run_id, "patience")
+    now = memory.start_run(name, baseline)
+
+    index = earlier_runs_index(memory.earlier_runs(name, now), None, name)
+
+    assert "best f1 0.7000 on that run's data, by 'A: define the hard case'" in index
 
 
 def test_the_supervisor_gets_the_index_when_the_db_holds_earlier_runs(memory: Memory) -> None:
@@ -418,6 +473,61 @@ def test_a_chosen_run_is_read_in_full_and_an_unchosen_one_never_is(memory: Memor
     everything = llm.everything()
     assert "other loser" not in everything
     assert "smote made noise" not in everything
+
+
+def test_the_run_says_which_earlier_runs_the_supervisor_read_and_any_id_none_has(
+    memory: Memory, caplog: pytest.LogCaptureFixture
+) -> None:
+    chosen = _earlier(memory, [_experiment("chosen winner", 0.80)], record=_record())
+    _earlier(memory, [_experiment("other winner", 0.85)], record=_record())
+    llm = _LLM(
+        _plan("next: reading first", "read", read_runs=[chosen[:8], "0000ffff"]),
+        _plan(BASELINE, "baseline"),
+    )
+
+    with caplog.at_level(logging.INFO, logger="iterate.core.agent_loop"):
+        _run(memory, llm, [_Session(0.6)], run_record=_record())
+
+    assert (
+        f"agent loop: the supervisor read earlier runs {chosen[:8]}; 0000ffff matched no "
+        "earlier run" in caplog.messages
+    )
+
+
+def test_a_long_earlier_run_is_read_within_a_budget_keeping_every_try_and_its_next_idea(
+    memory: Memory,
+) -> None:
+    from iterate.core.supervisor import _EARLIER_RECORD_CHARS, earlier_runs_read
+
+    note = "tenure under 6 months carries most of the churn signal and interacts with contract"
+    digest = ExperimentDigest(
+        data_insights=[note] * 4, what_helped=[note] * 4, what_hurt=[note] * 4, takeaway=note
+    )
+
+    def tries() -> list[Experiment]:
+        return [
+            _experiment(
+                f"lever {i}: a title that names the move and its settings",
+                0.6 + i / 100,
+                digest=digest,
+            )
+            for i in range(14)
+        ]
+
+    ids = [_earlier(memory, tries(), record=_record()) for _ in range(3)]
+    now = memory.start_run("tabular-model", _scored(0.5))
+
+    earlier = memory.earlier_runs("tabular-model", now)
+    read = earlier_runs_read(earlier, [i[:8] for i in ids], "tabular")
+
+    records = read.split("\n\n")
+    assert len(records) == 3
+    for record in records:
+        assert len(record) <= _EARLIER_RECORD_CHARS
+        assert "what won: 'lever 13: a title" in record
+        assert all(f"- lever {i}: a title" in record for i in range(2, 14))
+        assert record.count("    next-idea: ") == 12
+        assert "    helped: " not in record
 
 
 def test_the_runs_read_ride_every_later_brief_and_the_index_is_offered_once(
@@ -659,22 +769,34 @@ def test_the_spec_proposer_reads_this_runs_history_alone() -> None:
     assert memory.earlier_runs("tabular-model", later)[0].record == _record()
 
 
-def test_the_baseline_from_memory_is_the_latest_runs_best_by_its_own_metric(
+def _spec(title: str, score: float, model: str, **scored: Any) -> Experiment:
+    experiment = _experiment(title, score, **scored)
+    experiment.candidate.changes.clear()
+    experiment.candidate.changes["model"] = model
+    return experiment
+
+
+def test_the_baseline_from_memory_is_the_latest_runs_best_estimator_for_this_runs_task(
     memory: Memory,
 ) -> None:
     from iterate.cli import _prior_best
 
-    _earlier(memory, [_experiment("older f1 winner", 0.90)])
+    rmse = {"metric": "rmse", "direction": "minimize"}
+    _earlier(memory, [_spec("older f1 winner", 0.90, "sklearn.ensemble.RandomForestClassifier")])
     _earlier(
         memory,
         [
-            _experiment("rmse 4", 4.0, metric="rmse", direction="minimize"),
-            _experiment("rmse 3", 3.0, metric="rmse", direction="minimize"),
+            _spec("rmse 4", 4.0, "sklearn.linear_model.Ridge", **rmse),
+            _spec("rmse 3", 3.0, "sklearn.ensemble.RandomForestRegressor", **rmse),
         ],
+        record=_record(task="regression", **rmse),
     )
-    prior = _prior_best(memory, "tabular-model")
-    assert prior is not None
-    assert prior.candidate.description == "rmse 3"
+    _earlier(memory, [_experiment("newest code winner", 0.95)], record=_record())
+
+    for task, picked in (("regression", "rmse 3"), ("classification", "older f1 winner")):
+        prior = _prior_best(memory, "tabular-model", task)
+        assert prior is not None
+        assert prior.candidate.description == picked
 
 
 def test_an_index_with_more_runs_than_it_shows_says_how_many_are_left_out(

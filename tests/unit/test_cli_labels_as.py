@@ -15,7 +15,7 @@ from iterate import cli as cli_module
 from iterate.cli import app
 from iterate.core import researcher as researcher_module
 from tests.unit.image_fixtures import class_tree, png, stub_image_run
-from tests.unit.test_cli_run import _plain, _stub_run_supervised
+from tests.unit.test_cli_run import _plain, _stub_run_orchestrator, _stub_run_supervised
 from tests.unit.test_cli_run_images import _Chooser, _csv, _Papers
 
 if TYPE_CHECKING:
@@ -90,6 +90,32 @@ def test_labels_as_flips_a_tables_whole_number_labels_and_says_it_came_from_the_
             in text
         )
         assert "pass --metric to override" not in text
+
+
+def test_a_spec_runs_notebook_loads_the_split_the_run_measured_on_as_the_flag_read_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import nbformat
+
+    from iterate.adapters.data.tabular import load_csv
+
+    data = tmp_path / "scores.csv"
+    pd.DataFrame(
+        {"a": [(i * 37) % 101 for i in range(300)], "y": [1 + i % 5 for i in range(300)]}
+    ).to_csv(data, index=False)
+    _stub_run_orchestrator(monkeypatch, best_model="sklearn.linear_model.LinearRegression")
+    argv = ["--data", str(data), "--target", "y", "--labels-as", "numbers", "--spec"]
+
+    result = runner.invoke(app, ["run", *argv, "--no-research", "--plain"])
+
+    assert result.exit_code == 0, result.output
+    notebook = nbformat.read(tmp_path / "dot" / "runs" / "testrun" / "best.ipynb", as_version=4)
+    load = next(cell.source for cell in notebook.cells if "load_csv(" in cell.source)
+    loaded: dict[str, Any] = {}
+    exec(load, loaded)
+    measured = load_csv(data, target="y", labels_as="numbers")
+    assert list(loaded["ds"].test_features.index) == list(measured.test_features.index)
+    assert loaded["ds"].task == "regression"
 
 
 def test_the_metric_step_still_picks_the_metric_from_the_metrics_of_the_flags_task(
@@ -267,7 +293,22 @@ def test_labels_as_numbers_on_named_class_folders_is_refused_with_the_reason(
         "true/false labels are classes" in text
     )
     assert "could not be split" not in text
-    assert "task: classification" in text
+    assert "task: classification" not in text
+    assert not (tmp_path / "dot" / "data").exists()
+    assert calls == []
+
+
+def test_labels_as_classes_on_a_folders_fractional_scores_is_refused_before_the_copy(
+    tmp_path: Path, calls: list[dict[str, Any]]
+) -> None:
+    _csv(tmp_path / "scores", [1.0 + i * 0.37 for i in range(24)])
+    argv = ["run", "--data", str(tmp_path / "scores"), "--labels-as", "classes"]
+    result = runner.invoke(app, argv)
+    assert result.exit_code == 2, result.output
+    text = _plain(result.output)
+    assert "a number with a fractional part is a measurement, never a class" in text
+    assert "task: regression" not in text
+    assert not (tmp_path / "dot" / "data").exists()
     assert calls == []
 
 
