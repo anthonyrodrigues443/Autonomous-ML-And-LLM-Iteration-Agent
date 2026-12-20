@@ -159,8 +159,8 @@ def test_ctrl_c_finalizes_the_run_and_keeps_what_it_earned() -> None:
 
 
 def test_a_prompt_run_hands_the_supervisor_this_run_alone() -> None:
-    """The prompt dead-lever guard counts this run's losses, and memory files an earlier
-    run under the same name."""
+    """The prompt dead-lever guard counts this run's losses: an earlier run memory files
+    under the same name reaches neither this_run nor the history."""
     mem = InMemoryMemory()
     earlier = mem.start_run(_FakeTarget.name, _result(0.50))
     mem.record(
@@ -192,7 +192,7 @@ def test_a_prompt_run_hands_the_supervisor_this_run_alone() -> None:
         family="prompt",
     )
     assert [kw["this_run"] for kw in seen] == [[], result.history[:1]]
-    assert len(seen[1]["history"]) == 2  # type: ignore[arg-type]
+    assert [e.id for e in seen[1]["history"]] == [result.history[0].id]  # type: ignore[attr-defined]
 
 
 def test_ctrl_c_during_the_very_first_decision_still_finalizes() -> None:
