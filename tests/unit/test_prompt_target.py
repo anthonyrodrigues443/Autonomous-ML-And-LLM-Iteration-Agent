@@ -13,6 +13,7 @@ from iterate.schemas.experiment import Candidate
 from iterate.schemas.llm import ChatResponse, ToolCall, Usage
 from iterate.targets.base import BenchmarkTarget
 from iterate.targets.prompt import PromptTarget, label_set, majority_answer
+from tests.unit.prompt_fixtures import keep_import_hooks
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -199,7 +200,7 @@ def test_the_majority_answer_is_the_safety_net(dataset: TabularDataset) -> None:
 def test_the_floor_cell_calls_no_model() -> None:
     cell = codegen.prompt_fallback_baseline()
 
-    assert "ask(" not in cell
+    assert cell.count("ask(") == cell.count("cached_only=True") == 1
     assert "value_counts" in cell
     assert codegen.PROMPT_JSON in cell
 
@@ -339,6 +340,112 @@ def test_the_floor_cell_runs_and_submits(
     predictions = (tmp_path / codegen.PREDICTIONS_CSV).read_text().strip().splitlines()
     assert predictions == ["not toxic"] * dataset.n_test
     assert (tmp_path / codegen.PROMPT_JSON).exists()
+
+
+def test_a_session_that_submits_nothing_banks_the_baseline_answers_at_no_call(
+    dataset: TabularDataset, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The floor answered the most common training label for every row, which scores
+    exactly 0.0 under f1 when the positive class is not the majority: the contended
+    irony run banked 'ironic' for all 100 rows, where f1's positive class is 'not
+    ironic', against a baseline of 0.7652. `baseline()` left the baseline prompt's
+    answers in the answer cache, so the floor submits them again."""
+    from iterate.core.coder import CodingAgent
+
+    truth = dict(zip(dataset.test_features["text"], dataset.test_target.astype(str), strict=True))
+
+    class Truthful(ScriptedClient):
+        def chat(self, messages: list[Message], **kwargs: Any) -> ChatResponse:
+            self.calls += 1
+            answer = truth.get(str(messages[-1].content), "not toxic")
+            return ChatResponse(
+                model="fake-12b",
+                tool_calls=[ToolCall(id="1", name="answer", arguments={"value": answer})],
+                usage=Usage(prompt_tokens=5, completion_tokens=1),
+            )
+
+    class Coder:
+        model = "coder"
+
+        def chat(self, messages: list[Message], **kwargs: Any) -> ChatResponse:
+            return ChatResponse(
+                model="coder", tool_calls=[ToolCall(id="f", name="finish", arguments={})]
+            )
+
+    under_test = Truthful("toxic")
+    monkeypatch.setattr("iterate.llm.factory.build_client", lambda *a, **k: under_test)
+    keep_import_hooks(monkeypatch)
+    target = _target(dataset, metric="f1", cache_path=tmp_path / "answers.db")
+    baseline = target.baseline()
+    asked = under_test.calls
+    agent = CodingAgent(
+        Coder(),  # type: ignore[arg-type]
+        _InProcessKernel(tmp_path / "kernel"),  # type: ignore[arg-type]
+        metric="f1",
+        preamble=target.session_preamble(),
+        extra_inputs={codegen.META_JSON: target.meta_json()},
+        floor_cell=codegen.prompt_fallback_baseline(),
+        family="prompt",
+        install=False,
+        max_cells=1,
+    )
+
+    out = agent.run(dataset=dataset, brief="b", experiment_id="it-1")
+
+    assert baseline.metrics is not None
+    assert baseline.metrics.primary_value == pytest.approx(1.0)
+    assert out.result.metrics is not None
+    assert out.result.metrics.primary_value == baseline.metrics.primary_value
+    assert under_test.calls == asked
+    floor = [cell for cell in out.cells if cell.source == "fallback"]
+    assert len(floor) == 1
+    assert floor[0].stdout.strip() == (
+        f"fallback banked what the baseline prompt answered for {dataset.n_test} holdout "
+        "rows, from the answer cache, at no model call"
+    )
+
+
+def test_a_floor_short_of_one_baseline_answer_banks_the_majority_and_says_why(
+    dataset: TabularDataset,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A record the provider never answered at baseline is not in the cache, and the
+    baseline's answers with one row made up would score neither the baseline's number
+    nor the majority's."""
+    missed = str(dataset.test_features["text"].iloc[0])
+
+    class OneNeverAnswered(ScriptedClient):
+        def chat(self, messages: list[Message], **kwargs: Any) -> ChatResponse:
+            if str(messages[-1].content) == missed:
+                raise RuntimeError("APIConnectionError: Connection error.")
+            return super().chat(messages, **kwargs)
+
+    monkeypatch.setattr(
+        "iterate.llm.factory.build_client", lambda *a, **k: OneNeverAnswered("toxic")
+    )
+    keep_import_hooks(monkeypatch)
+    target = _target(dataset, cache_path=tmp_path / "answers.db")
+    assert target.baseline().metrics is not None
+    folder = tmp_path / "kernel"
+    folder.mkdir()
+    job = target.build_code_job(Candidate(description="x", changes={"code": "pass"}, rationale="r"))
+    for name, blob in job.inputs.items():
+        (folder / name).write_bytes(blob)
+    monkeypatch.chdir(folder)
+
+    namespace: dict[str, Any] = {}
+    exec(codegen.prompt_session_preamble(), namespace)
+    capsys.readouterr()
+    exec(codegen.prompt_fallback_baseline(), namespace)
+
+    predictions = (folder / codegen.PREDICTIONS_CSV).read_text().strip().splitlines()
+    assert predictions == ["not toxic"] * dataset.n_test
+    assert capsys.readouterr().out.strip() == (
+        f"fallback banked the majority answer 'not toxic' for {dataset.n_test} rows, since 1 "
+        f"of the {dataset.n_test} answers the baseline prompt gave are not in the answer cache"
+    )
 
 
 def test_the_prompt_family_gets_its_own_instructions() -> None:

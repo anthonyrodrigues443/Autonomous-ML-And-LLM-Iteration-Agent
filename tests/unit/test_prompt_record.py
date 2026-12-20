@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 import yaml
@@ -30,17 +30,26 @@ def _experiment(
     rejected: str = "",
     submitted: bool = True,
     over_budget: float | None = None,
+    answers: list[str] | None = None,
+    floor: bool = False,
+    duplicate: bool = False,
 ) -> Experiment:
     changes: dict[str, object] = {"code": "..."}
     if rejected:
         changes[REJECTED] = rejected
     if over_budget is not None:
         changes["over_budget"] = over_budget
+    if floor:
+        changes["cells"] = [{"code": "floor()", "source": "fallback", "error": None}]
+    if duplicate:
+        changes["duplicate_submission"] = True
     artifacts = {}
     if submitted:
         artifacts[codegen.PROMPT_JSON] = (
             '{"system": ' + f'"{system}"' + ', "user_template": "{input}"}'
         )
+    if answers is not None:
+        artifacts[codegen.ANSWERS_JSON] = json.dumps(answers)
     result = ExperimentResult(
         experiment_id="e",
         metrics=(
@@ -60,7 +69,7 @@ def _experiment(
     )
 
 
-def _build(history: list[Experiment], baseline_score: float | None = 0.61) -> dict:
+def _build(history: list[Experiment], baseline_score: float | None = 0.61, **kwargs: Any) -> dict:
     text = prompt_record.build(
         task="Say whether the comment is toxic.",
         metric="accuracy",
@@ -69,8 +78,13 @@ def _build(history: list[Experiment], baseline_score: float | None = 0.61) -> di
         baseline_prompt=BASELINE,
         baseline_score=baseline_score,
         history=history,
+        **kwargs,
     )
     return yaml.safe_load(text)
+
+
+def _marked(document: dict) -> list[str]:
+    return [v["version"] for v in document["versions"] if v["best"]]
 
 
 def test_the_baseline_is_version_zero() -> None:
@@ -445,3 +459,91 @@ def test_the_best_is_the_loops_own_and_each_score_says_how_many_records_it_cover
     assert [v["best"] for v in document["versions"]] == [False, False, True]
     assert [v.get("records") for v in document["versions"]] == [20, 18, None]
     assert [v["best"] for v in build(None)["versions"]] == [True, False, False]
+
+
+def test_a_floor_banked_version_and_a_duplicate_say_so() -> None:
+    """Both stamps were on the experiment and the record read neither, so a reader saw a
+    brief's title beside a prompt the harness banked, and a re-run beside a result."""
+    document = _build(
+        [
+            _experiment(description="sharper", score=0.70, system="A", answers=["a", "b"]),
+            _experiment(
+                description="died", score=0.61, system=BASELINE.system, answers=["b"], floor=True
+            ),
+            _experiment(
+                description="sharper again",
+                score=0.70,
+                system="A",
+                answers=["a", "b"],
+                duplicate=True,
+            ),
+            _experiment(
+                description="died again",
+                score=0.61,
+                system=BASELINE.system,
+                answers=["b"],
+                floor=True,
+                duplicate=True,
+            ),
+        ]
+    )
+
+    versions = document["versions"]
+    assert [v.get("kind") for v in versions] == ["baseline", None, "fallback", None, "fallback"]
+    assert [v.get("duplicate_of") for v in versions] == [None, None, None, "v1", "v2"]
+    assert _marked(document) == ["v1"]
+
+
+def test_a_duplicate_of_a_submission_the_file_does_not_list_still_says_so() -> None:
+    document = _build(
+        [
+            _experiment(
+                description="no prompt kept", score=0.7, system="", submitted=False, answers=["a"]
+            ),
+            _experiment(
+                description="same answers", score=0.7, system="B", answers=["a"], duplicate=True
+            ),
+        ]
+    )
+
+    assert document["versions"][1]["duplicate_of"] == "an earlier submission"
+
+
+def test_a_fallback_is_never_marked_best_while_another_version_can_be() -> None:
+    """A majority floor can top a weak baseline under accuracy, and its prompt.json holds
+    the baseline prompt: marked best, it would hand the user that prompt at the floor's
+    number."""
+    document = _build(
+        [
+            _experiment(description="sharper", score=0.64, system="A"),
+            _experiment(description="died", score=0.75, system=BASELINE.system, floor=True),
+        ]
+    )
+
+    assert _marked(document) == ["v1"]
+    alone = _build([_experiment(description="died", score=0.75, system="F", floor=True)])
+    assert _marked(alone) == ["v0"]
+
+
+def test_a_fallback_the_loop_banked_marks_the_version_that_holds_its_prompt() -> None:
+    """That is the prompt the winner's re-score and serving price read."""
+    floor = _experiment(description="died", score=0.75, system=BASELINE.system, floor=True)
+    carried = _experiment(description="carried", score=0.80, system="A", floor=True)
+    history = [_experiment(description="a", score=0.66, system="A"), floor, carried]
+
+    assert _marked(_build(history, loop_best=floor)) == ["v0"]
+    assert _marked(_build(history, loop_best=carried)) == ["v1"]
+
+
+def test_a_duplicate_the_loop_banked_marks_the_version_it_repeats_where_that_can_be_best() -> None:
+    """Over the budget, the version it repeats can never be best, and the duplicate is the
+    prompt that serves those answers within it, which the loop banked."""
+    first = _experiment(description="a", score=0.70, system="A", answers=["a"])
+    again = _experiment(description="b", score=0.70, system="B", answers=["a"], duplicate=True)
+    dear = _experiment(description="c", score=0.80, system="C", answers=["c"], over_budget=147.0)
+    cheap = _experiment(description="d", score=0.80, system="D", answers=["c"], duplicate=True)
+
+    assert _marked(_build([first, again], loop_best=again)) == ["v1"]
+    document = _build([dear, cheap], loop_best=cheap)
+    assert _marked(document) == ["v2"]
+    assert document["versions"][2]["duplicate_of"] == "v1"
