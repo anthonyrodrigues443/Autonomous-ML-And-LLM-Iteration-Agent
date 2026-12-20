@@ -1,7 +1,10 @@
 """`prompts.yaml`: the deliverable of a prompt run, written by the harness and
 never by the agent. `best: true` respects the Critic and the serving budget: a
 version rejected for a proven leak, or stamped over the budget, still appears with
-its reason or its price, and is never marked best.
+its reason or its price, and is never marked best. A version the harness's floor
+banked says `kind: fallback` and is never marked best while another version can be;
+a duplicate submission names the earlier version it repeats in `duplicate_of`, and
+that version is marked in its place where it can be.
 """
 
 from __future__ import annotations
@@ -14,6 +17,7 @@ import yaml
 from iterate.core import codegen
 from iterate.core.critic import REJECTED
 from iterate.core.prompting import Prompt
+from iterate.core.supervisor import _was_floor_banked
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -81,18 +85,51 @@ def _over_budget(experiment: Experiment) -> str:
     return f"costs about ${float(over):,.0f} a month to serve, over the serving budget"
 
 
-def _best_index(entries: list[dict[str, Any]], direction: str) -> int | None:
-    scored = [
-        (index, entry["score"])
-        for index, entry in enumerate(entries)
-        if entry.get("score") is not None
+_FALLBACK = "fallback"
+
+
+def _eligible(entry: dict[str, Any]) -> bool:
+    return (
+        entry.get("score") is not None
         and not entry.get("rejected")
         and not entry.get("over_budget")
-    ]
+    )
+
+
+def _best_index(entries: list[dict[str, Any]], direction: str) -> int | None:
+    """The best score among the versions that can be best, a fallback only where no
+    other version can be. A tie goes to the earlier version, so a duplicate never
+    outranks the version it repeats."""
+    scored = [(index, entry["score"]) for index, entry in enumerate(entries) if _eligible(entry)]
     if not scored:
         return None
+    real = [pair for pair in scored if entries[pair[0]].get("kind") != _FALLBACK]
     picker = max if direction == "maximize" else min
-    return picker(scored, key=lambda pair: pair[1])[0]
+    return picker(real or scored, key=lambda pair: pair[1])[0]
+
+
+def _real_best(
+    best: int | None, entries: list[dict[str, Any]], repeats: dict[int, int], direction: str
+) -> int | None:
+    """The loop's best, or in its place where that is a duplicate or a fallback: the
+    version a duplicate repeats, where that one can be best, and for a fallback the
+    first version that can be best and holds the prompt the floor submitted (the one
+    the winner's re-score and serving price read), else the best by score."""
+    if best is None:
+        return None
+    if (repeated := repeats.get(best)) is not None and _eligible(entries[repeated]):
+        best = repeated
+    if entries[best].get("kind") != _FALLBACK:
+        return best
+    held = (entries[best]["system"], entries[best]["user_template"])
+    same = (
+        index
+        for index, entry in enumerate(entries)
+        if entry.get("kind") != _FALLBACK
+        and _eligible(entry)
+        and (entry["system"], entry["user_template"]) == held
+    )
+    return next(same, _best_index(entries, direction))
 
 
 # The loop's own verdict, when it is given: its best experiment, or None for the
@@ -159,6 +196,8 @@ def build(
     if baseline_pair is not None:
         entries[0]["pair"] = baseline_pair
     position_of: dict[int, int] = {}
+    first_with_answers: dict[str, int] = {}
+    repeats: dict[int, int] = {}
 
     for position, experiment in enumerate(history, start=1):
         prompt = _submitted_prompt(experiment)
@@ -170,6 +209,8 @@ def build(
         changes = experiment.candidate.changes
         if isinstance(changes.get("switch"), dict):
             entry["kind"] = "switch"
+        elif _was_floor_banked(experiment):
+            entry["kind"] = _FALLBACK
         entry.update(
             {
                 "score": _score_of(experiment),
@@ -187,6 +228,17 @@ def build(
             entry["rejected"] = rejected
         if over:
             entry["over_budget"] = over
+        result = experiment.result
+        answers = result.artifacts.get(codegen.ANSWERS_JSON) if result is not None else None
+        if changes.get("duplicate_submission"):
+            repeated = first_with_answers.get(answers) if answers else None
+            if repeated is None:
+                entry["duplicate_of"] = "an earlier submission"
+            else:
+                entry["duplicate_of"] = entries[repeated]["version"]
+                repeats[len(entries)] = repeated
+        if answers:
+            first_with_answers.setdefault(answers, len(entries))
         position_of[id(experiment)] = len(entries)
         entries.append(entry)
 
@@ -195,7 +247,7 @@ def build(
     elif loop_best is None:
         best = 0 if baseline_score is not None else None
     else:
-        best = position_of.get(id(loop_best))
+        best = _real_best(position_of.get(id(loop_best)), entries, repeats, direction)
     for index, entry in enumerate(entries):
         entry["best"] = index == best
 
