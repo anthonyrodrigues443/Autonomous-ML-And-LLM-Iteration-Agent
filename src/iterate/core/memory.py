@@ -266,9 +266,37 @@ def _parse_iso(value: str) -> datetime:
     return datetime.fromisoformat(value)
 
 
+def record_stop(
+    db_path: Path | str, run_id: str, stopped_because: str, *, timeout: float = 1.0
+) -> bool:
+    """The end of a run whose loop will not record it: a hard stop quits at once, from a
+    thread the memory's own connection does not belong to, so this opens one of its own.
+    An end the loop already recorded stays, and no file is made. False when the db
+    refuses the write, which leaves the run with no end."""
+    try:
+        conn = sqlite3.connect(
+            Path(db_path).resolve().as_uri() + "?mode=rw", uri=True, timeout=timeout
+        )
+    except (sqlite3.Error, OSError, ValueError):
+        return False
+    try:
+        with conn:
+            conn.execute(
+                "UPDATE runs SET stopped_because = ?, finished_at = ? "
+                "WHERE id = ? AND finished_at IS NULL",
+                (stopped_because, _now().isoformat(), run_id),
+            )
+    except sqlite3.Error:
+        return False
+    finally:
+        conn.close()
+    return True
+
+
 __all__ = [
     "InMemoryMemory",
     "Memory",
     "ProposerFailure",
     "SqliteMemory",
+    "record_stop",
 ]

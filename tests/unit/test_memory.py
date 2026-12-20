@@ -6,11 +6,21 @@ identically. Sqlite-specific tests verify on-disk persistence + roundtrip.
 
 from __future__ import annotations
 
+import sqlite3
+import threading
+import time
+from datetime import datetime
 from typing import TYPE_CHECKING
 
 import pytest
 
-from iterate.core.memory import InMemoryMemory, Memory, ProposerFailure, SqliteMemory
+from iterate.core.memory import (
+    InMemoryMemory,
+    Memory,
+    ProposerFailure,
+    SqliteMemory,
+    record_stop,
+)
 from iterate.schemas.experiment import Candidate, Experiment, ExperimentResult, Metrics
 
 if TYPE_CHECKING:
@@ -187,3 +197,100 @@ def test_sqlite_roundtrips_the_experiment_digest(tmp_path: Path) -> None:
     assert loaded.digest.what_helped == ["target encoding: 0.55 -> 0.61"]
     assert loaded.digest.takeaway == "add an interaction feature"
     assert loaded.digest.score == pytest.approx(0.78)
+
+
+# ─── A hard stop's own record of the run's end ───────────────────────────
+
+
+def _end(db: Path, run_id: str) -> tuple[str | None, str | None]:
+    conn = sqlite3.connect(db)
+    try:
+        found: tuple[str | None, str | None] = conn.execute(
+            "SELECT stopped_because, finished_at FROM runs WHERE id = ?", (run_id,)
+        ).fetchone()
+    finally:
+        conn.close()
+    return found
+
+
+def test_a_hard_stop_records_the_end_from_a_thread_the_memory_does_not_belong_to(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / "memory.db"
+    memory = SqliteMemory(db)
+    run_id = memory.start_run("t", _baseline())
+    other = memory.start_run("t", _baseline())
+    done: list[bool] = []
+
+    stop = threading.Thread(target=lambda: done.append(record_stop(db, run_id, "stopped-by-user")))
+    stop.start()
+    stop.join(10)
+
+    assert done == [True]
+    why, when = _end(db, run_id)
+    assert why == "stopped-by-user"
+    assert when is not None
+    assert datetime.fromisoformat(when).tzinfo is not None
+    assert _end(db, other) == (None, None)
+
+
+def test_a_hard_stop_leaves_an_end_the_loop_already_recorded(tmp_path: Path) -> None:
+    db = tmp_path / "memory.db"
+    memory = SqliteMemory(db)
+    run_id = memory.start_run("t", _baseline())
+    memory.finish_run(run_id, "patience")
+    recorded = _end(db, run_id)
+
+    assert record_stop(db, run_id, "stopped-by-user") is True
+    assert _end(db, run_id) == recorded
+    assert recorded[0] == "patience"
+
+
+def test_a_hard_stop_makes_no_file_and_never_raises(tmp_path: Path) -> None:
+    missing = tmp_path / "nowhere" / "memory.db"
+    absent = tmp_path / "absent.db"
+    junk = tmp_path / "junk.db"
+    junk.write_bytes(b"not a database at all " * 64)
+
+    assert record_stop(missing, "r", "stopped-by-user") is False
+    assert record_stop(absent, "r", "stopped-by-user") is False
+    assert record_stop(junk, "r", "stopped-by-user") is False
+    assert not missing.parent.exists()
+    assert junk.read_bytes() == b"not a database at all " * 64
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["junk.db"]
+
+
+def test_a_hard_stop_records_the_end_in_a_folder_named_with_a_hash(tmp_path: Path) -> None:
+    """In an address written by hand sqlite takes a # as the start of a fragment: the end
+    would go to a new, empty file named up to the #, and the run would read as still
+    going."""
+    folder = tmp_path / "runs #2"
+    folder.mkdir()
+    db = folder / "memory.db"
+    memory = SqliteMemory(db)
+    run_id = memory.start_run("t", _baseline())
+    memory.close()
+
+    assert record_stop(db, run_id, "stopped-by-user") is True
+
+    why, when = _end(db, run_id)
+    assert why == "stopped-by-user"
+    assert when is not None
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["runs #2"]
+    assert sorted(path.name for path in folder.iterdir()) == ["memory.db"]
+
+
+def test_a_hard_stop_gives_up_on_a_db_another_connection_holds(tmp_path: Path) -> None:
+    db = tmp_path / "memory.db"
+    run_id = SqliteMemory(db).start_run("t", _baseline())
+    held = sqlite3.connect(db, isolation_level=None)
+    held.execute("BEGIN EXCLUSIVE")
+    started = time.monotonic()
+    try:
+        assert record_stop(db, run_id, "stopped-by-user", timeout=0.05) is False
+    finally:
+        held.execute("ROLLBACK")
+        held.close()
+
+    assert time.monotonic() - started < 5.0
+    assert _end(db, run_id) == (None, None)

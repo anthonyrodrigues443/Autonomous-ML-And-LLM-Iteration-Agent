@@ -12,14 +12,17 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import glob
 import importlib
 import json
 import logging
 import math
 import os
 import re
+import shlex
 import shutil
 import signal
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -59,6 +62,13 @@ if TYPE_CHECKING:
     from iterate.core.interactive import RunController
     from iterate.core.linker import Linker
     from iterate.core.memory import Memory
+    from iterate.core.operating import (
+        CostError,
+        IterationCost,
+        OperatingTally,
+        RunCost,
+        TuningSpendRead,
+    )
     from iterate.core.orchestrator import RunResult
     from iterate.core.prices import InUse
     from iterate.core.prompting import Prompt
@@ -1410,7 +1420,7 @@ def run(
     from iterate.adapters.compute.kernel import E2BKernel, LocalKernel, StatefulKernel
     from iterate.adapters.compute.local import LocalExecutor
     from iterate.adapters.data.tabular import load_csv, load_split
-    from iterate.core import codegen
+    from iterate.core import codegen, operating
     from iterate.core.agent_loop import run_supervised
     from iterate.core.coder import CodingAgent
     from iterate.core.critic import Critic
@@ -1577,6 +1587,12 @@ def run(
             "run; this run has no --task"
         )
     linked_task: str | None = None
+    # Every harness call is counted from here on, by the role whose object made it: the
+    # Linker can call before the memory db and the harness's price are known.
+    tally = operating.OperatingTally(
+        operating.Harness.of(backend, str(model or ""), harness_address)
+    )
+    ctx.call_on_close(tally.close)
 
     # ─── A folder of images is linked first and shown before anything runs ──
     # Rules alone where they can prove it; the Linker only where they could not,
@@ -1588,7 +1604,13 @@ def run(
 
         def _make_linker() -> Linker:
             _need_key()
-            return Linker(build_client(backend, model=model, base_url=base_url, api_key=api_key))
+            return Linker(
+                operating.RoleClient(
+                    build_client(backend, model=model, base_url=base_url, api_key=api_key),
+                    operating.LINKER,
+                    tally,
+                )
+            )
 
         ws = _link_folder(
             data=data,
@@ -1607,6 +1629,7 @@ def run(
     assert target is not None  # a CSV run was checked above
 
     resolved_memory_path = memory_path or Path(settings.iterate_memory_db)
+    tally.set_memory_path(resolved_memory_path)
 
     # The TUI installs its own log handler; a stdout handler would vanish into the
     # alternate screen. Interactivity needs FOREGROUND tty ownership: a backgrounded
@@ -1832,13 +1855,28 @@ def run(
         if think
         else client
     )
+    price, price_line = operating.harness_price(backend, client.model, harness_address)
+    if price_line is not None:
+        _dim(price_line)
+    # build_client hands --think to Ollama alone; any other backend's coder never thinks.
+    coder_thinks = think and backend == "ollama"
+    tally.set_harness(
+        operating.Harness.of(
+            backend,
+            client.model,
+            harness_address,
+            price=price,
+            think=coder_thinks,
+            coder_model=coder_client.model if coder_thinks else None,
+        )
+    )
     run_setup = None
     if task is not None:
         run_setup = _resolve_setup(
             dataset=dataset,
             explicit=metric,
             data_summary=data_summary,
-            client=client,
+            client=operating.RoleClient(client, operating.SETUP, tally),
             enabled=research and metric is None,
             family="tabular",
             prompt=True,
@@ -2003,6 +2041,7 @@ def run(
                 )
             except typer.BadParameter as refused:
                 _refuse_after_probe(ledger, f"{refused.message}. {probe.cost}")
+        tally.set_tuning(run_token, answer_cache)
 
     # ─── New chapter? Archive the existing db. ─────────────────────────────
     # Any of --fresh, --source, --baseline+--source means "new chapter." Below every
@@ -2034,7 +2073,7 @@ def run(
             dataset=dataset,
             explicit=metric,
             data_summary=data_summary,
-            client=client,
+            client=operating.RoleClient(client, operating.SETUP, tally),
             enabled=research and metric is None,
             family="vision" if prepared is not None else "tabular",
             prompt=False,
@@ -2149,8 +2188,10 @@ def run(
         if prepared is not None and dataset.task == "regression":
             n_classes = 0
         role_family = "vision" if prepared is not None else "prompt" if is_prompt_run else "tabular"
+        # Each role its own counted client, so a call is booked to the role that made it,
+        # the Supervisor's answers to what the user types inside a session too.
         supervisor = Supervisor(
-            client,
+            operating.RoleClient(client, operating.SUPERVISOR, tally),
             metric=metric,
             family=supervisor_family,
             multiclass=n_classes > 2,
@@ -2160,13 +2201,15 @@ def run(
             outputs=n_classes or None,
             wall=wall,
         )
-        summarizer = Summarizer(client, metric=metric)
+        summarizer = Summarizer(
+            operating.RoleClient(client, operating.SUMMARIZER, tally), metric=metric
+        )
         # Same no-think client as the other strict roles: the Researcher must emit
         # a single structured tool call, and a thinking trace crowds that out.
         # Cached beside the runs so a re-run on the same data pays nothing.
         critic_agent = (
             Critic(
-                client,
+                operating.RoleClient(client, operating.CRITIC, tally),
                 metric=metric,
                 direction=direction,
                 family=role_family,
@@ -2176,7 +2219,7 @@ def run(
         )
         researcher = (
             Researcher(
-                client,
+                operating.RoleClient(client, operating.RESEARCHER, tally),
                 metric=metric,
                 direction=direction,
                 family=role_family,
@@ -2235,6 +2278,11 @@ def run(
                     if ledger is not None:
                         with contextlib.suppress(Exception):
                             ledger.stop(_STOPPED_BY_HAND, _STOPPED_BY_HAND_WHY)
+                    # os._exit skips the command's close, which would flush it, and the
+                    # loop's own record of the run's end.
+                    with contextlib.suppress(Exception):
+                        tally.flush()
+                    _end_stopped_run(tally)
                     snap = ctrl.snapshot
                     result = snap() if callable(snap) else None
                     if result is not None:
@@ -2253,6 +2301,7 @@ def run(
                                 ),
                                 board=board,
                                 switches=switcher,
+                                operating=tally,
                             )
                     if ledger is not None:
                         with contextlib.suppress(Exception):
@@ -2369,6 +2418,10 @@ def run(
                 own=switch_hooks.own,
             )
 
+        # Built once for every session and inspect, around the --think client where
+        # there is one.
+        coder_role = operating.RoleClient(coder_client, operating.CODER, tally)
+
         def make_coder() -> CodingAgent:
             # Each session runs at the pair the loop is at: its meta.json, an opening line
             # naming it once a switch moved the run, and only its own provider's key.
@@ -2420,7 +2473,7 @@ def run(
                     "keep_model": staged_model,
                 }
             return CodingAgent(
-                coder_client,
+                coder_role,
                 kernel,
                 metric=metric,
                 average=average,
@@ -2490,6 +2543,7 @@ def run(
                 tuning_check=experiment_stop.start if experiment_stop is not None else None,
                 tuning_top_up=_tuning_top_up(ledger),
                 switcher=switcher,
+                operating=tally,
             )
 
         try:
@@ -2512,6 +2566,8 @@ def run(
             else:
                 result = _run_loop()
             hard_quit = controller is not None and controller.quit_now
+            if hard_quit:
+                _end_stopped_run(tally)
         finally:
             if staged_model is not None:
                 with slot_lock:
@@ -2523,7 +2579,9 @@ def run(
         baseline_candidate: Candidate | None
         baseline_model: str
         if source is not None:
-            baseline_candidate = Reconstructor(client).reconstruct(
+            baseline_candidate = Reconstructor(
+                operating.RoleClient(client, operating.RECONSTRUCTOR, tally)
+            ).reconstruct(
                 data_summary=data_summary,
                 source_text=_read_source(source),
                 metric=metric,
@@ -2549,7 +2607,7 @@ def run(
 
         orchestrator = Orchestrator(
             model_target,
-            Proposer(client),
+            Proposer(operating.RoleClient(client, operating.PROPOSER, tally)),
             LocalExecutor(),
             terminator,
             memory,
@@ -2557,6 +2615,7 @@ def run(
             baseline_model=baseline_model,
             baseline_candidate=baseline_candidate,
             wall=wall,
+            operating=tally,
         )
         result = orchestrator.run()
 
@@ -2705,6 +2764,7 @@ def run(
         settings_board=settings_board,
         switches=switcher,
         compared=clouds is None,
+        operating=tally,
     )
 
 
@@ -2795,6 +2855,432 @@ def prices_show() -> None:
         )
     for line in prices_mod.describe():
         typer.echo(line)
+
+
+@app.command()
+def cost(
+    run_id: str | None = typer.Argument(
+        None,
+        metavar="RUN",
+        show_default=False,
+        help="A run id, or a start of one that no other run shares. Omitted, the latest run.",
+    ),
+    memory_path: Path | None = typer.Option(
+        None,
+        "--memory",
+        help="The memory db to read. Defaults to the one `iterate run` writes: "
+        ".iterate/memory.db, or ITERATE_MEMORY_DB. An archived memory.<stamp>.bak.db "
+        "reads the same.",
+    ),
+) -> None:
+    """What the harness's own calls cost a run, by role and by experiment.
+
+    The harness is the model that runs the loop, chosen with --backend and --model or
+    saved by `iterate setup`. A run counts each harness call as it lands and prices it
+    at the price read when the run started: no API fees on Ollama or a server on your
+    own network, no dollars when no live price was read. Reported, never a limit. The
+    run's tuning spend on the model under test is read from its answer cache and shown
+    on its own line, never added in. The db is only read: no key, no network, and no
+    file is made or changed, so a run still going shows what has landed so far.
+    """
+    from iterate.core import operating
+
+    path = memory_path or Path(get_settings().iterate_memory_db)
+    found = operating.read_run(path, run_id, timeout=operating.READ_TIMEOUT)
+    if isinstance(found, operating.CostError):
+        _cost_refused(found, db=path, asked=run_id, named=memory_path is not None)
+    for text, dim in _cost_screen(found, memory=memory_path):
+        if dim:
+            typer.secho(text, dim=True)
+        else:
+            typer.echo(text)
+
+
+def _cost_refused(error: CostError, *, db: Path, asked: str | None, named: bool) -> NoReturn:
+    """Why no run could be read, then the exit: 0 for a db with no runs yet, the way
+    `iterate config` says nothing is saved yet; 1 for the rest. An id no run of ``db`` has
+    is looked for in the archives beside it, and the command that reads it there is
+    given."""
+    message = error.message
+    archived: list[str] = []
+    if error.kind == "missing" and not named:
+        message += "; run iterate cost in the folder the run ran in, or pass --memory PATH"
+    elif error.kind == "unknown":
+        archived = _cost_archived(db, asked or "")
+        message += (
+            "; it is in an archive beside it:"
+            if archived
+            else "; iterate cost with no id reads the latest run"
+        )
+    typer.echo(message)
+    for command in archived:
+        typer.echo(f"  {command}")
+    for choice in error.candidates:
+        started = _cost_moment(choice.started_at)
+        typer.echo(
+            f"  {choice.run_id}  {choice.target}"
+            + (f"  started {started:%Y-%m-%d %H:%M}" if started is not None else "")
+        )
+    raise typer.Exit(0 if error.kind == "no_runs" else 1)
+
+
+def _cost_archived(db: Path, asked: str) -> list[str]:
+    """The command that reads the run ``asked`` names from each archive beside ``db``
+    that holds exactly one run the id fits, the newest archive first. An archive is a
+    file `_archive_memory_db` named after ``db``; each is only read, and one that cannot
+    be read is skipped."""
+    from iterate.core import operating
+
+    pattern = f"{glob.escape(db.stem)}.*.bak{glob.escape(db.suffix)}"
+    try:
+        archives = sorted(db.parent.glob(pattern), key=lambda path: path.name, reverse=True)
+    except OSError:
+        return []
+    commands: list[str] = []
+    for archive in archives:
+        found = operating.read_run(archive, asked, timeout=operating.READ_TIMEOUT)
+        if isinstance(found, operating.RunCost):
+            commands.append(f"iterate cost {found.short_id} --memory {shlex.quote(str(archive))}")
+    return commands
+
+
+def _cost_screen(run: RunCost, *, memory: Path | None = None) -> list[tuple[str, bool]]:
+    """`iterate cost`'s lines, each with whether it prints dim, in blocks a blank line
+    apart. ``memory`` is the db the command was given, None where it read the default."""
+    head = [(_cost_header(run), False)]
+    if run.in_progress:
+        head.append(
+            (
+                "  no end is recorded: the run is still going, or it was killed or crashed "
+                "before it could record one",
+                True,
+            )
+        )
+    blocks = [head]
+    if run.recorded:
+        head.append((_cost_harness(run), False))
+        blocks += [_cost_total(run), _cost_by_role(run), _cost_by_experiment(run)]
+    else:
+        head.append(
+            (
+                "operating: not recorded; this run was made before iterate recorded the "
+                "harness's calls",
+                False,
+            )
+        )
+    blocks.append([(line, False) for line in _cost_tuning(run)])
+    blocks.append([(line, False) for line in _cost_others(run, memory)])
+    lines: list[tuple[str, bool]] = []
+    for block in blocks:
+        if block and lines:
+            lines.append(("", False))
+        lines += block
+    return lines
+
+
+def _cost_header(run: RunCost) -> str:
+    start, end = _cost_moment(run.began_at), _cost_moment(run.finished_at)
+    parts = [f"run {run.short_id}", run.target or "no target recorded"]
+    if start is not None and end is not None:
+        until = f"{end:%H:%M}" if end.date() == start.date() else f"{end:%Y-%m-%d %H:%M}"
+        took = _cost_took((end - start).total_seconds())
+        parts.append(f"{start:%Y-%m-%d %H:%M} to {until} ({took})")
+    elif start is not None:
+        parts.append(f"started {start:%Y-%m-%d %H:%M}")
+    count = len(run.experiments)
+    so_far = " so far" if run.in_progress else ""
+    parts.append(f"{count:,} experiment{'' if count == 1 else 's'}{so_far}")
+    if run.in_progress:
+        parts.append("in progress")
+    else:
+        parts.append(f"stopped: {run.stopped_because or 'no reason recorded'}")
+    return " · ".join(parts)
+
+
+def _cost_harness(run: RunCost) -> str:
+    """The harness and the price its run read when it started."""
+    from iterate.core.tuning import per_million
+
+    found = run.operating
+    if found is None:
+        return "harness: not recorded; its calls below were counted"
+    name = " ".join(part for part in (found.provider or found.backend, found.model) if part)
+    if found.backend and found.provider and found.backend != found.provider:
+        name += f" (--backend {found.backend})"
+    if found.price_state == "free":
+        line = f"harness: {name}, {found.price_reason or 'no API fees'}"
+    elif (
+        found.price_state == "priced"
+        and found.usd_per_1m_in is not None
+        and found.usd_per_1m_out is not None
+    ):
+        line = (
+            f"harness: {name}, {per_million(found.usd_per_1m_in)} in and "
+            f"{per_million(found.usd_per_1m_out)} out per million tokens, read live"
+            + (f" from {found.price_source}" if found.price_source else "")
+            + " when the run started"
+        )
+    else:
+        why = f" ({found.price_reason})" if found.price_reason else ""
+        line = (
+            f"harness: {name}, no live price was read for {found.model or 'its model'} when "
+            f"the run started{why}; calls and tokens below"
+        )
+    if found.think:
+        other = found.coder_model if found.coder_model not in (None, found.model) else None
+        line += "; the coder thinks (--think)" + (f" on {other}" if other else "")
+    return line
+
+
+def _cost_total(run: RunCost) -> list[tuple[str, bool]]:
+    total, state = run.total(), run.price_state
+    parts = [_cost_money(total.usd, state), _cost_calls(total.calls)]
+    if total.failed:
+        parts.append(f"{total.failed:,} failed")
+    if total.no_usage:
+        parts.append(f"{total.no_usage:,} with no usage")
+    parts.append(f"{_count(total.tokens_in)} tokens in and {_count(total.tokens_out)} out")
+    parts.append(f"{_cost_took(total.seconds)} in calls")
+    lines = [
+        ("operating: " + ", ".join(parts), False),
+        ("  the harness's own calls; reported, never a limit", True),
+    ]
+    if state == "priced" and total.tokens_cached:
+        provider = (run.operating.provider if run.operating else None) or "the provider"
+        lines.append(
+            (
+                f"  {_count(total.tokens_cached)} of the {_count(total.tokens_in)} tokens in "
+                f"were cache hits, which {provider} bills lower; counted here at the full price",
+                True,
+            )
+        )
+    if total.no_usage:
+        floor = "tokens and dollars" if state == "priced" else "tokens"
+        lines.append(
+            (
+                f"  {_cost_calls(total.no_usage)} came back with no token counts, so the "
+                f"{floor} above are a floor",
+                True,
+            )
+        )
+    return lines
+
+
+def _cost_by_role(run: RunCost) -> list[tuple[str, bool]]:
+    """Each role that called, dearest first, then most calls; the cost column on a
+    priced run only."""
+    roles = run.by_role()
+    if not roles:
+        return []
+    priced = run.price_state == "priced"
+    rows = [["by role", "calls", "in", "out", *(["cost"] if priced else []), "time"]]
+    for role, counts in roles:
+        money = [_cost_money(counts.usd, run.price_state)] if priced else []
+        rows.append(
+            [
+                f"  {role}",
+                f"{counts.calls:,}",
+                _count(counts.tokens_in),
+                _count(counts.tokens_out),
+                *money,
+                _cost_took(counts.seconds),
+            ]
+        )
+    return [(line, False) for line in _cost_columns(rows, "<>>>" + (">" if priced else "") + ">")]
+
+
+def _cost_by_experiment(run: RunCost) -> list[tuple[str, bool]]:
+    """Before the loop, then each pass: its experiment's score, or why it has none, its
+    calls, cost and time, and which roles called."""
+    from iterate.core.operating import BEFORE_THE_LOOP
+
+    passes = run.by_iteration()
+    priced = run.price_state == "priced"
+    head = "by experiment" + (f", {run.metric}" if run.metric else "")
+    if run.baseline_score is not None:
+        head += f" (baseline {run.baseline_score:.4f})"
+    rows = [[head, "calls", *(["cost"] if priced else []), "time", ""]]
+    last = max(found.iteration for found in passes)
+    for found in passes:
+        notes: list[str] = []
+        if found.iteration == BEFORE_THE_LOOP:
+            label = "  before the loop"
+        else:
+            label, notes = _cost_pass(
+                found, width=len(str(last)), live=run.in_progress and found.iteration == last
+            )
+        roles = ", ".join(
+            role if calls == 1 else f"{role} {calls:,}" for role, calls in found.roles
+        )
+        rows.append(
+            [
+                label,
+                f"{found.counts.calls:,}",
+                *([_cost_money(found.counts.usd, run.price_state)] if priced else []),
+                _cost_took(found.counts.seconds) if found.counts.calls else "",
+                "; ".join(part for part in (roles, *notes) if part),
+            ]
+        )
+    return [(line, False) for line in _cost_columns(rows, "<>" + (">" if priced else "") + "><")]
+
+
+def _cost_pass(found: IterationCost, *, width: int, live: bool) -> tuple[str, list[str]]:
+    """A pass's label, its number and score, and what to say beside its roles."""
+    shown: list[str] = []
+    notes: list[str] = []
+    for experiment in found.experiments:
+        shown.append(
+            f"{experiment.score:.4f}"
+            if experiment.score is not None
+            else experiment.status or "no score"
+        )
+        if experiment.error is not None:
+            why = _cost_short(experiment.error)
+            notes.append(f"failed: {why}" if why else "failed")
+        if experiment.switch:
+            notes.append("a switch")
+        if experiment.rejected:
+            notes.append("the critic rejected it")
+    if not found.experiments:
+        shown.append("in progress" if live and not found.failures else "no experiment")
+        for failure in found.failures:
+            who = failure.who if failure.who in ("supervisor", "coder") else "proposer"
+            why = _cost_short(failure.error)
+            notes.append(f"the {who} failed ({why})" if why else f"the {who} failed")
+    return f"  {found.iteration:>{width}}  {', '.join(shown)}", notes
+
+
+def _cost_tuning(run: RunCost) -> list[str]:
+    """The run's tuning spend as its own `tuning spend:` line printed it, read from its
+    answer cache; or why there is none to read."""
+    from iterate.core import operating
+
+    found = run.operating
+    if found is not None and found.tuning_run and found.answer_cache:
+        read = operating.read_tuning(
+            found.answer_cache, found.tuning_run, timeout=operating.READ_TIMEOUT
+        )
+        if isinstance(read, operating.TuningUnread):
+            return [f"tuning: {read.message}"]
+        return _cost_tuning_read(read)
+    # `_memory_name` names a prompt run `prompt <provider>/<model>`; older ones `prompt`.
+    if run.target == "prompt" or run.target.startswith("prompt "):
+        return ["tuning: not recorded with this run"]
+    family = "an image run" if run.target == "vision-model" else "a table run"
+    return [f"tuning: none ({family} calls no model under test)"]
+
+
+def _cost_tuning_read(read: TuningSpendRead) -> list[str]:
+    from iterate.core.tuning import budget_text, small_money
+
+    if not read.calls_in_all:
+        return ["tuning spend: no call to the model under test was counted"]
+    of = f" of {budget_text(read.budget_usd)}" if read.budget_usd is not None else ""
+    others = read.others
+    what = f"{read.provider} {read.model}"
+    if read.usd is not None:
+        head = f"{small_money(read.usd)}{'' if others else of} on {what}"
+    else:
+        head = f"{'no API fees' if read.free else 'no live price'} on {what}"
+    lines = [
+        f"tuning spend: {head}, {_cost_calls(read.calls)}, {_count(read.tokens_in)} tokens in "
+        f"and {_count(read.tokens_out)} out, calls to the model under test"
+        + ("" if others else " only")
+    ]
+    if others:
+        money = f", {small_money(read.other_usd)}," if read.other_usd is not None else ""
+        whole = f"; {small_money(read.total_usd)}{of} in all" if read.total_usd is not None else ""
+        lines.append(
+            f"  and {_cost_calls(read.other_calls)}{money} to {len(others)} other model"
+            f"{'' if len(others) == 1 else 's'}{whole}"
+        )
+    return lines
+
+
+_COST_OTHERS_SHOWN = 5
+
+
+def _cost_others(run: RunCost, memory: Path | None) -> list[str]:
+    """The db's other runs, newest first: the first five by id, target and start, then
+    how many more there are, under the command that reads one. The command names the db
+    where this one was given it."""
+    if not run.others:
+        return []
+    rows: list[list[str]] = []
+    for other in run.others[:_COST_OTHERS_SHOWN]:
+        started = _cost_moment(other.started_at)
+        rows.append(
+            [
+                f"  {other.run_id[:8]}",
+                other.target or "no target recorded",
+                f"{started:%Y-%m-%d %H:%M}" if started is not None else "",
+            ]
+        )
+    flag = f" --memory {shlex.quote(str(memory))}" if memory is not None else ""
+    lines = [
+        f"other runs in {run.path}, newest first (iterate cost <id>{flag} reads one):",
+        *_cost_columns(rows, "<<<"),
+    ]
+    if more := len(run.others) - len(rows):
+        lines.append(f"  and {more:,} more")
+    return lines
+
+
+def _cost_money(usd: float | None, state: str | None) -> str:
+    from iterate.core.tuning import small_money
+
+    if state == "free":
+        return "no API fees"
+    if state == "priced":
+        return small_money(usd or 0.0)
+    return "no live price"
+
+
+def _cost_calls(count: int) -> str:
+    return f"{count:,} call{'' if count == 1 else 's'}"
+
+
+def _cost_took(seconds: float) -> str:
+    """Time at a glance: 0.4 s, 38 s, 24 min, 2 h 5 min."""
+    seconds = max(seconds, 0.0)
+    if seconds < 9.95:
+        return f"{seconds:.1f} s"
+    if seconds < 59.5:
+        return f"{round(seconds)} s"
+    minutes = round(seconds / 60)
+    if minutes < 60:
+        return f"{minutes} min"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours} h {minutes} min" if minutes else f"{hours} h"
+
+
+def _cost_moment(stamp: str | None) -> datetime | None:
+    """A stored time, in this machine's time zone; a time stored with no zone is UTC."""
+    if not stamp:
+        return None
+    try:
+        moment = datetime.fromisoformat(stamp)
+    except ValueError:
+        return None
+    return (moment if moment.tzinfo else moment.replace(tzinfo=UTC)).astimezone()
+
+
+def _cost_short(text: str, most: int = 60) -> str:
+    """The first line of an error, cut to fit beside a row."""
+    first = (text.strip().splitlines() or [""])[0]
+    return first if len(first) <= most else first[: most - 3].rstrip() + "..."
+
+
+def _cost_columns(rows: list[list[str]], aligns: str) -> list[str]:
+    """Rows padded to their columns' widths: ``<`` left, ``>`` right."""
+    widths = [max(len(row[at]) for row in rows) for at in range(len(aligns))]
+    return [
+        "   ".join(
+            cell.ljust(width) if align == "<" else cell.rjust(width)
+            for cell, width, align in zip(row, widths, aligns, strict=True)
+        ).rstrip()
+        for row in rows
+    ]
 
 
 # ── helpers ──────────────────────────────────────────────────────────────
@@ -3788,13 +4274,15 @@ def _count_claude(free: _FreeScreen, claude: list[_Seat], *, sample: _Sample, na
 
 def _seat_words(seat: _Seat) -> str:
     """A candidate in a few words: its name, its price and its flags."""
+    from iterate.core.tuning import per_million
+
     row = seat.candidate.price
     if seat.candidate.free:
         price = "no API fees"
     elif row is None:
         price = "not priced"
     else:
-        price = f"{_per_million(row.usd_per_1m_in)}/{_per_million(row.usd_per_1m_out)} per 1M"
+        price = f"{per_million(row.usd_per_1m_in)}/{per_million(row.usd_per_1m_out)} per 1M"
     flags = [f for f in seat.candidate.flags if f != "not priced"]
     return f"{seat.name} ({', '.join([price, *flags])})"
 
@@ -8218,9 +8706,19 @@ def _parse_duration(text: str) -> float:
 
 
 def _archive_memory_db(path: Path) -> Path | None:
-    """Rename an existing memory db to a timestamped `.bak`. Returns the new path."""
+    """Rename an existing memory db to a timestamped `.bak`. Returns the new path. A
+    write a dead run left half done is undone first, so the archive holds the db as it
+    was last saved."""
     if not path.exists():
         return None
+    # The journal that undoes a half-done write stays behind at the old name, so sqlite
+    # has to undo it before the db moves.
+    with contextlib.suppress(sqlite3.Error):
+        conn = sqlite3.connect(path, timeout=5.0)
+        try:
+            conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
+        finally:
+            conn.close()
     stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
     archived = path.with_name(f"{path.stem}.{stamp}.bak{path.suffix}")
     path.rename(archived)
@@ -8479,23 +8977,21 @@ def _live_price(
     could not be: on a prompt run with API fees only. The pages price the provider's
     public host; a regional one bills more, so it has no live price."""
     from iterate.core import api_prices
+    from iterate.core.tuning import per_million
     from iterate.llm import factory
 
     if task is None or under_test is None or factory.has_no_api_fees(under_test):
         return None, None
-    public = factory.resolve_base_url(under_test.name, None)
-    if public and under_test.base_url and not factory.same_place(under_test.base_url, public):
-        return None, api_prices.NoLivePrice(
-            f"its page prices {factory.shown(public)}, not {factory.shown(under_test.base_url)}, "
-            "which can bill more"
-        )
+    off_the_page = api_prices.unpriced_address(under_test.name, under_test.base_url)
+    if off_the_page is not None:
+        return None, api_prices.NoLivePrice(off_the_page)
     try:
         row = api_prices.read(under_test.name, model)
     except api_prices.NoLivePrice as exc:
         return None, exc
     _dim(
-        f"price of {model} on {under_test.name}: {_per_million(row.usd_per_1m_in)} in and "
-        f"{_per_million(row.usd_per_1m_out)} out per million tokens, read live from {row.source}"
+        f"price of {model} on {under_test.name}: {per_million(row.usd_per_1m_in)} in and "
+        f"{per_million(row.usd_per_1m_out)} out per million tokens, read live from {row.source}"
     )
     return row, None
 
@@ -8543,10 +9039,6 @@ def _no_price_remedy(why: NoLivePrice | None, flag: str) -> str:
     if isinstance(why, PageUnreadable):
         return f"Run again when the page answers, or drop {flag}"
     return f"Drop {flag}, or pick a model its provider's page lists"
-
-
-def _per_million(usd: float | None) -> str:
-    return f"${usd:,.4f}".rstrip("0").rstrip(".") if usd is not None else "?"
 
 
 def _premium_caveat(provider: str, model: str) -> str | None:
@@ -10425,9 +10917,11 @@ def _render_summary(
     settings_board: _SettingsBoard | None = None,
     switches: Switcher | None = None,
     compared: bool = False,
+    operating: OperatingTally | None = None,
 ) -> None:
     """``compared`` is a run with no cloud saved or passed, whose machine price compared
-    AWS and GCP."""
+    AWS and GCP. ``operating`` holds the run's harness calls as they stand, never read
+    back from the db, so a stop typed mid-run prints them too."""
     from iterate.core.agent_loop import COMPARED_ON_COMMON
 
     baseline_score = (
@@ -10482,6 +10976,9 @@ def _render_summary(
         else ()
     ):
         console.print(line, markup=False, highlight=False)
+    if (said := _operating_line(operating)) is not None:
+        # soft_wrap: rich must not break the command the line ends with.
+        console.print(said, markup=False, highlight=False, soft_wrap=True)
     for line in _board_lines(board) if board is not None else ():
         console.print(line, markup=False, highlight=False)
     for line in _settings_board_lines(settings_board) if settings_board is not None else ():
@@ -10553,6 +11050,55 @@ def _render_summary(
                 markup=False,
                 highlight=False,
             )
+
+
+def _end_stopped_run(tally: OperatingTally) -> None:
+    """A hard stop quits before the loop records the run's end, so it is recorded here:
+    the run then reads as stopped by the user in `iterate cost`, not as still going.
+    Never raises; a db that refuses leaves the run with no end."""
+    from iterate.core.memory import record_stop
+
+    run_id, where = tally.run_id, tally.memory_path
+    if run_id is not None and where is not None:
+        with contextlib.suppress(Exception):
+            record_stop(where, run_id, "stopped-by-user")
+
+
+def _operating_line(tally: OperatingTally | None) -> str | None:
+    """What the harness's own calls cost the run, in one line: dollars at the price read
+    when it started, no API fees with the time the calls took, or no live price. It ends
+    with the command that reads them by role and experiment, which names the db with
+    --memory unless the run wrote the built-in default and nothing names another for
+    `iterate cost` to read. None with no tally, and before the run had an id."""
+    if tally is None or (run_id := tally.run_id) is None:
+        return None
+    from iterate.core.tuning import small_money
+
+    command = f"iterate cost {run_id[:8]}"
+    where = tally.memory_path
+    if where is not None:
+        settings = get_settings()
+        # A variable set for this run alone is gone when the command is typed, so the
+        # db it names is named here too.
+        read_by_default = {
+            os.path.abspath(settings.iterate_memory_db),
+            os.path.abspath(type(settings).model_fields["iterate_memory_db"].default),
+        }
+        if read_by_default != {os.path.abspath(where)}:
+            command += f" --memory {shlex.quote(str(where))}"
+    harness, total = tally.harness, tally.totals()
+    who = f"{harness.provider} {harness.model}"
+    tail = f"{_count(total.tokens_in)} tokens in and {_count(total.tokens_out)} out"
+    if harness.price.state == "free":
+        head = f"no API fees on {who}"
+        tail += f", {_cost_took(total.seconds)} in calls"
+    elif harness.price.state == "priced" and total.usd is not None:
+        # A reply with no token counts adds no dollars, so the sum is then a floor.
+        head = f"{'at least ' if total.no_usage else ''}{small_money(total.usd)} on {who}"
+    else:
+        head = f"no live price for {harness.model} on {harness.provider}"
+    calls = f"{total.calls:,} harness call{'' if total.calls == 1 else 's'}"
+    return f"operating: {head}, {calls}, {tail}; by role and experiment: {command}"
 
 
 def _spend_stopped_the_baseline(result: RunResult, tuning: _TuningSpend | None) -> bool:

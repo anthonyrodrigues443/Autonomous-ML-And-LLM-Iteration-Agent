@@ -204,6 +204,12 @@ def budget_text(usd: float) -> str:
     return money(usd) if usd >= 1 else small_money(usd)
 
 
+def per_million(usd: float | None) -> str:
+    """A price per million tokens as a provider's page lists it: $0.4, $0.075, $1.6; ?
+    with none."""
+    return f"${usd:,.4f}".rstrip("0").rstrip(".") if usd is not None else "?"
+
+
 @dataclass(frozen=True)
 class TuningEstimate:
     """What a prompt run is likely to spend on the model under test, before it starts.
@@ -818,6 +824,7 @@ __all__ = [
     "minutes",
     "pass_fits",
     "per_call_usd",
+    "per_million",
     "render",
     "screen_span",
     "screen_whole",

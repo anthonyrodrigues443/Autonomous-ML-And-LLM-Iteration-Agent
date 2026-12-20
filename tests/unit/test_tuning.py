@@ -115,6 +115,28 @@ def test_small_money_keeps_fractions_of_a_cent(usd: float, text: str) -> None:
     assert tuning.small_money(usd) == text
 
 
+@pytest.mark.parametrize(
+    ("usd", "text"),
+    [
+        (0.4, "$0.4"),
+        (1.6, "$1.6"),
+        (0.075, "$0.075"),
+        (0.0375, "$0.0375"),
+        (10.0, "$10"),
+        (15.0, "$15"),
+        (60.0, "$60"),
+        (100.0, "$100"),
+        (1234.5, "$1,234.5"),
+    ],
+)
+def test_a_price_per_million_reads_as_the_page_lists_it(usd: float, text: str) -> None:
+    """The one form every price line uses: the harness's and the model under test's at the
+    start of a run, a candidate's in a screen, and `iterate cost`'s harness line. A price
+    keeps up to four places, and a whole price keeps its own zeros."""
+    assert tuning.per_million(usd) == text
+    assert tuning.per_million(None) == "?"
+
+
 # ─── the estimate against the recorded runs ──────────────────────────────
 
 # Target requests and tokens from the Ollama server log of each recorded tweet_irony run,

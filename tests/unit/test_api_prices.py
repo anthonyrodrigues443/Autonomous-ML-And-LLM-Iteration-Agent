@@ -334,3 +334,17 @@ def test_a_free_model_is_never_priced_and_a_paid_one_prints_where_its_price_came
     row, why = cli_module._live_price(paid, "llama-3.3-70b", task="t")
     assert row is None
     assert str(why) == "the test pages do not list llama-3.3-70b on groq"
+
+
+@pytest.mark.parametrize(
+    "address",
+    ["https://api.openai.com/v1/", "https://API.OPENAI.COM/v1", "https://api.openai.com:443/v1"],
+)
+def test_the_public_host_spelled_another_way_is_still_the_host_the_page_prices(
+    address: str,
+) -> None:
+    assert api_prices.unpriced_address("openai", address) is None
+    assert api_prices.unpriced_address("openai", "https://eu.api.openai.com/v1") == (
+        "its page prices https://api.openai.com/v1, not https://eu.api.openai.com/v1, which "
+        "can bill more"
+    )

@@ -103,6 +103,7 @@ class ExperimentResult(BaseModel):
 
     ``metrics`` is present on a successful run and ``None`` when execution
     crashed (in which case ``error`` carries the reason).
+    ``cost_usd`` is the harness's own dollars for this experiment, never the tuning spend.
     """
 
     model_config = ConfigDict(extra="forbid")

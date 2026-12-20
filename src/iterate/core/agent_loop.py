@@ -45,6 +45,7 @@ if TYPE_CHECKING:
     from iterate.core.critic import Critic
     from iterate.core.interactive import RunController
     from iterate.core.memory import Memory
+    from iterate.core.operating import OperatingTally
     from iterate.core.researcher import Findings, Researcher
     from iterate.core.serving import Wall
     from iterate.core.summarizer import Summarizer
@@ -191,6 +192,9 @@ def run_supervised(
     # iteration it may ask the best prompt at another pair in place of a session. None is
     # the loop with one pair.
     switcher: Switcher | None = None,
+    # The run's harness calls, told the run id and each iteration, and each experiment's
+    # cost_usd read from it. Reported only: nothing here decides on it.
+    operating: OperatingTally | None = None,
 ) -> RunResult:
     """Run the Supervisor + Coder loop until the terminator (or supervisor) stops.
 
@@ -216,6 +220,8 @@ def run_supervised(
         return RunResult(baseline=baseline, history=[], best=None, stopped_because=stopped_because)
 
     run_id = memory.start_run(target.name, baseline)
+    if operating is not None:
+        operating.at(run_id)
     vision = _vision_refs(baseline, target) if family == "vision" else None
     current_run: list[Experiment] = []
     best: Experiment | None = None
@@ -284,6 +290,8 @@ def run_supervised(
     try:
         while True:
             iteration += 1
+            if operating is not None:
+                operating.iteration(iteration)
             guidance: list[str] = []
             rules: tuple[str, ...] = ()
             if controller is not None:
@@ -313,6 +321,7 @@ def run_supervised(
                     controller=controller,
                     on_experiment=on_experiment,
                     current_run=current_run,
+                    operating=operating,
                 )
             else:
                 try:
@@ -504,6 +513,7 @@ def run_supervised(
                             iteration=iteration,
                             controller=controller,
                             on_experiment=on_experiment,
+                            operating=operating,
                         )
             if switcher is not None and planned is None:
                 switcher.after_session(
@@ -590,12 +600,18 @@ def _settle(
     iteration: int,
     controller: RunController | None,
     on_experiment: Callable[..., None] | None,
+    operating: OperatingTally | None = None,
 ) -> tuple[Experiment | None, AttemptOutcome]:
-    """What every finished experiment goes through, a session or a switch: recorded in
+    """What every finished experiment goes through, a session or a switch: its
+    ``cost_usd`` set to what the harness's calls in this iteration cost, recorded in
     memory (under ``filed_as`` where the run asked another pair's model), weighed against
     the best, said, and handed to the hook. ``won`` is a switch's own verdict; None weighs
     a session: it beats the best, the Critic did not reject it and the wall did not stamp
     it. Returns the best and the outcome."""
+    if operating is not None and experiment.result is not None:
+        experiment.result = experiment.result.model_copy(
+            update={"cost_usd": operating.usd(iteration)}
+        )
     if filed_as is None:
         memory.record(run_id, experiment)
     else:
@@ -660,6 +676,7 @@ def _switch_iteration(
     controller: RunController | None,
     on_experiment: Callable[..., None] | None,
     current_run: list[Experiment],
+    operating: OperatingTally | None = None,
 ) -> tuple[Experiment | None, AttemptOutcome, Experiment]:
     """One iteration that asks the best prompt at another pair: no Supervisor, Coder,
     Critic or Summarizer. The steers drained for it wait for the next brief."""
@@ -702,6 +719,7 @@ def _switch_iteration(
         iteration=iteration,
         controller=controller,
         on_experiment=on_experiment,
+        operating=operating,
     )
     return best, outcome, experiment
 

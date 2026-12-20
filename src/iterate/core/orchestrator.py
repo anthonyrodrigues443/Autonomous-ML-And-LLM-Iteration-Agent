@@ -26,6 +26,7 @@ from iterate.schemas.experiment import Experiment
 if TYPE_CHECKING:
     from iterate.adapters.compute.base import ComputeBackend
     from iterate.core.memory import Memory
+    from iterate.core.operating import OperatingTally
     from iterate.core.proposer import SupportsPropose
     from iterate.core.serving import Wall
     from iterate.core.terminator import Terminator
@@ -91,6 +92,9 @@ class Orchestrator:
         # The serving budget as a wall, the same object the code path shares with its
         # Supervisor: a spec winner over the budget is stamped and never the best.
         wall: Wall | None = None,
+        # The run's harness calls, as on the code path: told the run id and each
+        # iteration, and read for each experiment's cost_usd. Reported only.
+        operating: OperatingTally | None = None,
     ) -> None:
         self._target = target
         self._proposer = proposer
@@ -101,6 +105,7 @@ class Orchestrator:
         self._initial_model = baseline_model
         self._baseline_candidate = baseline_candidate
         self._wall = wall
+        self._operating = operating
 
     def run(self) -> RunResult:
         baseline = (
@@ -118,6 +123,8 @@ class Orchestrator:
             )
 
         run_id = self._memory.start_run(self._target.name, baseline)
+        if self._operating is not None:
+            self._operating.at(run_id)
         direction = baseline.metrics.direction
         metric = baseline.metrics.primary
         current_run: list[Experiment] = []
@@ -129,6 +136,8 @@ class Orchestrator:
 
         while True:
             iteration += 1
+            if self._operating is not None:
+                self._operating.iteration(iteration)
             outcome: AttemptOutcome
             last_experiment: Experiment | None = None
 
@@ -155,6 +164,8 @@ class Orchestrator:
                 result = self._executor.execute(self._target, candidate)
                 # Link the result back to *this* experiment (the executor wrote candidate.id).
                 result = result.model_copy(update={"experiment_id": experiment.id})
+                if self._operating is not None:
+                    result = result.model_copy(update={"cost_usd": self._operating.usd(iteration)})
                 experiment = experiment.model_copy(
                     update={
                         "status": "completed" if result.succeeded else "failed",
