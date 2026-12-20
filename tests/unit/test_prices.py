@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from iterate.core import prices, serving
+from iterate.schemas.serving import CpuReference
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -463,11 +464,11 @@ def test_a_network_the_researcher_names_is_sized_from_timms_table() -> None:
 
 
 def test_a_timm_name_with_a_prefix_and_another_size_is_scaled() -> None:
-    facts = serving.facts_from_model_name("timm/resnet18", 64)
+    facts = serving.facts_from_model_name("timm/resnet34", 64)
 
     sizes, _ = prices.timm_sizes()
-    nearest = min(sizes["resnet18"], key=lambda r: abs(r.img_size - 64))
-    assert facts.backbone == "resnet18"
+    nearest = min(sizes["resnet34"], key=lambda r: abs(r.img_size - 64))
+    assert facts.backbone == "resnet34"
     assert facts.multiply_adds == int(nearest.gmacs * 1e9 * (64 / nearest.img_size) ** 2)
 
 
@@ -511,6 +512,232 @@ def test_the_agents_own_network_is_priced_from_timms_table_when_the_name_is_ther
     assert unknown.unpriced_because is not None
     assert "the agent's own network" in unknown.unpriced_because
     assert "not in timm's published table" in unknown.unpriced_because
+
+
+# ─── one network, one price (v0.7 Day 13c) ───────────────────────────────
+
+_ANCHOR = 49.83 / 14.865  # resnet50 at 224 px measured here, over timm's compiled time
+
+
+def _timm_row(network: str, size: int) -> prices.TimmRow:
+    sizes, _ = prices.timm_sizes()
+    (row,) = [r for r in sizes[network] if r.img_size == size]
+    return row
+
+
+def test_the_agents_resnet18_at_64_px_is_priced_as_the_one_fit_trains() -> None:
+    """It had two prices: 6.87 ms measured through fit(), $24.53 at 600,000 requests an
+    hour, and 2.45 ms and $12.26 when the agent wrote it, timm's 160 px time scaled by
+    pixel count."""
+    table = prices.load()
+    own = serving.facts_from_recipe({"model": "resnet18", "image_size": 64})
+    fit = serving.facts_from_recipe({"backbone": "resnet18", "image_size": 64})
+
+    assert serving._cpu_ms(own, table.cpu_reference) == pytest.approx(6.87)
+    by_agent = serving.profile(own, 600_000, table)
+    by_fit = serving.profile(fit, 600_000, table)
+    assert by_agent.chosen is not None
+    assert by_agent.chosen == by_fit.chosen
+    assert (by_agent.chosen.instances, round(by_agent.chosen.usd_per_month, 2)) == (2, 24.53)
+    assert by_agent.basis[0] == (
+        "the agent's own network: resnet18 at 64 px, priced as fit()'s resnet18 is"
+    )
+    assert by_agent.basis[1:] == by_fit.basis[1:]
+
+
+@pytest.mark.parametrize("size", [32, 64, 96, 128, 224, 288])
+@pytest.mark.parametrize(
+    "written",
+    [
+        "resnet18",
+        "timm/resnet50.a1_in1k",
+        "torchvision.models.convnext_tiny",
+        "hf_hub:timm/convnext_tiny.fb_in1k",
+    ],
+)
+def test_every_network_fit_trains_has_one_price_whoever_writes_it(written: str, size: int) -> None:
+    table = prices.load()
+    own = serving.facts_from_recipe({"model": written, "image_size": size})
+    fit = serving.facts_from_recipe({"backbone": own.backbone, "image_size": size})
+
+    assert own.backbone in serving.BACKBONE_SIZES
+    assert (own.weights, own.multiply_adds, own.reference_ms) == (
+        fit.weights,
+        fit.multiply_adds,
+        None,
+    )
+    # 2,000,000 an hour puts convnext_tiny on a GPU, where multiply-adds set the price.
+    for rate in (1_000, 600_000, 2_000_000):
+        assert serving.profile(own, rate, table).chosen == serving.profile(fit, rate, table).chosen
+
+
+def test_an_own_network_below_its_published_size_moves_by_the_measured_size_curve() -> None:
+    """The three networks measured here take 0.26 to 0.32 of their 224 px time at 64 px,
+    where pixel count says 0.08, and the curve keeps the largest, convnext_tiny's."""
+    assert serving._size_curve(prices.shipped().cpu_reference) == {
+        "64": 166.17 / 526.89,
+        "128": 264.97 / 526.89,
+        "224": 1.0,
+    }
+    row = _timm_row("efficientnet_b0", 224)
+    facts = serving.facts_from_model_name("efficientnet_b0", 64)
+
+    assert facts.reference_ms == pytest.approx(row.ms_batch1_cpu * 166.17 / 526.89 * _ANCHOR)
+    by_pixels = row.ms_batch1_cpu * (64 / 224) ** 2 * _ANCHOR
+    assert facts.reference_ms / by_pixels == pytest.approx(3.86, abs=0.01)
+    assert facts.multiply_adds == int(row.gmacs * 1e9 * (64 / 224) ** 2)
+    assert facts.basis[0] == (
+        "efficientnet_b0 at 64 px, sized from timm's published table (shipped 2026-09-26) "
+        "at 224 px, its time scaled to 64 px by the size curve of the networks measured here"
+    )
+    profile = serving.profile(facts, 600_000, prices.load())
+    assert profile.chosen is not None
+    assert (profile.chosen.instances, round(profile.chosen.usd_per_month, 2)) == (2, 24.53)
+
+
+def test_the_curve_is_read_by_pixel_count_between_sizes_and_held_under_64_px() -> None:
+    row = _timm_row("efficientnet_b0", 224)
+    at_64, at_128 = 166.17 / 526.89, 264.97 / 526.89
+    at_96 = at_64 + (at_128 - at_64) * (96**2 - 64**2) / (128**2 - 64**2)
+    at_32 = serving.facts_from_model_name("efficientnet_b0", 32)
+    at_64_px = serving.facts_from_model_name("efficientnet_b0", 64)
+
+    assert serving.facts_from_model_name("efficientnet_b0", 96).reference_ms == pytest.approx(
+        row.ms_batch1_cpu * at_96 * _ANCHOR
+    )
+    assert at_32.reference_ms == at_64_px.reference_ms
+    assert at_32.multiply_adds is not None
+    assert at_64_px.multiply_adds is not None
+    assert at_32.multiply_adds < at_64_px.multiply_adds
+
+
+@pytest.mark.parametrize(
+    ("network", "size", "published"), [("resnet34", 64, 160), ("efficientnet_b3", 128, 288)]
+)
+def test_an_own_network_published_off_224_px_moves_down_by_its_share_at_both_sizes(
+    network: str, size: int, published: int
+) -> None:
+    """resnet34's nearest row is 160 px, read between 128 and 224 px on the curve;
+    efficientnet_b3's is 288 px, past the curve, where its share grows by pixel count."""
+    at_64, at_128 = 166.17 / 526.89, 264.97 / 526.89
+    share = {
+        64: at_64,
+        128: at_128,
+        160: at_128 + (1 - at_128) * (160**2 - 128**2) / (224**2 - 128**2),
+        288: (288 / 224) ** 2,
+    }
+    row = _timm_row(network, published)
+    facts = serving.facts_from_model_name(network, size)
+
+    assert facts.reference_ms == pytest.approx(
+        row.ms_batch1_cpu * share[size] / share[published] * _ANCHOR
+    )
+    assert facts.basis[0].endswith(
+        f"at {published} px, its time scaled to {size} px by the size curve of the networks "
+        "measured here"
+    )
+
+
+@pytest.mark.parametrize(
+    ("network", "size", "published", "usd", "moved"),
+    [
+        ("efficientnet_b0", 224, 224, 73.58, ""),
+        ("mobilenetv2_100", 224, 224, 36.79, ""),
+        ("vit_base_patch16_224", 224, 224, 220.75, ""),
+        (
+            "efficientnet_b0",
+            288,
+            256,
+            85.85,
+            " at 256 px, its time scaled to 288 px by pixel count",
+        ),
+        (
+            "efficientnet_b3",
+            256,
+            288,
+            110.38,
+            " at 288 px, its time scaled to 256 px by pixel count",
+        ),
+        ("resnet34", 176, 160, 73.58, " at 160 px, its time scaled to 176 px by pixel count"),
+    ],
+)
+def test_an_own_network_at_its_published_size_above_224_px_or_scaled_up_keeps_its_price(
+    network: str, size: int, published: int, usd: float, moved: str
+) -> None:
+    """Going up, pixel count grows a time faster than the curve does, so it stays."""
+    row = _timm_row(network, published)
+    facts = serving.facts_from_model_name(network, size)
+
+    assert facts.reference_ms == row.ms_batch1_cpu * (size / published) ** 2 * _ANCHOR
+    assert facts.basis[0] == (
+        f"{network} at {size} px, sized from timm's published table (shipped 2026-09-26){moved}"
+    )
+    profile = serving.profile(facts, 600_000, prices.load())
+    assert profile.chosen is not None
+    assert round(profile.chosen.usd_per_month, 2) == usd
+
+
+def test_with_no_size_curve_to_read_an_own_network_moves_by_pixel_count_and_says_so() -> None:
+    odd = CpuReference(
+        measured_on="a box",
+        backbone_ms={"resnet50": {"224": 49.83}, "resnet18": {"64": 6.87}},
+        tabular_ms={},
+    )
+    row = _timm_row("efficientnet_b0", 224)
+    facts = serving.facts_from_model_name("efficientnet_b0", 64, reference=odd)
+
+    assert serving._size_curve(odd) is None
+    assert facts.reference_ms == pytest.approx(row.ms_batch1_cpu * (64 / 224) ** 2 * _ANCHOR)
+    assert facts.basis[0].endswith(
+        "at 224 px, its time scaled to 64 px by pixel count, because the size curve of the "
+        "networks measured here could not be read"
+    )
+
+
+def test_with_no_anchor_an_own_networks_line_names_no_timm_time_it_scaled() -> None:
+    """With no resnet50 at 224 px to anchor timm's times, the time is resnet18's rate by
+    multiply-adds, so the line cannot say timm's time was moved along the curve."""
+    no_anchor = CpuReference(
+        measured_on="a box",
+        backbone_ms={"resnet18": {"64": 6.87, "128": 11.12, "224": 26.25}},
+        tabular_ms={},
+    )
+    facts = serving.facts_from_model_name("efficientnet_b0", 64, reference=no_anchor)
+    table = prices.load().model_copy(update={"cpu_reference": no_anchor})
+    capacity = serving.profile(facts, 1_000, table).basis[-1]
+
+    assert serving._size_curve(no_anchor) is not None
+    assert facts.reference_ms is None
+    assert facts.basis[0] == (
+        "efficientnet_b0 at 64 px, sized from timm's published table (shipped 2026-09-26)"
+    )
+    assert capacity.startswith("one request takes about 1.5 ms, scaled by multiply-adds from")
+
+
+@pytest.mark.parametrize(
+    ("backbone", "size", "usd", "line"),
+    [
+        ("resnet18", 64, 24.53, "about 6.9 ms, measured on"),
+        ("resnet18", 128, 24.53, "about 11.1 ms, measured on"),
+        ("resnet18", 224, 61.32, "about 26.3 ms, measured on"),
+        ("resnet50", 64, 36.79, "about 13.2 ms, measured on"),
+        ("resnet50", 128, 49.06, "about 21.7 ms, measured on"),
+        ("resnet50", 224, 110.38, "about 49.8 ms, measured on"),
+        ("convnext_tiny", 64, 343.39, "about 166.2 ms, measured on"),
+        ("convnext_tiny", 128, 383.98, "about 3.8 ms, scaled by multiply-adds"),
+        ("convnext_tiny", 224, 767.96, "about 11.7 ms, scaled by multiply-adds"),
+    ],
+)
+def test_the_three_networks_fit_trains_keep_their_prices_to_the_cent(
+    backbone: str, size: int, usd: float, line: str
+) -> None:
+    facts = serving.facts_from_recipe({"backbone": backbone, "image_size": size})
+    profile = serving.profile(facts, 600_000, prices.load())
+
+    assert profile.chosen is not None
+    assert round(profile.chosen.usd_per_month, 2) == usd
+    assert profile.basis[0] == f"{backbone} at {size} px"
+    assert profile.basis[-1].startswith(f"one request takes {line}")
 
 
 # ─── what review found, kept out for good ────────────────────────────────

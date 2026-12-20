@@ -152,7 +152,8 @@ def facts_from_recipe(recipe: Mapping[str, Any]) -> ServingFacts:
         why = "the winner left no recipe to price"
         return ServingFacts(family="vision", backbone="none", basis=[why], unpriced_because=why)
     if recipe.get("model"):
-        # The agent's own network: timm's table sizes it when the name is there.
+        # The agent's own network: as fit() prices it when fit() trains it, else from
+        # timm's table when the name is there.
         name = str(recipe["model"])
         sized = facts_from_model_name(name, int(recipe.get("image_size") or REFERENCE_SIZE))
         if sized.unpriced_because:
@@ -226,28 +227,38 @@ def _megabytes(size: int) -> str:
 def facts_from_model_name(
     name: str, image_size: int, *, reference: CpuReference | None = None
 ) -> ServingFacts:
-    """A network the Researcher names, sized from timm's published batch-1 table: weights,
-    multiply-adds, and a CPU latency scaled from timm's measurement relative to resnet50
-    measured on the reference box. timm measured with torch.compile and a plain
+    """A network the Researcher names. One that `fit()` trains is priced as `fit()` prices
+    it, so a network has one price whoever writes it. Any other is sized from timm's
+    published batch-1 table: weights, multiply-adds, and a CPU latency scaled from timm's
+    measurement relative to resnet50 measured on the reference box, then moved to this
+    size by `_time_moved`. timm measured with torch.compile and a plain
     `load().predict()` runs eager, so the basis says a plain deployment can be slower."""
     from iterate.core import prices
 
-    sizes, source = prices.timm_sizes()
     plain = name.lower()
     for prefix in ("hf-hub:timm/", "hf_hub:timm/", "timm/", "timm_", "torchvision.models."):
         plain = plain.removeprefix(prefix)
     # A pretrained tag (`resnet50.a1_in1k`) names weights, not a different network.
     plain = plain.split(".")[0]
+    if plain in BACKBONE_SIZES:
+        facts = facts_from_recipe({"backbone": plain, "image_size": image_size})
+        facts.basis[0] += f", priced as fit()'s {plain} is"
+        return facts
+    sizes, source = prices.timm_sizes()
     rows = sizes.get(plain)
     if not rows:
         why = f"{name} is not in timm's published table, so its size is not known"
         return ServingFacts(family="vision", backbone=name, basis=[why], unpriced_because=why)
     row = min(rows, key=lambda r: abs(r.img_size - image_size))
-    scale = (image_size / row.img_size) ** 2
     weights = int(row.param_count_m * 1e6)
-    macs = int(row.gmacs * 1e9 * scale)
-    anchor = _timm_anchor(sizes, reference)
-    reference_ms = row.ms_batch1_cpu * scale * anchor if anchor else None
+    macs = int(row.gmacs * 1e9 * (image_size / row.img_size) ** 2)
+    ref = reference or prices.shipped().cpu_reference
+    anchor = _timm_anchor(sizes, ref)
+    moved, how = _time_moved(ref, row.img_size, image_size)
+    reference_ms = row.ms_batch1_cpu * moved * anchor if anchor else None
+    sized = f"sized from timm's published table ({source.kind} {source.date})"
+    if how and reference_ms is not None:
+        sized += f" at {row.img_size} px, its time scaled to {image_size} px {how}"
     return ServingFacts(
         family="vision",
         backbone=plain,
@@ -256,12 +267,54 @@ def facts_from_model_name(
         multiply_adds=macs,
         reference_ms=reference_ms,
         basis=[
-            f"{plain} at {image_size} px, sized from timm's published table "
-            f"({source.kind} {source.date})",
+            f"{plain} at {image_size} px, {sized}",
             f"{weights / 1e6:.1f}M weights ({_megabytes(weights * FLOAT_BYTES)}), "
             f"{macs / 1e9:.2f} billion multiply-adds an image",
         ],
     )
+
+
+def _time_moved(ref: CpuReference, published: int, size: int) -> tuple[float, str]:
+    """What moving timm's time from its published size to this one multiplies it by, and
+    how, in words: down to a size under 224 px by the size curve, which keeps more of the
+    time than pixel count does; up, or above 224 px, by pixel count, the dearer there."""
+    if size == published:
+        return 1.0, ""
+    pixels = (size / published) ** 2
+    if size > published or size >= REFERENCE_SIZE:
+        return pixels, "by pixel count"
+    curve = _size_curve(ref)
+    if curve is None:
+        return pixels, (
+            "by pixel count, because the size curve of the networks measured here could not be read"
+        )
+    return (
+        _on_curve(curve, size) / _on_curve(curve, published),
+        "by the size curve of the networks measured here",
+    )
+
+
+def _size_curve(ref: CpuReference) -> dict[str, float] | None:
+    """At each size measured under 224 px, the largest share of its 224 px time any
+    measured network took there, so the curve errs dear; None when no network was
+    measured both at 224 px and under it."""
+    curve: dict[str, float] = {}
+    for table in ref.backbone_ms.values():
+        full = table.get(str(REFERENCE_SIZE))
+        if full is None:
+            continue
+        for size, ms in table.items():
+            if int(size) < REFERENCE_SIZE:
+                curve[size] = max(curve.get(size, 0.0), ms / full)
+    return {**curve, str(REFERENCE_SIZE): 1.0} if curve else None
+
+
+def _on_curve(curve: Mapping[str, float], size: int) -> float:
+    """The share of 224 px time at `size`: held under the smallest size measured, read
+    between sizes as `_interpolate` reads a measured table, by pixel count above 224 px."""
+    smallest = min(int(measured) for measured in curve)
+    # `_interpolate` only takes ratios of its multiply-adds, so any count serves.
+    return _interpolate(curve, 1, max(size, smallest))
 
 
 def _timm_anchor(
