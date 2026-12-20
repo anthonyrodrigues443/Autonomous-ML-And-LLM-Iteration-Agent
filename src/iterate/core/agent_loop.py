@@ -382,6 +382,10 @@ def run_supervised(
                         extra["this_run"] = list(current_run)
                         if last_findings is not None:
                             extra["known_findings"] = last_findings.render()
+                    elif family == "prompt":
+                        # Memory can hold an earlier run under the same name, and the
+                        # dead-lever guard counts this run's losses alone.
+                        extra["this_run"] = list(current_run)
                     # Memory already holds every recorded experiment (line below records each
                     # one) — adding current_run would feed this run's experiments in twice.
                     decide = partial(

@@ -11,6 +11,7 @@ from iterate.schemas.experiment import Candidate, Experiment, ExperimentResult, 
 from iterate.schemas.llm import ChatResponse, Message, ToolCall
 
 if TYPE_CHECKING:
+    from iterate.core.supervisor import SupervisorDecision
     from iterate.schemas.llm import ToolSpec
 
 
@@ -1635,3 +1636,334 @@ def test_the_loops_own_best_settles_the_dead_ends() -> None:
     # Above the loop's best it lost to no one: the stored 0.75 is not the ruler.
     assert "a shorter system prompt" in _dead_ends([fewer, between])
     assert "a shorter system prompt" not in _dead_ends([fewer, between], banked)
+
+
+# ─── the prompt dead-lever guard (v0.7 Day 13c) ──────────────────────────────
+
+
+def _prompt_try(
+    brief: str, score: float | None, metric: str = "f1", sense: str = "maximize"
+) -> Experiment:
+    """A prompt session as the loop stores it: the grounded brief, and its holdout
+    score, or a failed session when the score is None."""
+    result = (
+        ExperimentResult(experiment_id="p", error="the session died")
+        if score is None
+        else ExperimentResult(
+            experiment_id="p",
+            metrics=Metrics(values={metric: score}, primary=metric, direction=sense),
+        )
+    )
+    return Experiment(
+        candidate=Candidate(description=brief[6:40], changes={"code": "x"}, rationale="r"),
+        target="prompt",
+        hypothesis=f"so far: best {metric}=0.8000 via 'x'. {brief}",
+        status="failed" if score is None else "completed",
+        result=result,
+    )
+
+
+_READ = "next: read-the-mistakes: rank the baseline on SAMPLE and print the rows it got wrong."
+_FEW_SHOT = "next: few-shot: add three examples of quoted insults from EXAMPLES."
+_RULE = "next: decision-rule: state the rule the correct answers imply."
+
+
+def _prompt_decide(
+    run: list[Experiment],
+    best: Experiment | None,
+    *briefs: str,
+    family: str = "prompt",
+    metric: str = "f1",
+    baseline: ExperimentResult | None = None,
+) -> tuple[SupervisorDecision, _FakeLLM]:
+    """One decision of a prompt run whose session briefs ``briefs`` in turn, each titled
+    with the class it names."""
+    fake = _FakeLLM([_plan(False, brief.split(":")[1].strip(), brief) for brief in briefs])
+    decision = Supervisor(fake, metric=metric, family=family).decide(
+        data_summary="d",
+        baseline=baseline or _baseline(),
+        history=run,
+        carried_best=best,
+        this_run=run,
+    )
+    return decision, fake
+
+
+def test_a_prompt_class_that_lost_twice_running_is_nudged_off_a_third_brief() -> None:
+    """The ladder's PIVOT rule as a guard: the last two sessions briefed the same class
+    and neither beat the best, so a third brief of it is sent back once."""
+    best = _prompt_try(_READ, 0.80)
+    first = _prompt_try("next: few-shot: add three examples of sarcasm.", 0.78)
+    second = _prompt_try("next: few-shot: swap in six harder examples.", 0.77)
+    decision, fake = _prompt_decide([best, first], best, _FEW_SHOT)
+    assert decision.title == "few-shot"  # one loss is not two
+    assert len(fake.calls) == 1
+    decision, fake = _prompt_decide([best, first, second], best, _FEW_SHOT, _RULE)
+    assert decision.title == "decision-rule"
+    assert len(fake.calls) == 2
+    nudge = fake.calls[1][-1].content or ""
+    assert "'few-shot' lost twice running this run: f1 0.7800 then 0.7700" in nudge
+    assert "the best is 0.8000" in nudge
+    assert "PIVOT" in nudge
+    failed = _prompt_try("next: few-shot: swap in six harder examples.", None)
+    decision, fake = _prompt_decide([best, first, failed], best, _FEW_SHOT, _RULE)
+    assert decision.title == "decision-rule"  # a failed session did not beat the best either
+    assert "f1 0.7800 then failed" in (fake.calls[1][-1].content or "")
+
+
+def test_a_prompt_class_that_won_this_run_is_never_refused() -> None:
+    """Refining the class the best holds stays open, and so does a class that set the
+    best once and was overtaken. The same two losses from a class that never set it are
+    sent back."""
+    read = _prompt_try(_READ, 0.80)
+    won = _prompt_try("next: few-shot: add three examples of sarcasm.", 0.84)
+    lost = _prompt_try("next: few-shot: swap in six harder examples.", 0.83)
+    decision, fake = _prompt_decide([read, won, lost], won, _FEW_SHOT)
+    assert decision.title == "few-shot"
+    assert len(fake.calls) == 1
+    rule = _prompt_try(_RULE, 0.86)
+    again = _prompt_try("next: few-shot: add one example per label.", 0.82)
+    decision, fake = _prompt_decide([read, won, rule, lost, again], rule, _FEW_SHOT)
+    assert decision.title == "few-shot"
+    assert len(fake.calls) == 1
+    never = _prompt_try("next: few-shot: add three examples of sarcasm.", 0.79)
+    decision, fake = _prompt_decide([read, never, rule, lost, again], rule, _FEW_SHOT, _RULE)
+    assert decision.title == "decision-rule"
+    assert len(fake.calls) == 2
+    # A pass the provider left records out of can store a higher score than the loop's
+    # best and still have lost to it; the class the best holds stays open all the same.
+    fewer = _prompt_try(_RULE, 0.88)
+    held = _prompt_try("next: few-shot: add three examples of sarcasm.", 0.84)
+    decision, fake = _prompt_decide([read, fewer, held, lost], held, _FEW_SHOT)
+    assert decision.title == "few-shot"
+    assert len(fake.calls) == 1
+
+
+def test_on_a_lower_is_better_prompt_metric_a_lower_score_is_the_win() -> None:
+    baseline = ExperimentResult(
+        experiment_id="b",
+        metrics=Metrics(values={"mae": 0.90}, primary="mae", direction="minimize"),
+    )
+
+    def mae(brief: str, score: float) -> Experiment:
+        return _prompt_try(brief, score, metric="mae", sense="minimize")
+
+    read, rule = mae(_READ, 0.80), mae(_RULE, 0.60)
+    won = mae("next: few-shot: add three examples spanning the range.", 0.70)
+    lost = mae("next: few-shot: add six examples near the ends.", 0.75)
+    again = mae("next: few-shot: add one example per point.", 0.72)
+    decision, fake = _prompt_decide(
+        [read, won, rule, lost, again], rule, _FEW_SHOT, metric="mae", baseline=baseline
+    )
+    assert decision.title == "few-shot"  # it set the best once, at 0.70
+    assert len(fake.calls) == 1
+    never = mae("next: few-shot: add three examples spanning the range.", 0.85)
+    _, fake = _prompt_decide(
+        [read, never, rule, lost, again], rule, _FEW_SHOT, _RULE, metric="mae", baseline=baseline
+    )
+    assert "mae 0.7500 then 0.7200, and the best is 0.6000" in (fake.calls[1][-1].content or "")
+
+
+def test_the_prompt_dead_lever_guard_never_runs_on_a_table_or_image_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from iterate.core import supervisor as sup
+
+    run = [
+        _prompt_try(_READ, 0.80),
+        _prompt_try("next: few-shot: add three examples of sarcasm.", 0.78),
+        _prompt_try("next: few-shot: swap in six harder examples.", 0.77),
+    ]
+    _, fake = _prompt_decide(run, run[0], _FEW_SHOT, _RULE)
+    assert len(fake.calls) == 2  # a prompt run sends the third brief back
+
+    def boom(*_: object, **__: object) -> str | None:
+        raise AssertionError("the dead-lever guard reads a prompt run's classes only")
+
+    monkeypatch.setattr(sup, "_prompt_dead_lever_reason", boom)
+    decision, fake = _prompt_decide(run, run[0], _FEW_SHOT, family="tabular")
+    assert decision.title == "few-shot"
+    assert len(fake.calls) == 1
+    image = _FakeLLM([_plan(False, "few-shot", _FEW_SHOT), _plan(False, "few-shot", _FEW_SHOT)])
+    Supervisor(image, metric="f1", family="vision").decide(
+        data_summary="120 rows", baseline=_baseline(), history=[]
+    )
+
+
+def test_a_dead_prompt_class_briefed_again_falls_back_to_a_class_never_briefed() -> None:
+    hard = _prompt_try("next: define-the-hard-case: quoting abuse to condemn it is fine.", 0.80)
+    first = _prompt_try("next: few-shot: add three examples of sarcasm.", 0.78)
+    second = _prompt_try("next: few-shot: swap in six harder examples.", 0.77)
+    decision, fake = _prompt_decide([hard, first, second], hard, _FEW_SHOT, _FEW_SHOT)
+    assert len(fake.calls) == 2
+    assert decision.title == "untried move: output-discipline"
+    assert "next: output-discipline:" in decision.brief
+    assert decision.brief.startswith("so far:")
+
+
+def test_the_dead_lever_guard_counts_this_runs_sessions_only() -> None:
+    """Memory can hold an earlier run under the same name, and its losses are not this
+    run's."""
+    earlier = [
+        _prompt_try(_READ, 0.80),
+        _prompt_try("next: few-shot: add three examples of sarcasm.", 0.78),
+        _prompt_try("next: few-shot: swap in six harder examples.", 0.77),
+    ]
+    fake = _FakeLLM([_plan(False, "few-shot", _FEW_SHOT), _plan(False, "few-shot", _FEW_SHOT)])
+    decision = Supervisor(fake, metric="f1", family="prompt").decide(
+        data_summary="d",
+        baseline=_baseline(),
+        history=earlier,
+        carried_best=earlier[0],
+        this_run=[],
+    )
+    assert decision.title == "few-shot"
+    assert len(fake.calls) == 1
+    fake = _FakeLLM([_plan(False, "few-shot", _FEW_SHOT), _plan(False, "few-shot", _FEW_SHOT)])
+    Supervisor(fake, metric="f1", family="prompt").decide(
+        data_summary="d", baseline=_baseline(), history=earlier, carried_best=earlier[0]
+    )
+    assert len(fake.calls) == 2  # the same rows read as this run send it back
+
+
+def test_the_guard_is_quiet_while_no_session_has_beaten_the_baseline() -> None:
+    """The v0.5 irony run of 2026-09-08 (run b220457a): two define-the-hard-case briefs
+    lost to the baseline and the third set the run's best. With no best yet there is
+    nothing to lose to, so the third brief goes through; once a session has set a best,
+    the same two losses send it back."""
+    baseline = ExperimentResult(
+        experiment_id="b",
+        metrics=Metrics(values={"f1": 0.7652}, primary="f1", direction="maximize"),
+    )
+    hard = "next: define-the-hard-case: say that mock-praise is ironic and frustration is not."
+    first = _prompt_try("next: define-the-hard-case: name mock-praise as irony.", 0.7442)
+    second = _prompt_try("next: define-the-hard-case: set mock-praise against frustration.", 0.7287)
+    decision, fake = _prompt_decide([first, second], None, hard, baseline=baseline)
+    assert decision.title == "define-the-hard-case"
+    assert len(fake.calls) == 1
+    read = _prompt_try(_READ, 0.7700)
+    _, fake = _prompt_decide([read, first, second], read, hard, _RULE, baseline=baseline)
+    assert len(fake.calls) == 2
+
+
+def test_a_switch_between_two_prompt_losses_does_not_reset_them() -> None:
+    """After sessions with no gain the loop may ask the best prompt at another pair. The
+    switch briefs nothing, so the losses on either side of it are still two in a row."""
+    best = _prompt_try(_READ, 0.80)
+    first = _prompt_try("next: few-shot: add three examples of sarcasm.", 0.78)
+    switch = _prompt_try("the prompt from iteration 1, unchanged, asked at b in place of a", 0.79)
+    switch.candidate.changes["switch"] = {"outcome": "stayed"}
+    second = _prompt_try("next: few-shot: swap in six harder examples.", 0.77)
+    decision, fake = _prompt_decide([best, first, switch, second], best, _FEW_SHOT, _RULE)
+    assert decision.title == "decision-rule"
+    assert len(fake.calls) == 2
+
+
+def test_a_switch_that_won_is_the_bar_the_sessions_after_it_lose_to() -> None:
+    """A switch that won moves the best to another pair. Two sessions there that score
+    above the old pair's best and below the switch's lost twice running. One that stayed
+    moved nothing, whatever it scored over the whole holdout."""
+    read = _prompt_try(_READ, 0.75)
+    switch = _prompt_try("the prompt from iteration 1, unchanged, asked at b in place of a", 0.85)
+    switch.candidate.changes["switch"] = {"outcome": "switched"}
+    first = _prompt_try("next: few-shot: add three examples of sarcasm.", 0.80)
+    second = _prompt_try("next: few-shot: swap in six harder examples.", 0.82)
+    decision, fake = _prompt_decide([read, switch, first, second], switch, _FEW_SHOT, _RULE)
+    assert decision.title == "decision-rule"
+    assert "f1 0.8000 then 0.8200, and the best is 0.8500" in (fake.calls[1][-1].content or "")
+    stayed = _prompt_try("the prompt from iteration 1, unchanged, asked at b in place of a", 0.90)
+    stayed.candidate.changes["switch"] = {"outcome": "stayed"}
+    rule = _prompt_try(_RULE, 0.83)
+    third = _prompt_try("next: few-shot: add one example per label.", 0.81)
+    run = [read, stayed, first, rule, second, third]
+    decision, fake = _prompt_decide(run, rule, _FEW_SHOT, _RULE)
+    assert decision.title == "few-shot"  # it set the best at 0.80
+    assert len(fake.calls) == 1
+
+
+def test_a_pass_weighed_on_the_records_both_answered_is_judged_as_the_loop_judged_it() -> None:
+    """A pass the provider left records out of stores its score over the records it got,
+    and the loop weighs it against the best on the records both answered. A class that
+    won there with a lower stored score is never refused, and one that lost there with a
+    higher stored score is refused after two more losses."""
+    read = _prompt_try(_READ, 0.80)
+    won = _prompt_try("next: few-shot: add three examples of sarcasm.", 0.79)
+    won.candidate.changes["compared_on_common_records"] = [0.82, 0.80]
+    role = _prompt_try("next: role-framing: answer as a moderator who knows sarcasm.", 0.85)
+    lost = [_prompt_try("next: few-shot: swap in six harder examples.", s) for s in (0.83, 0.84)]
+    decision, fake = _prompt_decide([read, won, role, *lost], role, _FEW_SHOT, _RULE)
+    assert decision.title == "few-shot"
+    assert len(fake.calls) == 1
+    fewer = _prompt_try(_RULE, 0.88)
+    fewer.candidate.changes["compared_on_common_records"] = [0.79, 0.80]
+    again = [_prompt_try("next: decision-rule: name the rule for quotes.", s) for s in (0.83, 0.84)]
+    decision, fake = _prompt_decide([read, fewer, role, *again], role, _RULE, _FEW_SHOT)
+    assert decision.title == "few-shot"
+    assert "'decision-rule' lost twice running this run: f1 0.8300 then 0.8400" in (
+        fake.calls[1][-1].content or ""
+    )
+
+
+# The STS-B run of 2026-08-11 (run 5e1d7916 in the stored memory.db): pearson, a 0.8690
+# baseline, and each session's "next:" slot as recorded, with its holdout score.
+_STSB = (
+    (
+        "next: read-the-errors: measure the baseline on a sample of training rows and print "
+        "the biggest over- and under-estimates next to their true values.",
+        0.9222,
+    ),
+    (
+        "next: describe-the-scale: The target range is 0-5; define what a 0 (completely "
+        "different), a 2.5 (partially similar), and a 5 (identical) mean in terms of "
+        "actions/objects to ensure the model doesn't invent its own scale.",
+        0.9201,
+    ),
+    (
+        "next: describe-the-scale: the errors are spread across the range (e.g., 3.5 vs 4.0, "
+        "1.0 vs 3.5), so define what 0, 2.5, and 5 mean in terms of action/object overlap to "
+        "ground the model's internal scale.",
+        0.9165,
+    ),
+    (
+        "next: describe-the-scale: The model over-scores cases with shared actions but "
+        "different objects (e.g., 'cutting flowers' vs 'cutting broccoli') as 4.0 instead of "
+        "~1.0; define what a 5.0 represents versus a 3.0 to clarify the impact of object "
+        "identity on the score.",
+        0.9211,
+    ),
+)
+
+
+def test_the_recorded_stsb_run_is_stopped_once_two_scale_briefs_have_lost() -> None:
+    """Carry-in 4's replay. Iterations 2 to 4 all briefed describe-the-scale and all three
+    scored below iteration 1. The guard is quiet on the briefs of iterations 2 and 3, sends
+    back the one of iteration 4, and when the model repeats it the harness briefs a prompt
+    class the run never tried."""
+    from iterate.core.supervisor import _PROMPT_MOVES
+
+    run = [_prompt_try(brief, score, metric="pearson") for brief, score in _STSB]
+    baseline = ExperimentResult(
+        experiment_id="b",
+        metrics=Metrics(values={"pearson": 0.8690}, primary="pearson", direction="maximize"),
+    )
+    calls = []
+    for iteration in (2, 3, 4):
+        brief = _STSB[iteration - 1][0]
+        decision, fake = _prompt_decide(
+            run[: iteration - 1],
+            run[0],
+            brief,
+            brief,
+            family="prompt_scoring",
+            metric="pearson",
+            baseline=baseline,
+        )
+        calls.append(len(fake.calls))
+    assert calls == [1, 1, 2]
+    nudge = fake.calls[1][-1].content or ""
+    assert (
+        "'describe-the-scale' lost twice running this run: pearson 0.9201 then 0.9165, "
+        "and the best is 0.9222"
+    ) in nudge
+    assert decision.title.removeprefix("untried move: ") in _PROMPT_MOVES
+    assert "describe-the-scale" not in decision.brief.split("next:", 1)[1]
