@@ -1017,9 +1017,9 @@ def test_refining_the_winning_technique_is_not_blocked_by_the_lost_guard() -> No
     assert len(fake.calls) == 1
 
 
-def _rmse_experiment(desc: str, score: float, hypothesis: str = "h") -> Experiment:
+def _rmse_experiment(desc: str, score: float, hypothesis: str = "h", code: str = "x") -> Experiment:
     return Experiment(
-        candidate=Candidate(description=desc, changes={"code": "x"}, rationale="r"),
+        candidate=Candidate(description=desc, changes={"code": code}, rationale="r"),
         target="t",
         hypothesis=hypothesis,
         status="completed",
@@ -1075,6 +1075,143 @@ def test_an_rmse_run_refuses_a_rebrief_of_the_technique_that_lost() -> None:
     sent = "\n".join(m.content or "" for m in fake.calls[1])
     assert "already measured this run" in sent
     assert "4.9000" in sent
+
+
+_BOOSTING_HYPOTHESIS = (
+    "so far: x. next: model-swap: swap the estimator for GradientBoostingRegressor."
+)
+_BOOSTING_REBRIEF = (
+    "next: model-swap: keep GradientBoostingRegressor and raise n_estimators to 600."
+)
+
+
+def test_a_technique_the_best_itself_submitted_is_not_refused_as_a_lost_one() -> None:
+    lost = _rmse_experiment(
+        "gb", 318.33, _BOOSTING_HYPOTHESIS, "model = GradientBoostingRegressor().fit(Xa, ya)"
+    )
+    best = _rmse_experiment(
+        "gb tuned", 298.23, code="model = GradientBoostingRegressor(n_estimators=300).fit(Xa, ya)"
+    )
+    fake = _FakeLLM(
+        [
+            _plan(False, "more trees", _BOOSTING_REBRIEF),
+            _plan(False, "enc", "next: categorical-encoding: frequency-encode the brand column."),
+        ]
+    )
+    baseline = ExperimentResult(
+        experiment_id="b",
+        metrics=Metrics(values={"rmse": 411.89}, primary="rmse", direction="minimize"),
+    )
+    d = Supervisor(fake, metric="rmse").decide(
+        data_summary="d", baseline=baseline, history=[lost, best], carried_best=best
+    )
+    assert d.title == "more trees"
+    assert len(fake.calls) == 1
+
+
+def test_a_lost_technique_the_best_only_probed_is_still_refused() -> None:
+    from iterate.core.supervisor import _recommissions_a_measured_lost_technique
+
+    best = _rmse_experiment(
+        "gb",
+        4.10,
+        code=(
+            "probe = RandomForestRegressor(n_estimators=50).fit(Xa, ya)\n"
+            "model = GradientBoostingRegressor(n_estimators=300)\n"
+            "model.fit(Xa, ya)\n"
+            "preds = model.predict(Xh)\n"
+        ),
+    )
+    lost = _rmse_experiment("rf", 4.90, _FOREST_HYPOTHESIS)
+    reason = _recommissions_a_measured_lost_technique(_FOREST_REBRIEF, [best, lost], best)
+    assert reason is not None
+    assert "'randomforest'" in reason
+
+
+_LAPTOP_BEST = (
+    'ct = ColumnTransformer([("cat", OneHotEncoder(handle_unknown="ignore"), cats)])\n'
+    "model = make_pipeline(ct, GradientBoostingRegressor(n_estimators=300))\n"
+    "model.fit(Xa, ya)\n"
+    'pd.DataFrame({"pred": model.predict(Xh)}).to_csv("predictions.csv", index=False)\n'
+)
+
+
+def test_an_encoder_the_best_submitted_is_not_refused_as_a_lost_one() -> None:
+    from iterate.core.supervisor import _recommissions_a_measured_lost_technique
+
+    lost = _rmse_experiment(
+        "ohe", 426.74, "so far: x. next: categorical-encoding: one-hot with OneHotEncoder."
+    )
+    best = _rmse_experiment("gb", 298.23, code=_LAPTOP_BEST)
+    brief = "next: categorical-encoding: keep the OneHotEncoder and set min_frequency=20."
+    assert _recommissions_a_measured_lost_technique(brief, [lost, best], best) is None
+
+
+def test_a_lost_technique_probed_beside_the_submission_is_still_refused() -> None:
+    from iterate.core.supervisor import _recommissions_a_measured_lost_technique
+
+    probe = "probe = RandomForestRegressor(n_estimators=50).fit(Xa, ya)\n"
+    best = _rmse_experiment("gb", 4.10, code=probe + _LAPTOP_BEST)
+    lost = _rmse_experiment("rf", 4.90, _FOREST_HYPOTHESIS)
+    reason = _recommissions_a_measured_lost_technique(_FOREST_REBRIEF, [best, lost], best)
+    assert reason is not None
+    assert "'randomforest'" in reason
+
+
+def test_a_closing_print_does_not_hide_the_encoder_the_best_submitted() -> None:
+    from iterate.core.supervisor import _recommissions_a_measured_lost_technique
+
+    lost = _rmse_experiment(
+        "ohe", 426.74, "so far: x. next: categorical-encoding: one-hot with OneHotEncoder."
+    )
+    code = _LAPTOP_BEST + 'print("Predictions saved to predictions.csv")\n'
+    best = _rmse_experiment("gb", 298.23, code=code)
+    brief = "next: categorical-encoding: keep the OneHotEncoder and set min_frequency=20."
+    assert _recommissions_a_measured_lost_technique(brief, [lost, best], best) is None
+
+
+def test_a_probe_whose_variable_is_named_predictions_is_not_held() -> None:
+    from iterate.core.supervisor import _recommissions_a_measured_lost_technique
+
+    probe = (
+        "probe = RandomForestRegressor(n_estimators=50).fit(Xa, ya)\n"
+        "predictions = probe.predict(Xv)\n"
+    )
+    best = _rmse_experiment("gb", 4.10, code=probe + _LAPTOP_BEST)
+    lost = _rmse_experiment("rf", 4.90, _FOREST_HYPOTHESIS)
+    reason = _recommissions_a_measured_lost_technique(_FOREST_REBRIEF, [best, lost], best)
+    assert reason is not None
+    assert "'randomforest'" in reason
+
+
+def test_plain_words_in_a_prompt_brief_do_not_trip_the_lost_guard() -> None:
+    from iterate.core.supervisor import _recommissions_a_measured_lost_technique
+
+    best = _scored_experiment("irony cues", 0.7845, "x")
+    lost = Experiment(
+        candidate=Candidate(description="examples", changes={"code": "x"}, rationale="r"),
+        target="t",
+        hypothesis="so far: x. next: add two demonstrations of ironic exaggeration.",
+        status="completed",
+        result=ExperimentResult(
+            experiment_id="l",
+            metrics=Metrics(values={"f1": 0.7778}, primary="f1", direction="maximize"),
+        ),
+    )
+    brief = "next: name exaggeration as the plainest sign of irony."
+    reason = _recommissions_a_measured_lost_technique(brief, [best, lost], best)
+    assert reason is not None
+    assert "'ratio'" in reason
+    for family in ("prompt", "prompt_scoring"):
+        fake = _FakeLLM([
+            _plan(False, "exaggeration", brief),
+            _plan(False, "literal", "next: ask for the literal meaning before the label."),
+        ])
+        d = Supervisor(fake, metric="f1", family=family).decide(
+            data_summary="d", baseline=_baseline(), history=[best, lost], carried_best=best
+        )
+        assert d.title == "exaggeration", family
+        assert len(fake.calls) == 1, family
 
 
 def test_a_move_claiming_a_phantom_best_score_is_rejected() -> None:

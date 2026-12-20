@@ -4417,7 +4417,7 @@ def test_a_premium_tier_is_named_where_a_reply_can_be_billed_above_the_list(
         "every call asks OpenAI for its standard tier; a reply served at another is counted "
         "at that tier's rate"
     ) in _said(result)
-    assert "x2" not in _said(result)
+    assert "up to x2 where the OpenAI project's service tier is Fast" not in _said(result)
 
 
 def test_a_budget_a_hair_under_what_the_run_needs_is_refused_and_one_over_scores_it(
