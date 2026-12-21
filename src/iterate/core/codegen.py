@@ -1524,8 +1524,11 @@ def score_predictions(
 
         # A record the provider never answered is left out of the score, and kept in
         # order so another pass can be compared on the records both got an answer for.
+        # That comparison reads a marker exactly, so one a cell wrote with spaces around
+        # it is stored without them.
+        preds = [p.strip() if p.strip() in (NO_REPLY, UNPARSEABLE) else p for p in preds]
         artifacts[ANSWERS_JSON] = json.dumps(preds)
-        kept = [i for i, p in enumerate(preds) if p.strip() != NO_REPLY]
+        kept = [i for i, p in enumerate(preds) if p != NO_REPLY]
         if (expected - len(kept)) * 5 > expected:
             return _failed(
                 experiment_id,
@@ -1533,7 +1536,7 @@ def score_predictions(
                 "more than one in five is too many to score",
             )
         # As the host does: every record unusable is a broken pass, not a score of 0.
-        if all(preds[i].strip() == UNPARSEABLE for i in kept):
+        if all(preds[i] == UNPARSEABLE for i in kept):
             return _failed(experiment_id, "every record came back unusable")
         if len(kept) < expected:
             preds, truth = [preds[i] for i in kept], truth.iloc[kept]

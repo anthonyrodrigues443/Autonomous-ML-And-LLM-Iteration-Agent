@@ -160,6 +160,83 @@ def test_a_file_written_as_plain_lines_reads_as_before() -> None:
     assert codegen.prediction_rows('"a\nb\nc', expected=3) == ['"a', "b", "c"]
 
 
+def test_line_ends_after_the_last_row_are_not_rows(tmp_path: Path) -> None:
+    """However many line ends a writer left after the last row, they go, on the reader,
+    the scorer and the finish check."""
+    assert codegen.prediction_rows("a\nb\n\n\n", expected=2) == ["a", "b"]
+    assert codegen.prediction_rows(_written(_ANSWERS).decode() + "\r\n", expected=4) == _ANSWERS
+    ds = _dataset(tmp_path, ["a", "b"])
+    truth = [str(t) for t in ds.test_target]
+
+    for blob in (("\n".join(truth) + "\n\n\n").encode(), _written(truth) + b"\r\n"):
+        result = codegen.score_predictions(ds, blob, metric="accuracy", experiment_id="e")
+        assert result.error is None
+        assert result.metrics is not None
+        assert result.metrics.primary_value == pytest.approx(1.0)
+        assert _validate_predictions(blob, ds.n_test) is None
+
+
+def test_a_marker_with_spaces_around_it_is_a_marker_and_a_file_of_spaces_is_empty(
+    tmp_path: Path,
+) -> None:
+    """A never-answered or unusable marker a cell wrote with spaces around it is found,
+    and stored as the marker; only the empty-file check reads the text stripped."""
+    ds = _dataset(tmp_path, ["a", "b"])
+    n = ds.n_test
+    truth = [str(t) for t in ds.test_target]
+    marked = "\n".join([" __no_reply__ ", *truth[1:]]).encode()
+
+    result = codegen.score_predictions(
+        ds, marked, metric="accuracy", experiment_id="e", open_vocabulary=True
+    )
+
+    assert result.metrics is not None
+    assert result.metrics.n_samples == n - 1
+    assert result.metrics.primary_value == pytest.approx(1.0)
+    assert json.loads(result.artifacts[codegen.ANSWERS_JSON]) == ["__no_reply__", *truth[1:]]
+    assert "1 records as never answered" in str(
+        codegen.unreported_no_reply(b'{"no_reply_rows": []}', marked)
+    )
+    unusable = "\n".join([" __unparseable__"] * n).encode()
+    assert "every record came back unusable" in str(
+        codegen.score_predictions(
+            ds, unusable, metric="accuracy", experiment_id="e", open_vocabulary=True
+        ).error
+    )
+    for blob in (b"  \n", b"\n\n"):
+        empty = codegen.score_predictions(ds, blob, metric="accuracy", experiment_id="e")
+        assert "predictions file was empty" in str(empty.error)
+        assert _validate_predictions(blob, n) == "predictions.csv is empty"
+
+
+def test_a_marker_a_cell_wrote_with_spaces_is_compared_as_the_marker(tmp_path: Path) -> None:
+    """On a number to predict, a pass is weighed against a bar that left a record
+    unanswered on the records both answered. A marker a cell wrote with spaces around
+    it is read there as the scorer reads it: unusable is the training median, not a
+    number that cannot be read, and never answered is left out."""
+    path = tmp_path / "numbers.csv"
+    path.write_text("text,y\n" + "".join(f"q {i},{i * 0.5}\n" for i in range(60)))
+    ds = load_csv(path, target="y")
+    truth = [str(t) for t in ds.test_target]
+    target = PromptTarget(
+        ds, metric="rmse", task=TASK, target_backend="ollama", target_model=MODEL, run=None
+    )
+
+    def judged(answers: list[str]) -> Any:
+        return codegen.score_predictions(
+            ds, _written(answers), metric="rmse", experiment_id="e", open_vocabulary=True
+        )
+
+    mine = judged([truth[0], " __unparseable__", *truth[2:]])
+    assert json.loads(mine.artifacts[codegen.ANSWERS_JSON])[1] == "__unparseable__"
+    for marker in ("__no_reply__", " __no_reply__ "):
+        bar = judged([marker, *truth[1:]])
+        pair = target.paired_scores(mine, bar)
+        assert pair is not None
+        assert pair[0] > 0.0
+        assert pair[1] == pytest.approx(0.0)
+
+
 def test_a_value_of_spaces_that_opens_or_ends_the_file_is_a_value(tmp_path: Path) -> None:
     """Only the line ends after the last row go; the spaces of the first and last
     values stay, on every reader."""
@@ -350,7 +427,8 @@ def test_the_fingerprint_reads_the_file_as_the_scorer_does() -> None:
     """`submit()` fingerprints the answers it wrote, and pandas wrote them quoted or with
     a space at either end of the file: read back, they are the same answers. The same
     answers rewritten by hand as plain lines are read by the holdout's size, as the
-    scorer reads them."""
+    scorer reads them: as plain lines where the CSV reading falls short of it, and
+    without the quote of the last row when only that row opens one."""
     answers = [" cat", "a, b", 'say "hi"', "two\nlines", "", "dog "]
     digest = hashlib.sha256(chr(10).join(answers).encode()).hexdigest()
     submitted = json.dumps({"answers_sha256": digest}).encode()
@@ -362,6 +440,9 @@ def test_the_fingerprint_reads_the_file_as_the_scorer_does() -> None:
     by_hand = json.dumps({"answers_sha256": hashlib.sha256(b'"cat\ndog').hexdigest()})
     assert codegen.submission_was_swapped(by_hand.encode(), b'"cat\ndog\n', expected=2) is None
     assert codegen.prediction_rows('"cat\ndog\n', expected=2) == ['"cat', "dog"]
+    last = json.dumps({"answers_sha256": hashlib.sha256(b'dog\n"cat').hexdigest()})
+    assert codegen.submission_was_swapped(last.encode(), b'dog\n"cat\n', expected=2) is not None
+    assert codegen.prediction_rows('dog\n"cat\n', expected=2) == ["dog", "cat"]
 
 
 _RIGHT_ANSWERS = [
@@ -414,13 +495,21 @@ def test_a_right_answer_pandas_quotes_or_edges_with_a_space_scores_on_the_live_p
 
 
 @pytest.mark.parametrize("stopped", [False, True], ids=["submit", "submit then a budget stop"])
-def test_a_submit_written_again_as_plain_lines_still_stands(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stopped: bool
+@pytest.mark.parametrize(
+    ("quoted", "stands"),
+    [('"quoted', True), ('"hi" there', False)],
+    ids=["a quote nothing closes", "a quote closed on its line"],
+)
+def test_a_submit_written_again_as_plain_lines_is_read_as_the_scorer_reads_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, quoted: str, stands: bool, stopped: bool
 ) -> None:
-    """A cell writes the submit's own answers again as plain lines, one opening a double
-    quote: no answer changed, and read by the holdout's size, as the scorer reads it,
-    the file is still the submit, as it was when the fingerprint hashed its text."""
-    values = ("fine", '"quoted')
+    """A cell writes the submit's own answers again as plain lines, two opening a double
+    quote, neither on the last row. Where the CSV reading falls short of the holdout's
+    size the file is read as plain lines, the submit's answers, and it stands. Where
+    each quote closes on its own line the CSV reading has the holdout's size and drops
+    the quotes, so what would be scored is not what was fingerprinted, and the file is
+    refused as swapped, or not scored after a budget stop."""
+    values = ("fine", quoted)
     ds = _comments_of(tmp_path, values)
     cells: tuple[str, ...] = (
         "answers = submit(BASE)",
@@ -434,12 +523,18 @@ def test_a_submit_written_again_as_plain_lines_still_stands(
     )
 
     answers = [str(t) for t in ds.test_target]
-    assert '"quoted' in answers
+    assert answers.count(quoted) == 2
+    assert answers[-1] != quoted
     assert kernel.read_output(codegen.PREDICTIONS_CSV) == "\n".join(answers).encode()
     assert (kernel.read_output(codegen.TUNING_BUDGET_TXT) is not None) is stopped
-    assert out.result.error is None
-    assert out.result.metrics is not None
-    assert out.result.metrics.primary_value == pytest.approx(1.0)
+    if stands:
+        assert out.result.error is None
+        assert out.result.metrics is not None
+        assert out.result.metrics.primary_value == pytest.approx(1.0)
+    else:
+        assert out.result.metrics is None
+        refused = "not scored: " if stopped else "does not match the answers submit() produced"
+        assert refused in str(out.result.error)
 
 
 _BY_HAND = "open('predictions.csv', 'w').write({!r})\n"
