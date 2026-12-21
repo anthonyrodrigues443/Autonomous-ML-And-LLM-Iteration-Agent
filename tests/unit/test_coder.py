@@ -2286,6 +2286,50 @@ def test_a_floor_that_replays_a_submit_with_a_record_unanswered_is_scored_on_the
     assert kernel.read_output(codegen.NO_REPLY_TXT) is None
 
 
+@pytest.mark.parametrize(
+    ("carried", "silent", "missed"),
+    [
+        ("answers = ask(BASE, X_train.head(3))\nsubmit(BASE)", 1, "1 of 3"),
+        (
+            "answers = ask(BASE, SAMPLE)\n"
+            "again = ask(BASE, SAMPLE[[a == NO_REPLY for a in answers]])\n"
+            "submit(BASE)",
+            1,
+            "1 of 1",
+        ),
+        ("rank(BASE)\nsubmit(BASE)", 8, "8 of 32"),
+    ],
+    ids=["three-rows", "asked-again-alone", "rank-past-the-line"],
+)
+def test_a_floor_whose_carried_submit_answered_every_record_is_scored_whatever_came_before(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, carried: str, silent: int, missed: str
+) -> None:
+    """A pass of the carried code left the note, and its submit then answered all 8 held
+    out. A finished submit stands in the floor as it does in the session; read whatever
+    the floor banked, the note failed it as the provider's."""
+    dataset = comments(tmp_path / "data")
+    texts = {str(text) for text in dataset.train_features["text"].iloc[:silent]}
+
+    out, _, _, kernel = _budget_session(
+        tmp_path,
+        monkeypatch,
+        ("print('looking')",),
+        silent=texts,
+        starting_code=carried,
+        max_cells=1,
+    )
+
+    floor = [c for c in out.cells if c.source == "fallback"]
+    assert [c.code for c in floor] == [carried]
+    assert kernel.read_output(codegen.NO_REPLY_TXT) == (
+        f"the provider did not answer {missed} records, each asked twice".encode()
+    )
+    assert out.result.error is None
+    assert out.result.metrics is not None
+    assert (out.result.metrics.primary_value, out.result.metrics.n_samples) == (1.0, 8)
+    assert json.loads(out.result.artifacts[codegen.PROMPT_JSON])["no_reply_rows"] == []
+
+
 class _ReadsKernel(_RouteKernel):
     """Writes the tuning budget's marker after ``spent_after`` agent cells, and keeps
     every name read."""

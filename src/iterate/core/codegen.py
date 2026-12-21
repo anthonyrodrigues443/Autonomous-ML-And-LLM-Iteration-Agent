@@ -229,7 +229,7 @@ def prompt_session_preamble(settings_line: str | None = None) -> str:
     settings search chose the settings every call sends. ``ask`` runs a prompt over records against the one model
     under test, ``evaluate`` scores with the RUN'S metric, ``rank`` scores a prompt on
     the sample, ``best`` checks the top 2 on a second chunk of the same size and returns
-    the one with the higher score on the two chunks together, and ``submit`` runs the prompt
+    the one that scores better on the two chunks together, and ``submit`` runs the prompt
     over the holdout and writes predictions and prompt together, so a prompt cannot be
     submitted apart from the predictions it produced. A ranked prompt the check has not
     picked is checked first, and the winner is submitted.
@@ -456,7 +456,7 @@ _WORKED_EXAMPLE = [
 ]
 
 # rank() scores one prompt on SAMPLE. best() asks the top 2 by that score on the next rows
-# of the same order, as many again, and returns the one with the higher score on the two
+# of the same order, as many again, and returns the one that scores better on the two
 # chunks together; a tie keeps BASE, or the prompt ranked earlier. submit() of a ranked
 # prompt runs the same check unless it already picked that prompt for the same top 2. Each
 # stops before the cell's time limit and goes on from the answers it has when sent again;

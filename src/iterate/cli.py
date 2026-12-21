@@ -1095,12 +1095,11 @@ def _link_folder(
             twins = next(
                 (f for f in report.findings if f.check == "twins" and f.severity == "warn"), None
             )
-        ask = "yes to continue, no to stop, or say what to change"
+        ask = "no to stop, or say what to change"
         if twins is not None:
-            ask = (
-                "yes to continue, no to stop, drop to take the twins out of your holdout, or say "
-                "what to change"
-            )
+            ask = "no to stop, drop to take the twins out of your holdout, or say what to change"
+        if unscorable is None:
+            ask = "yes to continue, " + ask
         answer = ""
         while not answer:
             answer = typer.prompt(ask, default="", show_default=False).strip()
@@ -1111,7 +1110,9 @@ def _link_folder(
             if both is None:
                 raise typer.BadParameter(refused_split)
             if unscorable is not None:
-                raise typer.BadParameter(unscorable)
+                # Refused, and said again above the next question: a correction can still
+                # name labels the metric scores.
+                continue
             break
         if word in ("n", "no"):
             raise typer.Exit(code=1)

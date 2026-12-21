@@ -428,13 +428,17 @@ class CodingAgent:
                 )
                 preds = self._kernel.read_output(codegen.PREDICTIONS_CSV)
                 probs = self._kernel.read_output(codegen.PROBABILITIES_CSV)
-                # The carried code asks the provider too, and the budget can stop it.
-                missed = self._kernel.read_output(codegen.NO_REPLY_TXT)
-                if (spent := self._budget_spent()) is not None and not self._submitted_whole(
+                whole = self._submitted_whole(
                     preds,
                     unusable=self._unusable(preds, probs, dataset.n_test),
                     n_test=dataset.n_test,
-                ):
+                )
+                # The carried code asks the provider too, and the budget can stop it. A
+                # submit it finished stands, as in the session; the canned floor's
+                # prompt.json holds no fingerprint, so it is never banked for a prompt
+                # the provider left unanswered.
+                missed = None if whole else self._kernel.read_output(codegen.NO_REPLY_TXT)
+                if (spent := self._budget_spent()) is not None and not whole:
                     return _not_scored(experiment_id, spent, cells)
             if missed is not None:
                 # The prompts were not answered in full, and a floor banked in their
