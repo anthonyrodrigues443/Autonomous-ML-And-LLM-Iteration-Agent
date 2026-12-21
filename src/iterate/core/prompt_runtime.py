@@ -679,10 +679,12 @@ def _one(
     included: each was billed. With no ``settings`` the request is Day 7's.
 
     A refusal is not asked again: resent, it is refused again, and billed again. Nor is
-    a reply the cap cut where the model thought or was left to call the answer tool
-    itself, which the same cap cuts again, on any wire, or a 400 that names a field
-    iterate sent (a temperature, an effort, a forced answer tool): the request as sent
-    is refused the same on every try, and the probe settles it in one more call.
+    a reply the cap cut where the model thought, or, with ``settings``, was left to call
+    the answer tool itself or was asked for free text: the same cap cuts it again, on
+    any wire. Nor is a 400 that names a field iterate sent (a temperature, an effort, a
+    forced answer tool): the request as sent is refused the same on every try, and the
+    probe settles it in one more call. A label or a number cut at a forced tool is
+    asked again, as on Day 7.
     """
     messages = [
         Message(role="system", content=prompt.system),
@@ -767,8 +769,9 @@ def _one(
         # Read from the count where the reply gives one, else from thinking it returned
         # as text, which Groq's count may leave at 0.
         thought = reply.usage.thinking_tokens > 0 or reply.thought
+        free_text = not labels and not numeric_range
         if reply.finish_reason in _CUT and (
-            thought or (settings is not None and settings.tool == "auto")
+            thought or (settings is not None and (settings.tool == "auto" or free_text))
         ):
             return _Asked(
                 UNPARSEABLE,

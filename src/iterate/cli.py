@@ -1293,14 +1293,16 @@ def run(
         min=1,
         help="Prompt runs only: the most the model under test may write for one record, "
         "its thinking included. Default 64 for a label or a number; for free text, twice "
-        "the longest training answer counted a token a byte, plus 32, between 64 and 512. "
+        "the longest training answer at a token a byte, written as a JSON string (quotes "
+        "included, every character outside ASCII escaped), plus 32, between 64 and 512. "
         "Where the model is left to call the answer tool itself, as a model that thinks "
-        "first is, 512 for a label or a number and 2,048 for free text; in the settings "
-        "search, each level's own room: 512 at low, 1,024 at medium, 2,048 at high and "
-        "4,096 above, four times each for free text. Free text's rooms there are less "
-        "what its sized answer saves under 512, so its room to think stays. Checked by the "
-        "probe call before the run. Pins it, out of the settings search: every setting it "
-        "tries is sent with this room.",
+        "first is, 512 for a label or a number, and for free text 2,048 less what its sized "
+        "answer saves under 512, so its room to think stays; in the settings search, each "
+        "level's own room: 512 at low, 1,024 at medium, 2,048 at high and 4,096 above, and "
+        "for free text four times each, less the same saving. Checked by the probe call "
+        "before the run: a free-text answer it finds cut where the sizing saved room is "
+        "asked again with the rooms from before the saving, and the run goes on with them. "
+        "Pins it, out of the settings search: every setting it tries is sent with this room.",
     ),
     target_effort: str | None = typer.Option(
         None,
@@ -2071,6 +2073,8 @@ def run(
             probe_seconds = time.monotonic() - began
         if probe.settings is not None:
             asking = dataclasses.replace(asking, settings=probe.settings)
+        if probe.think_cap is not None:
+            asking = dataclasses.replace(asking, think_cap=probe.think_cap)
         if free_screen is None and target_effort is None:
             pinned = _search_pinned(
                 asking,
@@ -4364,6 +4368,25 @@ def _screen_thinking(free: _FreeScreen) -> None:
             seat.thinking = _Thinking(found, f"{seat.name} ({call_settings.label(found)})")
 
 
+def _widen_thinking(seat: _Seat) -> None:
+    """Its thinking entrant, not probed yet, given its level's room again from the seat's
+    room to think, which a probe asked again after a cut widened, as the settings search
+    gives every other level."""
+    from iterate.core import call_settings
+
+    thinking, asking = seat.thinking, seat.asking
+    if thinking is None or thinking.setting is not None:
+        return
+    room = call_settings.level_cap(
+        call_settings.level_of(thinking.settings),
+        rules=asking.rules,
+        asked=asking.asked,
+        think_cap=asking.think_cap,
+    )
+    if room is not None:
+        thinking.settings = dataclasses.replace(thinking.settings, max_tokens=room)
+
+
 def _thinking_in(seat: _Seat) -> bool:
     """A model whose thinking entrant is still in."""
     return seat.thinking is not None and seat.thinking.left_out is None
@@ -4850,11 +4873,11 @@ def _screen_paid(
 ) -> _Chosen:
     """The paid part: the run's ledger opens with every candidate's own price, each is
     probed at its own settings, a probe cut at the default cap asked again with room to
-    think (a free-text one cut at its sized room, with the room it had before), and the
-    tuning budget held again at what the probes measured. More than one model left is
-    screened, the serving budget held at each entrant's first pass, and the one chosen is
-    the best the tuning budget can still carry through its baseline and first
-    experiment."""
+    think (a free-text one cut at its sized room, with the rooms it had before, its
+    thinking entrant's among them), and the tuning budget held again at what the probes
+    measured. More than one model left is screened, the serving budget held at each
+    entrant's first pass, and the one chosen is the best the tuning budget can still
+    carry through its baseline and first experiment."""
     from iterate.core import call_settings, candidates, tuning
     from iterate.core.prompt_runtime import TuningBudgetSpent
     from iterate.llm import factory
@@ -4880,16 +4903,14 @@ def _screen_paid(
     for seat in probed:
         began = time.monotonic()
         verdict = _probe_seat(seat, sample, cache_path=cache_path, run=run, ledger=ledger)
-        if (
-            verdict.cut
-            and max_tokens is None
-            and (room := _room_after_cut(seat.asking)) is not None
-        ):
+        cut_at = _probed_at(seat.asking, verdict)
+        if verdict.cut and max_tokens is None and (room := _room_after_cut(cut_at)) is not None:
             _dim(
-                f"probe of {seat.name}: it wrote all {seat.asking.settings.max_tokens} tokens "
+                f"probe of {seat.name}: it wrote all {cut_at.settings.max_tokens:,} tokens "
                 f"an answer is allowed, so it is asked again with room for {room:,}"
             )
-            seat.asking = _widened(seat.asking, room)
+            seat.asking = _widened(cut_at, room)
+            _widen_thinking(seat)
             began = time.monotonic()
             verdict = _probe_seat(seat, sample, cache_path=cache_path, run=run, ledger=ledger)
         seat.probe_seconds = time.monotonic() - began
@@ -9346,7 +9367,9 @@ class _Probe:
     model that refused the forced answer tool is asked with tool_choice auto and a
     strict tool. ``tokens`` are its call's (in, out), where the reply said. ``served`` is
     what the chosen setting's first pass averaged a record, where the model screen or the
-    settings search asked one: the baseline's serving check reads it, not this probe."""
+    settings search asked one: the baseline's serving check reads it, not this probe.
+    ``think_cap`` is the room a shape with tool_choice auto had at the probe: a free-text
+    probe asked again after its sized cap cut it goes on with the room from before."""
 
     answer: AnswerSize
     in_factor: float
@@ -9358,6 +9381,7 @@ class _Probe:
     requests_left: int | None = None
     served: ProbeTokens | None = None
     calls_at: int | None = None
+    think_cap: int | None = None
 
 
 def _draw_sample(dataset: Any, *, metric: str | None) -> _Sample:
@@ -9771,18 +9795,19 @@ def _probe_target(
         free=plan.free,
         pinned=True,
     )
+    cut_at = _probed_at(asking, verdict)
     if (
         verdict.cut
         and asking.saved
         and asking.asked.max_tokens is None
-        and (room := _room_after_cut(asking)) is not None
+        and (room := _room_after_cut(cut_at)) is not None
     ):
         _dim(
-            f"probe: it wrote all {asking.settings.max_tokens:,} tokens a free-text answer is "
+            f"probe: it wrote all {cut_at.settings.max_tokens:,} tokens a free-text answer is "
             f"allowed, so it is asked again with room for {room:,}"
         )
         verdict = probe_candidate(
-            _widened(asking, room),
+            _widened(cut_at, room),
             sample,
             cache_path=cache_path,
             run=run,
@@ -9796,16 +9821,23 @@ def _probe_target(
     return verdict.probe
 
 
+def _probed_at(asking: _Asking, verdict: _Verdict) -> _Asking:
+    """``asking`` at the settings its probe was last asked at, which a free 400 the probe
+    settled moves off the ones it started at."""
+    if verdict.settings is None:
+        return asking
+    return dataclasses.replace(asking, settings=verdict.settings)
+
+
 def _room_after_cut(asking: _Asking) -> int | None:
     """The room a probe its cap cut is asked again with: 512 for a cap under it, else
     the room a free-text record had before its answer cap was sized from the training
-    answers, never past what the model writes. None where that is no more room."""
+    answers. Either is never past what the model writes, and None where that is no more
+    room."""
     from iterate.core import call_settings
 
     cap = asking.settings.max_tokens
-    if cap < call_settings.THINK_CAP:
-        return call_settings.THINK_CAP
-    room = cap + asking.saved
+    room = call_settings.THINK_CAP if cap < call_settings.THINK_CAP else cap + asking.saved
     if asking.rules.max_output is not None:
         room = min(room, asking.rules.max_output)
     return room if room > cap else None
@@ -9826,7 +9858,9 @@ def _widened(asking: _Asking, room: int) -> _Asking:
 class _Verdict:
     """What one model's probe found: the probe where it answered, else why it cannot be
     asked, without what it cost; ``cost`` is that, as a sentence. ``cut`` when the answer
-    took the whole cap; ``refused`` the field a 400 named that was not settled."""
+    took the whole cap; ``refused`` the field a 400 named that was not settled.
+    ``settings`` are the ones it was last asked at: a forced tool, a temperature or an
+    effort refused with a free 400 moves them off the ones it started at."""
 
     probe: _Probe | None
     why: str | None
@@ -9836,6 +9870,7 @@ class _Verdict:
     usd: float | None
     cut: bool = False
     refused: str | None = None
+    settings: CallSettings | None = None
 
 
 def _spend_of(ledger: SpendLedger, scope: str, model: str) -> tuple[int, float | None, bool]:
@@ -9920,7 +9955,7 @@ def probe_candidate(
         if usd is not None:
             usd -= before[1] or 0.0
         word, cost = _probe_words(calls, usd, free=free)
-        return _Verdict(probe, why, cost, word, calls, usd, cut, refused)
+        return _Verdict(probe, why, cost, word, calls, usd, cut, refused, settings)
 
     ask = make_ask(
         columns=asking.columns,
@@ -10069,6 +10104,7 @@ def probe_candidate(
             tokens=(tokens_in, tokens_out) if measured else None,
             requests_left=stats.requests_left,
             calls_at=_spend_of(ledger, scope, asking.model)[0],
+            think_cap=asking.think_cap,
         ),
     )
 

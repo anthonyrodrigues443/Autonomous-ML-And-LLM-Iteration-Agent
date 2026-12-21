@@ -6,6 +6,7 @@ label and number runs ask as they did."""
 from __future__ import annotations
 
 import json
+import re
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -26,12 +27,16 @@ from iterate.schemas.llm import ChatResponse, ToolCall, Usage
 from tests.unit.test_cli_run import (
     _GROQ_KEY,
     _QWEN,
+    _claude_says,
+    _claude_sdk,
+    _forced_tool_400,
     _ProbeClient,
     _prompt_run,
     _prompts_yaml,
     _row,
     _said,
 )
+from tests.unit.test_cli_screen_choice import _Reader
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -117,6 +122,27 @@ def test_the_cap_stays_between_a_labels_64_and_512() -> None:
     longest = cap_from_answers(["x" * 400])
     assert (longest.tokens, longest.at_ceiling) == (512, True)
     assert cap_from_answers([]).tokens == 512
+
+
+def test_a_holdout_answer_longer_than_every_training_answer_leaves_the_cap_alone() -> None:
+    """Sized from the holdout, the cap every call carries would hand the model the
+    length of the answer key's longest answer."""
+    import pandas as pd
+
+    from iterate.adapters.data.tabular import dataset_from_frames
+    from iterate.targets.prompt import free_text_cap, label_set
+
+    answers = [f"intent_{i % _MANY}" for i in range(120)]
+    train = pd.DataFrame({"text": [f"t{i}" for i in range(120)], "label": answers})
+    holdout = pd.DataFrame(
+        {"text": ["h0", "h1", "h2"], "label": ["intent_1", "intent_2", "z" * 300]}
+    )
+    dataset = dataset_from_frames(train, holdout, "label", task="classification")
+
+    assert label_set(dataset, warn=False) is None
+    cap = free_text_cap(dataset)
+    assert cap == cap_from_answers(answers)
+    assert (cap.tokens, cap.longest_chars, cap.longest_bytes) == (64, 9, 11)
 
 
 # ─── The room to think ───────────────────────────────────────────────────
@@ -281,6 +307,21 @@ def test_a_probe_cut_is_asked_again_with_the_room_a_record_had_before(tmp_path: 
     assert cli_module._room_after_cut(_asking(tmp_path, label=_toxic, rules=_THINKS_FIRST)) is None
 
 
+@pytest.mark.parametrize("label", [_intent, _toxic], ids=["free text", "labels"])
+def test_the_room_after_a_cut_is_never_past_what_the_model_writes(
+    tmp_path: Path, label: Any
+) -> None:
+    import dataclasses
+
+    writes_300 = _asking(tmp_path, label=label, rules=ModelRules(max_output=300))
+    assert writes_300.settings.max_tokens < 300
+    assert cli_module._room_after_cut(writes_300) == 300
+    at_its_most = dataclasses.replace(
+        writes_300, settings=dataclasses.replace(writes_300.settings, max_tokens=300)
+    )
+    assert cli_module._room_after_cut(at_its_most) is None
+
+
 def test_a_widened_probe_that_moves_to_tool_auto_gets_the_room_it_had_before(
     tmp_path: Path,
 ) -> None:
@@ -298,11 +339,17 @@ def test_a_widened_probe_that_moves_to_tool_auto_gets_the_room_it_had_before(
 # ─── A long correct answer ───────────────────────────────────────────────
 
 
+def _worst_tokens(answer: str) -> int:
+    """The most tokens ``answer`` can take on a tokenizer whose every token holds a byte:
+    its bytes as JSON writes it with every character outside ASCII escaped, the longer
+    way a model may write such a character. Counted here, apart from `answer_bytes`."""
+    return len(json.dumps(answer, ensure_ascii=True))
+
+
 class _Bytewise:
     """A model that answers each record with the answer it is given for it, through the
-    answer tool, at one token a byte of the answer as JSON writes it with every character
-    outside ASCII escaped, beside 32 tokens for the call around it. A reply the cap cuts
-    comes back with no tool call, as a provider sends one."""
+    answer tool, in `_worst_tokens` of the answer beside 32 tokens for the call around
+    it. A reply the cap cuts comes back with no tool call, as a provider sends one."""
 
     model = "bytewise"
 
@@ -320,7 +367,7 @@ class _Bytewise:
     ) -> ChatResponse:
         self.caps.append(max_tokens)
         answer = self.answers[messages[-1].content]
-        needed = 32 + answer_bytes(answer)
+        needed = 32 + _worst_tokens(answer)
         if max_tokens is not None and needed > max_tokens:
             return ChatResponse(
                 model=self.model,
@@ -345,9 +392,14 @@ def test_a_long_correct_answer_is_not_cut() -> None:
         "replacement_card_duration_for_a_lost_card_abroad",
     ]
     cap = cap_from_answers(training)
-    # A holdout answer longer than any training answer, 2 bytes short of twice the longest.
-    beyond = "y" * (2 * cap.longest_bytes - 4)
-    expected = [*training, beyond]
+    # Two holdout answers, each 2 tokens short of twice the longest training answer at its
+    # worst count: one in ASCII, and one in Chinese, whose escaped characters count 6 each.
+    longest = max(_worst_tokens(answer) for answer in training)
+    assert longest == 68
+    wide = 2 * longest - 4
+    beyond = ["y" * wide, "退" * (wide // 6)]
+    assert [_worst_tokens(answer) for answer in beyond] == [2 * longest - 2] * 2
+    expected = [*training, *beyond]
     rows = [{"text": f"record {i}"} for i in range(len(expected))]
     client = _Bytewise({row["text"]: answer for row, answer in zip(rows, expected, strict=True)})
     prompt = Prompt(system="name the intent", user_template="{text}")
@@ -366,7 +418,7 @@ def test_a_long_correct_answer_is_not_cut() -> None:
     assert (stats.unparseable, stats.cut) == (0, 0)
     assert set(client.caps) == {cap.tokens}
     # The fake cuts what does not fit: a cap one token under what the longest needs.
-    needed = 32 + answer_bytes(beyond)
+    needed = 32 + _worst_tokens(beyond[-1])
     assert needed <= cap.tokens
     tight = _Bytewise(client.answers)
     cut = ask(
@@ -377,6 +429,35 @@ def test_a_long_correct_answer_is_not_cut() -> None:
         settings=CallSettings(max_tokens=needed - 1),
     )
     assert cut == [UNPARSEABLE]
+
+
+@pytest.mark.parametrize(
+    ("labels", "calls", "cut"),
+    [(None, [94], 1), (["toxic", "clean"], [94, 94, 94], 0)],
+    ids=["free text", "labels"],
+)
+def test_a_free_text_answer_cut_at_a_forced_tool_is_not_asked_again(
+    labels: list[str] | None, calls: list[int], cut: int
+) -> None:
+    """The same cap cuts a free-text answer again, so it is billed once and named as cut,
+    with its remedy; a label cut at a forced tool is asked again, as on Day 7."""
+    client = _Bytewise({"record 0": "x" * 100})
+    stats = AskStats()
+
+    answers = ask(
+        Prompt(system="name the intent", user_template="{text}"),
+        [{"text": "record 0"}],
+        client_factory=lambda: client,
+        columns=["text"],
+        labels=labels,
+        settings=CallSettings(max_tokens=94),
+        stats=stats,
+    )
+
+    assert answers == [UNPARSEABLE]
+    assert (client.caps, stats.cut) == (calls, cut)
+    if cut:
+        assert stats.summary().endswith("1 cut at the answer cap (raise --target-max-tokens)")
 
 
 def test_answers_at_the_sized_cap_are_filed_apart_from_answers_at_512() -> None:
@@ -486,15 +567,23 @@ def test_the_session_finds_the_probes_answer_at_the_sized_cap(
 
 
 class _Wordy(_ProbeClient):
-    """A model whose reply takes ``needed`` tokens, and all of a smaller cap."""
+    """A model whose reply takes ``needed`` tokens: under a smaller cap it writes all of
+    the cap and is cut, with no tool call, as a provider sends a cut reply."""
 
     def __init__(self, needed: int, **kw: Any) -> None:
-        super().__init__(**kw)
+        super().__init__(**kw, usage=(120, needed))
         self.needed = needed
 
     def chat(self, messages: Any, *, tools: Any = None, **kwargs: Any) -> Any:
-        self.usage = (120, min(self.needed, kwargs["max_tokens"]))
-        return super().chat(messages, tools=tools, **kwargs)
+        cap = kwargs["max_tokens"]
+        if self.needed <= cap:
+            return super().chat(messages, tools=tools, **kwargs)
+        self.requests.append({**kwargs, "user": messages[-1].content})
+        return ChatResponse(
+            model=self.model,
+            usage=Usage(prompt_tokens=120, completion_tokens=cap),
+            finish_reason="length",
+        )
 
 
 def test_a_probe_cut_at_the_sized_cap_is_asked_again_and_the_run_goes_on_there(
@@ -566,3 +655,324 @@ def test_a_screen_asks_a_probe_cut_at_the_sized_cap_again_with_512(
     assert f"probe of ollama qwen3:14b: 1 call on a training record, 20 tokens out of {_SIZED}" in (
         said
     )
+
+
+class _Knows(_ProbeClient):
+    """Reads the comment it is asked and answers its intent, or the next one when not
+    ``right``, in ``needed`` tokens or all of a smaller cap."""
+
+    def __init__(self, model: str, needed: int, *, right: bool) -> None:
+        super().__init__(model=model)
+        self.needed, self.right = needed, right
+
+    def chat(self, messages: Any, *, tools: Any = None, **kwargs: Any) -> Any:
+        user = messages[-1].content
+        self.requests.append({**kwargs, "user": user})
+        found = re.search(r"comment (\d+)", user)
+        assert found is not None
+        i = int(found.group(1))
+        value = _intent(i if self.right else i + 1)
+        out = min(self.needed, kwargs["max_tokens"])
+        return ChatResponse(
+            model=self.model,
+            tool_calls=[ToolCall(id="1", name="answer", arguments={"value": value})],
+            usage=Usage(prompt_tokens=120, completion_tokens=out),
+        )
+
+
+@pytest.mark.parametrize(
+    ("needed", "line"),
+    [
+        (
+            100,
+            f"free-text answers allowed 512 tokens: the probe needed more than the {_SIZED} "
+            "sized from the longest training answer (16 characters)",
+        ),
+        (
+            20,
+            f"free-text answers capped at {_SIZED} tokens, sized from the longest training "
+            "answer (16 characters)",
+        ),
+    ],
+    ids=["asked again", "as sized"],
+)
+def test_a_screen_says_the_chosen_models_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, needed: int, line: str
+) -> None:
+    from tests.unit.test_cli_screen import _Models
+    from tests.unit.test_cli_screen_choice import _run
+
+    gemma = _Knows("gemma4:12b", needed, right=True)
+    qwen = _Knows("qwen3:14b", 20, right=False)
+    result, _, text = _run(
+        tmp_path,
+        monkeypatch,
+        ["--providers", "ollama", "--target-model", "gemma4:12b,qwen3:14b"],
+        models=_Models(**{"gemma4:12b": gemma, "qwen3:14b": qwen}),
+        rows=300,
+        task="name the intent",
+        label=_intent,
+    )
+    assert result.exit_code == 0, result.output
+    assert "chosen: ollama gemma4:12b" in text
+    assert text.count(line) == 1
+
+
+# ─── A probe the cap cut, asked again ─────────────────────────────────────
+
+
+class _Cut(_Reader):
+    """A model that reads each comment, as `_Reader` does, in ``needed`` tokens: under a
+    smaller cap it writes all of the cap and is cut, with no tool call, as a provider
+    sends a cut reply."""
+
+    def __init__(self, model: str, needed: int) -> None:
+        super().__init__(model)
+        self.needed, self.usage = needed, (120, needed)
+
+    def chat(self, messages: Any, *, tools: Any = None, **kwargs: Any) -> Any:
+        cap = int(kwargs["max_tokens"])
+        if self.needed <= cap:
+            return super().chat(messages, tools=tools, **kwargs)
+        with self._lock:
+            self.calls += 1
+            self.requests.append({**kwargs, "user": messages[-1].content})
+        return ChatResponse(
+            model=self.model,
+            usage=Usage(prompt_tokens=120, completion_tokens=cap),
+            finish_reason="max_tokens",
+        )
+
+
+_SONNET = ["--target-backend", "anthropic", "--target-model", "claude-sonnet-5-5"]
+_ANTHROPIC_PAIR = [
+    *["--providers", "anthropic"],
+    *["--target-model", "claude-haiku-5-5,claude-sonnet-5-5"],
+]
+# What a model left to call the answer tool itself gets for free text sized at 68.
+_SIZED_ROOM = 2048 - 512 + _SIZED
+
+
+@pytest.mark.parametrize("path", ["pinned", "screen"])
+def test_a_model_cut_at_its_sized_room_to_think_is_asked_again_with_2048(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    """Sonnet thinks between tool calls, so it is asked with tool_choice auto: its probe,
+    cut at the room free text gets once sized, is asked again with the 2,048 it had
+    before, and the run goes on."""
+    from tests.unit.test_cli_settings_search import _CLAUDE, _PerSetting, _searched
+
+    sonnet = _Cut("claude-sonnet-5-5", 1700)
+    models = _PerSetting(**{"claude-sonnet-5-5/between tool calls": sonnet})
+    extra = [*(_SONNET if path == "pinned" else _ANTHROPIC_PAIR), "--tuning-budget", "50"]
+    result, _, text = _searched(
+        tmp_path,
+        monkeypatch,
+        extra,
+        models,
+        rows=300,
+        real_probe=True,
+        env=_CLAUDE,
+        task="name the intent",
+        label=_intent,
+    )
+    assert result.exit_code == 0, result.output
+    assert [r["max_tokens"] for r in sonnet.requests[:2]] == [_SIZED_ROOM, 2048]
+    who = "probe" if path == "pinned" else "probe of anthropic claude-sonnet-5-5"
+    allowed = "a free-text answer is" if path == "pinned" else "an answer is"
+    assert (
+        f"{who}: it wrote all {_SIZED_ROOM:,} tokens {allowed} allowed, so it is asked again "
+        "with room for 2,048"
+    ) in text
+
+
+def test_a_probe_cut_after_a_refused_forced_tool_is_asked_again_with_tool_auto(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The forced tool Claude refused is not sent again: the probe is asked again at the
+    tool auto room it was cut at, widened, and the line names that room."""
+    from types import SimpleNamespace
+
+    def answer(params: dict[str, Any]) -> Any:
+        if params["tool_choice"]["type"] == "tool":
+            raise _forced_tool_400()
+        if params["max_tokens"] < 2048:
+            return SimpleNamespace(
+                content=[],
+                stop_reason="max_tokens",
+                model="claude-opus-4-8",
+                usage=SimpleNamespace(input_tokens=900, output_tokens=params["max_tokens"]),
+            )
+        return _claude_says("intent_number_7")
+
+    sent = _claude_sdk(monkeypatch, answer)
+    result, built = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        ["--target-backend", "anthropic", "--target-model", "claude-opus-4-8"],
+        env={"ANTHROPIC_API_KEY": "sk-ant-env"},
+        task="name the intent",
+        rows=300,
+        label=_intent,
+    )
+    assert result.exit_code == 0, result.output
+    shapes = [(p["tool_choice"]["type"], p["max_tokens"]) for p in sent]
+    assert shapes[:3] == [("tool", _SIZED), ("auto", _SIZED_ROOM), ("auto", 2048)]
+    assert ("tool", 512) not in shapes
+    said = _said(result)
+    assert said.count("does not take a forced answer tool") == 1
+    assert (
+        f"probe: it wrote all {_SIZED_ROOM:,} tokens a free-text answer is allowed, so it is "
+        "asked again with room for 2,048"
+    ) in said
+    assert built["settings"].tool == "auto"
+    assert built["settings"].max_tokens == 2048
+
+
+def test_a_probe_cut_after_a_refused_temperature_is_asked_again_without_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A model that refuses a temperature of 0 with a free 400, then is cut at the sized
+    cap: asked again with the room from before, at its own temperature."""
+    import httpx
+
+    openai = pytest.importorskip("openai")
+    error = {
+        "message": "Unsupported value: 'temperature' does not support 0 with this model. Only "
+        "the default (1) value is supported.",
+        "type": "invalid_request_error",
+        "param": "temperature",
+        "code": "unsupported_value",
+    }
+    request = httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
+
+    class _NoTemperature(_ProbeClient):
+        def chat(self, messages: Any, *, tools: Any = None, **kwargs: Any) -> Any:
+            if kwargs.get("temperature") is not None:
+                self.requests.append({**kwargs, "user": messages[-1].content})
+                raise openai.BadRequestError(
+                    f"Error code: 400 - {{'error': {error}}}",
+                    response=httpx.Response(400, request=request),
+                    body=error,
+                )
+            cap = kwargs["max_tokens"]
+            if cap < 100:
+                self.requests.append({**kwargs, "user": messages[-1].content})
+                return ChatResponse(
+                    model=self.model,
+                    usage=Usage(prompt_tokens=120, completion_tokens=cap),
+                    finish_reason="length",
+                )
+            return super().chat(messages, tools=tools, **kwargs)
+
+    client = _NoTemperature("intent_number_7", usage=(120, 100))
+    result, built = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        ["--target-backend", "openai", "--target-model", "gpt-6-luna"],
+        env={"OPENAI_API_KEY": "sk-test"},
+        task="name the intent",
+        rows=300,
+        label=_intent,
+        probe_client=client,
+    )
+    assert result.exit_code == 0, result.output
+    sent = [(r.get("temperature"), r["max_tokens"]) for r in client.requests]
+    assert (0.0, 512) not in sent
+    said = _said(result)
+    assert said.count("does not take a temperature") == 1
+    assert sent == [(0.0, _SIZED), (None, _SIZED), (None, 512)]
+    assert built["settings"].temperature is None
+    assert built["settings"].max_tokens == 512
+
+
+def test_a_screen_probe_cut_after_a_refused_forced_tool_is_asked_again_with_tool_auto(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.unit.test_cli_settings_search import _CLAUDE, _searched
+
+    sent: list[tuple[str, int]] = []
+
+    class _Haiku(_Reader):
+        """Refuses a forced tool; with tool auto, writes all of a cap under 2,048."""
+
+        def __init__(self, tool: str) -> None:
+            super().__init__("claude-haiku-5-5")
+            self.tool = tool
+
+        def chat(self, messages: Any, *, tools: Any = None, **kwargs: Any) -> Any:
+            sent.append((self.tool, kwargs["max_tokens"]))
+            if self.tool == "forced":
+                raise _forced_tool_400()
+            if kwargs["max_tokens"] < 2048:
+                return ChatResponse(
+                    model=self.model,
+                    usage=Usage(prompt_tokens=120, completion_tokens=kwargs["max_tokens"]),
+                    finish_reason="max_tokens",
+                )
+            return super().chat(messages, tools=tools, **kwargs)
+
+    sonnet = _Reader("claude-sonnet-5-5")
+
+    def build(backend: str, *, model: str, api_key: str | None, **kw: Any) -> Any:
+        settings = kw.get("settings")
+        if model == "claude-haiku-5-5":
+            return _Haiku(settings.tool if settings is not None else "forced")
+        return sonnet
+
+    result, _, text = _searched(
+        tmp_path,
+        monkeypatch,
+        [*_ANTHROPIC_PAIR, "--tuning-budget", "50"],
+        build,  # type: ignore[arg-type]
+        rows=300,
+        real_probe=True,
+        env=_CLAUDE,
+        task="name the intent",
+        label=_intent,
+    )
+    assert result.exit_code == 0, result.output
+    assert sent[:3] == [("forced", _SIZED), ("auto", _SIZED_ROOM), ("auto", 2048)]
+    assert ("forced", 512) not in sent
+    assert (
+        f"probe of anthropic claude-haiku-5-5: it wrote all {_SIZED_ROOM:,} tokens an answer "
+        "is allowed, so it is asked again with room for 2,048"
+    ) in text
+
+
+@pytest.mark.parametrize(
+    ("needed", "rooms"),
+    [(100, [2048, 4096, 8192]), (33, [_SIZED_ROOM, 4096 - 512 + _SIZED, 8192 - 512 + _SIZED])],
+    ids=["cut", "not cut"],
+)
+@pytest.mark.parametrize("path", ["pinned", "screen"])
+def test_the_settings_search_gives_the_same_rooms_on_both_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str, needed: int, rooms: list[int]
+) -> None:
+    """Haiku is asked with thinking off and a forced tool: a probe cut at the sized cap
+    goes on with the rooms from before the saving at every level, the one its thinking
+    entrant is screened at among them; one that is not cut keeps the sized rooms."""
+    from tests.unit.test_cli_settings_search import _CLAUDE, _HAIKU, _PerSetting, _searched
+
+    haiku = _Cut("claude-haiku-5-5", needed)
+    models = _PerSetting(**{"claude-haiku-5-5/thinking off": haiku})
+    extra = [*(_HAIKU if path == "pinned" else _ANTHROPIC_PAIR), "--tuning-budget", "50"]
+    result, _, _ = _searched(
+        tmp_path,
+        monkeypatch,
+        extra,
+        models,
+        rows=300,
+        real_probe=True,
+        env=_CLAUDE,
+        task="name the intent",
+        label=_intent,
+    )
+    assert result.exit_code == 0, result.output
+    asked = {
+        level: sorted({int(r["max_tokens"]) for r in models.clients[key].requests})
+        for level in ("low", "medium", "high")
+        if (key := f"claude-haiku-5-5/effort {level}") in models.clients
+    }
+    assert asked == {"low": rooms[:1], "medium": rooms[1:2], "high": rooms[2:]}
+    assert (512 in [r["max_tokens"] for r in haiku.requests]) == (needed > _SIZED)
