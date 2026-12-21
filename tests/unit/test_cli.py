@@ -56,10 +56,13 @@ def test_run_help_says_what_the_settings_of_the_model_under_test_are() -> None:
     said = " ".join("".join(c for c in result.output if c not in "│╭╰─╮╯").split())
     assert (
         "Prompt runs only: the most the model under test may write for one record, its "
-        "thinking included. Default 64 for a label or a number and 512 for free text, or "
-        "512 and 2,048 where the model is left to call the answer tool itself, as a model "
-        "that thinks first is; in the settings search, each level's own room: 512 at low, "
-        "1,024 at medium, 2,048 at high and 4,096 above, four times each for free text."
+        "thinking included. Default 64 for a label or a number; for free text, twice the "
+        "longest training answer counted a token a byte, plus 32, between 64 and 512. Where "
+        "the model is left to call the answer tool itself, as a model that thinks first is, "
+        "512 for a label or a number and 2,048 for free text; in the settings search, each "
+        "level's own room: 512 at low, 1,024 at medium, 2,048 at high and 4,096 above, four "
+        "times each for free text. Free text's rooms there are less what its sized answer "
+        "saves under 512, so its room to think stays."
     ) in said
     assert (
         "none | low | medium | high | xhigh | max. none turns thinking off and forces the "

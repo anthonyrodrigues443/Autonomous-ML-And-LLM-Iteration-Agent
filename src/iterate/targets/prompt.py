@@ -29,6 +29,7 @@ from iterate.core.prompt_runtime import (
     _answer_cap,
     _key,
     call_key_for,
+    cap_from_answers,
     make_ask,
 )
 from iterate.core.prompting import Prompt, baseline_prompt
@@ -43,6 +44,7 @@ if TYPE_CHECKING:
     from iterate.adapters.compute.runner import RunResult
     from iterate.adapters.data.tabular import TabularDataset
     from iterate.core.call_settings import CallSettings
+    from iterate.core.prompt_runtime import FreeTextCap
     from iterate.core.switch import Chunks
     from iterate.schemas.experiment import Candidate
 
@@ -175,6 +177,13 @@ def majority_answer(dataset: TabularDataset) -> str:
     """The most common training answer. The safety net, and it cannot time out."""
     counts = dataset.train_target.astype(str).value_counts()
     return str(counts.index[0]) if len(counts) else ""
+
+
+def free_text_cap(dataset: TabularDataset) -> FreeTextCap:
+    """The tokens a free-text answer may take, sized from the TRAINING answers only, as
+    the label set is: sized from the holdout, the cap every call carries would hand the
+    model the length of the answer key's longest answer."""
+    return cap_from_answers(dataset.train_target.dropna().unique())
 
 
 def numeric_range(dataset: TabularDataset) -> tuple[float | None, float | None]:
@@ -725,6 +734,7 @@ def _tail(text: str | None) -> str:
 __all__ = [
     "PromptTarget",
     "answer_keys",
+    "free_text_cap",
     "label_set",
     "majority_answer",
     "sample_kind",
