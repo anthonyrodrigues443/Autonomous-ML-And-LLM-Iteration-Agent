@@ -14,6 +14,7 @@ is what keeps each experiment's context tight and lifts a weaker coder.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from dataclasses import dataclass
@@ -29,6 +30,7 @@ from iterate.schemas.serving import money
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
+    from iterate.core.memory import EarlierRun, RunRecord
     from iterate.core.serving import Wall
     from iterate.llm.base import LLMClient
     from iterate.schemas.experiment import Experiment, ExperimentResult
@@ -46,6 +48,9 @@ log = logging.getLogger(__name__)
 
 _PROMPTS = PROMPTS["supervisor"]
 _HISTORY_LIMIT = 12  # most recent experiments shown
+# On an experiment the loop weighed on the records both it and the best so far got
+# answers for: [its score, the best's], over those records.
+COMPARED_ON_COMMON = "compared_on_common_records"
 
 
 @dataclass(frozen=True)
@@ -63,9 +68,23 @@ class SupervisorDecision:
     # Set by the harness, never read from the model's reply: "over_budget" when the
     # serving budget took every open entry off the line and no model was asked.
     stopped_because: str = ""
+    # The earlier runs the model asked to read, by the ids the index shows. A reply that
+    # names some is returned before any guard: the loop reads them and asks again.
+    read_runs: tuple[str, ...] = ()
 
 
-def _build_tool(family: str = "tabular") -> ToolSpec:
+def _build_tool(family: str = "tabular", *, read_runs: bool = False) -> ToolSpec:
+    spec = _plan_tool(family)
+    if read_runs:
+        spec.parameters["properties"]["read_runs"] = {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": _PROMPTS["read_runs_field"],
+        }
+    return spec
+
+
+def _plan_tool(family: str) -> ToolSpec:
     if family == "vision":
         tool = _PROMPTS["vision_tool"]
         fields = tool["fields"]
@@ -174,6 +193,8 @@ class Supervisor:
         inspection: str = "",
         known_findings: str = "",
         this_run: Sequence[Experiment] | None = None,
+        earlier_runs: str = "",
+        earlier_learnings: str = "",
     ) -> SupervisorDecision:
         """Plan the next experiment. ``carried_best`` is the loop's CURRENT best —
         the experiment whose code the coder will actually receive as its starting
@@ -190,9 +211,14 @@ class Supervisor:
         passed, because "never build from scratch" is a ban and reading it as a fact
         would open the lever it forbids.
 
-        ``this_run`` is the experiments of THIS run alone. Every image run shares one
-        target name, so ``history`` can hold a previous run's rows; a lever is opened
-        and closed on numbers this run actually produced."""
+        ``this_run`` is the experiments of THIS run alone, as the loop holds them; a lever
+        is opened and closed on numbers this run actually produced.
+
+        ``earlier_runs`` is the index of the runs this memory db holds from before this
+        one, on their own data. While it is given the tool takes ``read_runs``, and a
+        reply naming some is returned at once, unjudged, for the loop to read them and
+        ask again with ``earlier_learnings``: their full records. Both are text for the
+        model only; no guard, dead end or scoreboard reads an earlier run."""
         if baseline.metrics is None:
             raise SupervisorError("baseline has no metrics")
         vision = self._family == "vision"
@@ -290,6 +316,16 @@ class Supervisor:
                     + _word_cut(inspection.strip(), _INSPECTION_CHARS),
                 )
             )
+        for prefix, block in (
+            ("earlier_runs_prefix", earlier_runs),
+            ("earlier_learnings_prefix", earlier_learnings),
+        ):
+            if block.strip():
+                messages.append(
+                    Message(role="user", content=_PROMPTS[prefix] + "\n" + block.strip())
+                )
+        offers_reads = bool(earlier_runs.strip())
+        tool = _build_tool(self._family, read_runs=True) if offers_reads else self._tool
         detail = ""
         dead_lever_nudged = False
         rebrief_nudged = False
@@ -303,7 +339,7 @@ class Supervisor:
             try:
                 response = self._client.chat(
                     messages,
-                    tools=[self._tool],
+                    tools=[tool],
                     temperature=self._temperature,
                     max_tokens=self._max_tokens,
                 )
@@ -317,7 +353,9 @@ class Supervisor:
                 continue
             call = next((c for c in response.tool_calls if c.name == PLAN_NEXT.name), None)
             if call is not None:
-                decision = _to_decision(call.arguments)
+                decision = _to_decision(call.arguments, read_runs=offers_reads)
+                if decision.read_runs:
+                    return decision
                 if decision.stop or (not history and not vision):
                     return decision  # experiment 1 has no so-far slot to ground
                 # Guards, in order. One corrective retry per violation; a second
@@ -1330,11 +1368,12 @@ def _coerce_bool(value: Any) -> bool:
     return bool(value)
 
 
-def _to_decision(args: dict[str, Any]) -> SupervisorDecision:
+def _to_decision(args: dict[str, Any], *, read_runs: bool = False) -> SupervisorDecision:
     stop = _coerce_bool(args.get("stop"))
     brief = str(args.get("brief") or "").strip()
     title = str(args.get("title") or "").strip() or (brief[:60] or "experiment")
-    if not stop and not brief:
+    asked = _run_ids(args.get("read_runs")) if read_runs else ()
+    if not stop and not brief and not asked:
         raise SupervisorError("plan_next returned neither stop nor a brief")
     return SupervisorDecision(
         stop=stop,
@@ -1342,7 +1381,20 @@ def _to_decision(args: dict[str, Any]) -> SupervisorDecision:
         brief=brief,
         want_research=_coerce_bool(args.get("want_research")),
         want_inspect=_coerce_bool(args.get("want_inspect")),
+        read_runs=asked,
     )
+
+
+_RUN_ID = re.compile(r"[0-9a-f]{4,32}")
+
+
+def _run_ids(value: Any) -> tuple[str, ...]:
+    """The run ids a reply named, from a list or from a weak model's one string of them,
+    each read word by word, so "run abcd1234" copied from the index is an ask; a word
+    that cannot be a run id, such as "none", is not one."""
+    items = value if isinstance(value, list) else [value]
+    words = " ".join(str(item or "") for item in items).replace(",", " ").split()
+    return tuple(t for word in words if _RUN_ID.fullmatch(t := word.strip("'\"[](){}.;:").lower()))
 
 
 def _build_messages(
@@ -1949,10 +2001,196 @@ def _technique_table(history: list[Experiment], metric: str) -> str:
     return f"Technique scoreboard (best {metric} when each appeared): " + " | ".join(cells)
 
 
+_EARLIER_SHOWN = 10
+_EARLIER_READ = 3
+# A record read rides every decide after, beside this run's own history: three stay
+# well inside Ollama's 16,384-token context, whose overflow drops the system prompt.
+_EARLIER_RECORD_CHARS = 4000
+_DIGEST_LINES = ("    data:", "    helped:", "    hurt:", "    fit:")
+
+
+def best_of_run(
+    experiments: Sequence[Experiment], baseline: ExperimentResult | None = None
+) -> Experiment | None:
+    """The best of ONE run, on that run's own metric and data, replayed in order as its
+    loop chose it: a switch the run took, or a scored try it could keep (never one the
+    Critic rejected or the serving budget stamped) that beat the best so far, else
+    ``baseline``, on the records both got answers for where the loop stamped that
+    pairing. None when nothing did."""
+    best: Experiment | None = None
+    for exp in experiments:
+        changes = exp.candidate.changes
+        new = _holdout_score(exp)
+        if new is None or changes.get("critic_rejected") or "over_budget" in changes:
+            continue
+        if isinstance(switch := changes.get("switch"), dict):
+            if switch.get("outcome") == "switched":
+                best = exp
+            continue
+        against = best.result if best is not None else baseline
+        if against is None or against.metrics is None:
+            best = exp
+            continue
+        bar = against.metrics.primary_value
+        if isinstance(pair := changes.get(COMPARED_ON_COMMON), list) and len(pair) == 2:
+            new, bar = pair
+        assert exp.result is not None
+        assert exp.result.metrics is not None
+        lower = exp.result.metrics.direction == "minimize"
+        if new == new and bar == bar and (new < bar if lower else new > bar):
+            best = exp
+    return best
+
+
+def earlier_runs_index(runs: Sequence[EarlierRun], this: RunRecord | None, name: str) -> str:
+    """One line per earlier run, newest first: its date and data, its rows beside this
+    run's, its target and metric, its best score marked as measured on its own data and
+    what won it, how many experiments it ran, whether it trained on this run's rows, and
+    the columns this run adds or drops. Nothing more of a run is read until the
+    Supervisor names it."""
+    lines = [_earlier_line(run, this, name) for run in runs[:_EARLIER_SHOWN]]
+    if len(runs) > _EARLIER_SHOWN:
+        lines.append(f"- and {len(runs) - _EARLIER_SHOWN} older runs, not listed")
+    return "\n".join(lines)
+
+
+def earlier_runs_read(runs: Sequence[EarlierRun], asked: Sequence[str], family: str) -> str:
+    """The record of each earlier run the Supervisor named by the id the index shows, at
+    most three: its data, its baseline, what won and how, and what it tried with every
+    score and digest, all marked as measured on that run's data. A record longer than
+    `_EARLIER_RECORD_CHARS` keeps each try's line and next idea, then the lines alone."""
+    return "\n\n".join(_earlier_record(run, family) for run in earlier_runs_chosen(runs, asked))
+
+
+def earlier_runs_chosen(runs: Sequence[EarlierRun], asked: Sequence[str]) -> list[EarlierRun]:
+    """The earlier runs a reply named by the ids the index shows, at most three."""
+    wanted = [a.lower() for a in asked if len(a) >= 4]
+    return [run for run in runs if any(run.run_id.startswith(a) for a in wanted)][:_EARLIER_READ]
+
+
+def _earlier_line(run: EarlierRun, this: RunRecord | None, name: str) -> str:
+    head = f"- run {run.run_id[:8]}, {run.started_at:%Y-%m-%d}"
+    if run.target_name != name:
+        head += f" ({run.target_name})"
+    ran = len(run.experiments)
+    line = (
+        f"{head}: {_earlier_data(run.record, this)}; "
+        f"{_earlier_outcome(run, _earlier_metric(run))}; "
+        f"{ran} experiment{'' if ran == 1 else 's'}"
+    )
+    if run.record is not None and this is not None:
+        same = run.record.fingerprint == this.fingerprint
+        line += "; same training rows as this run" if same else "; other training rows"
+        then, now = run.record.columns, this.columns
+        gained = [c for c in now if c not in then]
+        lost = [c for c in then if c not in now]
+        for verb, names in (("adds", gained), ("drops", lost)):
+            if names:
+                said = f"{len(names)} column{'s' if len(names) > 1 else ''}"
+                more = f" and {len(names) - 3} more" if len(names) > 3 else ""
+                line += f"; this run {verb} {said}: {', '.join(names[:3])}{more}"
+    return line
+
+
+def _earlier_record(run: EarlierRun, family: str) -> str:
+    metric = _earlier_metric(run)
+    base = run.baseline.metrics
+    lines = [
+        f"run {run.run_id[:8]}, {run.started_at:%Y-%m-%d}: {_earlier_data(run.record)}; its "
+        "scores were measured on that run's data and are not comparable with this run's.",
+        f"its baseline: {metric}={base.primary_value:.4f}" if base else "its baseline: no score",
+        _earlier_winner(run, metric, family),
+    ]
+    tried = _format_history(list(run.experiments[-_HISTORY_LIMIT:]), metric, family)
+    for dropped in ((), _DIGEST_LINES, (*_DIGEST_LINES, "    next-idea:")):
+        kept = [line for line in tried if not line.startswith(dropped)]
+        text = "\n".join([*lines, *(["what it tried:", *kept] if kept else [])])
+        if len(text) <= _EARLIER_RECORD_CHARS:
+            return text
+    return _word_cut(text, _EARLIER_RECORD_CHARS)
+
+
+def _earlier_data(record: RunRecord | None, this: RunRecord | None = None) -> str:
+    if record is None:
+        return "recorded before this version, so its data is unknown"
+    beside = f" (this run {this.rows:,})" if this is not None else ""
+    return (
+        f"{record.data_file}, {record.rows:,} train rows{beside}, target {record.target}, "
+        f"{record.metric} ({record.direction})"
+    )
+
+
+def _earlier_metric(run: EarlierRun) -> str:
+    if run.record is not None:
+        return run.record.metric
+    return run.baseline.metrics.primary if run.baseline.metrics is not None else "score"
+
+
+def _earlier_won(run: EarlierRun) -> Experiment | None:
+    """That run's best when it beat that run's baseline: both measured on its data."""
+    return best_of_run(run.experiments, run.baseline)
+
+
+def _earlier_outcome(run: EarlierRun, metric: str) -> str:
+    won = _earlier_won(run)
+    if won is not None:
+        return (
+            f"best {metric} {_holdout_score(won):.4f} on that run's data, by "
+            f"'{_word_cut(won.candidate.description.strip(), 60)}'"
+        )
+    if run.baseline.metrics is not None:
+        return (
+            f"nothing beat its baseline, {metric} {run.baseline.metrics.primary_value:.4f} on "
+            "that run's data"
+        )
+    return "nothing scored"
+
+
+def _earlier_winner(run: EarlierRun, metric: str, family: str) -> str:
+    won = _earlier_won(run)
+    if won is None:
+        return "what won: nothing beat its baseline"
+    return (
+        f"what won: '{won.candidate.description.strip()}', {metric} "
+        f"{_holdout_score(won):.4f}{_winning_recipe(won, family)}"
+    )
+
+
+def _winning_recipe(won: Experiment, family: str) -> str:
+    """What an earlier winner was, in a few words: an image run's recipe, a prompt run's
+    system message, a table run's final model and the classes its submission used."""
+    changes = won.candidate.changes
+    if family == "vision":
+        recipe = vl.describe(vl.recipe_of(won))
+        return f" (recipe: {recipe})" if recipe else ""
+    if family.startswith("prompt"):
+        raw = won.result.artifacts.get(codegen.PROMPT_JSON) if won.result is not None else None
+        try:
+            system = str(json.loads(raw or "{}").get("system") or "")
+        except (ValueError, AttributeError):
+            system = ""
+        return f" (system message: {_word_cut(' '.join(system.split()), 300)})" if system else ""
+    code = changes.get("code")
+    if not isinstance(code, str):
+        model = changes.get("model")
+        return f" (model: {model})" if isinstance(model, str) else ""
+    parts = []
+    if config := _carried_config(code):
+        parts.append(f"final model: {config}")
+    if used := _submit_components(code)[:4]:
+        parts.append("used: " + ", ".join(used))
+    return f" ({'; '.join(parts)})" if parts else ""
+
+
 __all__ = [
+    "COMPARED_ON_COMMON",
     "PLAN_NEXT",
     "Supervisor",
     "SupervisorDecision",
     "SupervisorError",
+    "best_of_run",
+    "earlier_runs_chosen",
+    "earlier_runs_index",
+    "earlier_runs_read",
     "lever_markers_for_brief",
 ]

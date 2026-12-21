@@ -1,27 +1,94 @@
 """Persistent memory for the agentic loop.
 
-`history(target_name)` returns every Experiment ever recorded for that target,
-across runs. `InMemoryMemory` is ephemeral; `SqliteMemory(path)` is one sqlite
-file with no server and no auth.
+`history(target_name, run_id)` returns the experiments one run recorded for that
+target; without a run id, every run's. `earlier_runs` gives the db's other runs of the
+same kind, each with what it ran on where that was recorded. `InMemoryMemory` is
+ephemeral; `SqliteMemory(path)` is one sqlite file with no server and no auth.
 """
 
 from __future__ import annotations
 
+import json
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 from uuid import uuid4
 
-from iterate.schemas.experiment import Experiment
-
-if TYPE_CHECKING:
-    from iterate.schemas.experiment import ExperimentResult
+from iterate.schemas.experiment import Experiment, ExperimentResult
 
 
 def _now() -> datetime:
     return datetime.now(UTC)
+
+
+@dataclass(frozen=True)
+class RunRecord:
+    """What a run ran on: the data file's name, a content fingerprint of its training
+    rows, the columns and the target, the task, the metric and its direction, and the
+    row counts. Kept when the run starts; the run's own start time is its date."""
+
+    data_file: str
+    fingerprint: str
+    columns: tuple[str, ...]
+    target: str
+    task: str
+    metric: str
+    direction: str
+    rows: int
+    holdout_rows: int
+
+    def to_json(self) -> str:
+        return json.dumps(asdict(self))
+
+    @classmethod
+    def from_json(cls, text: str | None) -> RunRecord | None:
+        """The record, or None for a missing or unreadable one, or one whose fields hold
+        other types, as another version could write them."""
+        try:
+            found = json.loads(text or "")
+            record = cls(**{**found, "columns": tuple(found["columns"])})
+        except (TypeError, ValueError, KeyError):
+            return None
+        texts = (
+            record.data_file,
+            record.fingerprint,
+            record.target,
+            record.task,
+            record.metric,
+            record.direction,
+            *record.columns,
+        )
+        counts = (record.rows, record.holdout_rows)
+        if all(isinstance(t, str) for t in texts) and all(type(n) is int for n in counts):
+            return record
+        return None
+
+
+@dataclass(frozen=True)
+class EarlierRun:
+    """A run the db holds besides the one asking: its record, None for a run recorded
+    before records were kept, its baseline and every experiment it recorded, under any
+    target name, oldest first. Its scores were measured on its own data."""
+
+    run_id: str
+    target_name: str
+    started_at: datetime
+    record: RunRecord | None
+    baseline: ExperimentResult
+    experiments: tuple[Experiment, ...]
+
+
+def _same_kind(name: str, other: str) -> bool:
+    """Whether two runs' target names are the same kind of run. A prompt run is named by
+    its model, and a later run that picks its model may pick another, so every prompt run
+    is one kind; any other name is its own."""
+
+    def kind(target_name: str) -> str:
+        return "prompt" if target_name.split(" ", 1)[0] == "prompt" else target_name
+
+    return kind(name) == kind(other)
 
 
 @dataclass(frozen=True)
@@ -44,6 +111,10 @@ class Memory(Protocol):
         """Begin a new run; return its id."""
         ...
 
+    def describe_run(self, run_id: str, record: RunRecord) -> None:
+        """Keep what the run ran on, for the runs after it to read."""
+        ...
+
     def record(self, run_id: str, experiment: Experiment, target_name: str | None = None) -> None:
         """Record one experiment (succeeded or failed at execution), filed under the run's
         target name, or ``target_name`` where the run asked it at another model."""
@@ -55,8 +126,13 @@ class Memory(Protocol):
         """Record a Proposer error (no Candidate; not in `history()`)."""
         ...
 
-    def history(self, target_name: str) -> list[Experiment]:
-        """All experiments recorded for this target, oldest first, across runs."""
+    def history(self, target_name: str, run_id: str | None = None) -> list[Experiment]:
+        """The experiments recorded for this target, oldest first: the one run
+        ``run_id`` names, or every run's when it is None."""
+        ...
+
+    def earlier_runs(self, target_name: str, exclude: str = "") -> list[EarlierRun]:
+        """Every run of the same kind as ``target_name`` but ``exclude``, newest first."""
         ...
 
     def proposer_failures(self, target_name: str) -> list[ProposerFailure]:
@@ -89,8 +165,13 @@ class InMemoryMemory:
             "started_at": _now(),
             "finished_at": None,
             "stopped_because": None,
+            "record": None,
         }
         return run_id
+
+    def describe_run(self, run_id: str, record: RunRecord) -> None:
+        self._target_name_for(run_id)
+        self._runs[run_id]["record"] = record
 
     def record(self, run_id: str, experiment: Experiment, target_name: str | None = None) -> None:
         run_target = self._target_name_for(run_id)
@@ -111,8 +192,27 @@ class InMemoryMemory:
             )
         )
 
-    def history(self, target_name: str) -> list[Experiment]:
-        return [exp for (_, tname, exp) in self._experiments if tname == target_name]
+    def history(self, target_name: str, run_id: str | None = None) -> list[Experiment]:
+        return [
+            exp
+            for (rid, tname, exp) in self._experiments
+            if tname == target_name and run_id in (None, rid)
+        ]
+
+    def earlier_runs(self, target_name: str, exclude: str = "") -> list[EarlierRun]:
+        found = [
+            EarlierRun(
+                run_id=run_id,
+                target_name=run["target_name"],
+                started_at=run["started_at"],
+                record=run["record"],
+                baseline=run["baseline"],
+                experiments=tuple(exp for (rid, _, exp) in self._experiments if rid == run_id),
+            )
+            for run_id, run in self._runs.items()
+            if run_id != exclude and _same_kind(run["target_name"], target_name)
+        ]
+        return found[::-1]
 
     def proposer_failures(self, target_name: str) -> list[ProposerFailure]:
         return [f for f in self._proposer_failures if f.target_name == target_name]
@@ -167,6 +267,11 @@ CREATE TABLE IF NOT EXISTS proposer_failures (
 );
 CREATE INDEX IF NOT EXISTS idx_proposer_failures_target
     ON proposer_failures(target_name, created_at);
+CREATE TABLE IF NOT EXISTS run_records (
+    run_id          TEXT PRIMARY KEY,
+    record_json     TEXT NOT NULL,
+    FOREIGN KEY (run_id) REFERENCES runs(id)
+);
 """
 
 
@@ -189,6 +294,14 @@ class SqliteMemory:
         )
         self._conn.commit()
         return run_id
+
+    def describe_run(self, run_id: str, record: RunRecord) -> None:
+        self._target_name_for(run_id)
+        self._conn.execute(
+            "INSERT OR REPLACE INTO run_records (run_id, record_json) VALUES (?, ?)",
+            (run_id, record.to_json()),
+        )
+        self._conn.commit()
 
     def record(self, run_id: str, experiment: Experiment, target_name: str | None = None) -> None:
         run_target = self._target_name_for(run_id)
@@ -217,12 +330,48 @@ class SqliteMemory:
         )
         self._conn.commit()
 
-    def history(self, target_name: str) -> list[Experiment]:
+    def history(self, target_name: str, run_id: str | None = None) -> list[Experiment]:
         rows = self._conn.execute(
-            "SELECT experiment_json FROM experiments WHERE target_name = ? ORDER BY created_at",
-            (target_name,),
+            "SELECT experiment_json FROM experiments WHERE target_name = ? "
+            "AND (? IS NULL OR run_id = ?) ORDER BY created_at",
+            (target_name, run_id, run_id),
         ).fetchall()
         return [Experiment.model_validate_json(row["experiment_json"]) for row in rows]
+
+    def earlier_runs(self, target_name: str, exclude: str = "") -> list[EarlierRun]:
+        runs = self._conn.execute(
+            "SELECT runs.id, runs.target_name, runs.baseline_json, runs.started_at, "
+            "run_records.record_json FROM runs "
+            "LEFT JOIN run_records ON run_records.run_id = runs.id "
+            "WHERE runs.id != ? ORDER BY runs.started_at DESC",
+            (exclude,),
+        ).fetchall()
+        found: list[EarlierRun] = []
+        for run in runs:
+            if not _same_kind(run["target_name"], target_name):
+                continue
+            rows = self._conn.execute(
+                "SELECT experiment_json FROM experiments WHERE run_id = ? ORDER BY created_at",
+                (run["id"],),
+            ).fetchall()
+            # A run some older version wrote in a shape this one cannot read is left out:
+            # reading earlier runs must never stop this one from starting.
+            try:
+                found.append(
+                    EarlierRun(
+                        run_id=run["id"],
+                        target_name=run["target_name"],
+                        started_at=_parse_iso(run["started_at"]),
+                        record=RunRecord.from_json(run["record_json"]),
+                        baseline=ExperimentResult.model_validate_json(run["baseline_json"]),
+                        experiments=tuple(
+                            Experiment.model_validate_json(row["experiment_json"]) for row in rows
+                        ),
+                    )
+                )
+            except ValueError:
+                continue
+        return found
 
     def proposer_failures(self, target_name: str) -> list[ProposerFailure]:
         rows = self._conn.execute(
@@ -294,9 +443,11 @@ def record_stop(
 
 
 __all__ = [
+    "EarlierRun",
     "InMemoryMemory",
     "Memory",
     "ProposerFailure",
+    "RunRecord",
     "SqliteMemory",
     "record_stop",
 ]

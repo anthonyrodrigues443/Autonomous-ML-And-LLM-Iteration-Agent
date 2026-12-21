@@ -77,7 +77,12 @@ def target_kind(dataset: TabularDataset) -> str:
     distinct = int(target.nunique())
     rows = max(1, len(target))
 
-    if pd.api.types.is_numeric_dtype(target) and not looks_like_classification(target):
+    classes = (
+        looks_like_classification(target)
+        if dataset.labels_as is None
+        else dataset.labels_as == "classes"
+    )
+    if pd.api.types.is_numeric_dtype(target) and not classes:
         return "numeric"
     # The RATIO decides this, not the count. Conflating the two refused full
     # CLINC150 — 150 intents across 2400 rows, ratio 0.06 — as free text, which is

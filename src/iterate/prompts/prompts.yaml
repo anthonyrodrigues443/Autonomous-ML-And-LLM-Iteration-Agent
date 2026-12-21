@@ -837,6 +837,31 @@ supervisor:
   # lever from it is still the supervisor's job.
   inspection_prefix: "What a free inspection of the data just printed (facts, not suggestions) — brief the lever these facts call for: "
 
+  # The runs this memory db holds from before this one, one line each, shown only when
+  # there are some, until the supervisor names the ones to read or the run ends.
+  earlier_runs_prefix: >-
+    EARLIER RUNS in this memory, on earlier data: data grows between runs, so theirs was
+    older and often smaller. Their scores were measured on their own data and are NOT
+    comparable with this run's; this run is judged only against its own baseline and its
+    own best. To read an earlier run's full record (what it tried, what won and how, what
+    failed and why), put its run id in read_runs; read the ones that look useful, or none.
+    Use what they learned to explore ideas they did not try rather than retrying what they
+    tried; you may re-measure an earlier winner's recipe on this run's data as a starting
+    point.
+  # The full records of the earlier runs the supervisor named, on every brief after.
+  earlier_learnings_prefix: >-
+    WHAT THE EARLIER RUNS YOU CHOSE LEARNED, on earlier data. Every score below was
+    measured on that run's own data and is NOT comparable with this run's: never treat one
+    as this run's best or as a bar to beat. Use what they learned to explore ideas they did
+    not try rather than retrying what they tried; you may re-measure an earlier winner's
+    recipe on this run's data as a starting point.
+  # The plan_next field offered beside EARLIER RUNS, on both tools.
+  read_runs_field: >-
+    Run ids from EARLIER RUNS whose full records you want to read before you brief, at
+    most 3; leave it empty to read none. When you name some, the harness shows you their
+    records and asks you again, so the brief in this reply is not used. Asked once per
+    run.
+
   # Classifies ONE chat line; the harness executes the routing.
   route_system: |-
     You route ONE message a human typed into a live ML iteration run. Decide what it is and call route_message with exactly one kind:

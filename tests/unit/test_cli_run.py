@@ -300,6 +300,7 @@ def _stub_run_orchestrator(
         captured["baseline_model"] = self._initial_model
         captured["baseline_candidate"] = self._baseline_candidate
         captured["memory_type"] = type(self._memory).__name__
+        captured["run_record"] = self._run_record
         from iterate.core.orchestrator import RunResult
         from iterate.schemas.experiment import Candidate, Experiment
 
@@ -466,6 +467,110 @@ def test_run_uses_prior_best_from_memory_as_baseline(
     assert cand is not None
     assert cand.changes["model"] == "xgboost.XGBClassifier"
     assert "memory" in result.stdout.lower()
+
+
+def test_a_spec_run_never_starts_from_an_earlier_run_of_the_other_task(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from iterate.core.memory import RunRecord, SqliteMemory
+    from iterate.schemas.experiment import Experiment
+
+    data = tmp_path / "d.csv"
+    _write_tiny_csv(data)
+    memory_db = tmp_path / "memory.db"
+    seed_mem = SqliteMemory(memory_db)
+
+    def rmse(value: float) -> Metrics:
+        return Metrics(values={"rmse": value}, primary="rmse", direction="minimize", n_samples=9)
+
+    rid = seed_mem.start_run("tabular-model", ExperimentResult(experiment_id="b", metrics=rmse(2)))
+    seed_mem.describe_run(
+        rid,
+        RunRecord("d.csv", "f" * 16, ("feat",), "churn", "regression", "rmse", "minimize", 48, 12),
+    )
+    regressor = Candidate(
+        description="forest",
+        changes={"model": "sklearn.ensemble.RandomForestRegressor"},
+        rationale="r",
+    )
+    seed_mem.record(
+        rid,
+        Experiment(
+            candidate=regressor,
+            target="tabular-model",
+            hypothesis="h",
+            status="completed",
+            result=ExperimentResult(experiment_id="e", metrics=rmse(1)),
+        ),
+    )
+    seed_mem.finish_run(rid, "max_iterations")
+    seed_mem.close()
+    captured = _stub_run_orchestrator(monkeypatch)
+    argv = ["--data", str(data), "--target", "churn", "--metric", "f1", "--spec"]
+
+    result = runner.invoke(app, ["run", *argv, "--memory", str(memory_db)])
+
+    assert result.exit_code == 0, result.stdout
+    assert captured["baseline_candidate"] is None
+    assert "baseline from memory" not in result.stdout
+
+
+def test_a_spec_run_hands_the_orchestrator_what_it_ran_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = tmp_path / "d.csv"
+    _write_tiny_csv(data)
+    captured = _stub_run_orchestrator(monkeypatch)
+    result = runner.invoke(
+        app,
+        [
+            "run",
+            "--data",
+            str(data),
+            "--target",
+            "churn",
+            "--metric",
+            "f1",
+            "--spec",
+            "--memory",
+            str(tmp_path / "memory.db"),
+        ],
+    )
+    assert result.exit_code == 0, result.stdout
+    record = captured["run_record"]
+    assert (record.data_file, record.rows, record.holdout_rows) == ("d.csv", 48, 12)
+
+
+def test_a_code_run_hands_the_loop_what_it_ran_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from iterate.adapters.data.tabular import load_csv, train_fingerprint
+
+    data = tmp_path / "d.csv"
+    _write_tiny_csv(data)
+    seen: dict[str, Any] = {}
+    _stub_run_supervised(monkeypatch, on_loop=lambda kwargs, result: seen.update(kwargs))
+    result = runner.invoke(
+        app,
+        [
+            "run",
+            "--data",
+            str(data),
+            "--target",
+            "churn",
+            "--metric",
+            "f1",
+            "--memory",
+            str(tmp_path / "memory.db"),
+        ],
+    )
+    assert result.exit_code == 0, result.stdout
+    record = seen["run_record"]
+    assert record.data_file == "d.csv"
+    assert record.fingerprint == train_fingerprint(load_csv(data, target="churn"))
+    assert (record.columns, record.target, record.task) == (("feat",), "churn", "classification")
+    assert (record.metric, record.direction) == ("f1", "maximize")
+    assert (record.rows, record.holdout_rows) == (48, 12)
 
 
 def test_in_memory_memory_used_when_fresh_flag(

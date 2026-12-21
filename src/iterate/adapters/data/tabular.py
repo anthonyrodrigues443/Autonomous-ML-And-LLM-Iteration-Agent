@@ -26,6 +26,8 @@ DEFAULT_SEED = 42
 # Above this many distinct target values, a numeric target is treated as regression.
 _MAX_CLASSES_FOR_STRATIFY = 20
 
+LABELS_AS = {"classes": "classification", "numbers": "regression"}
+
 
 @dataclass(frozen=True)
 class TabularDataset:
@@ -46,6 +48,7 @@ class TabularDataset:
     data_hash: str  # content fingerprint of the full dataset (a data version)
     user_split: bool = False  # the caller supplied train and holdout; nothing was shuffled
     task: str = "classification"  # the one place the task is decided; explicit metric wins
+    labels_as: str | None = None  # the caller's word on whole-number labels: classes or numbers
     facts: tuple[str, ...] = ()  # host-run check lines, aggregate only, never a holdout row
     sources: tuple[Path, Path] | None = None  # the train and holdout files, links followed
 
@@ -64,12 +67,18 @@ def _content_hash(frame: pd.DataFrame) -> str:
     return hashlib.sha256(row_hashes.tobytes()).hexdigest()[:16]
 
 
+def train_fingerprint(dataset: TabularDataset) -> str:
+    """The content fingerprint of the training rows, their features and target."""
+    return _content_hash(pd.concat([dataset.train_features, dataset.train_target], axis=1))
+
+
 def looks_like_classification(target: pd.Series) -> bool:
     """Discrete target: classification. Continuous target: regression.
 
     Text and booleans are classes. A number with a fractional part is a measurement,
     never a class. An integer-valued column is the only ambiguous case, and it reads
-    as classes while it stays small; an explicit metric overrides all of this.
+    as classes while it stays small; --labels-as settles that case, and an explicit
+    metric overrides all of this.
     """
     values = target.dropna()
     if pd.api.types.is_bool_dtype(values) or not pd.api.types.is_numeric_dtype(values):
@@ -93,7 +102,33 @@ def describe_target(target: pd.Series) -> str:
     return f"{n} distinct integer values"
 
 
-def _resolve_task(target: pd.Series, task: str | None) -> str:
+class LabelsAsError(ValueError):
+    """--labels-as names a reading these labels cannot take; the message says why."""
+
+
+def task_for_labels(target: pd.Series, labels_as: str) -> str:
+    """The task ``--labels-as`` names. It settles whole numbers only: text and booleans
+    are never numbers, and a number with a fractional part is never a class."""
+    if labels_as not in LABELS_AS:
+        raise ValueError(f"labels_as must be classes or numbers, got {labels_as!r}")
+    values = target.dropna()
+    numbers = pd.api.types.is_numeric_dtype(values) and not pd.api.types.is_bool_dtype(values)
+    if labels_as == "numbers" and not numbers:
+        raise LabelsAsError(
+            f"--labels-as numbers cannot read {target.name!r} ({describe_target(target)}) "
+            "as numbers: text and true/false labels are classes"
+        )
+    if labels_as == "classes" and numbers and bool((values.astype(float) % 1 != 0).any()):
+        raise LabelsAsError(
+            f"--labels-as classes cannot read {target.name!r} ({describe_target(target)}) "
+            "as classes: a number with a fractional part is a measurement, never a class"
+        )
+    return LABELS_AS[labels_as]
+
+
+def _resolve_task(target: pd.Series, task: str | None, labels_as: str | None = None) -> str:
+    if labels_as is not None:
+        return task_for_labels(target, labels_as)
     if task is not None:
         if task not in ("classification", "regression"):
             raise ValueError(f"task must be classification or regression, got {task!r}")
@@ -128,12 +163,15 @@ def split_frame(
     seed: int = DEFAULT_SEED,
     stratify: bool = True,
     task: str | None = None,
+    labels_as: str | None = None,
 ) -> TabularDataset:
     """A deterministic train/holdout split of one frame.
 
     ``stratify`` keeps the class balance identical in train and holdout for a
     classification target; it is ignored for a regression target. ``task`` is the
-    caller's word (an explicit metric) and overrides the heuristic.
+    caller's word (an explicit metric) and overrides the heuristic. ``labels_as``
+    (classes or numbers) decides the task over both, and raises LabelsAsError for
+    labels it cannot name.
     """
     if target not in frame.columns:
         raise ValueError(f"target column {target!r} not in columns {list(frame.columns)}")
@@ -141,7 +179,7 @@ def split_frame(
     features = [col for col in frame.columns if col != target]
     feature_frame = frame[features]
     target_col = frame[target]
-    resolved = _resolve_task(target_col, task)
+    resolved = _resolve_task(target_col, task, labels_as)
 
     stratify_on = target_col if (stratify and resolved == "classification") else None
     train_feat, test_feat, train_tgt, test_tgt = train_test_split(
@@ -163,6 +201,7 @@ def split_frame(
         test_size=test_size,
         data_hash=_content_hash(frame),
         task=resolved,
+        labels_as=labels_as,
     )
 
 
@@ -173,13 +212,15 @@ def dataset_from_frames(
     *,
     seed: int = DEFAULT_SEED,
     task: str | None = None,
+    labels_as: str | None = None,
 ) -> TabularDataset:
     """A dataset from a split the CALLER made. Membership and labels are untouched.
 
     Rows are shuffled with the fixed seed, pairing kept, because a file sorted by
     label would otherwise reach the kernel with its order encoding the answer. The
     holdout is reordered to the training frame's columns so the kernel sees one
-    layout, and its index is kept disjoint from train.
+    layout, and its index is kept disjoint from train. ``labels_as`` is checked on
+    the holdout's labels too, which are scored as the task it names.
     """
     for name, frame in (("train", train), ("holdout", holdout)):
         if target not in frame.columns:
@@ -205,7 +246,9 @@ def dataset_from_frames(
     train = train.sample(frac=1, random_state=seed)
     holdout = holdout.sample(frac=1, random_state=seed)
 
-    resolved = _resolve_task(train[target], task)
+    resolved = _resolve_task(train[target], task, labels_as)
+    if labels_as is not None:
+        task_for_labels(holdout[target], labels_as)
     if resolved == "classification":
         unseen = set(holdout[target].dropna().unique()) - set(train[target].dropna().unique())
         if unseen:
@@ -230,6 +273,7 @@ def dataset_from_frames(
         ),
         user_split=True,
         task=resolved,
+        labels_as=labels_as,
     )
 
 
@@ -241,6 +285,7 @@ def load_csv(
     seed: int = DEFAULT_SEED,
     stratify: bool = True,
     task: str | None = None,
+    labels_as: str | None = None,
 ) -> TabularDataset:
     """Load a CSV and return a deterministic train/holdout split."""
     dataset = split_frame(
@@ -250,6 +295,7 @@ def load_csv(
         seed=seed,
         stratify=stratify,
         task=task,
+        labels_as=labels_as,
     )
     return replace(dataset, sources=(Path(path).resolve(), Path(path).resolve()))
 
@@ -261,6 +307,7 @@ def load_split(
     *,
     seed: int = DEFAULT_SEED,
     task: str | None = None,
+    labels_as: str | None = None,
 ) -> TabularDataset:
     """Two CSVs the user split themselves; the holdout is sealed as it stands."""
     dataset = dataset_from_frames(
@@ -269,6 +316,7 @@ def load_split(
         target,
         seed=seed,
         task=task,
+        labels_as=labels_as,
     )
     return replace(dataset, sources=(Path(train_path).resolve(), Path(holdout_path).resolve()))
 
@@ -292,11 +340,15 @@ def with_smaller_holdout(dataset: TabularDataset, n: int) -> TabularDataset:
 __all__ = [
     "DEFAULT_SEED",
     "DEFAULT_TEST_SIZE",
+    "LABELS_AS",
+    "LabelsAsError",
     "TabularDataset",
     "dataset_from_frames",
     "describe_target",
     "load_csv",
     "load_split",
     "split_frame",
+    "task_for_labels",
+    "train_fingerprint",
     "with_smaller_holdout",
 ]

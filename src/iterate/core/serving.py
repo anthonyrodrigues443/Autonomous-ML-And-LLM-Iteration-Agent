@@ -505,8 +505,12 @@ class Wall:
     means no wall, and everything fits. `facts_of` reads a finished experiment the way
     the end of the run reads the winner, so the two never disagree. `refused` keeps what
     the wall turned away this run, for the line that says so and for the Researcher to
-    read. Pricing never raises out of here: a row the arithmetic cannot take leaves the
-    thing unpriced, and unpriced is never refused."""
+    read. `reread`, when set, gives the table again once a refresh has replaced a cache,
+    and every pricing takes its machine rows from then on. `held_on` keeps the table
+    each finished experiment was held against, by its id, so the end of the run prices
+    the winner on the list its verdict came from. Pricing never raises out of here: a
+    row the arithmetic cannot take leaves the thing unpriced, and unpriced is never
+    refused."""
 
     requests_per_hour: int
     prices: Prices
@@ -516,12 +520,24 @@ class Wall:
     # Bumped by every typed budget and "no budget", one that repeats the standing number
     # included: a wait on the wall ends when the user answers, not when the number changes.
     moves: int = 0
+    reread: Callable[[], Prices | None] | None = None
+    held_on: dict[str, Prices] = field(default_factory=dict)
+
+    def prices_now(self) -> Prices:
+        """The table with the machine rows and their sources as the cache holds them now;
+        the API rows are kept."""
+        fresh = self.reread() if self.reread is not None else None
+        if fresh is not None:
+            self.prices = self.prices.model_copy(
+                update={"hosts": fresh.hosts, "sources": fresh.sources}
+            )
+        return self.prices
 
     def price(self, facts: ServingFacts, *, budget: float | None = None) -> Priced:
         """`budget` overrides the wall's own, for work briefed under an earlier one."""
         limit = self.budget if budget is None else budget
         try:
-            result = profile(facts, self.requests_per_hour, self.prices)
+            result = profile(facts, self.requests_per_hour, self.prices_now())
         except Exception as exc:
             log.warning("pricer: could not price %s", facts.family, exc_info=True)
             return Priced(None, True, unpriced_because=f"pricing failed: {exc}")
@@ -564,6 +580,7 @@ class Wall:
         if result is None or not result.succeeded:
             return None
         priced = self.price_experiment(experiment, budget=limit)
+        self.held_on[experiment.id] = self.prices
         if priced.usd_per_month is None or priced.fits:
             return None
         experiment.candidate.changes["over_budget"] = round(priced.usd_per_month, 2)
@@ -601,7 +618,7 @@ class Wall:
         needed_gb = _memory_gb(facts)
         hosts = [
             h
-            for h in _machines_for(facts, self.prices)
+            for h in _machines_for(facts, self.prices_now())
             if h.usd_per_hour is not None and _fits(h, needed_gb)
         ]
         if not hosts:

@@ -1129,7 +1129,7 @@ def test_on_a_metric_to_minimize_a_lower_holdout_score_wins_the_switch() -> None
     assert result.best is result.history[1]
 
 
-def test_after_a_switch_the_supervisor_reads_earlier_runs_at_the_new_pairs_model() -> None:
+def test_after_a_switch_the_supervisor_reads_this_run_alone() -> None:
     from iterate.schemas.experiment import Candidate, Experiment
 
     memory = InMemoryMemory()
@@ -1150,7 +1150,7 @@ def test_after_a_switch_the_supervisor_reads_earlier_runs_at_the_new_pairs_model
     _, supervisor, _ = _loop(
         _switcher(hooks, pool=(A, C)), _sessions(0.60, 0.70), iterations=3, memory=memory
     )
-    assert supervisor.histories[-1] == ["earlier at mini", "session 1", f"switch to {C.name}"]
+    assert supervisor.histories[-1] == ["session 1", f"switch to {C.name}"]
 
 
 def test_a_pair_whose_key_has_exactly_the_calls_the_switch_makes_left_is_asked() -> None:

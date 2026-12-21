@@ -108,6 +108,13 @@ def _no_gcp_key_and_no_google(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _no_price_list_is_fetched_in_the_background(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A run starts a child process that fetches GCP's and AWS's lists when their caches
+    are a day old. No test starts one; a test of the start passes its own."""
+    monkeypatch.setattr("iterate.core.prices._start_refresh", lambda jobs: None)
+
+
+@pytest.fixture(autouse=True)
 def _no_wait_before_a_record_is_asked_again(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("iterate.core.prompt_runtime._SECOND_ASK_WAIT", 0.0)
 

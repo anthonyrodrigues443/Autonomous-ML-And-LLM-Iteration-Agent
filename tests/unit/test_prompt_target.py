@@ -738,6 +738,29 @@ def test_a_rating_column_leaves_the_task_to_the_metric() -> None:
     assert task_for_metric("rmse") == "regression"
 
 
+def test_labels_as_decides_whether_whole_numbers_are_a_closed_set_or_numeric(
+    tmp_path: Path,
+) -> None:
+    import pandas as pd
+
+    from iterate.targets.prompt import target_kind
+
+    ids, speeds = tmp_path / "ids.csv", tmp_path / "speeds.csv"
+    for path, answers in (
+        (ids, [i % 25 for i in range(125)]),
+        (speeds, [5 * (i % 15) for i in range(75)]),
+    ):
+        pd.DataFrame({"t": [f"c{i}" for i in range(len(answers))], "y": answers}).to_csv(
+            path, index=False
+        )
+    assert target_kind(load_csv(ids, target="y")) == "numeric"
+    classes = load_csv(ids, target="y", labels_as="classes")
+    assert target_kind(classes) == "closed_set"
+    assert label_set(classes) == sorted(str(i) for i in range(25))
+    assert target_kind(load_csv(speeds, target="y")) == "closed_set"
+    assert target_kind(load_csv(speeds, target="y", labels_as="numbers")) == "numeric"
+
+
 def test_the_submission_must_come_from_the_model_under_test() -> None:
     """Nothing stopped a later cell overwriting predictions.csv with a hardcoded
     rule while prompt.json still sat there. That would score well and would not be

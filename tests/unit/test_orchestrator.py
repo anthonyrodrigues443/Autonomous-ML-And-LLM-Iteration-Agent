@@ -226,7 +226,7 @@ def test_proposer_error_records_structured_failure_in_memory() -> None:
     assert failures[1].iteration == 2
 
 
-def test_cross_run_history_is_seen_by_next_runs_proposer() -> None:
+def test_the_next_runs_proposer_never_sees_an_earlier_runs_experiments() -> None:
     target = _FakeTarget(baseline_score=0.70, results={"a.A": 0.72, "b.B": 0.73})
     memory = InMemoryMemory()
 
@@ -236,10 +236,7 @@ def test_cross_run_history_is_seen_by_next_runs_proposer() -> None:
     proposer_2 = _FakeProposer([_cand("b.B")])
     _orch(target, proposer_2, MaxIterations(1), memory).run()
 
-    # Second run's first propose call sees the first run's experiment in history.
-    second_run_history = proposer_2.calls[0]["history"]
-    assert len(second_run_history) == 1
-    assert second_run_history[0].candidate.changes["model"] == "a.A"
+    assert proposer_2.calls[0]["history"] == []
 
 
 def test_baseline_candidate_routes_through_executor_run() -> None:
