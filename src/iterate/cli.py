@@ -1477,8 +1477,10 @@ def run(
         help="Image runs: once the winner is saved, make an int8 copy of a fit() resnet18 or "
         "resnet50 winner on the CPU. It is kept beside best_model.pt as best_model.int8.pt "
         "when its holdout score is under fp32's on the same CPU by no more than a quarter of "
-        "fp32's errors, and never by more than one point. It runs on the CPU only and is "
-        "priced as fp32. --no-int8 skips it.",
+        "fp32's distance from a perfect score (a quarter of its errors, on accuracy), and "
+        "never by more than one point, judged on the run's own metric when higher is better "
+        "and on accuracy when the run is scored on a loss such as log_loss. It runs on the "
+        "CPU only and is priced as fp32. --no-int8 skips it.",
     ),
     plain: bool = typer.Option(
         False,
@@ -2270,6 +2272,8 @@ def run(
     if prepared is not None:
         from iterate.targets.dl import BASELINE, BASELINE_SIZE
 
+        # Loaded before the loop: a typed stop reads it from sys.modules, never imports it.
+        importlib.import_module("iterate.deliver.int8")
         console.print(
             f"[dim]the baseline runs first: a plain CNN trained from zero for {BASELINE.epochs} "
             f"epochs at {min(BASELINE_SIZE, prepared.image_size)} px, with no time limit[/dim]\n"
@@ -2387,10 +2391,16 @@ def run(
                     # deliberately — the main thread is blocked inside the loop
                     # and cannot be joined; notebooks + memory are already on
                     # disk, and orphaned kernels self-reap.
-                    from iterate.deliver import int8 as int8_step
-
                     with contextlib.suppress(Exception):
-                        if int8_step.stop_by_hand():
+                        # Read, never imported here: an image run loaded it before its
+                        # loop, and no other run has an int8 step to stop or to mark as
+                        # quitting.
+                        int8_step = sys.modules.get("iterate.deliver.int8")
+                        if (
+                            prepared is not None
+                            and int8_step is not None
+                            and int8_step.stop_by_hand()
+                        ):
                             # The int8 step ends as a stop by hand on the main thread,
                             # which then finishes the run: an os._exit here would race it.
                             return
@@ -2699,8 +2709,9 @@ def run(
             if hard_quit:
                 _end_stopped_run(tally)
             if deadline_seconds is not None:
-                # The loop spends --until as working time, the time the run sat paused
-                # left out, and the int8 step gets what is left of it.
+                # --until from the call to the loop, plus the time the run sat paused. The
+                # loop's own clock starts after its baseline, so the int8 step's deadline
+                # comes before the loop's by the time the baseline took.
                 paused = controller.paused_seconds_total if controller is not None else 0.0
                 int8_deadline = loop_began + deadline_seconds + paused
         finally:
@@ -10772,11 +10783,13 @@ def _save_best_model(
     save the `train_and_predict` source (a code-gen winner returns predictions, not
     a pickled model — by design; see LIMITATIONS.md). The notebook deliverable
     (Day 6) turns that source into a runnable artifact. An image run passes `network`,
-    where the loop left the winner's file, and it is moved to `path`. `serving` is the
-    winner's serving profile, written into the sidecar beside the score. `int8` is the
-    image run's int8 step, run once the network is delivered and best.json written, which
-    is then written again with the step's block. Returns the step's outcome for the
-    summary, or None when the step never ran.
+    where the loop left the winner's file, and it is moved to `path`; an int8 copy an
+    earlier run left beside `path` goes first, unless it was made from another file still
+    there. `serving` is the winner's serving profile, written into the sidecar beside the
+    score. `int8` is the image run's int8 step, run
+    once the network is delivered and best.json written, which the step then writes
+    again with its block. A kill signal the step held back is sent again after that.
+    Returns the step's outcome for the summary, or None when the step never ran.
     """
     best = result.best
     assert best is not None
@@ -10789,8 +10802,10 @@ def _save_best_model(
     model, params = spec.get("model"), spec.get("params", {})
     recipe: dict[str, Any] = {}
     submitted: dict[str, Any] = {}
+    removed: list[str] = []
     if network is not None:
         from iterate.core import vision_levers as vl
+        from iterate.deliver import int8 as int8_module
         from iterate.targets.dl import Recipe
 
         recipe = {"recipe": spec.get("recipe")}
@@ -10801,7 +10816,14 @@ def _save_best_model(
         ) - {"backbone"}
         model = vl.model_name(submitted) or None
         params = {k: v for k, v in submitted.items() if k in settings}
-        artifact = saved_model.deliver(network, path, sha256=_recorded_network(best_result))
+        artifact = saved_model.deliver(
+            network,
+            path,
+            sha256=_recorded_network(best_result),
+            before=lambda: removed.extend(
+                int8_module.clear_stale(int8_module.copy_path(path), writing=path)
+            ),
+        )
         if artifact is not None:
             load_hint = (
                 f"load it: from iterate.vision import load; "
@@ -10849,10 +10871,9 @@ def _save_best_model(
     if network is None or artifact is None:
         return None
     from iterate.core.prices import _write_atomic
-    from iterate.deliver import int8 as int8_module
 
     if int8 is None:
-        outcome = int8_module.off(artifact)
+        outcome = int8_module.off(tuple(removed))
     else:
         outcome = int8_module.make(
             artifact,
@@ -10861,9 +10882,13 @@ def _save_best_model(
             metric=metric,
             recorded=score,
             say=lambda line: console.print(line, style="dim", markup=False, highlight=False),
+            removed=tuple(removed),
+            record=lambda block: _write_atomic(
+                sidecar, json.dumps({**payload, "int8": block}, indent=2)
+            ),
         )
-    if outcome.block is not None:
-        _write_atomic(sidecar, json.dumps({**payload, "int8": outcome.block}, indent=2))
+    if outcome.killed_by is not None:
+        int8_module.resend(outcome.killed_by)
     return outcome
 
 

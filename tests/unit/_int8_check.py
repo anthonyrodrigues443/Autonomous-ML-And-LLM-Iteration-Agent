@@ -223,6 +223,7 @@ def _lists(root: Path, images: list[Path]) -> tuple[Path, Path, list[str]]:
 def _child(
     model: Path, root: Path, out: Path, env: dict[str, str]
 ) -> subprocess.CompletedProcess[str]:
+    out.mkdir()
     command = [
         sys.executable,
         "-m",
@@ -237,6 +238,8 @@ def _child(
         str(out),
         "--seed",
         "7",
+        "--parent",
+        str(os.getpid()),
     ]
     return subprocess.run(command, capture_output=True, text=True, timeout=600, env=env)
 
@@ -267,6 +270,7 @@ def child_entry() -> dict[str, Any]:
             raise OSError("no network in this check")
 
         socket.socket.connect = refuse  # type: ignore[method-assign]
+        (root / "again").mkdir()
         in_process = quant.main(
             [
                 "--model",
@@ -279,6 +283,8 @@ def child_entry() -> dict[str, Any]:
                 str(root / "again"),
                 "--seed",
                 "7",
+                "--parent",
+                str(os.getppid()),
             ]
         )
         same_again = np.array_equal(np.load(root / "again" / quant.INT8_FILE), int8_rows)

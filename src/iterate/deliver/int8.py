@@ -5,17 +5,20 @@ lightgbm cannot share a process on macOS, so nothing here imports torch. This si
 decides which winners qualify and whether the step fits the time left, hands the child
 its image lists, scores what the child predicted through the scorer the session's own
 score came from, and keeps the copy beside best_model.pt only when its score holds. The
-copy is judged on accuracy alone and never priced: the run's serving price stays fp32's.
+copy is judged on the run's own metric where higher is better and on accuracy when the run
+is scored on a loss, and it is never priced: the run's serving price stays fp32's.
 """
 
 from __future__ import annotations
 
 import contextlib
+import glob
 import importlib.util
 import json
 import math
 import os
 import pickletools
+import re
 import shutil
 import signal
 import stat
@@ -25,7 +28,8 @@ import tempfile
 import threading
 import time
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeGuard
 
@@ -35,7 +39,7 @@ from iterate.deliver import saved_model
 from iterate.targets import net
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+    from collections.abc import Callable, Collection, Mapping, Sequence
 
 INT8_BACKBONES = net.INT8_BACKBONES
 CAP_SECONDS = 600.0
@@ -54,23 +58,6 @@ HEADROOM = 2.5
 ONE_POINT = 0.01
 ERROR_SHARE = 0.25
 SMALL_HOLDOUT = 2000
-BOUNDED = frozenset(
-    {
-        "accuracy",
-        "balanced_accuracy",
-        *(
-            f"{family}{average}"
-            for family in ("f1", "precision", "recall")
-            for average in ("", "_macro", "_micro", "_weighted", "_samples")
-        ),
-        "roc_auc",
-        "roc_auc_ovo",
-        "roc_auc_ovo_weighted",
-        "roc_auc_ovr",
-        "roc_auc_ovr_weighted",
-        "average_precision",
-    }
-)
 _ERRORS = frozenset({"accuracy", "balanced_accuracy"})
 _PICKLE_LIMIT = 64 * 2**20
 _TIE = 1e-9
@@ -78,11 +65,15 @@ _MOST_PLACES = 9
 _LOG_TAIL = 300
 _READ_ONLY = stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH
 PRICED = "priced as fp32, since no int8 speed was measured on the x86 boxes the prices are for"
-STOPPED = "int8 copy skipped: stopped by hand"
-# The step running now. A typed stop arrives on the input thread while the step runs on
-# the main thread, so both read and write it under the lock.
-_LOCK = threading.Lock()
-_RUNNING: dict[str, Any] = {}
+BY_HAND = "stopped by hand"
+STOPPED = f"int8 copy skipped: {BY_HAND}"
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+# A typed stop arrives on the input thread and a signal on the main thread, where the
+# run's own Ctrl-C handler can ask for a stop while the main thread already holds the
+# lock, so the lock is re-entrant.
+_LOCK = threading.RLock()
+_STATE: dict[str, Any] = {}
+_STEP_KEYS = ("live", "stopped", "signal", "counted", "proc", "kills")
 _KILLS = tuple(getattr(signal, name) for name in ("SIGTERM", "SIGHUP") if hasattr(signal, name))
 
 
@@ -103,11 +94,14 @@ class Step:
 @dataclass(frozen=True)
 class Outcome:
     """What the step left: the best.json block (None when the step never ran), the lines
-    the summary prints after the serving lines, and the copy when one was kept."""
+    the summary prints after the serving lines, the copy when one was kept, and the kill
+    signal that came while the step ran, for the run to send again once best.json says
+    what the step left."""
 
     block: dict[str, Any] | None = None
     lines: tuple[str, ...] = ()
     path: Path | None = None
+    killed_by: int | None = None
 
 
 @dataclass(frozen=True)
@@ -133,16 +127,7 @@ class _NotMadeError(Exception):
 
 
 class _StoppedError(Exception):
-    """The user typed stop while the step ran."""
-
-
-class _KilledError(BaseException):
-    """SIGTERM or SIGHUP reached the run while the step ran: the child and its temp
-    folder go first, and the signal then ends the run as it would have."""
-
-    def __init__(self, signum: int) -> None:
-        super().__init__(signum)
-        self.signum = signum
+    """A check found a stop by hand or a kill signal that came while the step ran."""
 
 
 def copy_path(fp32: Path) -> Path:
@@ -159,8 +144,17 @@ def torch_here() -> bool:
 
 
 def allowed_drop(fp32: float) -> float:
-    """A quarter of fp32's errors, and never over one point."""
+    """A quarter of fp32's distance from a perfect score, which on accuracy is a quarter of
+    its errors, and never over one point."""
     return max(0.0, min(ONE_POINT, ERROR_SHARE * (1.0 - fp32)))
+
+
+def judged_as_itself(metric: str) -> bool:
+    """Every classification metric where higher is better tops out at 1, so the margin
+    reads the same on each; a loss has no top to measure a distance from."""
+    from iterate.core import scoring
+
+    return metric in scoring.CLASSIFICATION_METRICS and scoring.direction(metric) == "maximize"
 
 
 def judge(
@@ -172,9 +166,9 @@ def judge(
     recorded: float | None = None,
 ) -> Verdict:
     """One scheme and one calibration sample, so this reads the holdout once and picks
-    nothing by it. A metric bounded in [0, 1] where higher is better is judged as it
-    is; any other is judged on accuracy, with its own two values shown beside."""
-    judged = metric if metric in BOUNDED else "accuracy"
+    nothing by it. A metric where higher is better, each topping out at 1, is judged as
+    it is; a loss is judged on accuracy, with its own two values shown beside."""
+    judged = metric if judged_as_itself(metric) else "accuracy"
     f, q = _finite(fp32, judged), _finite(int8, judged)
     if q is None:
         return Verdict(False, judged, f, None, None, None, "the int8 copy could not be scored")
@@ -343,48 +337,64 @@ def read_outputs(
 def written_by_iterate(path: Path) -> bool:
     """Whether `path` is an int8 copy iterate saved: a torch file whose metadata names
     the iterate_model key and the int8 scheme. Read from the archive's pickle opcodes,
-    so nothing in the file runs and torch is not needed."""
-    try:
-        with zipfile.ZipFile(path) as archive:
-            pickles = [
-                n for n in archive.namelist() if n.endswith("/data.pkl") and n.count("/") == 1
-            ]
-            if len(pickles) != 1 or archive.getinfo(pickles[0]).file_size > _PICKLE_LIMIT:
-                return False
-            data = archive.read(pickles[0])
-        strings = {arg for _, arg, _ in pickletools.genops(data) if isinstance(arg, str)}
-    except Exception:
-        return False
-    return net.SAVED_KEY in strings and net.INT8_SCHEME in strings
+    so nothing in the file runs and torch is not needed. A link is never one."""
+    strings = _pickle_strings(path)
+    return strings is not None and net.SAVED_KEY in strings and net.INT8_SCHEME in strings
 
 
 def remove_stale(path: Path) -> bool:
-    """Take away an int8 copy iterate left at `path`; any other file there stays."""
-    if not path.is_file() or not written_by_iterate(path):
+    """Take away an int8 copy iterate left at `path`; any other file there stays, and a
+    link there is neither followed nor removed."""
+    if os.path.islink(path) or not path.is_file() or not written_by_iterate(path):
         return False
     with contextlib.suppress(OSError):
         saved_model._remove(path)
-    return not path.exists()
+    return not os.path.lexists(path)
+
+
+def clear_stale(copy: Path, *, writing: Path) -> tuple[str, ...]:
+    """Called right before a new fp32 file goes to `writing`: an int8 copy iterate saved
+    at `copy` is taken away, so it never sits beside an fp32 file it was not made from.
+    A copy of another fp32 file beside it stays, as does any file iterate did not write.
+    Returns the line that says what went, or nothing."""
+    if not written_by_iterate(copy) or _made_from(copy, besides=writing) is not None:
+        return ()
+    source = _source_sha256(copy)
+    replaced = source is not None and _sha256(writing) == source
+    if not remove_stale(copy):
+        return ()
+    of = "the network this run replaced" if replaced else "a network no longer beside it"
+    return (f"removed {copy}: the int8 copy an earlier run made of {of}",)
 
 
 def stop_by_hand() -> bool:
-    """A typed stop while the step runs: its child is stopped now, and the step ends as a
-    stop by hand on the main thread, which then finishes the run. False when no step is
-    running, so the caller quits as it would have."""
+    """A typed stop. While the step runs, its child is stopped now, and the step ends as
+    a stop by hand on the main thread, which then finishes the run. With no step running
+    it returns False, so the caller quits as it would have, and a step that has not
+    started by then never starts."""
     with _LOCK:
-        if not _RUNNING:
+        if not _STATE.get("live"):
+            _STATE["quitting"] = True
             return False
-        _RUNNING["stopped"] = True
-        proc = _RUNNING.get("proc")
-        if proc is not None and proc.returncode is None:
-            _signal_kill(proc)
+        _STATE["stopped"] = True
+        _kill_child()
     return True
 
 
-def off(fp32: Path) -> Outcome:
-    """--no-int8, a hard quit, or a winner the step never looks at: no child, no block,
-    and no copy from an earlier run left beside this new fp32 file."""
-    return Outcome(lines=_stale_line(copy_path(fp32)))
+def off(removed: tuple[str, ...] = ()) -> Outcome:
+    """--no-int8, a hard quit, or a winner the step never looks at: no child and no
+    block; `removed` is the line for an earlier run's copy, taken away before the new
+    fp32 file was written."""
+    return Outcome(lines=removed)
+
+
+def resend(signum: int) -> None:
+    """The kill signal the step held back, sent again with its default action once
+    best.json says what the step left, so the run ends as the signal would have ended
+    it."""
+    with contextlib.suppress(ValueError, OSError):
+        signal.signal(signum, signal.SIG_DFL)
+    signal.raise_signal(signum)
 
 
 def make(
@@ -395,21 +405,65 @@ def make(
     metric: str,
     recorded: float | None,
     say: Callable[[str], None],
+    removed: tuple[str, ...] = (),
+    record: Callable[[dict[str, Any]], object] | None = None,
 ) -> Outcome:
-    """The step, end to end. It never raises: a failure is one line and no copy, and a
-    first Ctrl-C or a typed stop stops the child and keeps the run going."""
-    dst = copy_path(fp32)
+    """The step, end to end. `removed` is the line for an earlier run's copy, taken away
+    before `fp32` was written. `record` writes the step's block into best.json; it runs
+    before the run's own signal handlers are put back, so no stop or kill can come
+    between the copy and best.json.
+
+    From the moment the step's handlers are in, no signal raises. A Ctrl-C or a typed
+    stop stops the child, and the step ends as a stop by hand at its next check and
+    keeps the run going. SIGTERM or SIGHUP, where they would end the run, stop the child
+    too, and the outcome carries the signal for the run to send again once best.json is
+    written; a kill that comes once the copy is in place leaves it kept. A typed stop
+    that found no step running is quitting the run, and the step then starts nothing.
+    The step raises nothing but what `record` raises: a failure is one line and no
+    copy."""
     if not step.on or recipe.get("model"):
-        return off(fp32)
+        return off(removed)
     with _LOCK:
-        _RUNNING.clear()
-        _RUNNING["live"] = True
+        for key in _STEP_KEYS:
+            _STATE.pop(key, None)
+    before = _install()
     try:
-        with _step_signals():
-            return _make(fp32, dst, recipe, step=step, metric=metric, recorded=recorded, say=say)
+        with _LOCK:
+            quitting = bool(_STATE.get("quitting"))
+            _STATE["live"] = not quitting
+        if quitting:
+            # os._exit is on its way on the input thread: nothing here is worth racing it.
+            outcome = off(removed)
+        else:
+            outcome = _make(
+                fp32,
+                copy_path(fp32),
+                recipe,
+                step=step,
+                metric=metric,
+                recorded=recorded,
+                say=say,
+                removed=removed,
+            )
+        if record is not None and outcome.block is not None:
+            record(outcome.block)
     finally:
         with _LOCK:
-            _RUNNING.clear()
+            _STATE["live"] = False
+            _STATE.pop("proc", None)
+        # Kill signals go back first, so none is noted too late to be sent again; Ctrl-C
+        # goes back last, once a press after the step's last check counts as the run's.
+        _restore({sig: h for sig, h in before.items() if sig != signal.SIGINT})
+        with _LOCK:
+            killed_by = _STATE.get("signal")
+            late = bool(_STATE.get("stopped")) and not _STATE.get("counted")
+            if late and killed_by is None:
+                _STATE["counted"] = True
+        if late and killed_by is None and step.on_stop is not None:
+            with contextlib.suppress(Exception):
+                step.on_stop()
+        _restore({sig: h for sig, h in before.items() if sig == signal.SIGINT})
+    return outcome if killed_by is None else replace(outcome, killed_by=killed_by)
 
 
 def _make(
@@ -421,24 +475,20 @@ def _make(
     metric: str,
     recorded: float | None,
     say: Callable[[str], None],
+    removed: tuple[str, ...],
 ) -> Outcome:
     work: Path | None = None
-    model: Path | None = None
-    kept: Outcome | None = None
-    removed: tuple[str, ...] = ()
     began = time.monotonic()
     try:
-        # An earlier run's copy goes before anything else, so no stop, kill or failure in
-        # the step can leave it beside this run's new fp32 file.
-        removed = _stale_line(dst)
         plan = _plan(recipe, step, now=began)
-        _stop_if_asked()
+        _checkpoint()
         say(
             f"making an int8 copy of {plan.backbone} at {plan.size} px: calibrating on "
             f"{len(plan.calibration):,} training images, then scoring {len(plan.holdout):,} "
             "holdout images on the CPU twice"
         )
-        work = Path(tempfile.mkdtemp(prefix=".iterate-int8-", dir=dst.parent)).resolve()
+        parent = dst.parent.resolve()
+        work = Path(tempfile.mkdtemp(prefix=".iterate-int8-", dir=parent))
         status, fp32_out, int8_out = _run(plan, fp32, work, step)
         model = work / "out" / MODEL_FILE
         sizes = {"fp32": fp32.stat().st_size, "int8": _size(model)}
@@ -461,29 +511,18 @@ def _make(
         }
         if not verdict.kept:
             return Outcome(block, (f"int8 copy not kept: {verdict.words}", *removed))
-        if dst.exists() and not written_by_iterate(dst):
-            why = f"a file iterate did not write is at {dst}"
+        if (why := _refused_at(dst, fp32)) is not None:
             block.update(kept=False, why=why)
             return Outcome(block, (f"int8 copy not saved: {why}", *removed))
-        _stop_if_asked()
+        _checkpoint()
+        _place(model, dst)
         line = (
             f"int8 copy: {verdict.words}; {_mb(sizes['int8'])} against {_mb(sizes['fp32'])}; "
             f"runs on the CPU only; {PRICED}"
         )
-        kept = Outcome(block={**block, "artifact_path": str(dst)}, lines=(line,), path=dst)
-        _place(model, dst)
-        return kept
-    except (KeyboardInterrupt, _StoppedError):
-        if kept is not None and model is not None and not model.exists() and dst.is_file():
-            # The press came once the copy was in place: it is kept, read-only.
-            saved_model._chmod(dst, _READ_ONLY)
-            return kept
-        with contextlib.suppress(Exception):
-            say(STOPPED)
-        if step.on_stop is not None:
-            with contextlib.suppress(Exception):
-                step.on_stop()
-        return Outcome(_skipped_block("stopped by hand"), (STOPPED, *removed))
+        return Outcome(block={**block, "artifact_path": str(dst)}, lines=(line,), path=dst)
+    except _StoppedError:
+        return _stopped(step, say, removed)
     except _SkipError as why:
         return Outcome(_skipped_block(str(why)), (f"int8 copy skipped: {why}", *removed))
     except _NotMadeError as why:
@@ -492,10 +531,29 @@ def _make(
         broke = f"{type(exc).__name__}: {exc}"
         return Outcome(_failed_block(broke), (f"int8 copy not made: {broke}", *removed))
     finally:
-        with _LOCK:
-            _RUNNING.clear()
         if work is not None:
             shutil.rmtree(work, ignore_errors=True)
+
+
+def _stopped(step: Step, say: Callable[[str], None], removed: tuple[str, ...]) -> Outcome:
+    """The step ended at a check: by a kill signal, named, or by hand, which counts as
+    the run's press."""
+    with _LOCK:
+        signum = _STATE.get("signal")
+        if signum is None:
+            _STATE["counted"] = True
+    if signum is not None:
+        why = f"stopped by {_signal_name(signum)}"
+        line = f"int8 copy skipped: {why}"
+        with contextlib.suppress(Exception):
+            say(line)
+        return Outcome(_skipped_block(why), (line, *removed))
+    with contextlib.suppress(Exception):
+        say(STOPPED)
+    if step.on_stop is not None:
+        with contextlib.suppress(Exception):
+            step.on_stop()
+    return Outcome(_skipped_block(BY_HAND), (STOPPED, *removed))
 
 
 @dataclass(frozen=True)
@@ -555,6 +613,7 @@ def _run(
         *("--holdout", str(work / "holdout.txt")),
         *("--out", str(out)),
         *("--seed", str(plan.seed)),
+        *("--parent", str(os.getpid())),
     ]
     _child(argv, work=work, timeout=timeout, capped=timeout >= CAP_SECONDS)
     try:
@@ -569,40 +628,64 @@ def _run(
     return status, fp32_out, int8_out
 
 
-@contextlib.contextmanager
-def _step_signals() -> Iterator[None]:
-    """While the step runs, Ctrl-C raises KeyboardInterrupt, and SIGTERM and SIGHUP, where
-    they would end the run, first stop the child and take its temp folder away. The
-    run's own handlers are put back after: on a terminal its Ctrl-C handler quits the
-    process on a second press, which would leave the child and its temp folder behind."""
-    try:
-        before = {signal.SIGINT: signal.signal(signal.SIGINT, signal.default_int_handler)}
-    except (ValueError, OSError):
-        # Only the main thread may set a handler; elsewhere the run's own stay.
-        yield
-        return
-    for sig in _KILLS:
-        # A SIGHUP that nohup ignores, or a handler the run set, stays as it is.
-        if signal.getsignal(sig) == signal.SIG_DFL:
-            before[sig] = signal.signal(sig, _killed)
-    try:
-        yield
-    except _KilledError as killed:
-        _restore(before)
-        os.kill(os.getpid(), killed.signum)
-        raise
-    finally:
-        _restore(before)
+def _install() -> dict[int, Any]:
+    """The step's handler in place of the run's, on the main thread, for each signal whose
+    handler would act: Ctrl-C unless it is ignored, and SIGTERM and SIGHUP where they
+    would end the run. A SIGHUP that nohup ignores, or a handler the run set for one,
+    stays as it is. Returns the handlers it replaced, to put back."""
+    if threading.current_thread() is not threading.main_thread():
+        return {}
+    acting: dict[int, Any] = {}
+    for sig in (signal.SIGINT, *_KILLS):
+        current = signal.getsignal(sig)
+        if (sig == signal.SIGINT and current not in (signal.SIG_IGN, None)) or (
+            current == signal.SIG_DFL
+        ):
+            acting[sig] = current
+    with _LOCK:
+        # A signal whose own action is to end the process ends the run once the step has
+        # cleaned up; a Ctrl-C the run handles stops the step alone.
+        _STATE["kills"] = frozenset(sig for sig, now in acting.items() if now == signal.SIG_DFL)
+    before: dict[int, Any] = {}
+    for sig in acting:
+        with contextlib.suppress(ValueError, OSError):
+            before[sig] = signal.signal(sig, _caught)
+    return before
 
 
-def _killed(signum: int, frame: object) -> None:
-    raise _KilledError(signum)
+def _caught(signum: int, frame: object) -> None:
+    """The step's handler, which never raises: it notes what came, for the step to act on
+    at its next check, and stops the child now."""
+    with _LOCK:
+        if signum in _STATE.get("kills", ()):
+            _STATE.setdefault("signal", signum)
+        else:
+            _STATE["stopped"] = True
+        _kill_child()
 
 
-def _restore(handlers: Mapping[signal.Signals, Any]) -> None:
+def _restore(handlers: Mapping[int, Any]) -> None:
     for sig, handler in handlers.items():
         with contextlib.suppress(ValueError, OSError, TypeError):
             signal.signal(sig, handler)
+
+
+def _noted() -> bool:
+    with _LOCK:
+        return bool(_STATE.get("stopped")) or _STATE.get("signal") is not None
+
+
+def _checkpoint() -> None:
+    """Where the step acts on a stop or a kill that came since it last looked."""
+    if _noted():
+        raise _StoppedError
+
+
+def _kill_child() -> None:
+    with _LOCK:
+        proc = _STATE.get("proc")
+        if proc is not None and proc.returncode is None:
+            _signal_kill(proc)
 
 
 def _qualified(recipe: Mapping[str, Any], step: Step) -> tuple[str, int]:
@@ -641,18 +724,19 @@ def _child_prefix() -> list[str]:
 def _child(argv: list[str], *, work: Path, timeout: float, capped: bool) -> int:
     """Run the child in a process group of its own, so a Ctrl-C at the terminal reaches
     the host alone and the host decides what reaches the child. Its output goes to a log
-    in the temp folder. Returns 0, or raises _NotMadeError with the reason."""
+    in the temp folder. Returns 0, raises _NotMadeError with the reason, or _StoppedError
+    once a stop or a kill has ended it."""
     log = work / "child.log"
     group: dict[str, Any] = (
         {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
         if os.name == "nt"
         else {"process_group": 0}
     )
-    # Started under the lock, so a typed stop either comes first and no child starts, or
-    # comes after and finds the child to stop.
+    # Started and registered under the lock: a typed stop that came first starts no
+    # child, and a stop or a kill that came while it started, when no handler could
+    # see the child yet, ends it as soon as it is registered.
     with _LOCK:
-        if _RUNNING.get("stopped"):
-            raise _StoppedError
+        _checkpoint()
         with log.open("wb") as sink:
             proc = subprocess.Popen(
                 argv,
@@ -662,18 +746,24 @@ def _child(argv: list[str], *, work: Path, timeout: float, capped: bool) -> int:
                 stderr=subprocess.STDOUT,
                 **group,
             )
-        _RUNNING["proc"] = proc
+        _STATE["proc"] = proc
+        came = _noted()
     try:
+        if came:
+            raise _StoppedError
         code = proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         _kill(proc)
-        _stop_if_asked()
+        _checkpoint()
         limit = f"its {CAP_SECONDS / 60:g}-minute cap" if capped else "--until"
         raise _NotMadeError(f"the int8 step ran past {limit} and was stopped") from None
     except BaseException:
         _kill(proc)
         raise
-    _stop_if_asked()
+    finally:
+        with _LOCK:
+            _STATE.pop("proc", None)
+    _checkpoint()
     if code == 0:
         return 0
     if code == CANNOT_QUANTIZE:
@@ -700,12 +790,6 @@ def _signal_kill(proc: subprocess.Popen[bytes]) -> None:
             proc.kill()
         else:
             os.killpg(proc.pid, signal.SIGKILL)
-
-
-def _stop_if_asked() -> None:
-    with _LOCK:
-        if _RUNNING.get("stopped"):
-            raise _StoppedError
 
 
 def _tail(log: Path) -> str:
@@ -785,10 +869,84 @@ def _failed_block(why: str) -> dict[str, Any]:
     return {"kept": False, "skipped": False, "why": why, "artifact_path": None}
 
 
-def _stale_line(dst: Path) -> tuple[str, ...]:
-    if not remove_stale(dst):
-        return ()
-    return (f"removed {dst}: the int8 copy an earlier run made of the network this run replaced",)
+def _refused_at(dst: Path, fp32: Path) -> str | None:
+    """Why this run's copy may not go to `dst`, or None when it may: a file there that
+    iterate did not write, which a link always is, or the copy of another fp32 file
+    beside it."""
+    if not os.path.lexists(dst):
+        return None
+    if not written_by_iterate(dst):
+        return f"a file iterate did not write is at {dst}"
+    if (owner := _made_from(dst, besides=fp32)) is not None:
+        return f"{dst} is the int8 copy of {owner}, which this run did not replace"
+    return None
+
+
+def _made_from(copy: Path, *, besides: Path) -> Path | None:
+    """The file beside `copy`, under its stem, that it records as the fp32 network it was
+    made from, other than `besides` or `copy` under any name; None when no such file is
+    there."""
+    source = _source_sha256(copy)
+    if source is None:
+        return None
+    stem = copy.name.removesuffix(SUFFIX)
+    with contextlib.suppress(OSError):
+        for found in sorted(copy.parent.glob(glob.escape(stem) + "*")):
+            if found.stem != stem or _same(found, copy) or _same(found, besides):
+                continue
+            if _sha256(found) == source:
+                return found
+    return None
+
+
+def _same(path: Path, other: Path) -> bool:
+    """Whether the two name one file: a link to it, or the same name in another case on a
+    volume that ignores case. When either is missing, whether their names match."""
+    try:
+        return os.path.samefile(path, other)
+    except OSError:
+        return path.name == other.name
+
+
+def _source_sha256(path: Path) -> str | None:
+    """The sha256 an int8 copy records of the fp32 file it was made from: the string that
+    follows 'source_sha256' in its pickle."""
+    for key, value in pairwise(_pickle_strings(path) or []):
+        if key == "source_sha256" and _SHA256.fullmatch(value):
+            return value
+    return None
+
+
+def _pickle_strings(path: Path) -> list[str] | None:
+    """The strings in a torch file's pickle, in order, read from its opcodes; None for a
+    link or for anything that is not such a file."""
+    if os.path.islink(path):
+        return None
+    try:
+        with zipfile.ZipFile(path) as archive:
+            pickles = [
+                n for n in archive.namelist() if n.endswith("/data.pkl") and n.count("/") == 1
+            ]
+            if len(pickles) != 1 or archive.getinfo(pickles[0]).file_size > _PICKLE_LIMIT:
+                return None
+            data = archive.read(pickles[0])
+        return [arg for _, arg, _ in pickletools.genops(data) if isinstance(arg, str)]
+    except Exception:
+        return None
+
+
+def _sha256(path: Path) -> str | None:
+    try:
+        return saved_model._sha256(path) if path.is_file() else None
+    except OSError:
+        return None
+
+
+def _signal_name(signum: int) -> str:
+    try:
+        return signal.Signals(signum).name
+    except ValueError:
+        return f"signal {signum}"
 
 
 def _place(src: Path, dst: Path) -> None:
@@ -887,14 +1045,17 @@ __all__ = [
     "Verdict",
     "allowed_drop",
     "calibration_list",
+    "clear_stale",
     "copy_path",
     "estimate_seconds",
     "judge",
+    "judged_as_itself",
     "make",
     "off",
     "read_outputs",
     "read_status",
     "remove_stale",
+    "resend",
     "stop_by_hand",
     "time_check",
     "torch_here",

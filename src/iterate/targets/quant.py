@@ -6,12 +6,14 @@ process, since torch and lightgbm cannot share one on macOS. It runs the entry a
 bottom as a child process:
 
     python -m iterate.targets.quant --model best_model.pt --calibration <file>
-        --holdout <file> --out <folder> --seed <int>
+        --holdout <file> --out <folder> --seed <int> --parent <pid>
 
 Each list file holds one image path per line. The child writes model.int8.pt, fp32.npy,
-int8.npy and status.json into --out, and exits 0 when the copy was made, 3 when this
-network cannot be made int8 (status.json says why) and anything else on an error. It
-scores nothing: the host scores both outputs the way the run scored its own.
+int8.npy and status.json into --out, a folder the run has made, and exits 0 when the
+copy was made, 3 when this network cannot be made int8 (status.json says why) and
+anything else on an error. --parent is the run's process id: the child stops once that
+run is gone. It scores nothing: the host scores both outputs the way the run scored its
+own.
 """
 
 from __future__ import annotations
@@ -40,7 +42,7 @@ from iterate.targets import net
 from iterate.targets.layers import RecipeError
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping, Sequence
+    from collections.abc import Generator, Mapping, Sequence
 
 SCHEME = net.INT8_SCHEME
 CALIBRATION_BATCH = 32
@@ -66,8 +68,10 @@ _NOTICES = (
 )
 # A skeleton is converted before its weights go in, so its observers have seen nothing.
 _UNCALIBRATED = (UserWarning, r"must run observer before calling calculate_qparams")
-# The run that started the child, set by `main`. A run that quits through os._exit or is
-# killed cannot stop the child, so the child stops itself between batches once it is gone.
+# The run that started the child, as the run passed it: read from os.getppid() in the
+# child, a run that died before `main` ran would never be seen to go. A run that quits
+# through os._exit or is killed cannot stop the child, so the child stops itself once
+# that run is gone: at its start, once torch is loaded, and between batches.
 _PARENT: list[int] = []
 
 
@@ -76,7 +80,7 @@ class RefusedError(RuntimeError):
 
 
 @contextlib.contextmanager
-def quiet(*, uncalibrated: bool = False) -> Iterator[None]:
+def quiet(*, uncalibrated: bool = False) -> Generator[None, None, None]:
     with warnings.catch_warnings():
         for category, message in (*_NOTICES, *((_UNCALIBRATED,) if uncalibrated else ())):
             warnings.filterwarnings("ignore", message=message, category=category)
@@ -277,9 +281,25 @@ def fp32_beside(path: str | Path, sha256: str | None = None) -> str:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _arguments(argv)
-    _PARENT[:] = [os.getppid()]
+    _PARENT[:] = [args.parent]
+    try:
+        return _main(args)
+    finally:
+        _PARENT.clear()
+
+
+def _main(args: argparse.Namespace) -> int:
     out: Path = args.out
-    out.mkdir(parents=True, exist_ok=True)
+    try:
+        _stop_if_orphaned()
+    except RuntimeError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    if not out.is_dir():
+        # A run that has ended may have taken its temp folder away, and a child that made
+        # it again would leave it behind.
+        print(f"{out} is not there: the run that started this step makes it", file=sys.stderr)
+        return 1
     status = _status()
     code = 1
     try:
@@ -290,7 +310,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     except Exception as exc:
         status["reason"] = f"{type(exc).__name__}: {exc}"
     finally:
-        _PARENT.clear()
         status["ok"] = code == 0
         if code:
             for name in (MODEL_FILE, FP32_FILE, INT8_FILE):
@@ -304,8 +323,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 def _make(args: argparse.Namespace, status: dict[str, Any]) -> None:
     try:
         torch = net.torch_at_least()
-    except (ImportError, RuntimeError) as exc:
+    except ImportError as exc:
+        raise RefusedError(_not_imported(exc)) from None
+    except RuntimeError as exc:
         raise RefusedError(str(exc)) from None
+    _stop_if_orphaned()
     status["torch"] = str(torch.__version__)
     if (missing := eager_int8_missing(torch)) is not None:
         raise RefusedError(f"this torch has no {missing}")
@@ -390,6 +412,15 @@ def _stop_if_orphaned() -> None:
         raise RuntimeError("the run that started this int8 step has ended")
 
 
+def _not_imported(exc: ImportError) -> str:
+    """Why torch did not import: how to install it when it is not there, and the error
+    itself when it is there and fails to load."""
+    cause = exc.__cause__
+    if cause is None or (isinstance(cause, ModuleNotFoundError) and cause.name == "torch"):
+        return str(exc)
+    return f"torch is installed but does not import: {type(cause).__name__}: {cause}"
+
+
 def _decoded(paths: Sequence[str], size: int) -> tuple[np.ndarray, list[int]]:
     """`net.decode` over threads, and where the unreadable ones are: an image's bytes do
     not depend on the thread that read it."""
@@ -449,8 +480,16 @@ def _arguments(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument(
         "--holdout", type=Path, required=True, help="holdout image paths, one a line, in order"
     )
-    parser.add_argument("--out", type=Path, required=True, help="the folder to write into")
+    parser.add_argument(
+        "--out", type=Path, required=True, help="the folder to write into, made by the run"
+    )
     parser.add_argument("--seed", type=int, required=True, help="the run's seed")
+    parser.add_argument(
+        "--parent",
+        type=int,
+        required=True,
+        help="the process id of the run that started this step; it stops once that is gone",
+    )
     return parser.parse_args(argv)
 
 

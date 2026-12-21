@@ -16,8 +16,10 @@ import importlib.util
 import json
 import os
 import platform
+import signal
 import subprocess
 import sys
+import time
 import warnings
 from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -288,9 +290,12 @@ def test_quiet_hides_torchs_int8_notices_by_name_and_nothing_else() -> None:
     ]
 
 
-def _child_args(tmp_path: Path) -> list[str]:
+def _child_args(tmp_path: Path, parent: int | None = None) -> list[str]:
+    """A child's arguments, its folder made as the run makes it. `parent` is the run's
+    process id: this process's own parent when `main` runs in it."""
     for name in ("best_model.pt", "calibration.txt", "holdout.txt"):
         (tmp_path / name).write_text("")
+    (tmp_path / "out").mkdir(exist_ok=True)
     return [
         "--model",
         str(tmp_path / "best_model.pt"),
@@ -302,6 +307,8 @@ def _child_args(tmp_path: Path) -> list[str]:
         str(tmp_path / "out"),
         "--seed",
         "42",
+        "--parent",
+        str(os.getppid() if parent is None else parent),
     ]
 
 
@@ -351,8 +358,95 @@ def test_the_child_module_imports_no_torch_and_none_of_the_agent() -> None:
         timeout=120,
     )
     assert usage.returncode == 0
-    for flag in ("--model", "--calibration", "--holdout", "--out", "--seed"):
+    for flag in ("--model", "--calibration", "--holdout", "--out", "--seed", "--parent"):
         assert flag in usage.stdout
+
+
+def test_a_child_whose_folder_is_gone_writes_nothing_and_makes_no_folder(tmp_path: Path) -> None:
+    """A run that has ended may have taken its temp folder away; a child that made the
+    folder again would leave it behind."""
+    args = _child_args(tmp_path)
+    (tmp_path / "out").rmdir()
+    assert quant.main(args) == 1
+    assert not (tmp_path / "out").exists()
+    assert quant._PARENT == []
+
+
+def test_a_torch_that_is_there_but_will_not_import_says_why_and_not_how_to_install(
+    tmp_path: Path,
+) -> None:
+    """The run has found torch installed before it starts the child, so a torch that
+    then fails to load is reported by its own error."""
+    fake = tmp_path / "fake" / "torch"
+    fake.mkdir(parents=True)
+    failure = "dlopen(libtorch_cpu.dylib, 0x000A): Library not loaded: @rpath/libomp.dylib"
+    (fake / "__init__.py").write_text(f"raise ImportError({failure!r})\n", encoding="utf-8")
+    paths = [str(tmp_path / "fake"), *filter(None, [os.environ.get("PYTHONPATH")])]
+    ran = subprocess.run(
+        [sys.executable, "-P", "-m", "iterate.targets.quant", *_child_args(tmp_path, os.getpid())],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(paths)},
+    )
+    assert ran.returncode == quant.EXIT_REFUSED, ran.stderr[-1500:]
+    status = json.loads((tmp_path / "out" / "status.json").read_text())
+    assert status["reason"] == f"torch is installed but does not import: ImportError: {failure}"
+
+
+_GONE_BEFORE_THE_CHILD_RUNS = """
+import os, subprocess, sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+late = (
+    "import runpy, sys, time; time.sleep(1); sys.argv[0] = 'quant'; "
+    "runpy.run_module('iterate.targets.quant', run_name='__main__')"
+)
+argv = [sys.executable, "-P", "-c", late, *sys.argv[2:], "--parent", str(os.getpid())]
+with (root / "child.log").open("wb") as log:
+    proc = subprocess.Popen(
+        argv, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, process_group=0
+    )
+(root / "child.pid").write_text(str(proc.pid))
+os._exit(0)
+"""
+
+
+def _running(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def test_a_child_whose_run_died_before_its_code_ran_stops_at_its_start(tmp_path: Path) -> None:
+    """The run passes its own process id, so a child whose run was killed before the
+    child's code ran, and which was handed to another parent then, still sees the run is
+    gone, and makes nothing. The child here waits a second before its code runs."""
+    host = tmp_path / "host.py"
+    host.write_text(_GONE_BEFORE_THE_CHILD_RUNS, encoding="utf-8")
+    args = _child_args(tmp_path)[:-2]
+    subprocess.run([sys.executable, str(host), str(tmp_path), *args], check=True, timeout=60)
+    pid = int((tmp_path / "child.pid").read_text())
+    log = tmp_path / "child.log"
+    ended = "the run that started this int8 step has ended"
+
+    def said() -> str:
+        return log.read_text(errors="replace")
+
+    try:
+        # Its new parent may leave it a zombie for a while, so its last line is waited on.
+        until = time.monotonic() + 60
+        while time.monotonic() < until and _running(pid) and ended not in said():
+            time.sleep(0.1)
+        time.sleep(0.5)
+    finally:
+        if _running(pid) and ended not in said():
+            os.kill(pid, signal.SIGKILL)
+    assert ended in said()
+    assert list((tmp_path / "out").iterdir()) == []
 
 
 def test_a_child_whose_run_has_ended_stops_itself_between_batches(

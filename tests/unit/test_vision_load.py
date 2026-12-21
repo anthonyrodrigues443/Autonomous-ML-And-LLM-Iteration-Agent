@@ -362,6 +362,35 @@ def test_int8_weights_that_do_not_fit_are_refused_in_plain_words(
         assert "conv3" not in str(caught.value)
 
 
+@pytest.mark.parametrize(
+    "raised",
+    [
+        ValueError("only one element tensors can be converted to Python scalars"),
+        ValueError("cannot convert float NaN to integer"),
+        OverflowError("cannot convert float infinity to integer"),
+        TypeError("float() argument must be a string or a real number, not 'list'"),
+    ],
+)
+def test_an_int8_scale_or_zero_point_that_is_not_one_number_is_refused_in_plain_words(
+    torch_: Any, skeletons: list[Any], monkeypatch: pytest.MonkeyPatch, raised: Exception
+) -> None:
+    """torch's int8 convolutions read each scale and zero point with float() and int() as
+    the weights go in, so a crafted file whose scale holds two numbers, or whose zero
+    point is NaN or infinity, fails there."""
+    from iterate.targets import quant
+
+    class _Unreadable(_Network):
+        def load_state_dict(self, state: Any) -> None:
+            raise raised
+
+    monkeypatch.setattr(quant, "skeleton", lambda torch, meta: _Unreadable())
+    torch_.file = _int8_file()
+    with pytest.raises(ValueError, match="its weights do not fit the int8 resnet18 it names") as no:
+        vision.load(_INT8)
+    assert str(no.value).startswith(f"{_INT8} cannot be opened")
+    assert no.value.__suppress_context__
+
+
 def _model(
     monkeypatch: pytest.MonkeyPatch, torch_: Any, outputs: np.ndarray, **file: Any
 ) -> tuple[vision.SavedModel, list[Any]]:

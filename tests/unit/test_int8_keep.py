@@ -4,13 +4,17 @@ and the checks on what the child writes."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
 import pickle
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import zipfile
 from collections import Counter
@@ -26,11 +30,21 @@ from iterate.deliver import int8
 from iterate.targets import net
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
 
 pytestmark = pytest.mark.unit
 
 _FLOWERS = 1636
+
+
+@pytest.fixture(autouse=True)
+def _no_stop_outlives_its_test() -> Iterator[None]:
+    """A stop typed with no step running marks the run as quitting, for os._exit to
+    follow; a test that stubs os._exit would carry the mark into the next one."""
+    int8._STATE.clear()
+    yield
+    int8._STATE.clear()
 
 
 def _scores(**values: float) -> dict[str, float]:
@@ -176,11 +190,14 @@ def test_a_drop_under_a_ten_thousandth_is_printed_at_the_places_that_show_it() -
         "roc_auc",
         "roc_auc_ovr",
         "average_precision",
+        "jaccard",
+        "jaccard_macro",
+        "top_k_accuracy",
+        "matthews_corrcoef",
+        "d2_log_loss_score",
     ],
 )
-def test_a_metric_bounded_in_zero_to_one_where_higher_is_better_is_judged_as_it_is(
-    metric: str,
-) -> None:
+def test_a_metric_where_higher_is_better_is_judged_as_it_is(metric: str) -> None:
     verdict = int8.judge(
         metric,
         {"accuracy": 0.5, metric: 0.9},
@@ -192,10 +209,16 @@ def test_a_metric_bounded_in_zero_to_one_where_higher_is_better_is_judged_as_it_
     assert verdict.allowed == pytest.approx(0.01)
 
 
-@pytest.mark.parametrize(
-    "metric", ["log_loss", "brier", "matthews_corrcoef", "jaccard", "top_k_accuracy"]
-)
-def test_any_other_metric_is_judged_on_accuracy(metric: str) -> None:
+def test_every_classification_metric_where_higher_is_better_is_judged_as_it_is() -> None:
+    from iterate.core import scoring
+
+    for metric in scoring.CLASSIFICATION_METRICS:
+        assert int8.judged_as_itself(metric) == (scoring.direction(metric) == "maximize")
+    assert not int8.judged_as_itself("rmse")
+
+
+@pytest.mark.parametrize("metric", ["log_loss", "brier", "brier_score"])
+def test_a_loss_is_judged_on_accuracy(metric: str) -> None:
     fp32 = {"accuracy": 0.95, metric: 0.5}
     assert int8.judge(metric, fp32, {"accuracy": 0.948, metric: 0.1}, holdout=5000).kept
     lost = int8.judge(metric, fp32, {"accuracy": 0.9, metric: 0.5}, holdout=5000)
@@ -460,6 +483,21 @@ def _torch_like(path: Path, saved: Any) -> Path:
 _OURS = {"format": 2, "precision": "int8", "quantization": {"scheme": net.INT8_SCHEME}}
 
 
+def _copy_of(path: Path, source: Path) -> Path:
+    """An int8 copy an earlier run made of `source`, read-only, which records its sha256
+    as a real copy does."""
+    made = {
+        **_OURS,
+        "quantization": {
+            "scheme": net.INT8_SCHEME,
+            "engine": "qnnpack",
+            "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+        },
+    }
+    _torch_like(path, {"iterate_model": made, "state_dict": {}}).chmod(0o444)
+    return path
+
+
 def test_only_an_int8_file_iterate_saved_reads_as_iterates(tmp_path: Path) -> None:
     ours = {"iterate_model": _OURS, "state_dict": {}}
     assert int8.written_by_iterate(_torch_like(tmp_path / "a.int8.pt", ours))
@@ -473,6 +511,8 @@ def test_only_an_int8_file_iterate_saved_reads_as_iterates(tmp_path: Path) -> No
     (tmp_path / "d.int8.pt").write_bytes(b"not a zip")
     assert not int8.written_by_iterate(tmp_path / "d.int8.pt")
     assert not int8.written_by_iterate(tmp_path / "missing.int8.pt")
+    (tmp_path / "link.int8.pt").symlink_to(tmp_path / "a.int8.pt")
+    assert not int8.written_by_iterate(tmp_path / "link.int8.pt")
 
 
 def test_a_stale_copy_goes_only_when_iterate_wrote_it(tmp_path: Path) -> None:
@@ -485,6 +525,93 @@ def test_a_stale_copy_goes_only_when_iterate_wrote_it(tmp_path: Path) -> None:
     assert not int8.remove_stale(theirs)
     assert theirs.read_bytes() == b"the user's own file"
     assert not int8.remove_stale(tmp_path / "never.int8.pt")
+
+
+def test_a_link_where_a_copy_would_be_is_never_followed_or_removed(tmp_path: Path) -> None:
+    """A link the user made to a copy iterate wrote elsewhere, and one that points at
+    nothing: neither is taken away, and the copy it points at keeps its read-only mode."""
+    kept = tmp_path / "archive"
+    kept.mkdir()
+    target = _torch_like(kept / "pets.int8.pt", {"iterate_model": _OURS})
+    target.chmod(0o444)
+    link, dangling = tmp_path / "pets.int8.pt", tmp_path / "cats.int8.pt"
+    link.symlink_to(target)
+    dangling.symlink_to(tmp_path / "gone.int8.pt")
+    for path in (link, dangling):
+        assert not int8.remove_stale(path)
+        assert int8.clear_stale(path, writing=path.with_name(path.name[:4] + ".pt")) == ()
+        assert path.is_symlink()
+    assert target.stat().st_mode & 0o777 == 0o444
+
+
+def test_a_copy_goes_before_the_network_it_was_made_from_is_replaced(tmp_path: Path) -> None:
+    fp32 = tmp_path / "pets.pt"
+    fp32.write_bytes(b"the network an earlier run saved")
+    copy = _copy_of(tmp_path / "pets.int8.pt", fp32)
+    assert int8.clear_stale(copy, writing=fp32) == (
+        f"removed {copy}: the int8 copy an earlier run made of the network this run replaced",
+    )
+    assert not copy.exists()
+    assert fp32.exists()
+
+
+def test_a_copy_whose_network_is_gone_goes_and_says_so(tmp_path: Path) -> None:
+    gone = tmp_path / "pets.pt"
+    gone.write_bytes(b"a network no longer there")
+    copy = _copy_of(tmp_path / "pets.int8.pt", gone)
+    gone.unlink()
+    assert int8.clear_stale(copy, writing=tmp_path / "pets.pt") == (
+        f"removed {copy}: the int8 copy an earlier run made of a network no longer beside it",
+    )
+    assert not copy.exists()
+
+
+def test_the_copy_of_another_network_under_the_same_stem_stays(tmp_path: Path) -> None:
+    """--output pets.pth, then a run that writes pets.pt: both name their copy
+    pets.int8.pt, and pets.pth is still there, unchanged."""
+    other = tmp_path / "pets.pth"
+    other.write_bytes(b"the network the copy was made from")
+    (tmp_path / "pets.pt").write_bytes(b"the network this run replaces")
+    copy = _copy_of(tmp_path / "pets.int8.pt", other)
+    before = copy.read_bytes()
+    assert int8.clear_stale(copy, writing=tmp_path / "pets.pt") == ()
+    assert copy.read_bytes() == before
+    assert int8._refused_at(copy, tmp_path / "pets.pt") == (
+        f"{copy} is the int8 copy of {other}, which this run did not replace"
+    )
+
+
+def test_a_link_to_the_network_this_run_replaces_does_not_keep_its_old_copy(
+    tmp_path: Path,
+) -> None:
+    """pets.pth is a link to pets.pt, the file this run replaces: once the new network
+    lands both names hold it, so the old network's copy goes."""
+    fp32 = tmp_path / "pets.pt"
+    fp32.write_bytes(b"the network an earlier run saved")
+    (tmp_path / "pets.pth").symlink_to(fp32.name)
+    copy = _copy_of(tmp_path / "pets.int8.pt", fp32)
+    assert int8.clear_stale(copy, writing=fp32) == (
+        f"removed {copy}: the int8 copy an earlier run made of the network this run replaced",
+    )
+    assert not copy.exists()
+
+
+def test_the_name_this_run_writes_in_another_case_is_the_network_it_replaces(
+    tmp_path: Path,
+) -> None:
+    """On a volume that ignores case, --output pets.PT is the pets.pt an earlier run made
+    its copy of."""
+    fp32 = tmp_path / "pets.pt"
+    fp32.write_bytes(b"the network an earlier run saved")
+    if not (tmp_path / "PETS.PT").exists():
+        pytest.skip("this volume tells names apart by case")
+    copy = _copy_of(tmp_path / "pets.int8.pt", fp32)
+    writing = tmp_path / "pets.PT"
+    assert int8.copy_path(writing) == copy
+    assert int8.clear_stale(copy, writing=writing) == (
+        f"removed {copy}: the int8 copy an earlier run made of the network this run replaced",
+    )
+    assert not copy.exists()
 
 
 @pytest.mark.parametrize(
@@ -519,7 +646,11 @@ def _step(holdout: int = 10, **changes: Any) -> int8.Step:
 
 
 def _made(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, step: int8.Step, recipe: dict[str, Any]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    step: int8.Step,
+    recipe: dict[str, Any],
+    **made: Any,
 ) -> tuple[int8.Outcome, list[str]]:
     def no_child() -> list[str]:
         raise AssertionError("no child may start")
@@ -528,7 +659,9 @@ def _made(
     fp32 = tmp_path / "best_model.pt"
     fp32.write_bytes(b"weights")
     said: list[str] = []
-    outcome = int8.make(fp32, recipe, step=step, metric="accuracy", recorded=0.9, say=said.append)
+    outcome = int8.make(
+        fp32, recipe, step=step, metric="accuracy", recorded=0.9, say=said.append, **made
+    )
     assert outcome.path is None
     assert not (tmp_path / "best_model.int8.pt").exists()
     assert sorted(p.name for p in tmp_path.iterdir()) == ["best_model.pt"]
@@ -614,10 +747,60 @@ def test_an_own_network_or_a_step_turned_off_is_silent_and_writes_no_block(
 _SIGNALS = (signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGHUP", signal.SIGTERM))
 posix = pytest.mark.skipif(not hasattr(signal, "SIGHUP"), reason="POSIX signals")
 
+_SLEEPING_CHILD = """
+import sys, time
+from pathlib import Path
+
+Path(sys.argv[1]).write_text("running")
+time.sleep(60)
+"""
+
+
+@pytest.fixture
+def handlers() -> Iterator[None]:
+    """What a test sets for the three signals is put back after it."""
+    before = {sig: signal.getsignal(sig) for sig in _SIGNALS}
+    yield
+    for sig, handler in before.items():
+        signal.signal(sig, handler)
+
+
+def _sleeping_child(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A child that says it runs, then sleeps, on a host that has torch; returns the file
+    it writes once it runs."""
+    script = tmp_path / "sleeper.py"
+    script.write_text(_SLEEPING_CHILD, encoding="utf-8")
+    running = tmp_path / "running"
+    monkeypatch.setattr(int8, "torch_here", lambda: True)
+    monkeypatch.setattr(int8, "_child_prefix", lambda: [sys.executable, str(script), str(running)])
+    return running
+
+
+def _press_once(running: Path) -> threading.Thread:
+    """A Ctrl-C at this process once the child runs, as a terminal sends it."""
+
+    def press() -> None:
+        until = time.monotonic() + 60
+        while not running.exists() and time.monotonic() < until:
+            time.sleep(0.02)
+        if running.exists():
+            time.sleep(0.1)
+            os.kill(os.getpid(), signal.SIGINT)
+
+    pressing = threading.Thread(target=press, daemon=True)
+    pressing.start()
+    return pressing
+
+
+def _weights(tmp_path: Path) -> Path:
+    fp32 = tmp_path / "best_model.pt"
+    fp32.write_bytes(b"weights")
+    return fp32
+
 
 @posix
-def test_the_step_unwinds_on_sigterm_and_sighup_and_leaves_one_nohup_ignores_alone(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_the_step_catches_the_signals_that_would_act_and_leaves_an_ignored_one_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, handlers: None
 ) -> None:
     seen: dict[int, Any] = {}
 
@@ -627,28 +810,281 @@ def test_the_step_unwinds_on_sigterm_and_sighup_and_leaves_one_nohup_ignores_alo
 
     monkeypatch.setattr(int8, "_child", child)
     monkeypatch.setattr(int8, "torch_here", lambda: True)
-    fp32 = tmp_path / "best_model.pt"
-    fp32.write_bytes(b"weights")
-    before = {sig: signal.getsignal(sig) for sig in _SIGNALS}
-    try:
-        signal.signal(signal.SIGTERM, signal.SIG_DFL)
-        signal.signal(signal.SIGHUP, signal.SIG_IGN)
-        outcome = int8.make(
-            fp32, _RESNET, step=_step(), metric="accuracy", recorded=0.9, say=lambda _: None
-        )
-        after = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGHUP)}
-    finally:
-        for sig, handler in before.items():
-            signal.signal(sig, handler)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    run_handler = signal.getsignal(signal.SIGINT)
+    outcome = int8.make(
+        _weights(tmp_path), _RESNET, step=_step(), metric="accuracy", recorded=0.9, say=print
+    )
     assert outcome.lines == ("int8 copy not made: no child here",)
-    assert seen[signal.SIGINT] is signal.default_int_handler
-    assert seen[signal.SIGTERM] is int8._killed
+    assert seen[signal.SIGINT] is int8._caught
+    assert seen[signal.SIGTERM] is int8._caught
     assert seen[signal.SIGHUP] == signal.SIG_IGN
-    assert after == {signal.SIGTERM: signal.SIG_DFL, signal.SIGHUP: signal.SIG_IGN}
+    after = {sig: signal.getsignal(sig) for sig in _SIGNALS}
+    assert after == {
+        signal.SIGINT: run_handler,
+        signal.SIGTERM: signal.SIG_DFL,
+        signal.SIGHUP: signal.SIG_IGN,
+    }
+
+
+@posix
+def test_a_ctrl_c_the_run_ignores_stays_ignored_through_the_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, handlers: None
+) -> None:
+    """`nohup iterate run ... &` from a script starts with Ctrl-C ignored. A SIGINT sent to
+    the run's group then stops neither the run nor its int8 step."""
+    seen: dict[str, Any] = {}
+
+    def child(argv: list[str], **kw: Any) -> int:
+        seen["handler"] = signal.getsignal(signal.SIGINT)
+        signal.raise_signal(signal.SIGINT)
+        raise int8._NotMadeError("no child here")
+
+    monkeypatch.setattr(int8, "_child", child)
+    monkeypatch.setattr(int8, "torch_here", lambda: True)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        outcome = int8.make(
+            _weights(tmp_path), _RESNET, step=_step(), metric="accuracy", recorded=0.9, say=print
+        )
+    except KeyboardInterrupt:
+        pytest.fail("an ignored Ctrl-C reached the step")
+    assert seen["handler"] == signal.SIG_IGN
+    assert outcome.lines == ("int8 copy not made: no child here",)
+    assert signal.getsignal(signal.SIGINT) == signal.SIG_IGN
+
+
+def test_a_stop_typed_before_the_step_starts_means_it_never_starts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The stop finds no step running, so the run quits through os._exit; a step that
+    reaches its start before that makes no temp folder, starts no child and writes no
+    block."""
+    monkeypatch.setattr(int8, "torch_here", lambda: True)
+    assert int8.stop_by_hand() is False
+    recorded: list[Any] = []
+    removed = ("removed an earlier copy",)
+    outcome, said = _made(
+        tmp_path, monkeypatch, _step(), _RESNET, removed=removed, record=recorded.append
+    )
+    assert said == []
+    assert recorded == []
+    assert outcome == int8.Outcome(lines=removed)
+
+
+def test_a_stop_asked_for_on_the_thread_that_holds_the_lock_does_not_hang() -> None:
+    """The run's own Ctrl-C handler runs on the main thread, which may hold the step's
+    lock at that moment, and asks the step to stop."""
+    answered: list[bool] = []
+
+    def ask() -> None:
+        with int8._LOCK:
+            answered.append(int8.stop_by_hand())
+
+    asking = threading.Thread(target=ask, daemon=True)
+    asking.start()
+    asking.join(timeout=10)
+    assert answered == [False]
+
+
+@posix
+def test_a_ctrl_c_as_the_temp_folder_is_made_starts_no_child_and_leaves_no_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, handlers: None
+) -> None:
+    _sleeping_child(tmp_path, monkeypatch)
+    started: list[Any] = []
+
+    def popen(*args: Any, **kwargs: Any) -> None:
+        started.append(args)
+        raise AssertionError("no child may start")
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    real_mkdtemp = tempfile.mkdtemp
+
+    def made_then_pressed(*args: Any, **kwargs: Any) -> str:
+        made = real_mkdtemp(*args, **kwargs)
+        if kwargs.get("prefix") == ".iterate-int8-":
+            signal.raise_signal(signal.SIGINT)
+        return made
+
+    monkeypatch.setattr(tempfile, "mkdtemp", made_then_pressed)
+    said: list[str] = []
+    try:
+        outcome = int8.make(
+            _weights(tmp_path),
+            _RESNET,
+            step=_step(),
+            metric="accuracy",
+            recorded=0.9,
+            say=said.append,
+        )
+    except KeyboardInterrupt:
+        pytest.fail("the Ctrl-C left the step")
+    assert started == []
+    assert outcome.lines == (int8.STOPPED,)
+    assert said[-1] == int8.STOPPED
+    assert not list(tmp_path.glob(".iterate-int8-*"))
+
+
+@posix
+@pytest.mark.parametrize("how", ["Ctrl-C", "typed stop"])
+def test_a_stop_while_the_copy_is_judged_leaves_no_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, handlers: None, how: str
+) -> None:
+    """The child has finished and the copy would be kept: the stop is acted on at the
+    check before the copy is placed, so none is, and it counts as the run's press."""
+    monkeypatch.setattr(int8, "torch_here", lambda: True)
+
+    def run(plan: Any, fp32: Path, work: Path, step: int8.Step) -> Any:
+        (work / "out").mkdir()
+        _torch_like(work / "out" / int8.MODEL_FILE, {"iterate_model": _OURS})
+        rows = np.full((len(plan.holdout), 2), 0.5)
+        return _status(classes=["a", "b"]), rows, rows
+
+    def scored(*args: Any, **kwargs: Any) -> dict[str, float]:
+        if how == "Ctrl-C":
+            signal.raise_signal(signal.SIGINT)
+        else:
+            assert int8.stop_by_hand() is True
+        return {"accuracy": 0.9}
+
+    monkeypatch.setattr(int8, "_run", run)
+    monkeypatch.setattr(int8, "_scored", scored)
+    fp32 = tmp_path / "best_model.pt"
+    fp32.write_bytes(b"w" * 4096)
+    counted: list[int] = []
+    outcome = int8.make(
+        fp32,
+        _RESNET,
+        step=_step(on_stop=lambda: counted.append(1)),
+        metric="accuracy",
+        recorded=0.9,
+        say=print,
+    )
+    assert outcome.lines == (int8.STOPPED,)
+    assert counted == [1]
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["best_model.pt"]
+
+
+@posix
+def test_a_ctrl_c_as_the_child_starts_ends_it_before_the_step_does(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, handlers: None
+) -> None:
+    """The press lands after the fork and before the step holds the child: the child is
+    stopped once the step has it, and nothing is left running."""
+    _sleeping_child(tmp_path, monkeypatch)
+    started: list[subprocess.Popen[bytes]] = []
+    real_popen = subprocess.Popen
+
+    def popen(*args: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
+        proc: subprocess.Popen[bytes] = real_popen(*args, **kwargs)
+        started.append(proc)
+        signal.raise_signal(signal.SIGINT)
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    try:
+        try:
+            outcome = int8.make(
+                _weights(tmp_path),
+                _RESNET,
+                step=_step(),
+                metric="accuracy",
+                recorded=0.9,
+                say=print,
+            )
+        except KeyboardInterrupt:
+            pytest.fail("the Ctrl-C left the step")
+        (child,) = started
+        assert child.poll() is not None, "the child was left running"
+    finally:
+        for proc in started:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+    assert outcome.lines == (int8.STOPPED,)
+    assert not list(tmp_path.glob(".iterate-int8-*"))
+
+
+@posix
+def test_more_ctrl_cs_while_the_step_stops_never_leave_it_and_its_folder_goes_whole(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, handlers: None
+) -> None:
+    """The first press stops the child. A second lands as the step says it stopped, and a
+    third as it takes its temp folder away: none of them leaves the step, the press is
+    counted once, and the folder goes whole."""
+    running = _sleeping_child(tmp_path, monkeypatch)
+    real_rmtree = shutil.rmtree
+
+    def rmtree(path: Any, *args: Any, **kwargs: Any) -> None:
+        if ".iterate-int8-" in str(path):
+            signal.raise_signal(signal.SIGINT)
+        real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "rmtree", rmtree)
+    said: list[str] = []
+    counted: list[int] = []
+
+    def say(line: str) -> None:
+        said.append(line)
+        if line == int8.STOPPED:
+            signal.raise_signal(signal.SIGINT)
+
+    pressing = _press_once(running)
+    try:
+        outcome = int8.make(
+            _weights(tmp_path),
+            _RESNET,
+            step=_step(on_stop=lambda: counted.append(1)),
+            metric="accuracy",
+            recorded=0.9,
+            say=say,
+        )
+    except KeyboardInterrupt:
+        pytest.fail("a second Ctrl-C left the step")
+    pressing.join(timeout=10)
+    assert outcome.lines == (int8.STOPPED,)
+    assert said[-1] == int8.STOPPED
+    assert counted == [1]
+    assert not list(tmp_path.glob(".iterate-int8-*"))
+
+
+@posix
+def test_a_press_the_moment_the_runs_ctrl_c_handler_is_back_finds_the_steps_press_counted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, handlers: None
+) -> None:
+    """A press after the step's last check, here while best.json is written, is counted as
+    the run's before the run's own handler is back, so a press right after that is the
+    run's second, which on a terminal quits now with the scoreboard."""
+    presses: list[int] = []
+    counted_at_press: list[int] = []
+    signal.signal(signal.SIGINT, lambda signum, frame: counted_at_press.append(len(presses)))
+    real_restore = int8._restore
+
+    def restore(handlers: Any) -> None:
+        real_restore(handlers)
+        if signal.SIGINT in handlers:
+            signal.raise_signal(signal.SIGINT)
+
+    monkeypatch.setattr(int8, "_restore", restore)
+    outcome = int8.make(
+        _weights(tmp_path),
+        {"backbone": "convnext_tiny", "image_size": 64},
+        step=_step(on_stop=lambda: presses.append(1)),
+        metric="accuracy",
+        recorded=0.9,
+        say=lambda line: None,
+        record=lambda block: signal.raise_signal(signal.SIGINT),
+    )
+    assert outcome.block is not None
+    assert outcome.block["skipped"]
+    assert presses == [1]
+    assert counted_at_press == [1]
 
 
 _KILLED_HOST = """
-import os, signal, sys, threading, time
+import os, signal, subprocess, sys, threading, time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -656,9 +1092,31 @@ import pandas as pd
 
 from iterate.deliver import int8
 
-root, child = Path(sys.argv[1]), sys.argv[2]
+root, child, when = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
 int8.torch_here = lambda: True
-int8._child_prefix = lambda: [sys.executable, child]
+int8._child_prefix = lambda: [sys.executable, child, str(root / "running")]
+real_popen = subprocess.Popen
+
+
+def popen(*args, **kwargs):
+    proc = real_popen(*args, **kwargs)
+    part = root / "child.pid.part"
+    part.write_text(str(proc.pid))
+    part.replace(root / "child.pid")
+    if when == "starting":
+        os.kill(os.getpid(), signal.SIGTERM)
+    return proc
+
+
+def kill_once_the_child_runs():
+    while not (root / "running").exists():
+        time.sleep(0.02)
+    os.kill(os.getpid(), signal.SIGTERM)
+
+
+subprocess.Popen = popen
+if when == "running":
+    threading.Thread(target=kill_once_the_child_runs, daemon=True).start()
 images = SimpleNamespace(
     train_features=pd.DataFrame({"image": [f"/d/t{i}" for i in range(8)]}),
     test_features=pd.DataFrame({"image": [f"/d/h{i}" for i in range(4)]}),
@@ -667,46 +1125,36 @@ images = SimpleNamespace(
 meta = {"task": "classification", "classes": ["a", "b"], "image_column": "image", "seed": 1}
 fp32 = root / "pets.pt"
 fp32.write_bytes(b"w" * 4096)
-
-
-def kill_once_the_child_runs():
-    while not (root / "child.pid").exists():
-        time.sleep(0.02)
-    os.kill(os.getpid(), signal.SIGTERM)
-
-
-threading.Thread(target=kill_once_the_child_runs, daemon=True).start()
 step = int8.Step(dataset=images, meta=meta)
 recipe = {"backbone": "resnet18", "image_size": 64}
-int8.make(fp32, recipe, step=step, metric="accuracy", recorded=0.9, say=print)
+outcome = int8.make(fp32, recipe, step=step, metric="accuracy", recorded=0.9, say=print)
+print(f"killed by {outcome.killed_by}", flush=True)
+if outcome.killed_by is not None:
+    int8.resend(outcome.killed_by)
 print("the run went on")
-"""
-
-_SLEEPING_CHILD = """
-import os, sys, time
-from pathlib import Path
-
-out = Path(sys.argv[sys.argv.index("--out") + 1])
-part = out.parent.parent / "child.pid.part"
-part.write_text(str(os.getpid()))
-part.replace(out.parent.parent / "child.pid")
-time.sleep(60)
 """
 
 
 @posix
-def test_a_run_killed_while_the_child_runs_stops_it_and_leaves_no_temp_folder(
-    tmp_path: Path,
+@pytest.mark.parametrize("when", ["running", "starting"])
+def test_a_run_killed_during_the_step_stops_the_child_then_ends_by_the_signal(
+    tmp_path: Path, when: str
 ) -> None:
     """SIGTERM, or the SIGHUP of a terminal closing, reaches the run and not its child,
-    which sits in a process group of its own."""
+    which sits in a process group of its own: while the child runs, and in the moment it
+    starts, before the step holds it."""
     (tmp_path / "host.py").write_text(_KILLED_HOST, encoding="utf-8")
     (tmp_path / "child.py").write_text(_SLEEPING_CHILD, encoding="utf-8")
-    stale = _torch_like(tmp_path / "pets.int8.pt", {"iterate_model": _OURS})
     pid_file = tmp_path / "child.pid"
     try:
         run = subprocess.run(
-            [sys.executable, str(tmp_path / "host.py"), str(tmp_path), str(tmp_path / "child.py")],
+            [
+                sys.executable,
+                str(tmp_path / "host.py"),
+                str(tmp_path),
+                str(tmp_path / "child.py"),
+                when,
+            ],
             capture_output=True,
             text=True,
             timeout=120,
@@ -723,8 +1171,68 @@ def test_a_run_killed_while_the_child_runs_stops_it_and_leaves_no_temp_folder(
             except ProcessLookupError:
                 pass
     assert run.returncode == -signal.SIGTERM, run.stderr[-800:]
+    assert "int8 copy skipped: stopped by SIGTERM" in run.stdout
+    assert f"killed by {int(signal.SIGTERM)}" in run.stdout
     assert "the run went on" not in run.stdout
     assert pid_file.exists()
     assert not alive
     assert not list(tmp_path.glob(".iterate-int8-*"))
-    assert not stale.exists()
+
+
+_DEFAULT_CTRL_C_HOST = """
+import signal, subprocess, sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pandas as pd
+
+from iterate.deliver import int8
+
+root = Path(sys.argv[1])
+int8.torch_here = lambda: True
+started = []
+subprocess.Popen = lambda *args, **kwargs: started.append(args)
+
+
+def say(line):
+    print(line, flush=True)
+    if line.startswith("making an int8 copy"):
+        signal.raise_signal(signal.SIGINT)
+
+
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+images = SimpleNamespace(
+    train_features=pd.DataFrame({"image": [f"/d/t{i}" for i in range(8)]}),
+    test_features=pd.DataFrame({"image": [f"/d/h{i}" for i in range(4)]}),
+    train_target=pd.Series(["a", "b"] * 4),
+)
+meta = {"task": "classification", "classes": ["a", "b"], "image_column": "image", "seed": 1}
+fp32 = root / "pets.pt"
+fp32.write_bytes(b"w" * 4096)
+step = int8.Step(dataset=images, meta=meta)
+recipe = {"backbone": "resnet18", "image_size": 64}
+outcome = int8.make(fp32, recipe, step=step, metric="accuracy", recorded=0.9, say=say)
+print(f"started {len(started)}; Ctrl-C now {signal.getsignal(signal.SIGINT)!r}", flush=True)
+int8.resend(outcome.killed_by)
+print("the run went on")
+"""
+
+
+@posix
+def test_a_ctrl_c_left_at_its_default_ends_the_run_once_the_step_has_cleaned_up(
+    tmp_path: Path,
+) -> None:
+    """With Ctrl-C at its default action, a press ends the run wherever it lands. During
+    the step it stops the step first, as SIGTERM does, then ends the run by itself."""
+    (tmp_path / "host.py").write_text(_DEFAULT_CTRL_C_HOST, encoding="utf-8")
+    run = subprocess.run(
+        [sys.executable, str(tmp_path / "host.py"), str(tmp_path)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert run.returncode == -signal.SIGINT, run.stderr[-800:]
+    assert "int8 copy skipped: stopped by SIGINT" in run.stdout
+    assert "started 0; Ctrl-C now <Handlers.SIG_DFL: 0>" in run.stdout
+    assert "the run went on" not in run.stdout
+    assert not list(tmp_path.glob(".iterate-int8-*"))

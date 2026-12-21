@@ -147,7 +147,10 @@ def _int8(
     try:
         with quant.quiet():
             network.load_state_dict(saved["state_dict"])
-    except (RuntimeError, KeyError):
+    # torch's int8 modules read each scale and zero point with float() and int() and no
+    # check first: more than one number, or a NaN or infinite zero point, raises ValueError
+    # or OverflowError. A NaN or infinite scale loads.
+    except (RuntimeError, KeyError, ValueError, OverflowError, TypeError):
         raise ValueError(
             f"{path} cannot be opened: its weights do not fit the int8 "
             f"{meta['recipe']['backbone']} it names"
