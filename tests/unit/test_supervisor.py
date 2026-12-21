@@ -62,10 +62,122 @@ def test_decide_returns_a_brief() -> None:
     assert "target encoding" in d.brief
 
 
-def test_decide_can_stop() -> None:
-    fake = _FakeLLM([_plan(True, "", "")])
-    d = Supervisor(fake, metric="f1").decide(data_summary="d", baseline=_baseline(), history=[])
-    assert d.stop
+def test_a_reply_with_only_stop_is_malformed_not_a_stop() -> None:
+    # The model has no say in when the run ends, so a plan_next with a stop and no brief
+    # holds no plan: a SupervisorError after that one call, which the loop records as a
+    # supervisor failure that patience counts.
+    fake = _FakeLLM([_plan(True, "", ""), _plan(False, "spare", "next: never asked")])
+    with pytest.raises(SupervisorError, match="plan_next returned no brief"):
+        Supervisor(fake, metric="f1", max_retries=1).decide(
+            data_summary="d", baseline=_baseline(), history=[]
+        )
+    assert len(fake.calls) == 1
+
+
+@pytest.mark.parametrize("stop", [True, "true", "yes"])
+def test_a_stop_beside_a_brief_runs_the_brief(stop: object) -> None:
+    prior = _scored_experiment("baseline", 0.57, "x = 1")
+    fake = _FakeLLM(
+        [
+            ChatResponse(
+                model="fake-model",
+                tool_calls=[
+                    ToolCall(
+                        id="p",
+                        name="plan_next",
+                        arguments={
+                            "stop": stop,
+                            "title": "encode",
+                            "brief": "next: target-encoding: the 41-level plan column.",
+                        },
+                    )
+                ],
+            )
+        ]
+    )
+    d = Supervisor(fake, metric="f1").decide(
+        data_summary="d", baseline=_baseline(), history=[prior], carried_best=prior
+    )
+    assert d.stop is False
+    assert d.stopped_because == ""
+    assert d.title == "encode"
+    assert d.brief.startswith("so far: best f1=0.5700")
+    assert d.brief.endswith("next: target-encoding: the 41-level plan column.")
+
+
+@pytest.mark.parametrize("family", ["tabular", "prompt", "vision"])
+@pytest.mark.parametrize("reads", [False, True])
+def test_the_plan_next_tool_has_no_stop_field(family: str, reads: bool) -> None:
+    from iterate.core.supervisor import _build_tool
+
+    tool = _build_tool(family, read_runs=reads)
+    assert "stop" not in tool.parameters["properties"]
+    assert tool.parameters["required"] == ["brief"]
+    assert "stop" not in tool.description.lower()
+    assert "stopping" not in tool.parameters["properties"]["brief"]["description"]
+
+
+def test_the_tool_the_model_is_handed_has_no_stop_field() -> None:
+    seen: list[ToolSpec] = []
+
+    class _Seeing(_FakeLLM):
+        def chat(self, messages, *, tools=None, temperature=None, max_tokens=None):  # type: ignore[no-untyped-def]
+            seen.extend(tools or [])
+            return super().chat(
+                messages, tools=tools, temperature=temperature, max_tokens=max_tokens
+            )
+
+    Supervisor(_Seeing([_plan(False, "b", "next: baseline")]), metric="f1").decide(
+        data_summary="d", baseline=_baseline(), history=[]
+    )
+    (tool,) = seen
+    assert sorted(tool.parameters["properties"]) == [
+        "brief",
+        "title",
+        "want_inspect",
+        "want_research",
+    ]
+    assert tool.parameters["required"] == ["brief"]
+
+
+def _strings(node: object) -> list[str]:
+    if isinstance(node, str):
+        return [node]
+    if isinstance(node, dict):
+        return [s for key, value in node.items() for s in [str(key), *_strings(value)]]
+    if isinstance(node, list):
+        return [s for value in node for s in _strings(value)]
+    return []
+
+
+@pytest.mark.parametrize(
+    "ladder", ["system", "prompt_system", "prompt_scoring_system", "vision_system"]
+)
+def test_no_supervisor_system_prompt_carries_a_stop_rule(ladder: str) -> None:
+    from iterate.prompts import PROMPTS
+
+    text = PROMPTS["supervisor"][ladder]
+    assert "STOP." not in text
+    assert "stop=" not in text
+    assert "meaningful margin" not in text
+    assert text.endswith("Call plan_next.")
+
+
+def test_nothing_the_supervisor_is_sent_tells_it_when_to_stop() -> None:
+    from iterate.prompts import PROMPTS
+
+    told = [s for s in _strings(PROMPTS["supervisor"]) if s != "stop"]
+    for phrase in (
+        "stop=",
+        "'stop'",
+        "whether to stop",
+        "end the run",
+        "plateau",
+        "unless stopping",
+    ):
+        assert not [s for s in told if phrase in s.lower()], phrase
+    for tool in ("tool", "vision_tool"):
+        assert "stop" not in PROMPTS["supervisor"][tool]["fields"]
 
 
 def test_no_tool_call_retries_then_raises() -> None:

@@ -526,6 +526,24 @@ def test_an_older_run_in_a_day_11_db_is_not_recorded(tmp_path: Path) -> None:
     ]
 
 
+def test_a_run_its_supervisor_stopped_still_reads_under_the_reason_it_recorded(
+    tmp_path: Path,
+) -> None:
+    """The Supervisor's model could once end a run. It no longer can, and a db that holds
+    such a run still shows it as it was recorded."""
+    db = tmp_path / "memory.db"
+    _start(db, RUN, stopped="supervisor")
+    _record(db, RUN, _experiment(1, 0.7542))
+
+    result = _cost("--memory", str(db))
+
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines()[0] == (
+        "run 3f9c2a1b · tabular-model · 2026-12-19 10:00 to 10:36 (36 min) · 1 experiment · "
+        "stopped: supervisor"
+    )
+
+
 @pytest.mark.parametrize(
     ("others", "more"), [(5, []), (6, ["  and 1 more"]), (7, ["  and 2 more"])]
 )

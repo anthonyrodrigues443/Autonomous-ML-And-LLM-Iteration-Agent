@@ -1714,7 +1714,10 @@ def test_two_iterations_through_the_real_supervisor_read_each_other() -> None:
 # system prompt on purpose (two class definitions and one clause, then four words in the
 # clause after a probe read "head (the same...)" as a head that may hold a conv), so the
 # digest was recomputed, against a run with no guidance and no layer class on the line.
-_IMAGE_CALL_ON_MAIN = "331072ef9abd5ec6d09780cc8a3aab7c42a9e7b526476b8ec81e9e0585fd3726"
+# Recomputed again when the stop rule left the image system prompt: the text main 3669ba7
+# sent, digest 331072ef9abd5ec6d09780cc8a3aab7c42a9e7b526476b8ec81e9e0585fd3726, differs
+# from this one only in its last paragraph, cut to "Call plan_next.".
+_IMAGE_CALL_ON_MAIN = "aac558116cdf9118e6434d3d82a04d507432435f0476adb577c06367ff8bf417"
 _SWAP_BRIEF = (
     "next: backbone: keep the recipe and swap the backbone to convnext_tiny (because resnet18 "
     "took 12s an epoch, so convnext_tiny fits the budget at about 126s)"
@@ -2529,7 +2532,7 @@ def test_with_nothing_open_a_brief_over_the_budget_is_told_only_the_user_moves_i
     assert "vision_all_over_budget_nudge" not in sup._PROMPTS
 
 
-def test_a_stop_the_model_chose_carries_no_reason_of_the_harness() -> None:
+def test_a_stop_the_model_sends_is_no_stop_and_carries_no_reason_of_the_harness() -> None:
     assert sup.SupervisorDecision(False, "a", "b").stopped_because == ""
     client = Scripted()
     client.replies = [
@@ -2542,9 +2545,10 @@ def test_a_stop_the_model_chose_carries_no_reason_of_the_harness() -> None:
             ],
         )
     ]
-    decision = _decide(client, _wall(1000.0), first_try())
-    assert decision.stop
-    assert decision.stopped_because == ""
+    with pytest.raises(sup.SupervisorError, match="plan_next returned no brief"):
+        _decide(client, _wall(1000.0), first_try())
+    assert len(client.seen) == 1
+    assert "stop" not in client.seen[0][1][0].parameters["properties"]
 
 
 def test_a_budget_typed_under_the_best_closes_the_levers_that_keep_its_network_too() -> None:
