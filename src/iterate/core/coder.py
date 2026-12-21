@@ -177,7 +177,7 @@ def _validate_predictions(preds: bytes | None, n_test: int) -> str | None:
     raw = preds.decode(errors="replace").strip()
     if not raw:
         return "predictions.csv is empty"
-    lines = raw.splitlines()
+    lines = codegen.prediction_rows(raw, expected=n_test)
     count = len(lines)
     if count != n_test:
         return f"expected {n_test} predictions (one per holdout row), found {count}"

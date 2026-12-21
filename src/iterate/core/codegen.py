@@ -8,6 +8,8 @@ labels. A code candidate is a `Candidate` whose ``changes`` carries ``"code"``.
 from __future__ import annotations
 
 import ast
+import csv
+import io
 import json
 import re
 import sys
@@ -837,13 +839,16 @@ def submission_was_swapped(prompt_json: bytes | None, predictions: bytes | None)
     )
 
 
-def unreported_no_reply(prompt_json: bytes | None, predictions: bytes | None) -> str | None:
+def unreported_no_reply(
+    prompt_json: bytes | None, predictions: bytes | None, *, expected: int | None = None
+) -> str | None:
     """Why predictions.csv marks records as never answered that `submit()` did not
     report, or None. A record marked so is left out of the score, which a cell could
-    use to drop the hard ones."""
+    use to drop the hard ones. ``expected``, the holdout's size, reads the rows as the
+    scorer does."""
     from iterate.core.prompt_runtime import NO_REPLY
 
-    rows = (predictions or b"").decode(errors="replace").strip().splitlines()
+    rows = prediction_rows((predictions or b"").decode(errors="replace").strip(), expected=expected)
     marked = {i for i, row in enumerate(rows) if row.strip() == NO_REPLY}
     if not marked:
         return None
@@ -1461,6 +1466,22 @@ def parse_probabilities(probabilities_csv: bytes | None, *, expected: int) -> li
     return rows
 
 
+def prediction_rows(text: str, *, expected: int | None = None) -> list[str]:
+    """One prediction per row, read back as pandas writes the file, as every writer in
+    iterate does: a value with a comma, a quote or a line break comes back as it was
+    written. A row a writer left unquoted, commas and all, is one prediction, and a
+    file only plain lines give ``expected`` rows is read as plain lines."""
+    try:
+        rows = [",".join(row) for row in csv.reader(io.StringIO(text))]
+    except csv.Error:
+        return text.splitlines()
+    if expected is not None and len(rows) != expected:
+        lines = text.splitlines()
+        if len(lines) == expected:
+            return lines
+    return rows
+
+
 def score_predictions(
     dataset: TabularDataset,
     predictions_csv: bytes | None,
@@ -1483,8 +1504,8 @@ def score_predictions(
     raw = predictions_csv.decode(errors="replace").strip()
     if not raw:
         return _failed(experiment_id, "predictions file was empty")
-    preds = raw.splitlines()
     expected = dataset.n_test
+    preds = prediction_rows(raw, expected=expected)
     if len(preds) != expected:
         return _failed(experiment_id, f"expected {expected} predictions, got {len(preds)}")
     truth = dataset.test_target
@@ -1534,7 +1555,8 @@ def score_predictions(
         if open_vocabulary:
             y_true, y_pred = _as_the_host_scores(preds, truth, dataset, task=task)
         else:
-            y_true, y_pred = truth.to_numpy(), _coerce(preds, target=truth, task=task)
+            y_true = _holdout_as_scored(truth, task=task)
+            y_pred = _coerce(preds, target=truth, task=task)
         values = score(
             task,
             y_true,
@@ -1550,7 +1572,7 @@ def score_predictions(
             try:
                 values = score(
                     task_for_metric(metric),
-                    truth.to_numpy(),
+                    y_true,
                     y_pred,
                     average=average,
                     include=(metric,),
@@ -1588,7 +1610,16 @@ def _as_the_host_scores(
         floor = float(known.median()) if len(known) else 0.0
         numbers = [floor if p.strip() == UNPARSEABLE else float(p) for p in preds]
         return pd.to_numeric(truth, errors="coerce").to_numpy(), numbers
-    return truth.astype(str).to_numpy(), [p.strip() for p in preds]
+    return truth.astype(str).str.strip().to_numpy(), [p.strip() for p in preds]
+
+
+def _holdout_as_scored(truth: Any, *, task: str) -> Any:
+    """The holdout labels as `_coerce` reads the predictions: a text label without the
+    spaces at its ends, as each prediction is read."""
+    kind = getattr(getattr(truth, "dtype", None), "kind", "O")
+    if task == "regression" or kind in "iubf":
+        return truth.to_numpy()
+    return truth.astype(str).str.strip().to_numpy()
 
 
 def _coerce(preds: list[str], *, target: object, task: str) -> list[int | float | str]:
@@ -1632,6 +1663,7 @@ __all__ = [
     "is_code_candidate",
     "package_for_import",
     "parse_probabilities",
+    "prediction_rows",
     "required_imports",
     "runs_installer",
     "score_predictions",

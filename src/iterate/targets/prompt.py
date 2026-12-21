@@ -455,7 +455,9 @@ class PromptTarget:
         if (board := run_result.outputs.get(codegen.BOARD_JSONL)) is not None:
             artifacts[codegen.BOARD_JSONL] = board.decode(errors="replace")
         if unreported := codegen.unreported_no_reply(
-            submitted, run_result.outputs.get(codegen.PREDICTIONS_CSV)
+            submitted,
+            run_result.outputs.get(codegen.PREDICTIONS_CSV),
+            expected=self._dataset.n_test,
         ):
             result = result.model_copy(update={"error": unreported, "metrics": None})
         return result.model_copy(update={"logs": stdout_tail, "artifacts": artifacts})
@@ -666,8 +668,9 @@ class PromptTarget:
             )
         return score(
             "classification",
-            truth.astype(str),
-            picked,
+            # Without the spaces at either end, as the kernel's pass is scored.
+            truth.astype(str).str.strip(),
+            [answer.strip() for answer in picked],
             average=self._average,
             include=(self._metric,),
             # A model that will not answer usably yields a sentinel, which is a
