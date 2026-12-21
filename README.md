@@ -71,7 +71,7 @@ I kept seeing the same failure mode on small AI teams. A model or a prompt ships
 | v0.9 | **MCP discovery** of the data/code itself | planned |
 | v1.0 | One-sentence input + multi-backend benchmark + read-only dashboard + docs + launch (absorbs the v0.10 milestone) | planned |
 
-After v1.0 the feature building is done, and the work is iterating on the evals to make every part of the project better.
+After v1.0 no new agent features are planned. The work turns to the product: a real app with a UI, a polished CLI, agent quality improved through the evals, and scale, planned in detail once v1.0 ships.
 
 ---
 

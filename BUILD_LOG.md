@@ -41,7 +41,7 @@
 
 **Updated 2026-09-12: sprint 4 re-dated.** v0.5 shipped 2026-09-09, a month after its code was complete, because the release waited on the certification run. Sprint 4 (v0.6) now runs Sun 2026-09-13 to Sat 2026-09-19 with the release on Sun 2026-09-20; sprints 5 to 7 keep their scope and re-anchor their dates at the v0.6 release, per the standing rule that windows re-anchor at every release.
 
-**Updated 2026-12-21: v0.8 is its own release again (Tony's call).** The July 25 fold of v0.8 into v0.9 was made to fit 9 milestones into 7 Sundays, and the dates have moved since. After v0.7, three releases are left: v0.8 (sprint 6) infers the inputs and writes the evaluation plan, v0.9 (sprint 7) is MCP discovery, v1.0 (sprint 8) keeps its scope. After v1.0 no new features are built: the work is iterating on the evals. Tony's words are at the top of sprint 6 and in DECISIONS.
+**Updated 2026-12-21: v0.8 is its own release again (Tony's call).** The July 25 fold of v0.8 into v0.9 was made to fit 9 milestones into 7 Sundays, and the dates have moved since. After v0.7, three releases are left: v0.8 (sprint 6) infers the inputs and writes the evaluation plan, v0.9 (sprint 7) is MCP discovery, v1.0 (sprint 8) keeps its scope. After v1.0 no new agent features are built: it is the product phase (a UI app, CLI polish, agent quality driven by the evals, scale), only summarized until v1.0. Tony's words are at the top of sprint 6, in "After v1.0" below and in DECISIONS.
 
 - **Targets:** `ModelTarget` (tabular ML) · `PromptTarget` (production LLM prompts, prompt-iteration only) · `DLModelTarget` (vision, transfer learning — validated on local RTX 4050).
 - **Moat: the specialized combination, not one feature.** A domain specialist for ML/DL/prompt iteration that does *together* what no single tool does: agentic iteration across **ML + DL models AND LLM prompts** · **persistent memory** (revisits past failures when conditions change) · **literature-grounded** proposals · **bounded autonomy** + human-approval gates · **auditable reasoning trail** · **cost-constrained optimization** (best score you can *afford to serve*: a machine on the cloud you saved or an API per token, $/mo, req/hr) · **rich auto-discovered context** (DB / MCP / Drive). Cost-aware serving is the flagship for cost-sensitive startups; the moat is the *combination* + the specialization. (Full matrix: README comparison table.)
@@ -61,7 +61,7 @@
 | after v0.7 | Dial A, first step: infer inputs from data + a description, the evaluation plan read from a data profile, data versioning, and the v0.7 misses moved to the next release → **v0.8**, date set at the v0.7 release *(its own release again since 2026-12-21; was folded into v0.9, Aug 30)* |
 | after v0.8 | Dial A, second step: MCP discovery (filesystem/Postgres, gap-fill pause) → **v0.9**, date set at the v0.8 release *(was Aug 30, with v0.8 folded in)* |
 | after v0.9 | One-sentence input + benchmark + dashboard + Reporter + Anthropic adapter + docs + launch → **v1.0**, date set at the v0.9 release *(absorbs v0.10; was Sep 6)* |
-| after v1.0 | No new features: iterate on the evals to make every part of the project better *(Tony's call, 2026-12-21)* |
+| after v1.0 | No new agent features: the product phase, a UI app, CLI polish, agent quality driven by the evals, scale; planned at v1.0 *(Tony's call, 2026-12-21)* |
 
 ### Releases (incremental — ship a working slice, then iterate)
 
@@ -473,9 +473,9 @@ Learned from the v0.2 release arc (release mechanics alone took 11 calendar days
 
 ---
 
-## After v1.0: iterate on the evals
+## After v1.0: the product phase
 
-*(Tony's call, 2026-12-21.)* No new features are built after v1.0: all the feature building is done by then. The work is iterating on the evals to make every part of the project better, in his words "just iterate on evals to optimize the project on all aspects because all feature building is done". The post-v1.0 backlog lists in this file stay as written until Tony says whether that work pulls from them.
+*(Tony's calls, 2026-12-21.)* No new agent features are built after v1.0: all the feature building is done by then, in his words "just iterate on evals to optimize the project on all aspects because all feature building is done". What follows is the product: "creating an actual UI based app polishing cli interface and lot of agentic quality improvement based on evals and making it scalable and all like a real usable product level". It stays a summary until then: "but we just scope this all in summary for after v1.0 stuff we do that once we are at 1.0". The post-v1.0 backlog lists in this file are tracked for that phase and planned with it at v1.0.
 
 ---
 

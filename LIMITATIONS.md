@@ -9,8 +9,8 @@ Version map (from the roadmap): v0.2 sandboxed code-gen + the multi-agent cell-b
 agent, Summarizer) · v0.3 interactive runs (terminal UI, chat, pause/resume/stop, notebook Q&A, standing rules) ·
 v0.4 Researcher + Critic specialists + agent picks metric/model · v0.5 prompts · v0.6 DL/vision · v0.7
 cost-constrained · v0.8 infer features/target + the evaluation plan · v0.9 MCP discovery · v1.0 one-sentence
-input + benchmark + dashboard (absorbs v0.10). After v1.0 no new features: the work is iterating on the evals.
-"backlog" below = tracked for after v1.0; whether the eval work takes up a backlog row is not decided yet.
+input + benchmark + dashboard (absorbs v0.10). After v1.0 no new agent features: the product phase (a UI app,
+CLI polish, eval-driven agent quality, scale), planned at v1.0. "backlog" below = tracked for that phase.
 
 ## Metrics & evaluation
 
