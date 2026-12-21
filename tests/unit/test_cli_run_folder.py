@@ -14,7 +14,7 @@ from iterate import cli as cli_module
 from iterate.adapters.data import linking
 from iterate.cli import app
 from iterate.core.linker import Proposal
-from tests.unit.image_fixtures import class_tree, png, stub_image_run
+from tests.unit.image_fixtures import class_tree, png, stub_image_run, watch_install_and_link
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -363,6 +363,27 @@ def test_a_correction_goes_back_to_the_linker_and_a_yes_ends_it(
     assert sorted(q.name for q in (ws / "train").iterdir()) == ["x", "y"]
 
 
+def test_a_correction_to_labels_the_metric_cannot_score_is_refused_before_the_install(
+    tmp_path: Path, fake_linker: type[_FakeLinker], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The plan on offer at the pause is two classes, which jaccard scores; the correction
+    makes it three, refused under the block that shows it, before torch or a file is
+    touched and before the pause asks again."""
+    events = watch_install_and_link(monkeypatch)
+    root = _ambiguous(tmp_path / "birds")
+    fake_linker.script = ["species_code", "region"]
+    asked = _answers(monkeypatch, ["the label is region", "yes"])
+    argv = ["run", "--data", str(root), "--metric", "jaccard", "--install"]
+    result = runner.invoke(app, argv)
+    assert result.exit_code == 2, result.output
+    assert len(asked) == 1
+    text = _plain(result.output)
+    assert "target 'region'" in text
+    assert "--metric jaccard cannot score a 3-class label" in text
+    assert events == []
+    assert not _data_dir(tmp_path).exists()
+
+
 def test_a_no_at_the_pause_writes_nothing(
     tmp_path: Path, fake_linker: type[_FakeLinker], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -582,8 +603,7 @@ def test_a_correction_reaches_only_the_folder_the_rules_refused(
     fake_linker.script = ["species_code", "region"]
     _answers(monkeypatch, ["for the holdout use region", "yes"])
     result = runner.invoke(app, ["run", "--train", str(a), "--holdout", str(b)])
-    # Two label columns that name different things: the link is the thing under test,
-    # and the run that follows it refuses labels no metric could score across the split.
+    # Two label columns that name different things: the link is the thing under test.
     assert "linked:" in _plain(result.output), result.output
     assert [c["root"].name for c in fake_linker.calls] == ["test", "test"]
     assert all(c["refusal"] for c in fake_linker.calls)
@@ -597,7 +617,11 @@ def test_a_correction_reaches_only_the_folder_the_rules_refused(
     fake_linker.script = ["species_code", "region"]
     _answers(monkeypatch, ["use region", "yes"])
     result = runner.invoke(app, ["run", "--train", str(a2), "--holdout", str(b2)])
-    assert "linked:" in _plain(result.output), result.output
+    # Three regions to train on and two labels in the holdout: refused under the block
+    # that shows them, before the link.
+    text = _plain(result.output)
+    assert "the holdout holds 2 of the 3 training classes" in text, result.output
+    assert "linked:" not in text
     assert [c["root"].name for c in fake_linker.calls] == ["train2", "train2"]
 
 
@@ -1204,9 +1228,14 @@ def test_a_copy_command_prints_on_a_line_of_its_own_that_pastes(tmp_path: Path) 
     subprocess.run(command, shell=True, check=True)
     copy = f"{root.resolve()}-copy"
     linked = runner.invoke(app, ["run", "--data", copy, "--yes"])
-    # The copied 'fox' holds the dog images byte for byte, so the split that follows
-    # the link leaves a holdout short of a class; the copy and the link are the point.
-    assert "linked:" in _plain(linked.output), linked.output
+    # The copied 'fox' holds the dog images byte for byte, so the split leaves a holdout
+    # short of a class, refused before the link copies a file; that the copy reads as a
+    # folder of four classes is the point.
+    text = _plain(linked.output)
+    assert "labels: the folder names (4 classes)" in text, linked.output
+    assert "the holdout holds 2 of the 4 training classes" in text
+    assert "linked:" not in text
+    assert not any(line.startswith("cp ") for line in linked.output.splitlines())
 
 
 def test_a_link_that_leads_nowhere_is_a_refusal_not_a_traceback(tmp_path: Path) -> None:

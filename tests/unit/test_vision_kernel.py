@@ -108,6 +108,14 @@ def test_a_model_that_fixes_its_input_size_gets_pixels_at_that_size(
     assert session["fixed_decoded"]
 
 
+def test_the_preambles_pixels_are_back_at_the_session_size_in_the_next_cell(
+    session: dict[str, Any],
+) -> None:
+    """The worked example decodes a fixed-size model's pixels under the preamble's names;
+    the cell after it starts from the session's own size again."""
+    assert session["sizes_next_cell"] == "32 32"
+
+
 def test_predict_reads_the_logits_a_hugging_face_model_answers_with(
     session: dict[str, Any],
 ) -> None:

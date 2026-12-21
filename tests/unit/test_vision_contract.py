@@ -8,6 +8,8 @@ example drift apart, a live cell dies after training.
 
 from __future__ import annotations
 
+import ast
+import builtins
 import json
 from typing import TYPE_CHECKING, Any
 
@@ -86,6 +88,49 @@ def test_the_fit_example_runs_on_a_session_and_submits(tmp_path: Path, capsys: A
     assert len(submitted) == 1
     predictions = (session.workdir / codegen.PREDICTIONS_CSV).read_text().splitlines()
     assert len(predictions) == 6
+
+
+def _root(node: ast.expr) -> str | None:
+    while isinstance(node, ast.Subscript | ast.Attribute):
+        node = node.value
+    return node.id if isinstance(node, ast.Name) else None
+
+
+@pytest.mark.parametrize("task", ["classification", "regression"])
+def test_the_own_code_example_names_its_pixels_as_the_preamble_does(task: str) -> None:
+    """The preamble binds train_px and holdout_px. A second pair for the same images in
+    the example is how a 12B came to write predict(hold_px), a name neither of them has."""
+    tree = ast.parse(worked_cells(task)[1])
+    calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)]
+    from_pixels = [
+        ast.unparse(target)
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Assign)
+        and isinstance(n.value, ast.Call)
+        and isinstance(n.value.func, ast.Name)
+        and n.value.func.id == "pixels"
+        for target in n.targets
+    ]
+    assert from_pixels == (["(train_px, holdout_px)"] if task == "classification" else [])
+    fed = [_root(c.args[1]) for c in calls if c.func.id == "predict"]
+    fed += [_root(c.args[0]) for c in calls if c.func.id == "as_input"]
+    assert set(fed) == {"train_px", "holdout_px"}
+
+
+@pytest.mark.parametrize("task", ["classification", "regression"])
+def test_every_name_the_own_code_example_reads_is_bound(task: str, tmp_path: Path) -> None:
+    tree = ast.parse(worked_cells(task)[1])
+    names = [n for n in ast.walk(tree) if isinstance(n, ast.Name)]
+    bound = {n.id for n in names if isinstance(n.ctx, ast.Store)}
+    bound |= {
+        alias.asname or alias.name.split(".")[0]
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Import)
+        for alias in n.names
+    }
+    preamble = set(session_names(vision_session(tmp_path, per_class=2, holdout=2)))
+    read = {n.id for n in names if isinstance(n.ctx, ast.Load)}
+    assert read - bound - set(dir(builtins)) <= preamble
 
 
 # ─── the lever reader understands what the session printed ───────────────────

@@ -58,6 +58,29 @@ def stub_image_run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[dict
     return calls
 
 
+def watch_install_and_link(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Every torch install and every folder link, in order. torch reads as missing, the
+    install is a fake that succeeds, and the link is made for real after it is noted."""
+    from iterate.adapters.compute import deps
+    from iterate.adapters.data import workspace
+
+    events: list[str] = []
+    real_write = workspace.write
+
+    def install(*, consent: bool) -> str:
+        events.append(f"install {consent}")
+        return ""
+
+    def write(*args: Any, **kwargs: Any) -> Any:
+        events.append("link")
+        return real_write(*args, **kwargs)
+
+    monkeypatch.setattr(deps, "installed", lambda: {"numpy": "2"})
+    monkeypatch.setattr(deps, "ensure_torch", install)
+    monkeypatch.setattr(workspace, "write", write)
+    return events
+
+
 class FakeVisionRunner:
     """A backbone stand-in with no torch: channel means are the features, a fine-tune is
     a nearest-centroid fit on them, and a number comes back as a ramp of standardised

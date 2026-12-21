@@ -34,7 +34,13 @@ from iterate.core import researcher as researcher_module
 from iterate.deliver import int8, saved_model
 from iterate.schemas.llm import ChatResponse, ToolCall
 from iterate.targets import net
-from tests.unit.image_fixtures import class_tree, png, stub_image_run
+from tests.unit.image_fixtures import (
+    CLASSES,
+    class_tree,
+    png,
+    stub_image_run,
+    watch_install_and_link,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -302,6 +308,88 @@ def test_labels_a_metric_cannot_score_are_refused_before_the_loop(
     # Every one of them is a label fact, so none of them reached an install.
     assert asked == []
     assert calls == []
+
+
+def _folder_form(tmp_path: Path, form: str) -> list[str]:
+    """A folder of 3 classes split here, or the user's own two folders of them."""
+    if form == "data":
+        return ["--data", str(class_tree(tmp_path / "pets", per_class=6))]
+    return [
+        "--train",
+        str(class_tree(tmp_path / "fit", per_class=5)),
+        "--holdout",
+        str(class_tree(tmp_path / "held", per_class=2, seed=100)),
+    ]
+
+
+@pytest.mark.parametrize("form", ["data", "pair"])
+@pytest.mark.parametrize(
+    ("flags", "says"),
+    [
+        (["--metric", "jaccard"], "--metric jaccard cannot score a 3-class label"),
+        (["--average", "binary"], "average='binary' needs a two-class target"),
+    ],
+)
+def test_a_folder_a_metric_cannot_score_is_refused_before_the_install_and_the_link(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    calls: list[dict[str, Any]],
+    form: str,
+    flags: list[str],
+    says: str,
+) -> None:
+    events = watch_install_and_link(monkeypatch)
+    result = runner.invoke(app, ["run", *_folder_form(tmp_path, form), *flags, "--install"])
+    assert result.exit_code == 2, result.output
+    assert says in _plain(result.output)
+    assert events == []
+    assert not (tmp_path / "dot" / "data").exists()
+    assert calls == []
+
+
+def _held_folder(root: Path, classes: tuple[str, ...]) -> Path:
+    for k, name in enumerate(classes):
+        for i in range(2):
+            png(root / name / f"{name}_{i}.png", 100 + i, klass=k)
+    return root
+
+
+def test_a_holdout_folder_a_metric_cannot_score_is_refused_before_the_install_and_the_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calls: list[dict[str, Any]]
+) -> None:
+    events = watch_install_and_link(monkeypatch)
+    fit = class_tree(tmp_path / "fit", per_class=5)
+    short = _held_folder(tmp_path / "short", CLASSES[:2])
+    pair = ["--train", str(fit), "--holdout", str(short), "--metric", "accuracy"]
+    result = runner.invoke(app, ["run", *pair, "--install", "--yes"])
+    assert result.exit_code == 2, result.output
+    assert "the holdout holds 2 of the 3 training classes" in _plain(result.output)
+
+    four = class_tree(tmp_path / "four", per_class=5)
+    for i in range(5):
+        png(four / "fox" / f"fox_{i}.png", i, klass=3)
+    held = _held_folder(tmp_path / "held", CLASSES)
+    pair = ["--train", str(four), "--holdout", str(held), "--metric", "roc_auc"]
+    result = runner.invoke(app, ["run", *pair, "--install", "--yes"])
+    assert result.exit_code == 2, result.output
+    assert "the holdout has no image of 1 training class(es)" in _plain(result.output)
+    assert events == []
+    assert not (tmp_path / "dot" / "data").exists()
+    assert calls == []
+
+
+@pytest.mark.parametrize("form", ["data", "pair"])
+def test_a_folder_the_metric_can_score_installs_torch_then_links(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calls: list[dict[str, Any]], form: str
+) -> None:
+    events = watch_install_and_link(monkeypatch)
+    argv = ["run", *_folder_form(tmp_path, form), "--metric", "accuracy", "--install"]
+    result = runner.invoke(app, argv)
+    assert result.exit_code == 0, result.output
+    assert events == ["install True", "link"]
+    text = _plain(result.output)
+    assert text.index("torch and torchvision for this image run") < text.index("linked:")
+    assert calls
 
 
 def test_a_split_that_cannot_be_made_is_a_message_not_a_traceback(
