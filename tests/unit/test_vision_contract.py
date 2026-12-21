@@ -96,25 +96,42 @@ def _root(node: ast.expr) -> str | None:
     return node.id if isinstance(node, ast.Name) else None
 
 
+def _bound(tree: ast.AST, name: str) -> list[str]:
+    return [
+        ast.unparse(n.value)
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Assign) and [ast.unparse(t) for t in n.targets] == [name]
+    ]
+
+
 @pytest.mark.parametrize("task", ["classification", "regression"])
-def test_the_own_code_example_names_its_pixels_as_the_preamble_does(task: str) -> None:
-    """The preamble binds train_px and holdout_px. A second pair for the same images in
-    the example is how a 12B came to write predict(hold_px), a name neither of them has."""
+def test_the_own_code_example_feeds_one_pair_of_pixels_and_leaves_the_preambles_alone(
+    task: str,
+) -> None:
+    """Two pairs for the same images in one cell is how a 12B came to write
+    predict(hold_px), a name neither of them has. The number example reads the
+    preamble's train_px and holdout_px, at IMAGE_SIZE. The class example names what
+    pixels(size) returns a pair of its own and reads no other: every live cell puts the
+    preamble's two back at IMAGE_SIZE and Run All does not, so rebinding them would
+    give a later cell one size live and another on Run All."""
     tree = ast.parse(worked_cells(task)[1])
     calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)]
-    from_pixels = [
-        ast.unparse(target)
-        for n in ast.walk(tree)
-        if isinstance(n, ast.Assign)
-        and isinstance(n.value, ast.Call)
-        and isinstance(n.value.func, ast.Name)
-        and n.value.func.id == "pixels"
-        for target in n.targets
-    ]
-    assert from_pixels == (["(train_px, holdout_px)"] if task == "classification" else [])
-    fed = [_root(c.args[1]) for c in calls if c.func.id == "predict"]
-    fed += [_root(c.args[0]) for c in calls if c.func.id == "as_input"]
-    assert set(fed) == {"train_px", "holdout_px"}
+    names = [n for n in ast.walk(tree) if isinstance(n, ast.Name)]
+    stored = {n.id for n in names if isinstance(n.ctx, ast.Store)}
+    assert not stored & {"train_px", "holdout_px"}
+    fed = {_root(c.args[1]) for c in calls if c.func.id == "predict"}
+    fed |= {_root(c.args[0]) for c in calls if c.func.id == "as_input"}
+    sized = [c for c in calls if c.func.id == "pixels"]
+    if task == "regression":
+        assert sized == []
+        assert fed == {"train_px", "holdout_px"}
+        return
+    assert _bound(tree, "(train_at_size, holdout_at_size)") == ["pixels(size)"]
+    assert fed == {"train_at_size", "holdout_at_size"}
+    assert len(sized) == 1
+    assert _bound(tree, "cfg") == ["model.pretrained_cfg"]
+    sizes = ["cfg['input_size'][-1] if cfg.get('fixed_input_size') else IMAGE_SIZE"]
+    assert _bound(tree, "size") == sizes
 
 
 @pytest.mark.parametrize("task", ["classification", "regression"])

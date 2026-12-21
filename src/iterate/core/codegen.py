@@ -1026,19 +1026,20 @@ def vision_worked_example(task: str) -> list[str]:
             "num_classes=len(CLASSES)).to(DEVICE)",
             "  cfg = model.pretrained_cfg",
             "  size = cfg['input_size'][-1] if cfg.get('fixed_input_size') else IMAGE_SIZE",
-            "  train_px, holdout_px = pixels(size)  # at the model's size, for this cell only",
+            "  train_at_size, holdout_at_size = pixels(size)",
             "  opt = torch.optim.AdamW(model.parameters(), lr=3e-4)",
             "  t0 = time.perf_counter()",
             "  for epoch in range(3):",
             "      model.train()",
             "      for rows in batches(FIT_IDX, 64):",
-            "          loss = F.cross_entropy(model(as_input(train_px[rows])), as_labels(rows))",
+            "          loss = F.cross_entropy(model(as_input(train_at_size[rows])), "
+            "as_labels(rows))",
             "          opt.zero_grad(); loss.backward(); opt.step()",
             "      if seconds_left() < (time.perf_counter() - t0) / (epoch + 1):",
             "          break",
-            "  evaluate(predict(model, train_px[VAL_IDX]), model=NAME, image_size=size, "
+            "  evaluate(predict(model, train_at_size[VAL_IDX]), model=NAME, image_size=size, "
             "epochs=epoch + 1)",
-            "  submit_probabilities(predict(model, holdout_px), model=NAME)",
+            "  submit_probabilities(predict(model, holdout_at_size), model=NAME)",
         ]
     return [
         *common,

@@ -108,12 +108,13 @@ def test_a_model_that_fixes_its_input_size_gets_pixels_at_that_size(
     assert session["fixed_decoded"]
 
 
-def test_the_preambles_pixels_are_back_at_the_session_size_in_the_next_cell(
+def test_the_next_cell_reads_the_example_pair_at_the_models_size_and_the_preambles_at_32(
     session: dict[str, Any],
 ) -> None:
-    """The worked example decodes a fixed-size model's pixels under the preamble's names;
-    the cell after it starts from the session's own size again."""
-    assert session["sizes_next_cell"] == "32 32"
+    """The class example's pixel line, as codegen prints it, binds a pair of its own, which
+    the next cell still reads at the model's 64 px. The preamble's two were never rebound,
+    so they read the session's 32 px, live and on Run All alike."""
+    assert session["sizes_next_cell"] == "32 32 64 64"
 
 
 def test_predict_reads_the_logits_a_hugging_face_model_answers_with(

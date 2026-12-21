@@ -9,6 +9,7 @@ import contextlib
 import hashlib
 import io
 import json
+import logging
 import os
 import pickle
 import shutil
@@ -389,6 +390,40 @@ def test_a_folder_the_metric_can_score_installs_torch_then_links(
     assert events == ["install True", "link"]
     text = _plain(result.output)
     assert text.index("torch and torchvision for this image run") < text.index("linked:")
+    assert calls
+
+
+def test_numbered_class_folders_with_a_number_metric_are_read_as_numbers_before_the_link(
+    tmp_path: Path, calls: list[dict[str, Any]]
+) -> None:
+    """--metric rmse names the task, so the check before the link never counts 25
+    numbered folders as 25 classes."""
+    for k in range(25):
+        for i in range(5):
+            png(tmp_path / "ids" / str(k) / f"{i}.png", i, klass=k)
+    argv = ["run", "--data", str(tmp_path / "ids"), "--metric", "rmse", "--no-research"]
+    result = runner.invoke(app, argv)
+    assert result.exit_code == 0, result.output
+    assert calls[0]["dataset"].task == "regression"
+
+
+def test_a_holdout_class_training_lacks_is_logged_once(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, calls: list[dict[str, Any]]
+) -> None:
+    """The check before the link reads the labels quietly: its warning would land before
+    the run's logging is set up, raw, in the middle of the block. The run's own load
+    says it, as before."""
+    fit = tmp_path / "fit"
+    for k, name in enumerate(CLASSES[:2]):
+        for i in range(5):
+            png(fit / name / f"{name}_{i}.png", i, klass=k)
+    held = _held_folder(tmp_path / "held", CLASSES)
+    caplog.set_level(logging.WARNING)
+    pair = ["--train", str(fit), "--holdout", str(held), "--metric", "accuracy"]
+    result = runner.invoke(app, ["run", *pair, "--yes"])
+    assert result.exit_code == 0, result.output
+    said = [r for r in caplog.records if "absent from train" in r.getMessage()]
+    assert len(said) == 1
     assert calls
 
 

@@ -330,6 +330,23 @@ def test_labels_as_numbers_splits_numbered_class_folders_without_a_floor_for_eac
     assert calls[0]["dataset"].task == "regression"
 
 
+def test_labels_as_numbers_on_a_folder_pair_with_two_holdout_values_is_not_refused(
+    tmp_path: Path, calls: list[dict[str, Any]]
+) -> None:
+    """The check before the link reads the labels as --labels-as says, so a holdout of
+    two numbers is never counted as 2 of 25 classes."""
+    for k in range(25):
+        for i in range(5):
+            png(tmp_path / "fit" / str(k) / f"{i}.png", i, klass=k)
+    for k in (3, 7):
+        for i in range(100, 103):
+            png(tmp_path / "held" / str(k) / f"{i}.png", i, klass=k)
+    pair = ["--train", str(tmp_path / "fit"), "--holdout", str(tmp_path / "held")]
+    result = runner.invoke(app, ["run", *pair, "--labels-as", "numbers", "--no-research", "--yes"])
+    assert result.exit_code == 0, result.output
+    assert calls[0]["dataset"].task == "regression"
+
+
 def test_labels_as_classes_stratifies_the_split_the_link_makes_of_a_folder_with_a_table(
     tmp_path: Path, calls: list[dict[str, Any]]
 ) -> None:

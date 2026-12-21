@@ -803,23 +803,24 @@ def _labels_as_holds(frames: LinkedFrames, labels_as: str | None) -> None:
             raise linking.LinkError(str(exc)) from exc
 
 
-def _refuse_unscorable(
+def _unscorable(
     both: Sides,
     plan_: LinkPlan,
     *,
     labels_as: str | None,
     metric: str | None,
     average: str | None,
-) -> None:
-    """The label checks the run makes after the link, made on the rows the link would
-    write, read back as the run reads train.csv, so labels the metric cannot score are
-    refused before torch is installed or a file is copied. Rows the loader itself would
-    refuse are left to it."""
+) -> str | None:
+    """Why ``metric`` and ``average`` cannot score these labels, or None: the label checks
+    the run makes after the link, made on the rows the link would write, read back as the
+    run reads train.csv, so they answer before torch is installed or a file is copied.
+    Rows the loader itself would refuse are left to it."""
     import io
+    import logging
 
     import pandas as pd
 
-    from iterate.adapters.data.tabular import dataset_from_frames
+    from iterate.adapters.data import tabular
     from iterate.core import setup as run_setup_mod
     from iterate.core.scoring import task_for_metric
 
@@ -828,8 +829,13 @@ def _refuse_unscorable(
 
     holdout = both.frames.holdout
     assert holdout is not None  # sides
+    # Logging is not set up yet, so a loader warning here would print raw; the run's own
+    # load says it once it is.
+    quiet = logging.getLogger(tabular.__name__)
+    was = quiet.disabled
+    quiet.disabled = True
     try:
-        dataset = dataset_from_frames(
+        dataset = tabular.dataset_from_frames(
             read_back(both.frames.train),
             read_back(holdout),
             "label",
@@ -837,9 +843,10 @@ def _refuse_unscorable(
             labels_as=labels_as,
         )
     except ValueError:
-        return
-    if refusal := run_setup_mod.refuse_labels(dataset, metric=metric, average=average):
-        raise typer.BadParameter(refusal)
+        return None
+    finally:
+        quiet.disabled = was
+    return run_setup_mod.refuse_labels(dataset, metric=metric, average=average)
 
 
 def _combined(
@@ -936,9 +943,10 @@ def _link_folder(
     in plain English, `MAX_ROUNDS` corrections at most. Nothing the Linker says is
     shown before it was measured. With ``labels_as`` the block, the split and the
     checks read whole-number labels as it says, and labels it cannot name are refused
-    before the block. Labels ``metric`` and ``average`` cannot score are refused under
-    the block that shows them, before the pause asks, as often as the pause changes
-    them. ``before_copy`` runs last before the copy. Returns the workspace."""
+    before the block. Labels ``metric`` and ``average`` cannot score are checked under
+    the block whenever its rows change: refused at once where nothing said at the pause
+    could change them, and otherwise said there, with a yes to them refused.
+    ``before_copy`` runs last before the copy. Returns the workspace."""
     from iterate.adapters.data import linking, monitor, workspace
     from iterate.core.linker import MAX_ROUNDS
 
@@ -1020,6 +1028,7 @@ def _link_folder(
                 )
     report: DataReport | None = None
     checked: Sides | None = None
+    unscorable: str | None = None
     rounds = 0
     notes: list[str] = []
     while True:
@@ -1045,9 +1054,18 @@ def _link_folder(
                 "[dim]remembered from an earlier yes; delete "
                 f"{escape(str(workspace.plan_path(sources, out=out_root)))} to link afresh[/dim]"
             )
-        if both is not None and both is not checked:
-            _refuse_unscorable(both, shown, labels_as=labels_as, metric=metric, average=average)
+        if both is not checked:
+            unscorable = (
+                None
+                if both is None
+                else _unscorable(both, shown, labels_as=labels_as, metric=metric, average=average)
+            )
             checked = both
+        if unscorable is not None:
+            if yes or recalled or not any(refusals) or not _stdin_owns_tty():
+                # Nothing said at the pause could change these labels.
+                raise typer.BadParameter(unscorable)
+            console.print(f"[dim]{escape(unscorable)}[/dim]")
         if both is None and (recalled or not any(refusals)):
             # Nothing a person could say here would change the split; only the data can.
             raise typer.BadParameter(refused_split)
@@ -1092,6 +1110,8 @@ def _link_folder(
         if word in ("y", "yes"):
             if both is None:
                 raise typer.BadParameter(refused_split)
+            if unscorable is not None:
+                raise typer.BadParameter(unscorable)
             break
         if word in ("n", "no"):
             raise typer.Exit(code=1)
