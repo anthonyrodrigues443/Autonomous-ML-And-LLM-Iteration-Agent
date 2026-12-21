@@ -24,6 +24,12 @@ if TYPE_CHECKING:
 
 SAVED_FORMAT = 1
 SAVED_KEY = "iterate_model"
+# An int8 copy: format 1's fields, plus the ones its skeleton is rebuilt from.
+INT8_FORMAT = 2
+# torchvision builds a quantizable twin of these two and of no other backbone here.
+INT8_BACKBONES = ("resnet18", "resnet50")
+INT8_SCHEME = "static per-channel int8 weights, 7-bit activations, fp32 head"
+INT8_ENGINES = ("qnnpack", "x86", "fbgemm", "onednn")
 MIN_TORCH = "2.6"
 SIZE_RANGE = (32, 384)
 EMBED_BATCH = 256
@@ -250,6 +256,24 @@ def _fitted(rgb: Any, size: int) -> np.ndarray:
     return np.asarray(rgb.crop((left, top, left + size, top + size))).transpose(2, 0, 1)
 
 
+def decode(paths: Sequence[str], size: int, *, failed: list[int] | None = None) -> np.ndarray:
+    """Every image as a fit reads it. One that is missing or cannot be read stays blank,
+    so each row still gets a prediction, and its position goes into `failed`."""
+    from PIL import Image, UnidentifiedImageError
+
+    out = np.zeros((len(paths), 3, size, size), dtype=np.uint8)
+    for i, path in enumerate(paths):
+        try:
+            with Image.open(path) as im:
+                rgb = _as_rgb(im)
+        except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError):
+            if failed is not None:
+                failed.append(i)
+            continue
+        out[i] = _fitted(rgb, size)
+    return out
+
+
 def pixels_of(images: Sequence[Any], size: int, *, first: int = 0) -> np.ndarray:
     """`decode` for a caller that must not predict on a blank: a path, a PIL image or an
     HWC uint8 array, and one that cannot be read raises. `first` is where `images` starts
@@ -289,14 +313,16 @@ def saved_meta(
     outputs: int,
     centre: float = 0.0,
     spread: float = 1.0,
+    int8: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """What a saved network carries beside its weights. Plain Python only: the file must
-    open with `weights_only=True`."""
+    open with `weights_only=True`. `int8` is the scheme, engine and source sha256 of an
+    int8 copy, which makes the file format 2."""
     import platform
 
     from iterate import __version__
 
-    return {
+    meta: dict[str, Any] = {
         "format": SAVED_FORMAT,
         "task": task,
         "classes": [c.item() if hasattr(c, "item") else c for c in classes] or None,
@@ -315,6 +341,9 @@ def saved_meta(
             "python": platform.python_version(),
         },
     }
+    if int8 is not None:
+        meta |= {"format": INT8_FORMAT, "precision": "int8", "quantization": dict(int8)}
+    return meta
 
 
 def _installed(package: str) -> str | None:
@@ -332,10 +361,10 @@ def checked_meta(saved: Any, path: str | Path) -> dict[str, Any]:
     meta = saved.get(SAVED_KEY) if isinstance(saved, dict) else None
     if not isinstance(meta, dict) or not isinstance(meta.get("format"), int):
         raise ValueError(f"{path} is not a network an iterate image run saved")
-    if meta["format"] != SAVED_FORMAT:
+    if meta["format"] not in (SAVED_FORMAT, INT8_FORMAT):
         raise ValueError(
-            f"{path} is saved-network format {meta['format']} and this iterate reads format "
-            f"{SAVED_FORMAT}: open it with the iterate-ai version that wrote it"
+            f"{path} is saved-network format {meta['format']} and this iterate reads formats "
+            f"{SAVED_FORMAT} and {INT8_FORMAT}: open it with the iterate-ai version that wrote it"
         )
 
     def refuse(what: str) -> ValueError:
@@ -357,10 +386,14 @@ def checked_meta(saved: Any, path: str | Path) -> dict[str, Any]:
             f"{recipe['backbone']} has no stages to drop, and its drop_stages is {dropped}"
         )
     try:
-        arch.parse(recipe.get("layers"), "layers")
+        stack = arch.parse(recipe.get("layers"), "layers")
         arch.parse(recipe.get("head"), "head")
     except RecipeError as exc:
         raise refuse(str(exc)) from None
+    if meta["format"] == INT8_FORMAT:
+        problem = _int8_problem(meta, recipe, stacked=stack is not None)
+        if problem is not None:
+            raise refuse(problem)
     if task not in ("classification", "regression"):
         raise refuse(f"its task is {task!r}, not classification or regression")
     size, (low, high) = meta.get("image_size"), SIZE_RANGE
@@ -393,6 +426,30 @@ def checked_meta(saved: Any, path: str | Path) -> dict[str, Any]:
     return meta
 
 
+def _int8_problem(meta: dict[str, Any], recipe: dict[str, Any], *, stacked: bool) -> str | None:
+    """Why a format 2 file is not an int8 network this iterate can rebuild, or None."""
+    precision = meta.get("precision")
+    if precision != "int8":
+        return f"its precision is {precision!r}, not the int8 a format {INT8_FORMAT} file holds"
+    if stacked or recipe["backbone"] not in INT8_BACKBONES:
+        what = "a layers stack" if stacked else recipe["backbone"]
+        known = " and ".join(INT8_BACKBONES)
+        return f"its int8 network is {what}, and only {known} have an int8 form"
+    block = meta.get("quantization")
+    found = block if isinstance(block, dict) else {}
+    if found.get("scheme") != INT8_SCHEME:
+        return (
+            f"its int8 scheme is {found.get('scheme')!r}, and this iterate rebuilds only "
+            f"{INT8_SCHEME!r}"
+        )
+    if found.get("engine") not in INT8_ENGINES:
+        return f"its int8 engine is {found.get('engine')!r}, not one of {', '.join(INT8_ENGINES)}"
+    source = found.get("source_sha256")
+    if not isinstance(source, str) or not re.fullmatch(r"[0-9a-f]{64}", source):
+        return "it does not carry the sha256 of the network it was made from"
+    return None
+
+
 def _is_int(value: Any) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool)
 
@@ -407,6 +464,10 @@ def _count(classes: Any) -> int | str:
 
 __all__ = [
     "BACKBONES",
+    "INT8_BACKBONES",
+    "INT8_ENGINES",
+    "INT8_FORMAT",
+    "INT8_SCHEME",
     "MAX_DROP_STAGES",
     "MIN_TORCH",
     "SAVED_FORMAT",
@@ -416,6 +477,7 @@ __all__ = [
     "STAGES",
     "RecipeError",
     "checked_meta",
+    "decode",
     "model_for",
     "pick_device",
     "pixels_of",

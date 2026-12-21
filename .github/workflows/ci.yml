@@ -28,3 +28,27 @@ jobs:
         # env -u GITHUB_ACTIONS: typer forces color output when GITHUB_ACTIONS is
         # set, and the ANSI escape codes break the CLI help-text assertions.
         run: env -u GITHUB_ACTIONS pytest tests/unit -q
+
+  # The int8 copy's torch checks on x86's own int8 engine. The job above has no torch,
+  # and a Mac's only engine is qnnpack, so nowhere else does iterate's int8 path meet x86.
+  int8-x86:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install
+        run: |
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          pip install -e ".[dev,anthropic]"
+
+      - name: int8 checks
+        env:
+          OMP_NUM_THREADS: "1"
+          # A torch that failed to install fails these checks instead of skipping them.
+          ITERATE_INT8_CHECKS: required
+        run: env -u GITHUB_ACTIONS pytest tests/unit/test_int8_torch.py -q

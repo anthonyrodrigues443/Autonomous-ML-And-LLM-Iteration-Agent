@@ -42,18 +42,17 @@ from iterate.targets.net import (
     SCRATCH,
     SIZE_RANGE,
     STAGES,
-    _as_rgb,
     _build,
-    _fitted,
     _predict,
     _to_device,
+    decode,
     model_for,
     pick_device,
     saved_meta,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable
 
     from iterate.adapters.compute.runner import RunResult
     from iterate.adapters.data.images import ImageProfile
@@ -680,20 +679,6 @@ def _augment(batch: np.ndarray, augment: str, rng: np.random.Generator) -> np.nd
     return out
 
 
-def decode(paths: Sequence[str], size: int) -> np.ndarray:
-    from PIL import Image, UnidentifiedImageError
-
-    out = np.zeros((len(paths), 3, size, size), dtype=np.uint8)
-    for i, path in enumerate(paths):
-        try:
-            with Image.open(path) as im:
-                rgb = _as_rgb(im)
-        except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError):
-            continue
-        out[i] = _fitted(rgb, size)
-    return out
-
-
 def _numbers(labels: pd.Series) -> np.ndarray:
     return np.asarray(pd.to_numeric(labels, errors="coerce").astype("float64").to_numpy())
 
@@ -969,6 +954,7 @@ __all__ = [
     "RecipeError",
     "Runner",
     "TorchRunner",
+    "decode",
     "dropped_line",
     "oom_kind",
     "plan_epochs",

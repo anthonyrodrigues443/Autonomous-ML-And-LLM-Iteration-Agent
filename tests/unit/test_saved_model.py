@@ -125,6 +125,32 @@ def test_a_network_the_winners_recipe_vouches_for_is_delivered(tmp_path: Path) -
     assert kept.read_bytes() == b"winner"
 
 
+def test_what_must_go_first_runs_once_the_network_is_vouched_for_and_before_it_lands(
+    tmp_path: Path,
+) -> None:
+    """The run takes an earlier run's int8 copy away there, so the copy never sits beside
+    the new network. A network that is not the winner's, or none, moves nothing, so
+    nothing goes first."""
+    kept = tmp_path / "runs" / "r1" / BEST_MODEL
+    settle(_slot(tmp_path, b"winner"), kept, is_best=True)
+    wanted = tmp_path / "models" / "flowers.pt"
+    wanted.parent.mkdir()
+    wanted.write_bytes(b"an earlier run's")
+    seen: list[bytes] = []
+
+    def first() -> None:
+        seen.append(wanted.read_bytes())
+
+    winner = hashlib.sha256(b"winner").hexdigest()
+    assert deliver(kept, wanted, sha256="not the winner's", before=first) is None
+    assert deliver(tmp_path / "runs" / "r2" / BEST_MODEL, wanted, before=first) is None
+    assert seen == []
+    settle(_slot(tmp_path, b"winner"), kept, is_best=True)
+    assert deliver(kept, wanted, sha256=winner, before=first) == wanted
+    assert seen == [b"an earlier run's"]
+    assert wanted.read_bytes() == b"winner"
+
+
 @pytest.mark.parametrize("recorded", [hashlib.sha256(b"the winner").hexdigest(), ""])
 def test_another_trys_network_is_never_delivered_as_the_winners(
     tmp_path: Path, recorded: str

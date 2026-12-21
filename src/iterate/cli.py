@@ -77,6 +77,8 @@ if TYPE_CHECKING:
     from iterate.core.switch import Pair as SwitchPair
     from iterate.core.switch import Switcher
     from iterate.core.tuning import AnswerSize, TuningEstimate
+    from iterate.deliver.int8 import Outcome as Int8Outcome
+    from iterate.deliver.int8 import Step as Int8Step
     from iterate.llm.factory import KeyCheck, Provider, UnderTest
     from iterate.schemas.experiment import Candidate, Experiment, ExperimentResult
     from iterate.schemas.link import LinkPlan
@@ -1469,6 +1471,17 @@ def run(
             "Saved under .iterate/runs/<run_id>/ (best.ipynb; all → notebooks/)."
         ),
     ),
+    int8_copy: bool = typer.Option(
+        True,
+        "--int8/--no-int8",
+        help="Image runs: once the winner is saved, make an int8 copy of a fit() resnet18 or "
+        "resnet50 winner on the CPU. It is kept beside best_model.pt as best_model.int8.pt "
+        "when its holdout score is under fp32's on the same CPU by no more than a quarter of "
+        "fp32's distance from a perfect score (a quarter of its errors, on accuracy), and "
+        "never by more than one point, judged on the run's own metric when higher is better "
+        "and on accuracy when the run is scored on a loss such as log_loss. It runs on the "
+        "CPU only and is priced as fp32. --no-int8 skips it.",
+    ),
     plain: bool = typer.Option(
         False,
         "--plain",
@@ -2259,6 +2272,8 @@ def run(
     if prepared is not None:
         from iterate.targets.dl import BASELINE, BASELINE_SIZE
 
+        # Loaded before the loop: a typed stop reads it from sys.modules, never imports it.
+        importlib.import_module("iterate.deliver.int8")
         console.print(
             f"[dim]the baseline runs first: a plain CNN trained from zero for {BASELINE.epochs} "
             f"epochs at {min(BASELINE_SIZE, prepared.image_size)} px, with no time limit[/dim]\n"
@@ -2266,6 +2281,8 @@ def run(
 
     # Set when the TUI hands back the loop's snapshot on a hard quit.
     hard_quit = False
+    int8_deadline: float | None = None
+    int8_on_stop: Callable[[], None] | None = None
     if code:
         session_inputs = codegen.build_inputs(dataset)
         if family_meta is not None:
@@ -2374,6 +2391,19 @@ def run(
                     # deliberately — the main thread is blocked inside the loop
                     # and cannot be joined; notebooks + memory are already on
                     # disk, and orphaned kernels self-reap.
+                    with contextlib.suppress(Exception):
+                        # Read, never imported here: an image run loaded it before its
+                        # loop, and no other run has an int8 step to stop or to mark as
+                        # quitting.
+                        int8_step = sys.modules.get("iterate.deliver.int8")
+                        if (
+                            prepared is not None
+                            and int8_step is not None
+                            and int8_step.stop_by_hand()
+                        ):
+                            # The int8 step ends as a stop by hand on the main thread,
+                            # which then finishes the run: an os._exit here would race it.
+                            return
                     if ledger is not None:
                         with contextlib.suppress(Exception):
                             ledger.stop(_STOPPED_BY_HAND, _STOPPED_BY_HAND_WHY)
@@ -2421,11 +2451,19 @@ def run(
                     # memory finalized). Second Ctrl-C: quit immediately.
                     if _sigint_presses:
                         _stop_now()
+                        return
                     _sigint_presses.append(1)
                     raise KeyboardInterrupt
 
                 with contextlib.suppress(ValueError, OSError):
                     signal.signal(signal.SIGINT, _sigint)
+
+                def _int8_stopped() -> None:
+                    # The step's stop counts as the run's first press, so the next
+                    # Ctrl-C quits now and still shows the scoreboard.
+                    _sigint_presses.append(1)
+
+                int8_on_stop = _int8_stopped
 
         from iterate.adapters.compute import confine, deps
 
@@ -2647,6 +2685,7 @@ def run(
                 run_record=run_record,
             )
 
+        loop_began = time.monotonic()
         try:
             if use_tui and controller is not None:
                 from iterate.ui.tui import run_in_tui
@@ -2669,6 +2708,12 @@ def run(
             hard_quit = controller is not None and controller.quit_now
             if hard_quit:
                 _end_stopped_run(tally)
+            if deadline_seconds is not None:
+                # --until from the call to the loop, plus the time the run sat paused. The
+                # loop's own clock starts after its baseline, so the int8 step's deadline
+                # comes before the loop's by the time the baseline took.
+                paused = controller.paused_seconds_total if controller is not None else 0.0
+                int8_deadline = loop_began + deadline_seconds + paused
         finally:
             if staged_model is not None:
                 with slot_lock:
@@ -2742,6 +2787,7 @@ def run(
         result, wall, clouds=clouds, region=region, region_saved=priced_on.region_saved
     )
     tuning_spend: _TuningSpend | None = None
+    int8_outcome: Int8Outcome | None = None
     if is_prompt_run:
         # For a prompt run the artifact is the prompt, and a notebook cannot say
         # which of its cells held the winner. Written by the harness, never by the
@@ -2827,14 +2873,24 @@ def run(
         console.print(f"[dim]prompts written to {record}[/dim]")
     elif result.best is not None and result.best.result is not None:
         if prepared is not None:
+            from iterate.deliver import int8 as int8_module
+
             kept = run_dir / saved_model.BEST_MODEL
-            _save_best_model(
+            int8_outcome = _save_best_model(
                 model_target,
                 result,
                 metric,
                 output or kept,
                 network=kept,
                 serving=serving_profile,
+                int8=int8_module.Step(
+                    dataset=dataset,
+                    meta=json.loads(model_target.meta_json()),
+                    deadline=int8_deadline,
+                    compute=compute,
+                    on=int8_copy and not hard_quit,
+                    on_stop=int8_on_stop,
+                ),
             )
         else:
             out_path = output or (run_dir / "best_model.joblib")
@@ -2872,6 +2928,7 @@ def run(
         switches=switcher,
         compared=clouds is None,
         operating=tally,
+        int8=int8_outcome,
     )
 
 
@@ -10718,15 +10775,21 @@ def _save_best_model(
     *,
     network: Path | None = None,
     serving: ServingProfile | None = None,
-) -> None:
+    int8: Int8Step | None = None,
+) -> Int8Outcome | None:
     """Persist the winning approach + a sidecar best.json.
 
     Spec winner → refit and pickle the fitted pipeline (joblib). Code winner →
     save the `train_and_predict` source (a code-gen winner returns predictions, not
     a pickled model — by design; see LIMITATIONS.md). The notebook deliverable
     (Day 6) turns that source into a runnable artifact. An image run passes `network`,
-    where the loop left the winner's file, and it is moved to `path`. `serving` is the
-    winner's serving profile, written into the sidecar beside the score.
+    where the loop left the winner's file, and it is moved to `path`; an int8 copy an
+    earlier run left beside `path` goes first, unless it was made from another file still
+    there. `serving` is the winner's serving profile, written into the sidecar beside the
+    score. `int8` is the image run's int8 step, run
+    once the network is delivered and best.json written, which the step then writes
+    again with its block. A kill signal the step held back is sent again after that.
+    Returns the step's outcome for the summary, or None when the step never ran.
     """
     best = result.best
     assert best is not None
@@ -10738,8 +10801,11 @@ def _save_best_model(
 
     model, params = spec.get("model"), spec.get("params", {})
     recipe: dict[str, Any] = {}
+    submitted: dict[str, Any] = {}
+    removed: list[str] = []
     if network is not None:
         from iterate.core import vision_levers as vl
+        from iterate.deliver import int8 as int8_module
         from iterate.targets.dl import Recipe
 
         recipe = {"recipe": spec.get("recipe")}
@@ -10750,7 +10816,14 @@ def _save_best_model(
         ) - {"backbone"}
         model = vl.model_name(submitted) or None
         params = {k: v for k, v in submitted.items() if k in settings}
-        artifact = saved_model.deliver(network, path, sha256=_recorded_network(best_result))
+        artifact = saved_model.deliver(
+            network,
+            path,
+            sha256=_recorded_network(best_result),
+            before=lambda: removed.extend(
+                int8_module.clear_stale(int8_module.copy_path(path), writing=path)
+            ),
+        )
         if artifact is not None:
             load_hint = (
                 f"load it: from iterate.vision import load; "
@@ -10777,29 +10850,46 @@ def _save_best_model(
         load_hint = f"load it: joblib.load({str(path)!r}).predict(X)"
 
     sidecar = path.with_name("best.json")
-    sidecar.write_text(
-        json.dumps(
-            {
-                "run_id": result.run_id,
-                "model": model,
-                "params": params,
-                **recipe,
-                "code": spec.get("code"),
-                "description": best.candidate.description,
-                "rationale": best.candidate.rationale,
-                "metric": metric,
-                "score": score,
-                "artifact_path": str(artifact) if artifact else None,
-                "serving": serving.model_dump() if serving is not None else None,
-            },
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
+    payload = {
+        "run_id": result.run_id,
+        "model": model,
+        "params": params,
+        **recipe,
+        "code": spec.get("code"),
+        "description": best.candidate.description,
+        "rationale": best.candidate.rationale,
+        "metric": metric,
+        "score": score,
+        "artifact_path": str(artifact) if artifact else None,
+        "serving": serving.model_dump() if serving is not None else None,
+    }
+    sidecar.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     if artifact is not None:
         console.print(f"\n[bold]saved best model[/bold] → {artifact}\n[dim]{load_hint}[/dim]")
     else:
         console.print(f"\n[dim]{load_hint}[/dim]")
+    if network is None or artifact is None:
+        return None
+    from iterate.core.prices import _write_atomic
+
+    if int8 is None:
+        outcome = int8_module.off(tuple(removed))
+    else:
+        outcome = int8_module.make(
+            artifact,
+            submitted,
+            step=int8,
+            metric=metric,
+            recorded=score,
+            say=lambda line: console.print(line, style="dim", markup=False, highlight=False),
+            removed=tuple(removed),
+            record=lambda block: _write_atomic(
+                sidecar, json.dumps({**payload, "int8": block}, indent=2)
+            ),
+        )
+    if outcome.killed_by is not None:
+        int8_module.resend(outcome.killed_by)
+    return outcome
 
 
 def _recorded_network(result: ExperimentResult) -> str | None:
@@ -11124,10 +11214,12 @@ def _render_summary(
     switches: Switcher | None = None,
     compared: bool = False,
     operating: OperatingTally | None = None,
+    int8: Int8Outcome | None = None,
 ) -> None:
     """``compared`` is a run with no cloud saved or passed, whose machine price compared
     AWS and GCP. ``operating`` holds the run's harness calls as they stand, never read
-    back from the db, so a stop typed mid-run prints them too."""
+    back from the db, so a stop typed mid-run prints them too. ``int8`` is what the image
+    run's int8 step left, said after the serving lines."""
     from iterate.core.supervisor import COMPARED_ON_COMMON
 
     baseline_score = (
@@ -11227,6 +11319,10 @@ def _render_summary(
             )
         else:
             console.print("[dim]no candidate beat the baseline.[/dim]")
+    for line in int8.lines if int8 is not None else ():
+        console.print(line, style="dim", markup=False, highlight=False)
+    if int8 is not None and int8.path is not None:
+        console.print(f"[bold]saved int8 copy[/bold] → {escape(str(int8.path))}")
     if wall is not None and wall.refused:
         # What the wall turned away, by how far each got, priced at the budget of the
         # moment, so a run that found nothing says why and one that did says what it

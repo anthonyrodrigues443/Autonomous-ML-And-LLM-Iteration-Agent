@@ -122,7 +122,7 @@ def test_the_builder_is_only_told_about_pretrained_weights_when_they_are_off() -
 
 
 def test_the_names_that_moved_are_still_the_ones_dl_holds() -> None:
-    for name in ("_build", "_predict", "_to_device", "_as_rgb", "RecipeError", "BACKBONES"):
+    for name in ("_build", "_predict", "_to_device", "decode", "RecipeError", "BACKBONES"):
         assert getattr(dl, name) is getattr(net, name)
 
 
@@ -472,7 +472,11 @@ def test_a_file_a_run_saved_passes_every_check() -> None:
         ([1, 2, 3], "is not a network an iterate image run saved"),
         ({"state_dict": {}}, "is not a network an iterate image run saved"),
         ({net.SAVED_KEY: {"format": "1"}}, "is not a network an iterate image run saved"),
-        (_saved(_meta(format=2)), "is saved-network format 2 and this iterate reads format 1"),
+        (
+            _saved(_meta(format=3)),
+            "is saved-network format 3 and this iterate reads formats 1 and 2",
+        ),
+        (_saved(_meta(format=2)), "its precision is None, not the int8 a format 2 file holds"),
         (_saved(_meta(recipe={"backbone": "hf_hub:someone/net"})), "its backbone is not one of"),
         (_saved(_meta(recipe="resnet18")), "its backbone is not one of"),
         (_tampered(drop_stages=99), "its drop_stages is 99, not a whole number from 0 to 2"),

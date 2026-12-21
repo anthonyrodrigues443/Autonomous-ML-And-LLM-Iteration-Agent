@@ -12,6 +12,7 @@ import stat
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
 BEST_MODEL = "best_model.pt"
@@ -29,16 +30,25 @@ def settle(staged: Path, best: Path, *, is_best: bool) -> None:
         _remove(best)
 
 
-def deliver(kept: Path, wanted: Path, *, sha256: str | None = None) -> Path | None:
+def deliver(
+    kept: Path,
+    wanted: Path,
+    *,
+    sha256: str | None = None,
+    before: Callable[[], None] | None = None,
+) -> Path | None:
     """The run folder's network, moved to where `--output` asked for it. None when the
     winner left no file: a file already at `wanted` is then some other run's. `sha256` is
     what the winner's recipe.json recorded, and a file it does not match is removed: a
-    settle that failed leaves an earlier best's network in the run folder."""
+    settle that failed leaves an earlier best's network in the run folder. `before` runs
+    once the network is known to be the winner's, before it goes to `wanted`."""
     if not kept.exists():
         return None
     if sha256 is not None and _sha256(kept) != sha256:
         _remove(kept)
         return None
+    if before is not None:
+        before()
     if not (wanted.exists() and wanted.samefile(kept)):
         _place(kept, wanted)
     return wanted

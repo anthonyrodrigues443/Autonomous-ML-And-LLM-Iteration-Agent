@@ -5,8 +5,10 @@
     model = load(".iterate/runs/<run_id>/best_model.pt")
     model.predict(["a.jpg", "b.jpg"])
 
-Imports only `iterate.targets.net`, so an app that loads a model gets numpy, PIL and
-torch and none of the agent. Nothing is downloaded: the weights are in the file.
+An int8 copy, best_model.int8.pt beside it, opens the same way and runs on the CPU only.
+Imports only `iterate.targets.net` and `iterate.targets.quant`, so an app that loads a
+model gets numpy, PIL and torch and none of the agent. Nothing is downloaded: the weights
+are in the file.
 """
 
 from __future__ import annotations
@@ -87,16 +89,19 @@ class SavedModel:
     def __repr__(self) -> str:
         what = "a number" if self.task == "regression" else f"{len(self.classes)} classes"
         backbone, size = self.meta["recipe"]["backbone"], self.meta["image_size"]
-        return f"SavedModel({backbone}, {what}, {size} px, on {self.device})"
+        int8 = ", int8" if self.meta.get("precision") == "int8" else ""
+        return f"SavedModel({backbone}, {what}, {size} px{int8}, on {self.device})"
 
 
 def load(path: str | Path, *, device: str | None = None) -> SavedModel:
-    """The network in `path`, ready to predict, on `device` or the best one here."""
-    from iterate.targets import net
+    """The network in `path`, ready to predict, on `device` or the best one here. An
+    int8 copy runs on the CPU only."""
+    from iterate.targets import net, quant
 
     torch = net.torch_at_least()
     try:
-        saved = torch.load(Path(path), map_location="cpu", weights_only=True)
+        with quant.quiet():
+            saved = torch.load(Path(path), map_location="cpu", weights_only=True)
     except OSError:
         raise
     except Exception:
@@ -107,6 +112,8 @@ def load(path: str | Path, *, device: str | None = None) -> SavedModel:
             "as plain weights"
         ) from None
     meta = net.checked_meta(saved, path)
+    if meta["format"] == net.INT8_FORMAT:
+        return _int8(torch, saved, meta, path, device)
     network = net.model_for(torch, meta["recipe"], int(meta["outputs"]), None, pretrained=False)
     try:
         network.load_state_dict(saved["state_dict"])
@@ -117,6 +124,38 @@ def load(path: str | Path, *, device: str | None = None) -> SavedModel:
         ) from None
     chosen = net.pick_device(torch, device)
     return SavedModel(meta, network.to(chosen).eval(), chosen)
+
+
+def _int8(
+    torch: Any, saved: Any, meta: dict[str, Any], path: str | Path, device: str | None
+) -> SavedModel:
+    from iterate.targets import quant
+
+    source = meta["quantization"]["source_sha256"]
+    if device is not None and str(device).split(":")[0] != "cpu":
+        raise ValueError(
+            f"{path} is an int8 copy, which runs on the CPU only: load it with device='cpu', "
+            f"or load {quant.fp32_beside(path, source)} to run on {device}"
+        )
+    if (missing := quant.eager_int8_missing(torch)) is not None:
+        raise RuntimeError(
+            f"{path} is an int8 copy, and torch {torch.__version__} has no {missing} to run "
+            f"it: load {quant.fp32_beside(path, source)} instead"
+        )
+    quant.pick_engine(torch)
+    network = quant.skeleton(torch, meta)
+    try:
+        with quant.quiet():
+            network.load_state_dict(saved["state_dict"])
+    # torch's int8 modules read each scale and zero point with float() and int() and no
+    # check first: more than one number, or a NaN or infinite zero point, raises ValueError
+    # or OverflowError. A NaN or infinite scale loads.
+    except (RuntimeError, KeyError, ValueError, OverflowError, TypeError):
+        raise ValueError(
+            f"{path} cannot be opened: its weights do not fit the int8 "
+            f"{meta['recipe']['backbone']} it names"
+        ) from None
+    return SavedModel(meta, network, "cpu")
 
 
 __all__ = ["SavedModel", "load"]
