@@ -823,6 +823,15 @@ supervisor:
     define it, or add few-shot examples from EXAMPLES, or fix an output-format
     problem the last pass reported. Call plan_next with that ONE change.
 
+  # Sent ONCE when a prompt brief names the class both of the last two experiments
+  # briefed when neither beat the best. Placeholder: {reason}
+  prompt_dead_lever_nudge: >-
+    Rejected: {reason}. That is the PIVOT rule: the last two experiments changed the
+    same thing and neither beat the best, so it is not changed a third time. Keep the
+    best prompt and brief ONE change of a different kind, opening "next: <class>:"
+    with a class neither of the last two experiments used. Call plan_next with that
+    ONE change.
+
   retry_nudge: "Respond ONLY by calling the plan_next tool. No prose."
 
   # ── interactive (v0.3): the human mid-run ────────────────────────────────

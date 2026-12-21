@@ -860,28 +860,51 @@ def unreported_no_reply(prompt_json: bytes | None, predictions: bytes | None) ->
 
 
 def prompt_fallback_baseline() -> str:
-    """The prompt path's floor submission: the most common training answer, for
-    every holdout row.
+    """The prompt path's floor submission: the baseline prompt's answers for every
+    holdout row, read from the answer cache where `baseline()` left them, so the floor
+    scores the baseline number. Where any of them is not there (the cache is off, the
+    provider never answered a record at baseline or turned its request down, or the
+    session is at a pair the baseline prompt was never asked at), the most common
+    training answer for every row, and the cell says why.
 
-    Emphatically NOT "re-run the baseline prompt". The tabular floor learned this
-    the expensive way — it trained a gradient-boosted tree until a session died to
-    fit-cell timeouts and the floor timed out with it. A floor made of LLM calls has
-    exactly that shape, and it would be slowest in precisely the situation that
-    triggers it: a session that already spent its budget on calls. The majority
-    answer needs no model, no network and no time.
+    Never a model call. The tabular floor learned this the expensive way: it trained
+    a gradient-boosted tree until a session died to fit-cell timeouts and the floor
+    timed out with it. A floor made of LLM calls has exactly that shape, and it would
+    be slowest in precisely the situation that triggers it: a session that already
+    spent its budget on calls. A cached answer needs no model, no network and no time,
+    and neither does the majority answer, which alone scores exactly 0.0 under f1
+    where the positive class is not the majority.
 
     It writes prompt.json too, so a floored iteration still records what was being
-    attempted rather than leaving a submission with no prompt behind it.
+    attempted rather than leaving a submission with no prompt behind it. It holds no
+    answers fingerprint, so after a tuning budget stop the floor is not read as a
+    finished `submit()` and scored.
     """
     return (
         "import json, pandas as pd\n"
-        "_fb_answer = str(y_train.astype(str).value_counts().index[0])\n"
-        f"pd.Series([_fb_answer] * len(X_holdout)).to_csv({PREDICTIONS_CSV!r}, "
-        "index=False, header=False)\n"
+        "try:\n"
+        "    _fb_answers = _ask(BASELINE_PROMPT, X_holdout.to_dict(orient='records'), "
+        "cached_only=True)\n"
+        "    _fb_gap = sum(a == NO_REPLY for a in _fb_answers)\n"
+        "    _fb_why = (f'{_fb_gap} of the {len(_fb_answers)} answers the baseline prompt '\n"
+        "               'gave are not in the answer cache')\n"
+        "except Exception as _fb_err:\n"
+        "    _fb_gap = 1\n"
+        "    _fb_why = (f'the answer cache could not be read ({type(_fb_err).__name__}: '\n"
+        "               f'{_fb_err})')\n"
+        "if _fb_gap:\n"
+        "    _fb_answer = str(y_train.astype(str).value_counts().index[0])\n"
+        "    _fb_answers = [_fb_answer] * len(X_holdout)\n"
+        "    _fb_said = (f'fallback banked the majority answer {_fb_answer!r} for '\n"
+        "                f'{len(X_holdout)} rows, since {_fb_why}')\n"
+        "else:\n"
+        "    _fb_said = (f'fallback banked what the baseline prompt answered for '\n"
+        "                f'{len(_fb_answers)} holdout rows, from the answer cache, at no '\n"
+        "                'model call')\n"
+        f"pd.Series(_fb_answers).to_csv({PREDICTIONS_CSV!r}, index=False, header=False)\n"
         f"with open({PROMPT_JSON!r}, 'w') as _f:\n"
         "    json.dump(BASELINE_PROMPT.as_dict(), _f)\n"
-        "print('fallback banked the majority answer', repr(_fb_answer), 'for', "
-        "len(X_holdout), 'rows')\n"
+        "print(_fb_said)\n"
     )
 
 

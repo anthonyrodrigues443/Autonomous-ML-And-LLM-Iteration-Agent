@@ -2280,10 +2280,11 @@ def test_the_wall_takes_an_over_budget_entry_off_the_line_and_prices_it_under_a_
 
 
 _B0_FINDING = "- fine-tune efficientnet_b0 on all layers <doi:10.3390/rs71114680>"
+_SMALL_FINDING = "- fine-tune mobilenetv3_small_100 on all layers <doi:10.1/m>"
 _VIT_FINDING = "- google/vit-base-patch16-224 on remote sensing scenes <doi:10.3390/rs13030516>"
-_OWN_B0_BRIEF = (
-    "next: own-model: write torch code for efficientnet_b0 with pretrained weights, all "
-    "layers, at 64 px (because a literature finding names efficientnet_b0)"
+_OWN_SMALL_BRIEF = (
+    "next: own-model: write torch code for mobilenetv3_small_100 with pretrained weights, "
+    "all layers, at 64 px (because a literature finding names mobilenetv3_small_100)"
 )
 _OWN_VIT_BRIEF = (
     "next: own-model: write torch code for google/vit-base-patch16-224 with pretrained "
@@ -2319,18 +2320,35 @@ def test_on_the_first_iteration_an_emptied_line_stops_before_any_model_call() ->
 
 
 def test_on_the_first_iteration_the_block_follows_the_line_under_no_experiments_yet() -> None:
-    """At 400,000 requests an hour the first pretrained try costs $15 and efficientnet_b0 at
-    the session's 64 px $7, so the finding stays on the line and the try goes under it."""
-    client = Scripted(_OWN_B0_BRIEF)
-    decision = _decide_found(client, _wall(10.0, rate=400_000), None, _B0_FINDING)
+    """At 400,000 requests an hour the first pretrained try costs $15 and
+    mobilenetv3_small_100 at the session's 64 px $7, so the finding stays on the line and
+    the try goes under it."""
+    client = Scripted(_OWN_SMALL_BRIEF)
+    decision = _decide_found(client, _wall(10.0, rate=400_000), None, _SMALL_FINDING)
     after = client.seen[0][0][1].content.split("No experiments yet")[1]
     line, heading = after.split("Over the serving budget", maxsplit=1)
-    assert "Levers ready now: own-model: write torch code for efficientnet_b0" in line
+    assert "Levers ready now: own-model: write torch code for mobilenetv3_small_100" in line
     assert heading.startswith(
         " ($10 a month at 400,000 requests an hour): backbone: fine-tune resnet18"
     )
     assert "($15 a month)" in heading
-    assert "efficientnet_b0" in decision.brief
+    assert "mobilenetv3_small_100" in decision.brief
+
+
+def test_efficientnet_b0_at_64_px_costs_what_the_resnet18_try_does_so_neither_fits() -> None:
+    """The test table's first pretrained try, resnet18 at 64 px in 10 ms, costs $15 at
+    400,000 requests an hour. efficientnet_b0 at the session's 64 px was $7 while its time
+    was timm's 224 px time scaled by pixel count; on the size curve of the networks
+    measured here it is 10.5 ms, two boxes like the try, so the line is empty."""
+    client = Scripted()
+    wall = _wall(10.0, rate=400_000)
+    decision = _decide_found(client, wall, None, _B0_FINDING)
+    assert client.seen == []
+    assert decision.stopped_because == "over_budget"
+    assert [(r.network, round(r.usd_per_month, 2)) for r in wall.refused] == [
+        ("resnet18", 14.6),
+        ("efficientnet_b0", 14.6),
+    ]
 
 
 def test_a_brief_naming_an_over_budget_network_is_refused_with_the_first_affordable_entry_named() -> (
@@ -2403,24 +2421,24 @@ def test_an_own_model_with_no_price_does_not_hold_an_emptied_line_open() -> None
 
 def test_an_own_model_with_no_price_goes_under_the_heading_as_not_priced() -> None:
     best = first_try()
-    client = Scripted(_OWN_B0_BRIEF)
+    client = Scripted(_OWN_SMALL_BRIEF)
     decision = _decide_found(
-        client, _wall(10.0, rate=400_000), best, f"{_B0_FINDING}\n{_VIT_FINDING}"
+        client, _wall(10.0, rate=400_000), best, f"{_SMALL_FINDING}\n{_VIT_FINDING}"
     )
     line, heading = client.seen[0][0][1].content.split("Over the serving budget", maxsplit=1)
-    assert "Levers ready now: own-model: write torch code for efficientnet_b0" in line
+    assert "Levers ready now: own-model: write torch code for mobilenetv3_small_100" in line
     assert "google/vit-base-patch16-224" not in line
     assert "google/vit-base-patch16-224" in heading
     assert "at 64 px (not priced)" in heading
     assert "An own model marked not priced has no size to price it from" in heading
     assert len(client.seen) == 1
-    assert "efficientnet_b0" in decision.brief
+    assert "mobilenetv3_small_100" in decision.brief
 
 
 def test_a_brief_naming_an_own_model_with_no_price_is_refused_only_under_a_budget() -> None:
     best = first_try()
-    found = f"{_B0_FINDING}\n{_VIT_FINDING}"
-    client = Scripted(_OWN_VIT_BRIEF, _OWN_B0_BRIEF)
+    found = f"{_SMALL_FINDING}\n{_VIT_FINDING}"
+    client = Scripted(_OWN_VIT_BRIEF, _OWN_SMALL_BRIEF)
     decision = _decide_found(client, _wall(10.0, rate=400_000), best, found)
     assert len(client.seen) == 2
     nudge = client.seen[1][0][-1].content
@@ -2429,12 +2447,12 @@ def test_a_brief_naming_an_own_model_with_no_price_is_refused_only_under_a_budge
         "under the $10 a month serving budget an own model with no price is off the line. "
         "The serving budget is a wall on what is in the running"
     )
-    assert "as it is written there: own-model: write torch code for efficientnet_b0" in nudge
-    assert "efficientnet_b0" in decision.brief
+    assert "as it is written there: own-model: write torch code for mobilenetv3_small_100" in nudge
+    assert "mobilenetv3_small_100" in decision.brief
     persisted = Scripted(_OWN_VIT_BRIEF, _OWN_VIT_BRIEF)
     decision = _decide_found(persisted, _wall(10.0, rate=400_000), best, found)
     assert decision.title == "evidence: own-model"
-    assert "efficientnet_b0" in decision.brief
+    assert "mobilenetv3_small_100" in decision.brief
     # With no budget the Day 3 rule holds: the wall acts on numbers it has.
     free = Scripted(_OWN_VIT_BRIEF)
     decision = _decide_found(free, _wall(None, rate=400_000), best, found)
@@ -2444,19 +2462,19 @@ def test_a_brief_naming_an_own_model_with_no_price_is_refused_only_under_a_budge
 
 def test_every_model_a_finding_names_is_its_own_entry_so_a_refused_one_hides_nothing() -> None:
     """Day 3 opened one own-model entry, the alphabetical first: with convnext_large over
-    the budget, the affordable efficientnet_b0 never reached the line, and the refused
-    name re-opened every iteration."""
+    the budget, the affordable model named after it never reached the line, and the
+    refused name re-opened every iteration."""
     best = first_try()
-    found = "- fine-tune convnext_large on all layers <doi:10.1000/a>\n" + _B0_FINDING
+    found = "- fine-tune convnext_large on all layers <doi:10.1000/a>\n" + _SMALL_FINDING
     wall = _wall(10.0, rate=400_000)
-    client = Scripted(_OWN_B0_BRIEF)
+    client = Scripted(_OWN_SMALL_BRIEF)
     _decide_found(client, wall, best, found)
     line, heading = client.seen[0][0][1].content.split("Over the serving budget", maxsplit=1)
-    assert "own-model: write torch code for efficientnet_b0" in line
+    assert "own-model: write torch code for mobilenetv3_small_100" in line
     assert "own-model: write torch code for convnext_large" in heading
-    assert "($22 a month)" in heading
+    assert "($58 a month)" in heading
     assert "convnext_large" in wall.ruled_out()
-    again = Scripted(_OWN_B0_BRIEF)
+    again = Scripted(_OWN_SMALL_BRIEF)
     _decide_found(again, wall, best, found)
     assert "convnext_large" not in again.seen[0][0][1].content
 
@@ -3045,13 +3063,12 @@ def test_a_network_refused_above_the_size_the_ladder_offers_is_not_ruled_out() -
     assert vl.at_its_floor({"model": "efficientnet_b0", "image_size": 64}, 64) is True
     assert vl.at_its_floor({"model": "vit_base_patch16_224", "image_size": 224}, 64) is True
     best = first_try(trains=(0.98, 0.98, 0.98))
-    findings = "- fine-tune efficientnet_b0 on all layers <doi:10.1/a>"
     big = (
-        "next: own-model: write torch code for efficientnet_b0 with pretrained weights, all "
-        "layers, at 384 px (because a literature finding names efficientnet_b0)"
+        "next: own-model: write torch code for mobilenetv3_small_100 with pretrained weights, "
+        "all layers, at 384 px (because a literature finding names mobilenetv3_small_100)"
     )
     wall = _wall(10.0, rate=400_000)
-    _decide_found(Scripted(big, _OWN_B0_BRIEF), wall, best, findings)
+    _decide_found(Scripted(big, _OWN_SMALL_BRIEF), wall, best, _SMALL_FINDING)
     (brief,) = [r for r in wall.refused if r.kind == "brief refused"]
     assert brief.network == ""
-    assert "efficientnet_b0" not in wall.ruled_out()
+    assert "mobilenetv3_small_100" not in wall.ruled_out()

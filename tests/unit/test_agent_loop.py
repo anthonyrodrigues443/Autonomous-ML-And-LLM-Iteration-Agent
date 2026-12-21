@@ -158,6 +158,43 @@ def test_ctrl_c_finalizes_the_run_and_keeps_what_it_earned() -> None:
     assert mem._runs[result.run_id]["stopped_because"] == "interrupted"
 
 
+def test_a_prompt_run_hands_the_supervisor_this_run_alone() -> None:
+    """The prompt dead-lever guard counts this run's losses: an earlier run memory files
+    under the same name reaches neither this_run nor the history."""
+    mem = InMemoryMemory()
+    earlier = mem.start_run(_FakeTarget.name, _result(0.50))
+    mem.record(
+        earlier,
+        Experiment(
+            candidate=Candidate(description="few-shot", changes={"code": "x"}, rationale="r"),
+            target=_FakeTarget.name,
+            hypothesis="next: few-shot: add three examples",
+            status="completed",
+            result=_result(0.40),
+        ),
+    )
+    seen: list[dict[str, object]] = []
+
+    class _Seeing:
+        def decide(self, **kw: object) -> SupervisorDecision:
+            seen.append(kw)
+            return SupervisorDecision(False, "few-shot", "next: few-shot: add three examples")
+
+    coders = iter([_FakeCoder(_result(0.60)), _FakeCoder(_result(0.55))])
+    result = run_supervised(
+        target=_FakeTarget(),  # type: ignore[arg-type]
+        dataset=object(),  # type: ignore[arg-type]
+        supervisor=_Seeing(),  # type: ignore[arg-type]
+        make_coder=lambda: next(coders),  # type: ignore[arg-type,return-value]
+        terminator=MaxIterations(2),
+        memory=mem,
+        data_summary="d",
+        family="prompt",
+    )
+    assert [kw["this_run"] for kw in seen] == [[], result.history[:1]]
+    assert [e.id for e in seen[1]["history"]] == [result.history[0].id]  # type: ignore[attr-defined]
+
+
 def test_ctrl_c_during_the_very_first_decision_still_finalizes() -> None:
     # Ctrl-C before any experiment finished: empty history, run still finalized.
     mem = InMemoryMemory()

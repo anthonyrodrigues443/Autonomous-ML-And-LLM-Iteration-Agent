@@ -392,6 +392,8 @@ def run_supervised(
                         extra["this_run"] = list(current_run)
                         if last_findings is not None:
                             extra["known_findings"] = last_findings.render()
+                    elif family == "prompt":
+                        extra["this_run"] = list(current_run)
                     if earlier_index:
                         extra["earlier_runs"] = earlier_index
                     if earlier_read:

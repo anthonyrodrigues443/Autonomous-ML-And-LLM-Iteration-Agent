@@ -362,14 +362,23 @@ class Supervisor:
                 # violation, or a spent budget, gets a deterministic fallback brief
                 # from an untried lever class rather than the violation.
                 violation: tuple[str, str, bool] | None = None  # (log reason, nudge, seen)
-                # Tabular levers only; on the prompt path the check can only misfire.
-                dead_reason = (
-                    None
-                    if self._family.startswith("prompt") or vision
-                    else dead_lever_reason(
-                        decision.brief, self._metric, multiclass=self._multiclass
+                prompt_run = self._family.startswith("prompt")
+                if prompt_run:
+                    dead_reason = _prompt_dead_lever_reason(
+                        decision.brief,
+                        run_history,
+                        carried_best,
+                        baseline_score=baseline.metrics.primary_value,
+                        metric=self._metric,
                     )
-                )
+                else:
+                    dead_reason = (
+                        None
+                        if vision
+                        else dead_lever_reason(
+                            decision.brief, self._metric, multiclass=self._multiclass
+                        )
+                    )
                 if vision:
                     violation = _vision_violation(
                         decision,
@@ -385,6 +394,13 @@ class Supervisor:
                         default_size=self._image_size,
                     )
                     vision_nudged = vision_nudged or violation is not None
+                elif dead_reason and prompt_run:
+                    violation = (
+                        f"dead lever this run: {dead_reason}",
+                        _PROMPTS["prompt_dead_lever_nudge"].format(reason=dead_reason),
+                        dead_lever_nudged,
+                    )
+                    dead_lever_nudged = True
                 elif dead_reason:
                     violation = (
                         f"dead lever for this metric — {dead_reason}",
@@ -444,7 +460,7 @@ class Supervisor:
                     if seen_or_last := (violation[2] or last_attempt):
                         if vision:
                             fallback = vl.fallback_move(ready)
-                        elif self._family == "prompt":
+                        elif self._family == "prompt" or (prompt_run and dead_reason):
                             fallback = _prompt_fallback_move(history)
                         else:
                             fallback = _fallback_move(history, self._metric)
@@ -1745,6 +1761,66 @@ def _prompt_fallback_move(history: list[Experiment]) -> tuple[str, str] | None:
         if lever not in briefed:
             return f"untried move: {lever}", f"next: {lever}: {move}."
     return None
+
+
+_PROMPT_CLASS = re.compile(r"\s*([a-z][a-z0-9]*(?:-[a-z0-9]+)*)\s*:")
+
+
+def _prompt_class(brief: str) -> str | None:
+    """The class a prompt brief names in its "next: <class>:" slot, or None. Read as
+    written: a scoring run's ladder names classes _PROMPT_MOVES does not hold."""
+    match = _PROMPT_CLASS.match(_move_text(brief))
+    return match.group(1) if match else None
+
+
+def _prompt_dead_lever_reason(
+    brief: str,
+    run: Sequence[Experiment],
+    carried: Experiment | None,
+    *,
+    baseline_score: float,
+    metric: str,
+) -> str | None:
+    """Why a prompt brief names the class of this run's last two sessions when neither
+    beat the best, or None. Quiet while no session has beaten the baseline, as the
+    lost-try guards of table and image runs are. A class that set the run's best is
+    never refused, even after it was overtaken. A switch asks the best prompt at another
+    pair and briefs nothing, so it is not a session, but one that won is the best the
+    sessions after it face. A win is read as the loop weighed it: on the records both
+    passes answered when the loop stamped them."""
+    if carried is None or (best := _holdout_score(carried)) is None:
+        return None
+    lever = _prompt_class(brief)
+    if lever is None or _prompt_class(carried.hypothesis) == lever:
+        return None
+    sessions = [e for e in run if not isinstance(e.candidate.changes.get("switch"), dict)]
+    if len(sessions) < 2 or any(_prompt_class(e.hypothesis) != lever for e in sessions[-2:]):
+        return None
+    minimize = direction(metric) == "minimize"
+    high = baseline_score
+    for exp in run:
+        score = _holdout_score(exp)
+        changes = exp.candidate.changes
+        if isinstance(switch := changes.get("switch"), dict):
+            if switch.get("outcome") == "switched" and score is not None:
+                high = score
+            continue
+        if score is None or changes.get("critic_rejected") or changes.get("over_budget"):
+            continue
+        new, bar = changes.get(COMPARED_ON_COMMON) or (score, high)
+        if (new < bar) if minimize else (new > bar):
+            if _prompt_class(exp.hypothesis) == lever:
+                return None
+            high = score
+
+    def shown(exp: Experiment) -> str:
+        score = _holdout_score(exp)
+        return "failed" if score is None else f"{score:.4f}"
+
+    return (
+        f"'{lever}' lost twice running this run: {metric} {shown(sessions[-2])} then "
+        f"{shown(sessions[-1])}, and the best is {best:.4f}"
+    )
 
 
 def _fallback_move(history: list[Experiment], metric: str = "") -> tuple[str, str] | None:
