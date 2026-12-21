@@ -810,12 +810,16 @@ def fallback_baseline(task: str, *, with_proba: bool = False) -> str:
     )
 
 
-def submission_was_swapped(prompt_json: bytes | None, predictions: bytes | None) -> str | None:
+def submission_was_swapped(
+    prompt_json: bytes | None, predictions: bytes | None, *, expected: int | None = None
+) -> str | None:
     """Why the scored predictions are not the ones `submit()` produced, or None.
 
     `submit()` records the sha256 of the answers the model gave. If predictions.csv
     no longer matches, a later cell replaced it — a hardcoded rule, a lookup, a
     hand-edited file. That would score, and it would not be prompt engineering.
+    The file is read as the scorer reads it, ``expected`` the holdout's size, so the
+    answers fingerprinted are the ones scored.
 
     Absent fingerprint means an older or hand-written submission, which is not
     evidence of anything and passes.
@@ -830,7 +834,8 @@ def submission_was_swapped(prompt_json: bytes | None, predictions: bytes | None)
         return None
     import hashlib
 
-    actual = hashlib.sha256(predictions.decode(errors="replace").strip().encode()).hexdigest()
+    rows = prediction_rows(predictions.decode(errors="replace"), expected=expected)
+    actual = hashlib.sha256(chr(10).join(rows).encode()).hexdigest()
     if actual == recorded:
         return None
     return (
@@ -848,7 +853,7 @@ def unreported_no_reply(
     scorer does."""
     from iterate.core.prompt_runtime import NO_REPLY
 
-    rows = prediction_rows((predictions or b"").decode(errors="replace").strip(), expected=expected)
+    rows = prediction_rows((predictions or b"").decode(errors="replace"), expected=expected)
     marked = {i for i, row in enumerate(rows) if row.strip() == NO_REPLY}
     if not marked:
         return None
@@ -1467,10 +1472,13 @@ def parse_probabilities(probabilities_csv: bytes | None, *, expected: int) -> li
 
 
 def prediction_rows(text: str, *, expected: int | None = None) -> list[str]:
-    """One prediction per row, read back as pandas writes the file, as every writer in
-    iterate does: a value with a comma, a quote or a line break comes back as it was
-    written. A row a writer left unquoted, commas and all, is one prediction, and a
-    file only plain lines give ``expected`` rows is read as plain lines."""
+    """One prediction per row. A file pandas wrote, as every writer in iterate does,
+    reads back exactly: a value with a comma, a quote, a line break or a space at
+    either end comes back as written, and only the line ends after the last row go.
+    A hand-written file of plain lines reads one value a line unless a value opens
+    with a double quote. A row left unquoted, commas and all, is one prediction, and
+    a file only plain lines give ``expected`` rows is read as plain lines."""
+    text = text.rstrip("\r\n")
     try:
         rows = [",".join(row) for row in csv.reader(io.StringIO(text))]
     except csv.Error:
@@ -1501,8 +1509,8 @@ def score_predictions(
     """
     if not predictions_csv:
         return _failed(experiment_id, "no predictions file produced")
-    raw = predictions_csv.decode(errors="replace").strip()
-    if not raw:
+    raw = predictions_csv.decode(errors="replace")
+    if not raw.strip():
         return _failed(experiment_id, "predictions file was empty")
     expected = dataset.n_test
     preds = prediction_rows(raw, expected=expected)
@@ -1516,9 +1524,8 @@ def score_predictions(
 
         # A record the provider never answered is left out of the score, and kept in
         # order so another pass can be compared on the records both got an answer for.
-        answers = [p.strip() for p in preds]
-        artifacts[ANSWERS_JSON] = json.dumps(answers)
-        kept = [i for i, a in enumerate(answers) if a != NO_REPLY]
+        artifacts[ANSWERS_JSON] = json.dumps(preds)
+        kept = [i for i, p in enumerate(preds) if p.strip() != NO_REPLY]
         if (expected - len(kept)) * 5 > expected:
             return _failed(
                 experiment_id,
@@ -1526,7 +1533,7 @@ def score_predictions(
                 "more than one in five is too many to score",
             )
         # As the host does: every record unusable is a broken pass, not a score of 0.
-        if all(answers[i] == UNPARSEABLE for i in kept):
+        if all(preds[i].strip() == UNPARSEABLE for i in kept):
             return _failed(experiment_id, "every record came back unusable")
         if len(kept) < expected:
             preds, truth = [preds[i] for i in kept], truth.iloc[kept]
@@ -1555,7 +1562,7 @@ def score_predictions(
         if open_vocabulary:
             y_true, y_pred = _as_the_host_scores(preds, truth, dataset, task=task)
         else:
-            y_true = _holdout_as_scored(truth, task=task)
+            y_true = truth.to_numpy()
             y_pred = _coerce(preds, target=truth, task=task)
         values = score(
             task,
@@ -1600,7 +1607,8 @@ def _as_the_host_scores(
 ) -> tuple[Any, list[Any]]:
     """A prompt's answers scored as the host scores them: an unusable one is a wrong
     label, or the training median on a number. Cast to the column's type, one would
-    fail the whole pass on an integer label."""
+    fail the whole pass on an integer label. A label is compared exactly, as the
+    session's `evaluate` compares it."""
     import pandas as pd
 
     from iterate.core.prompt_runtime import UNPARSEABLE
@@ -1610,22 +1618,14 @@ def _as_the_host_scores(
         floor = float(known.median()) if len(known) else 0.0
         numbers = [floor if p.strip() == UNPARSEABLE else float(p) for p in preds]
         return pd.to_numeric(truth, errors="coerce").to_numpy(), numbers
-    return truth.astype(str).str.strip().to_numpy(), [p.strip() for p in preds]
-
-
-def _holdout_as_scored(truth: Any, *, task: str) -> Any:
-    """The holdout labels as `_coerce` reads the predictions: a text label without the
-    spaces at its ends, as each prediction is read."""
-    kind = getattr(getattr(truth, "dtype", None), "kind", "O")
-    if task == "regression" or kind in "iubf":
-        return truth.to_numpy()
-    return truth.astype(str).str.strip().to_numpy()
+    return truth.astype(str).to_numpy(), list(preds)
 
 
 def _coerce(preds: list[str], *, target: object, task: str) -> list[int | float | str]:
     """Coerce string predictions to the holdout target's own type, so labels line
     up (e.g. int 0/1 vs string "0"/"1" would otherwise be a 'mixed types' error).
-    A number to predict stays a float whatever the column's dtype."""
+    A number to predict stays a float whatever the column's dtype. A text label stays
+    as read, spaces at either end included, as the model that wrote it holds it."""
     if task == "regression":
         return [float(p) for p in preds]
     kind = getattr(getattr(target, "dtype", None), "kind", "O")
@@ -1635,7 +1635,7 @@ def _coerce(preds: list[str], *, target: object, task: str) -> list[int | float 
         return [bool(int(float(p))) for p in preds]
     if kind == "f":  # continuous (regression) or float labels
         return [float(p) for p in preds]
-    return [p.strip() for p in preds]  # string / categorical labels
+    return list(preds)  # string / categorical labels
 
 
 def _failed(experiment_id: str, reason: str) -> ExperimentResult:

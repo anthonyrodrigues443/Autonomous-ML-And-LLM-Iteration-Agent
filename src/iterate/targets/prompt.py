@@ -668,9 +668,8 @@ class PromptTarget:
             )
         return score(
             "classification",
-            # Without the spaces at either end, as the kernel's pass is scored.
-            truth.astype(str).str.strip(),
-            [answer.strip() for answer in picked],
+            truth.astype(str),
+            picked,
             average=self._average,
             include=(self._metric,),
             # A model that will not answer usably yields a sentinel, which is a
