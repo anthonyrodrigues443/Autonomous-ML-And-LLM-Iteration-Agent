@@ -41,6 +41,8 @@
 
 **Updated 2026-09-12: sprint 4 re-dated.** v0.5 shipped 2026-09-09, a month after its code was complete, because the release waited on the certification run. Sprint 4 (v0.6) now runs Sun 2026-09-13 to Sat 2026-09-19 with the release on Sun 2026-09-20; sprints 5 to 7 keep their scope and re-anchor their dates at the v0.6 release, per the standing rule that windows re-anchor at every release.
 
+**Updated 2026-12-21: v0.8 is its own release again (Tony's call).** The July 25 fold of v0.8 into v0.9 was made to fit 9 milestones into 7 Sundays, and the dates have moved since. Three releases are left: v0.8 (sprint 6) infers the inputs and writes the evaluation plan, v0.9 (sprint 7) is MCP discovery, v1.0 (sprint 8) keeps its scope. After v1.0 no new features are built: the work is iterating on the evals. Tony's words are at the top of sprint 6 and in DECISIONS.
+
 - **Targets:** `ModelTarget` (tabular ML) · `PromptTarget` (production LLM prompts, prompt-iteration only) · `DLModelTarget` (vision, transfer learning — validated on local RTX 4050).
 - **Moat: the specialized combination, not one feature.** A domain specialist for ML/DL/prompt iteration that does *together* what no single tool does: agentic iteration across **ML + DL models AND LLM prompts** · **persistent memory** (revisits past failures when conditions change) · **literature-grounded** proposals · **bounded autonomy** + human-approval gates · **auditable reasoning trail** · **cost-constrained optimization** (best score you can *afford to serve*: a machine on the cloud you saved or an API per token, $/mo, req/hr) · **rich auto-discovered context** (DB / MCP / Drive). Cost-aware serving is the flagship for cost-sensitive startups; the moat is the *combination* + the specialization. (Full matrix: README comparison table.)
 - **Compute:** pluggable backend — local MPS · RTX 4050 (GPU validation) · e2b · cloud-GPU adapter.
@@ -56,8 +58,10 @@
 | Aug 3-8 | Dial B: `PromptTarget`, agentic prompt iteration (toxicity + intent examples) → **v0.5 · Sun 2026-08-09** |
 | Sep 13-20 | Dial B: `DLModelTarget`, images on the same loop: classes and numbers, a plain CNN baseline, fine-tuned pretrained backbones and the agent's own torch code · **v0.6.0 shipped 2026-09-20** *(re-dated 2026-09-12, confirmed 2026-09-16)* |
 | Sep 25 to Dec 21 | Cost-constrained recommendation: the serving budget as a hard wall, live prices from the clouds' own lists, up to two rounds of the Researcher and the Pricer when the budget empties an image run's line, the serving profile on every winner or the reason it has no price, a prompt run that picks its model and its settings among the providers you allow under a tuning budget, `iterate cost` → **v0.7 · Tue 2026-12-22** *(re-dated 2026-12-08; was Oct 11, before that Aug 23)* |
-| after v0.7 | Dial A, both steps: infer inputs from data + a description AND MCP discovery (filesystem/Postgres, gap-fill pause) → **v0.9**, date set at the v0.7 release *(absorbs v0.8; was Aug 30)* |
+| after v0.7 | Dial A, first step: infer inputs from data + a description, the evaluation plan read from a data profile, data versioning, and the v0.7 misses moved to the next release → **v0.8**, date set at the v0.7 release *(its own release again since 2026-12-21; was folded into v0.9, Aug 30)* |
+| after v0.8 | Dial A, second step: MCP discovery (filesystem/Postgres, gap-fill pause) → **v0.9**, date set at the v0.7 release *(was Aug 30, with v0.8 folded in)* |
 | after v0.9 | One-sentence input + benchmark + dashboard + Reporter + Anthropic adapter + docs + launch → **v1.0**, date set at the v0.9 release *(absorbs v0.10; was Sep 6)* |
+| after v1.0 | No new features: iterate on the evals to make every part of the project better *(Tony's call, 2026-12-21)* |
 
 ### Releases (incremental — ship a working slice, then iterate)
 
@@ -72,8 +76,9 @@ Semantic versioning: `0.x` = early/evolving, `1.0.0` = the full v1 vision. **The
 | v0.5.0 | sprint 3 | **RELEASED 2026-09-09** (planned Aug 9; slipped to Aug 11 for the regression half, then waited on the certification run) | + prompts | data + target + a task line (+ your current prompt, optional) + deadline: **the same loop on LLM prompts**, classification and regression, sealed holdout, `prompts.yaml` deliverable, eval suite with a measured ceiling per dataset |
 | v0.6.0 | sprint 4 | **held on 2026-09-20, released 2026-09-21** (planned Aug 16; re-dated 2026-09-12 after v0.5 waited on its certification run, confirmed 2026-09-16; held on release day so the winner is saved and `fit()` can be told what to build) | + images | an image folder laid out however it came, or a CSV of image paths + target, or your own `--train` + `--holdout` split, + deadline: **the same loop on images**, classes and numbers, a plain CNN baseline, `fit()` over three pretrained backbones plus the agent's own torch code, sealed holdout; the data linker and the monitor for folders; a run reads only the data it was given, the macOS cell sandbox and harness-side installs for every local run. GPU compatible: Apple (MPS) and NVIDIA (CUDA) |
 | v0.7.0 | sprint 5 | **Tue 2026-12-22** *(re-dated 2026-12-08; was Oct 11, before that Aug 23)* | all three | + `--serving-budget`, `--cloud`, `--region`, `--requests-per-hour`, `--tuning-budget`, `--providers`, `--target-effort`, `--target-max-tokens`, `--target-base-url`  *(cost-constrained recommendation: the budget is a hard wall on what it costs to serve the winner; live prices from the clouds' own lists with a cache; when the budget empties an image run's line, the Researcher names models with no cost in the question and the Pricer says which fit, up to two rounds before the run waits or stops; a serving profile on every winner, or the reason it has no price; a prompt run picks its model and its settings among the providers you allow, under a tuning budget; `iterate cost`; in place of the cheaper prompt runs the v0.5 post promised, every prompt ranked on one balanced sample and the top 2 checked on a second chunk, which in the replay picks within 0.002 of the old rule at 1.11x to 1.20x its calls)* |
-| v0.9.0 | sprint 6 | date set at the v0.7 release *(was Aug 30)* | all | data + a one-line description OR one sentence + a data source  *(absorbs v0.8: infers features/target/metric with a confirm pause; **an evaluation plan read from a data profile: a main metric, guard metrics and the slices to watch, confirmed at the same pause, the leaderboard built on it** (Tony, 2026-12-09); MCP discovery over filesystem + Postgres with the gap-fill pause)* |
-| v1.0.0 | sprint 7 | date set at the v0.9 release *(was Sep 6)* | all | one sentence  *(absorbs v0.10: multi-backend benchmark + read-only dashboard + prose report + the Anthropic adapter; full discovery + docs + launch)* |
+| v0.8.0 | sprint 6 | date set at the v0.7 release *(its own release again since 2026-12-21; was inside v0.9.0, Aug 30)* | all | data + a one-line description  *(infers features/target/metric with a confirm pause; **an evaluation plan read from a data profile: a main metric, guard metrics and the slices to watch, confirmed at the same pause, the leaderboard built on it** (Tony, 2026-12-09); data versioning; the v0.7 misses moved to the next release)* |
+| v0.9.0 | sprint 7 | date set at the v0.7 release *(was Aug 30)* | all | one sentence + a data source  *(MCP discovery over filesystem + Postgres with the gap-fill pause)* |
+| v1.0.0 | sprint 8 | date set at the v0.9 release *(was Sep 6)* | all | one sentence  *(absorbs v0.10: multi-backend benchmark + read-only dashboard + prose report + the Anthropic adapter; full discovery + docs + launch)* |
 
 Sprint arithmetic, stated so it can be checked: 7 releases in 43 calendar days means ~1 build day per calendar day around college (9-5) and Keeper (6pm-2am); weekday build slots are late-night, weekends carry the heavy days. The compression is bought with the per-week cut lists below (cut items go to the post-v1.0 backlog, and LIMITATIONS.md states each cut honestly at release time). A slipped day rolls into that week's Saturday; a slipped WEEK does not move the Sunday: the release ships whatever passed the gate and the release notes say what made it. README's public status table gets synced to this calendar at the v0.3 release.
 
@@ -404,37 +409,53 @@ Learned from the v0.2 release arc (release mechanics alone took 11 calendar days
 | Sun Dec 20 to Mon Dec 21 | **Day 12: the demo, and the words.** The same task with and without a budget gives two recommendations on an image run whose budget refuses the first findings and the loop finds one that fits, and on a prompt run whose budget picks the model among the allowed providers. On a table the two runs give one recommendation (C6 (a), Dec 20): on the shipped price rows one 2-vCPU box serves every model family iterate prices up to 147,540 requests an hour, so a budget that pays for one box passes every model, and a run with a budget under it is refused before the loop. README and LIMITATIONS say a tuned prompt's score belongs to the model and the settings it was tuned on, and the model sets the price, which is why the budget picks the model (C7 (a), Dec 20) | examples, README, LIMITATIONS, evals/CLAIMS.md | |
 | Mon Dec 21 | **Day 13: the fix round** from the live runs, plus the cheap v0.6.1 rows: the lost-try guard refusing a marker the best carries, the three dev one-liners. The refused-run test that read the working folder's `.env` came off this row on Dec 20: #92 fixed it on Dec 7 and it now runs from a temp folder (see the Day 7 entry). The cheap-cell cap also came off on Dec 20: it moves to the backlog with a LIMITATIONS row (C9 (a)) | fixes, tests | |
 | none left | **Buffer, and what only running finds.** Second live runs on the final code, the re-certification runs (laptop_price, tweet_irony, EuroSAT), README "What v0.7 adds", LIMITATIONS sync (including the v0.7 rows that will not ship), version bump, launch drafts. Every day finished early moves this start earlier | release PR | |
-| Mon Dec 21 | **The release gate** per the standing checklist, plus the claim file, `evals/CLAIMS.md`, at group level (C8 (a), Dec 20): README's claims in groups, each beside the test, replay or live run behind it; a claim with no proof gets one or leaves the README; a row per sentence moves to the v0.9 gate | | |
+| Mon Dec 21 | **The release gate** per the standing checklist, plus the claim file, `evals/CLAIMS.md`, at group level (C8 (a), Dec 20): README's claims in groups, each beside the test, replay or live run behind it; a claim with no proof gets one or leaves the README; a row per sentence moves to the v0.8 gate (C8 said v0.9, the next release until the 2026-12-21 re-plan) | | |
 | Tue Dec 22 | **Release v0.7.0**; comparison-table cost rows flip to shipped. The parked cost-win post angle is re-checked against measured runs first: at today's list prices Haiku 4.5 costs about 0.74 of GPT-5 at 250 tokens in and 8 out (0.5 to 0.8 by mix), not 1/50th | v0.7.0 out | |
 
 **Cut order if a day runs short:** the over-budget trigger (Day 10c, first: a tuned prompt the serving budget stamps is then lost, as before); the money fallback sized from each model's pass (Day 10c's Q2, the fallback then sizes each model at its probe); the replay's winner's-curse table (Day 10c, the same-pair rate stays); the switch itself (Day 10c, Q1 and Q2 ship alone and LIMITATIONS rows 45 and 51 are worded back); the `also:` line and the `prompts.yaml` block (Day 1); GCP through a user key (Day 2, the shipped file stands in); the researcher's budget sentence (Day 3); a second round of the back-and-forth (Day 4, one round ships); the `board.jsonl` artifact (Day 8a, the printed rank lines stay); the Fable models (Day 8b, Sonnet 5.5 and Opus 5.5 still ship); caching an answer the model gave that cannot be used (Day 8a, the sample still ships and BASE's unusable answers are billed again); the retiring-soon warning (Day 8b); the Responses API (Day 10a, falling back to Chat Completions at effort `none` for the 11 OpenAI models that take a tool there); effort for OpenAI's and Groq's models that reason (Day 10a; OpenAI's on Chat Completions at effort `none`, never their default, which with a tool is a 400; Groq's gpt-oss at its lowest level, low); the Fast tier rate read from the page (Day 10a; the stored rate is then 2.5x, gpt-5.5's Fast row, never under); temperature with repeat scoring (Day 10b, only if the free Ollama check earns it; effort and the answer cap ship alone); the end re-check of the settings on the tuned prompt (Day 10, cut by Tony's call 12 on Dec 10); the paid check that a dear model can be screened and chosen (Day 9b, P3); the `count_tokens` prune (Day 9a, the budgets alone narrow the list); Together's and DeepSeek's listings (Day 9a, their models become candidates only when named); the screen's top-2 check (Day 9b, the base sample alone picks); the free Ollama screen check (Day 9b, the pinned Ollama path is already proven). `iterate cost` (Day 11) is off this list now that it is built; its reason here, that nothing later depends on it, was wrong: v1.0's benchmark (score x agent cost x wall time), the dashboard's cost panel and the "30+ experiments overnight under $10" proof point all need it. **Never cut:** the balanced sample (100 records or 10%) with its free check and the top-2 check on a second chunk before submit, judged on the whole holdout (the public promise, as Tony set it on Dec 8 and 9); the settings in the cache key (they land with the flags); the probe, Day 9's screen and Day 10's search counted under the tuning budget; the per-model ledger prices; the line naming every provider that gets records; a run that pins the model and its effort unchanged (reworded at the Day 10 gate, Tony's call 5: a run that pins the model alone now searches its settings); the leaderboard (Day 9b, Tony asked for it). **Backlog behind the release:** carry-ins 2 to 12, quantization, a measured latency inside the run, tokens a second for local models on cloud GPUs, tuning a prompt for every candidate model before choosing, Claude as the harness brain (v1.0, with the benchmark).
 
 ---
 
-## Sprint 6: v0.9, infer the inputs + MCP discovery (absorbs v0.8). Dates set at the v0.7 release
+## Sprint 6: v0.8, infer the inputs + the evaluation plan. Dates set at the v0.7 release
+
+*(Re-planned 2026-12-21: v0.8 is its own release again. The 2026-07-25 re-plan folded the v0.8 input-inference dial into the v0.9 discovery release and skipped the v0.8 tag, to fit 9 milestones into 7 Sunday releases; the dates have moved since, so that squeeze no longer applies. Tony: "yes make it v0.8, update the posts and roadmap", then "so it should be v0.8 then 0.9 and then finally 1.0 and then just iterate on evals to optimize the project on all aspects because all feature building is done". This sprint keeps its inference, evaluation-plan and data-versioning rows and takes the v0.7 misses moved to the next release; its MCP rows moved, unchanged, to sprint 7 (v0.9), and v1.0 is now sprint 8.)*
 
 *(The August dates in the table below predate v0.5's certification wait and are past. They are re-set at the v0.7 release, Tue 2026-12-22, the way sprint 5's were at v0.6's.)*
 
-**Goal:** Dial A turns hard, both steps in one release. Half the week is the v0.8 scope (data + a one-line description in, proposed target/features/metric out, confirmed at a pause), half is trimmed MCP discovery (the agent finds the data/code itself over filesystem + Postgres, then pauses for gap-fill). The PRD discovery-heuristics table is the ready-made spec. Security scoping is not optional: isolated subprocesses, path-restricted filesystem, read-only Postgres, every MCP call logged to Memory for audit.
+**Goal:** Dial A's first step: the inputs you must give shrink to data + a one-line description. Proposed target/features/metric out, each with its reason, confirmed at a pause, and the evaluation plan read from a data profile (a main metric, guard metrics and the slices to watch) confirmed at the same pause, with the leaderboard built on the whole plan. Data versioning scopes memory and the split by a hash of the data. The v0.7 misses Tony moved to the next release ride here too; LIMITATIONS marks them.
 
 | Date | Focus | Lands | Done? |
 |---|---|---|---|
 | Mon Aug 24 | Inference module: host-computed data profile + description → typed proposal (target, features, metric + direction, task type) with stated reasons; low confidence asks, never guesses silently; confirm-pause UX; `--target`/`--metric` optional, `--yes` for scripts | `core/infer.py` + CLI + tests | |
 | (dated at the v0.7 release) | **The evaluation plan from the data profile** (Tony, 2026-12-09). The profile names rare labels, small groups in categorical columns, text-length bands, missing values, duplicates, and how training and holdout differ. From it and the task, the proposal adds a main metric, guard metrics (recall on a rare label, macro f1, the worst label's f1, MAE beside RMSE), and the slices to watch, each scored on its own, with a reason for each. A slice under about 30 holdout records is reported, never used to decide. You confirm the plan at the same pause. Every candidate is scored on the whole plan. A candidate is kept only when it raises the main metric and drops no guard by more than its margin, inside the serving wall. The leaderboard has a column for each metric and slice, and `prompts.yaml` records them. Proved before it ships by a replay of the keep/discard rule on recorded runs, and by a dataset with a known underrepresented slice | `core/profile.py`, `core/eval_plan.py`, `core/agent_loop.py`, `core/scoring.py`, `deliver/prompt_record.py`, the Researcher, the confirm pause, evals, tests | |
 | Tue Aug 25 | Data versioning: content-hash chapter scoping in Memory + hash-based splitting + dataset-switch warning; split snapshot persisted to `.iterate/runs/<id>/` | memory/split + tests | |
+| (dated at the v0.7 release) | The v0.7 misses moved to the next release; LIMITATIONS marks them | fixes + tests | |
+| (dated at the v0.7 release) | Validation across 4+ datasets for the inference path (was on the Sat Aug 29 row); buffer | validation | |
+| (dated at the v0.7 release) | **Release v0.8.0** per the standing checklist; LIMITATIONS states the trims honestly | v0.8.0 out | |
+
+---
+
+## Sprint 7: v0.9, MCP discovery. Dates set at the v0.7 release
+
+*(The rows below moved here from sprint 6 on 2026-12-21, unchanged except two: the Saturday row's check of the inference path stayed in sprint 6, and the release row no longer covers v0.8 or skips its tag. Their August dates are past and are re-set at the v0.7 release.)*
+
+**Goal:** Dial A's second step: trimmed MCP discovery (the agent finds the data/code itself over filesystem + Postgres, then pauses for gap-fill). The PRD discovery-heuristics table is the ready-made spec. Security scoping is not optional: isolated subprocesses, path-restricted filesystem, read-only Postgres, every MCP call logged to Memory for audit.
+
+| Date | Focus | Lands | Done? |
+|---|---|---|---|
 | Wed Aug 26 | MCP substrate: client (stdio first), config-driven registry, tool bridge (MCP tool defs → OpenAI schemas) | `mcp/` + tests | |
 | Thu Aug 27 | Wire filesystem (path-restricted) + Postgres (read-only) servers + security scoping + audit logging to Memory | config + docs + tests | |
 | Fri Aug 28 | Discovery agent: one-line goal → repo scan + baseline/eval extraction + DB table relevance → "what I found / what I could not find" gap-fill pause, grounding committed to Memory | `core/discovery.py` + tests | |
-| Sat Aug 29 | End-to-end `iterate init --discover` on a seeded fixture repo + DB; validation across 4+ datasets for the inference path; buffer | integration test + validation | |
-| Sun Aug 30 | **Release v0.9.0** per the standing checklist (release notes cover both dials; v0.8.0 is skipped as a standalone tag); LIMITATIONS states the trims honestly | v0.9.0 out | |
+| Sat Aug 29 | End-to-end `iterate init --discover` on a seeded fixture repo + DB; buffer | integration test + validation | |
+| Sun Aug 30 | **Release v0.9.0** per the standing checklist; LIMITATIONS states the trims honestly | v0.9.0 out | |
 
 **Cut from v0.9 (post-v1.0 backlog):** Notion + github MCP servers, Notion/markdown logging adapters, `DataSource` protocol + Kaggle/HF loader (the `[datasets]` extra stays dormant; LIMITATIONS "beyond a local CSV" row updated to say so), HTTP MCP transport if stdio suffices, source-artifact ask on claimed prior scores.
 
 ---
 
-## Sprint 7: v1.0, one-sentence input + the evidence release (absorbs v0.10). Dates set at the v0.9 release
+## Sprint 8: v1.0, one-sentence input + the evidence release (absorbs v0.10). Dates set at the v0.9 release
 
-*(The August and September dates in the table below are past and are re-set at the v0.9 release. The Anthropic adapter stays on this sprint's Tuesday row, Tony's call of 2026-09-25.)*
+*(The August and September dates in the table below are past and are re-set at the v0.9 release. The Anthropic adapter stays on this sprint's Tuesday row, Tony's call of 2026-09-25. This was sprint 7 until 2026-12-21.)*
 
 **Goal:** make every public positioning claim literally true, then launch. `iterate "improve our churn baseline"` end to end: discovery → gap-fill pause → bounded iteration → serving profile + notebook + report, with human-approval gates throughout. The v0.10 evidence items (benchmark, dashboard, reporter) ship inside this release.
 
@@ -452,9 +473,17 @@ Learned from the v0.2 release arc (release mechanics alone took 11 calendar days
 
 ---
 
+## After v1.0: iterate on the evals
+
+*(Tony's call, 2026-12-21.)* No new features are built after v1.0: all the feature building is done by then. The work is iterating on the evals to make every part of the project better, in his words "just iterate on evals to optimize the project on all aspects because all feature building is done". The post-v1.0 backlog lists in this file stay as written until Tony says whether that work pulls from them.
+
+---
+
 ## Backlog disposition (2026-07-25, sprint edition: every tracked deferral re-homed or closed)
 
 "Sat buffer" means the item rides any green Saturday; "post-v1.0" is the honest backlog that survives the sprint and gets stated in LIMITATIONS at each release.
+
+*(Sprints re-homed 2026-12-21: v0.8 is sprint 6, v0.9 sprint 7, v1.0 sprint 8.)*
 
 | Item | Was | Now |
 |---|---|---|
@@ -477,17 +506,17 @@ Learned from the v0.2 release arc (release mechanics alone took 11 calendar days
 | DLModelTarget + 4050 validation | v0.6 | sprint 4 (release Aug 16) |
 | Cloud-GPU adapter | interface ~v0.6, implementation later | interface: sprint 4 Sat if green, else post-v1.0 (CUT 2026-09-20 → post-v1.0); implementation trigger-based |
 | Cost-constrained recommendation (the wall, live prices, the Researcher and the Pricer back and forth) + serving profile + `iterate cost` | v0.7 / v1 moat | sprint 5 (release Tue Dec 22, re-dated 2026-12-08); the quantization lever moved to the backlog on 2026-09-25, since no full agent run had finished on CUDA, and Tony pulled it back into v0.7 on Sun Dec 20 as an int8 copy of a `fit()` resnet18 or resnet50 winner, made on the CPU (Day 13d) |
-| Infer features/target/metric + confirm pause | v0.8 | sprint 6, Mon Aug 24 (ships inside v0.9.0) |
-| The evaluation plan from a data profile: main metric, guard metrics, watched slices, the leaderboard on it | Tony, 2026-12-09 | sprint 6 (ships inside v0.9.0) |
+| Infer features/target/metric + confirm pause | v0.8 | sprint 6, Mon Aug 24 (v0.8.0) |
+| The evaluation plan from a data profile: main metric, guard metrics, watched slices, the leaderboard on it | Tony, 2026-12-09 | sprint 6 (v0.8.0) |
 | Hash-based splitting + data-version Memory scoping + split-snapshot persist | old Week 8/9 + IDEAS deferrals | sprint 6, Tue Aug 25 |
 | Source-artifact ask on claimed prior scores | old Week 7-8 anchor | CUT → post-v1.0 |
-| MCP client/registry/bridge + filesystem/Postgres servers + discovery agent + gap-fill pause | v0.9 / old Week 4 zombie | sprint 6, Wed-Sat Aug 26-29 |
+| MCP client/registry/bridge + filesystem/Postgres servers + discovery agent + gap-fill pause | v0.9 / old Week 4 zombie | sprint 7, Wed-Sat Aug 26-29 (v0.9.0) |
 | Notion + github MCP servers, Notion/markdown logging adapters | v0.9 substrate items | CUT → post-v1.0 |
 | Kaggle/HF data sources + `DataSource` protocol (the `[datasets]` extra) | promised at v0.9 | CUT → post-v1.0; LIMITATIONS row updated to say so at the v0.9 release |
-| Streamlit CHAT UI (old backlog 5.3: chat input + live reasoning stream) | Week-10-era preview | narrowed 2026-07-25 to the read-only dashboard (sprint 7, Thu Sep 3); interactive chat shipped in the v0.3 CLI instead |
-| Multi-backend benchmark + Streamlit dashboard + prose Reporter + Anthropic adapter | v0.10 | sprint 7, Tue-Thu Sep 1-3 (ships inside v1.0.0) |
-| Demo-asset checklist (charts, dashboard shots) | LAUNCH_POST backlog | sprint 7, Sat Sep 5 |
-| One-line form + docs/ + proof points + PRD reconcile | v1.0 | sprint 7 (release Sep 6) |
+| Streamlit CHAT UI (old backlog 5.3: chat input + live reasoning stream) | Week-10-era preview | narrowed 2026-07-25 to the read-only dashboard (sprint 8, Thu Sep 3); interactive chat shipped in the v0.3 CLI instead |
+| Multi-backend benchmark + Streamlit dashboard + prose Reporter + Anthropic adapter | v0.10 | sprint 8, Tue-Thu Sep 1-3 (ships inside v1.0.0) |
+| Demo-asset checklist (charts, dashboard shots) | LAUNCH_POST backlog | sprint 8, Sat Sep 5 |
+| One-line form + docs/ + proof points + PRD reconcile | v1.0 | sprint 8 (release Sep 6) |
 | Semantic memory retrieval | "if wrong retrievals surface" | stays trigger-based, unscheduled |
 | Import → package alias-map architecture revisit | provisional, TBD | stays open; revisit if resolve failures recur (soft-fail backstop holds) |
 | Spec-path preprocessing flexibility; multi-target/multi-label | TBD | stay unscheduled, trigger-based |
@@ -499,7 +528,7 @@ Learned from the v0.2 release arc (release mechanics alone took 11 calendar days
 
 ---
 
-## MCP + Discovery Backlog (re-homed 2026-07-25: sprint 6, v0.9, release Sun 2026-08-30)
+## MCP + Discovery Backlog (re-homed 2026-07-25: sprint 6, v0.9, release Sun 2026-08-30; moved to sprint 7, still v0.9, on 2026-12-21)
 
 > **Re-sequenced 2026-05-27 (agent-first):** Proposer (4.10) + Memory (4.11) moved **forward to Week 3** (the core agentic loop); Researcher (4.9) → v0.4 (sprint 2, release 2026-08-02). Under the sprint calendar: 4.1-4.5 + 4.8 land in **sprint 6 (v0.9, release 2026-08-30)**; 4.6, 4.7, 4.12, 4.13 (Notion, github, logging adapters) are **cut to the post-v1.0 backlog**. They're Dial-A input-reduction (toward one-sentence input), *not* prerequisites for the agent.
 
@@ -540,17 +569,17 @@ The discovery agent is what makes the demo wow. It does:
 
 ---
 
-## UI + Benchmark Backlog (re-homed 2026-07-25 per row; the core lands in sprint 7, v1.0)
+## UI + Benchmark Backlog (re-homed 2026-07-25 per row; the core lands in sprint 8, v1.0, numbered sprint 7 until 2026-12-21)
 
 | # | Task | Files |
 |---|------|-------|
 | 5.1 | Terminator — patience / deadline / compute budget / plateau detection · shipped in v0.1 | `src/iterate/core/terminator.py` |
-| 5.2 | Reporter — generates run summary + PR-shaped report · sprint 7, Thu Sep 3 | `src/iterate/core/reporter.py` |
-| 5.3 | **Streamlit chat UI** — sidebar (MCP status + experiments + memory + cost), chat input, live agent reasoning stream · narrowed 2026-07-25 to a READ-ONLY dashboard (sprint 7, Thu Sep 3); the chat value shipped in the v0.3 interactive CLI instead | `src/iterate/ui/dashboard.py` |
+| 5.2 | Reporter: generates run summary + PR-shaped report · sprint 8, Thu Sep 3 | `src/iterate/core/reporter.py` |
+| 5.3 | **Streamlit chat UI**: sidebar (MCP status + experiments + memory + cost), chat input, live agent reasoning stream · narrowed 2026-07-25 to a READ-ONLY dashboard (sprint 8, Thu Sep 3); the chat value shipped in the v0.3 interactive CLI instead | `src/iterate/ui/dashboard.py` |
 | 5.4 | Second example target (intent_clinc150) to prove framework genericity · sprint 3, Thu Aug 6 (v0.5) | `examples/intent_clinc150/` |
-| 5.5 | Multi-LLM backend benchmark — same task run on Ollama / Groq / Together / Deepseek / Anthropic · sprint 7, Tue-Wed Sep 1-2 | `examples/benchmark/` |
-| 5.6 | Demo video walking through full discovery → iteration loop · sprint 7, Sat-Sun Sep 5-6 (v1.0) | `docs/demo.md` + recording |
-| 5.7 | Final README polish, launch post assembly from LAUNCH_POST.md · sprint 7, Fri-Sun Sep 4-6 (v1.0) | `README.md`, `LAUNCH_POST.md` |
+| 5.5 | Multi-LLM backend benchmark: same task run on Ollama / Groq / Together / Deepseek / Anthropic · sprint 8, Tue-Wed Sep 1-2 | `examples/benchmark/` |
+| 5.6 | Demo video walking through full discovery → iteration loop · sprint 8, Sat-Sun Sep 5-6 (v1.0) | `docs/demo.md` + recording |
+| 5.7 | Final README polish, launch post assembly from LAUNCH_POST.md · sprint 8, Fri-Sun Sep 4-6 (v1.0) | `README.md`, `LAUNCH_POST.md` |
 
 ---
 
