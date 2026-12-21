@@ -803,6 +803,52 @@ def _labels_as_holds(frames: LinkedFrames, labels_as: str | None) -> None:
             raise linking.LinkError(str(exc)) from exc
 
 
+def _unscorable(
+    both: Sides,
+    plan_: LinkPlan,
+    *,
+    labels_as: str | None,
+    metric: str | None,
+    average: str | None,
+) -> str | None:
+    """Why ``metric`` and ``average`` cannot score these labels, or None: the label checks
+    the run makes after the link, made on the rows the link would write, read back as the
+    run reads train.csv, so they answer before torch is installed or a file is copied.
+    Rows the loader itself would refuse are left to it."""
+    import io
+    import logging
+
+    import pandas as pd
+
+    from iterate.adapters.data import tabular
+    from iterate.core import setup as run_setup_mod
+    from iterate.core.scoring import task_for_metric
+
+    def read_back(frame: pd.DataFrame) -> pd.DataFrame:
+        return pd.read_csv(io.StringIO(frame[["image", "label"]].to_csv(index=False)))
+
+    holdout = both.frames.holdout
+    assert holdout is not None  # sides
+    # Logging is not set up yet, so a loader warning here would print raw; the run's own
+    # load says it once it is.
+    quiet = logging.getLogger(tabular.__name__)
+    was = quiet.disabled
+    quiet.disabled = True
+    try:
+        dataset = tabular.dataset_from_frames(
+            read_back(both.frames.train),
+            read_back(holdout),
+            "label",
+            task=task_for_metric(metric) if metric is not None else plan_.task,
+            labels_as=labels_as,
+        )
+    except ValueError:
+        return None
+    finally:
+        quiet.disabled = was
+    return run_setup_mod.refuse_labels(dataset, metric=metric, average=average)
+
+
 def _combined(
     plans: list[LinkPlan], inventories: list[Inventory], labels_as: str | None = None
 ) -> tuple[LinkedFrames, LinkPlan]:
@@ -885,6 +931,9 @@ def _link_folder(
     yes: bool,
     make_linker: Callable[[], Linker],
     labels_as: str | None = None,
+    metric: str | None = None,
+    average: str | None = None,
+    before_copy: Callable[[], None] | None = None,
 ) -> Any:
     """Link a folder of images to its labels before the run: rules first, a plan
     remembered from an earlier yes, the Linker where the rules could only say "one
@@ -894,7 +943,10 @@ def _link_folder(
     in plain English, `MAX_ROUNDS` corrections at most. Nothing the Linker says is
     shown before it was measured. With ``labels_as`` the block, the split and the
     checks read whole-number labels as it says, and labels it cannot name are refused
-    before the block. Returns the workspace."""
+    before the block. Labels ``metric`` and ``average`` cannot score are checked under
+    the block whenever its rows change: refused at once where nothing said at the pause
+    could change them, and otherwise said there, with a yes to them refused.
+    ``before_copy`` runs last before the copy. Returns the workspace."""
     from iterate.adapters.data import linking, monitor, workspace
     from iterate.core.linker import MAX_ROUNDS
 
@@ -975,6 +1027,8 @@ def _link_folder(
                     "training image, as before[/dim]"
                 )
     report: DataReport | None = None
+    checked: Sides | None = None
+    unscorable: str | None = None
     rounds = 0
     notes: list[str] = []
     while True:
@@ -1000,6 +1054,18 @@ def _link_folder(
                 "[dim]remembered from an earlier yes; delete "
                 f"{escape(str(workspace.plan_path(sources, out=out_root)))} to link afresh[/dim]"
             )
+        if both is not checked:
+            unscorable = (
+                None
+                if both is None
+                else _unscorable(both, shown, labels_as=labels_as, metric=metric, average=average)
+            )
+            checked = both
+        if unscorable is not None:
+            if yes or recalled or not any(refusals) or not _stdin_owns_tty():
+                # Nothing said at the pause could change these labels.
+                raise typer.BadParameter(unscorable)
+            console.print(f"[dim]{escape(unscorable)}[/dim]")
         if both is None and (recalled or not any(refusals)):
             # Nothing a person could say here would change the split; only the data can.
             raise typer.BadParameter(refused_split)
@@ -1044,6 +1110,8 @@ def _link_folder(
         if word in ("y", "yes"):
             if both is None:
                 raise typer.BadParameter(refused_split)
+            if unscorable is not None:
+                raise typer.BadParameter(unscorable)
             break
         if word in ("n", "no"):
             raise typer.Exit(code=1)
@@ -1098,6 +1166,8 @@ def _link_folder(
 
     assert both is not None  # every break above has a split
     assert report is not None
+    if before_copy is not None:
+        before_copy()
     try:
         ws = workspace.write(shown, frames, sources=sources, out=out_root, both=both)
     except linking.LinkError as exc:
@@ -1686,7 +1756,7 @@ def run(
     # Rules alone where they can prove it; the Linker only where they could not,
     # so a rules-only folder never builds a client and needs no key.
     if folders:
-        _ensure_torch(install)
+        _refuse_without_torch(install)
 
         from iterate.core.linker import Linker
 
@@ -1710,6 +1780,9 @@ def run(
             yes=yes,
             make_linker=_make_linker,
             labels_as=labels_as,
+            metric=metric,
+            average=average,
+            before_copy=lambda: _ensure_torch(install),
         )
         # The linker's plan decided the task; re-reading numbered class folders as a
         # frame would lose it.
@@ -3542,6 +3615,15 @@ def _ensure_anthropic(consent: bool) -> None:
             f"{sys.executable} -m pip install 'iterate-ai[anthropic]'"
         )
     console.print("[dim]installs: Anthropic's library is in[/dim]")
+
+
+def _refuse_without_torch(consent: bool) -> None:
+    """Refuses at once when torch is missing and the run may not install it; with
+    consent the install waits until a folder's labels are known to fit the metric."""
+    from iterate.adapters.compute import deps
+
+    if not consent and not set(deps.installed()) >= deps.FROZEN:
+        _ensure_torch(consent)
 
 
 def _ensure_torch(consent: bool) -> None:

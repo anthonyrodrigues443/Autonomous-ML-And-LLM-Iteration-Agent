@@ -635,6 +635,52 @@ def test_both_prompt_ladders_and_the_coder_rank_then_submit_the_best() -> None:
         assert old not in joined, old
 
 
+@pytest.mark.parametrize(
+    ("metric", "side"),
+    [("mae", "lower"), ("rmse", "lower"), ("pearson", "higher"), ("f1", "higher")],
+)
+def test_the_prompt_coder_is_told_best_keeps_the_better_side_of_its_metric(
+    metric: str, side: str
+) -> None:
+    """best() keeps the lower score on an error metric; told it keeps the higher one, a
+    model reading "v2 0.40, BASE 0.50; v2 wins" has reason to distrust the check."""
+    from iterate.core.coder import _build_messages
+    from iterate.core.scoring import direction
+
+    system = (
+        _build_messages(
+            data_summary="x",
+            metric=metric,
+            direction=direction(metric),
+            brief="b",
+            preamble_output="o",
+            family="prompt",
+        )[0].content
+        or ""
+    )
+    assert f"returns the one that scores {side} on all of them" in system
+
+
+# The prompt coder's system message on an accuracy run on main c23f0fe.
+_ACCURACY_CODER_ON_MAIN = "735990ae10da75752bbb4dc92858f2d967a0b73fbac9cb2c007f2ea02b71cecc"
+
+
+def test_where_higher_is_better_the_prompt_coder_is_sent_what_main_sent() -> None:
+    import hashlib
+
+    from iterate.core.coder import _build_messages
+
+    system = _build_messages(
+        data_summary="x",
+        metric="accuracy",
+        direction="maximize",
+        brief="b",
+        preamble_output="o",
+        family="prompt",
+    )[0].content
+    assert hashlib.sha256((system or "").encode()).hexdigest() == _ACCURACY_CODER_ON_MAIN
+
+
 def test_the_preamble_shows_a_worked_example() -> None:
     """Describing the objects was not enough: the live session called .split() on a
     Prompt and passed one to re.sub. Since Day 8 the shape is rank each variant on

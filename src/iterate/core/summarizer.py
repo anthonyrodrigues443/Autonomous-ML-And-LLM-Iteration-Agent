@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from iterate.core import dossier
+from iterate.core.scoring import direction as metric_direction
 from iterate.prompts import PROMPTS
 from iterate.schemas.experiment import ExperimentDigest
 from iterate.schemas.llm import Message, ToolSpec
@@ -23,9 +24,19 @@ _CELL_OUTPUT_TAIL = 600  # per-cell stdout shown to the summarizer
 _SESSION_CAP = 16000  # total session text handed to the summarizer (one bounded call)
 
 
-def _build_tool() -> ToolSpec:
+def _words(metric: str) -> dict[str, str]:
+    """What the digest calls a gain and a loss on this metric; a higher-is-better
+    metric's words when the metric is unknown."""
+    try:
+        side = metric_direction(metric)
+    except ValueError:
+        side = "maximize"
+    return {key: str(value) for key, value in _PROMPTS["words"][side].items()}
+
+
+def _build_tool(metric: str = "") -> ToolSpec:
     tool = _PROMPTS["tool"]
-    fields = tool["fields"]
+    fields = {key: str(text).format(**_words(metric)) for key, text in tool["fields"].items()}
     str_list = {"type": "array", "items": {"type": "string"}}
     return ToolSpec(
         name=tool["name"],
@@ -60,6 +71,7 @@ class Summarizer:
     ) -> None:
         self._client = client
         self._metric = metric
+        self._tool = _build_tool(metric)
         self._temperature = temperature
         self._max_tokens = max_tokens
         self._max_retries = max_retries
@@ -81,12 +93,14 @@ class Summarizer:
         for _ in range(self._max_retries + 1):
             try:
                 response = self._client.chat(
-                    messages, tools=[SUMMARIZE], temperature=self._temperature,
+                    messages,
+                    tools=[self._tool],
+                    temperature=self._temperature,
                     max_tokens=self._max_tokens,
                 )
             except Exception:  # an LLM/backend failure must not cost the run a digest
                 return skeleton
-            call = next((c for c in response.tool_calls if c.name == SUMMARIZE.name), None)
+            call = next((c for c in response.tool_calls if c.name == self._tool.name), None)
             if call is not None:
                 return _merge(skeleton, call.arguments)
             messages.append(Message(role="user", content=_PROMPTS["retry_nudge"]))
@@ -168,7 +182,7 @@ def _build_messages(
     val_trail: str,
     session: str,
 ) -> list[Message]:
-    system = _PROMPTS["system"].format(metric=metric)
+    system = _PROMPTS["system"].format(metric=metric, **_words(metric))
     user = _PROMPTS["user_template"].format(
         metric=metric,
         description=description,

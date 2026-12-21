@@ -96,12 +96,18 @@ evaluate(predict(m, train_px[VAL_IDX]), model='tiny_net', image_size=IMAGE_SIZE,
 submit_probabilities(predict(m, holdout_px), model='tiny_net')
 """
 
+# The class example's own pixel line, as codegen prints it, and the two names it binds.
+_PIXELS = next(
+    line.strip() for line in codegen.vision_worked_example("classification") if "= pixels(" in line
+)
+_SIZED_TRAIN, _SIZED_HOLDOUT = (name.strip() for name in _PIXELS.split("=")[0].split(","))
+
 # A model whose pretrained_cfg fixes its input size: the worked example reads that and
-# decodes at the model's size, not the session's.
-_FIXED_SIZE = """\
+# decodes at the model's size, not the session's, under its own two names.
+_FIXED_SIZE = f"""\
 import torch
 class Fixed(torch.nn.Module):
-    pretrained_cfg = {'input_size': (3, 64, 64), 'fixed_input_size': True}
+    pretrained_cfg = {{'input_size': (3, 64, 64), 'fixed_input_size': True}}
     def __init__(self):
         super().__init__()
         self.head = torch.nn.Linear(3, len(CLASSES))
@@ -111,9 +117,9 @@ class Fixed(torch.nn.Module):
 model = Fixed().to(DEVICE)
 cfg = model.pretrained_cfg
 size = cfg['input_size'][-1] if cfg.get('fixed_input_size') else IMAGE_SIZE
-train_x, hold_x = pixels(size)
-evaluate(predict(model, train_x[VAL_IDX]), model='fixed_vit', image_size=size, epochs=0)
-print('DECODED', size)
+{_PIXELS}
+evaluate(predict(model, {_SIZED_TRAIN}[VAL_IDX]), model='fixed_vit', image_size=size, epochs=0)
+print('DECODED', size, {_SIZED_TRAIN}.shape[-1], {_SIZED_HOLDOUT}.shape[-1])
 
 
 class Answer:
@@ -189,7 +195,16 @@ def session() -> dict[str, Any]:
 
             fixed = kernel.run_cell(prefix + _FIXED_SIZE, timeout=600)
             out["fixed_error"] = fixed.error
-            out["fixed_decoded"] = "DECODED 64" in fixed.stdout
+            out["fixed_decoded"] = "DECODED 64 64 64" in fixed.stdout
+            after = kernel.run_cell(
+                prefix
+                + "print('SIZES', train_px.shape[-1], holdout_px.shape[-1], "
+                + f"{_SIZED_TRAIN}.shape[-1], {_SIZED_HOLDOUT}.shape[-1])",
+                timeout=120,
+            )
+            out["sizes_next_cell"] = next(
+                (line[6:] for line in after.stdout.splitlines() if line.startswith("SIZES ")), None
+            )
             out["logits"] = next(
                 (
                     line.split("LOGITS ", 1)[1]

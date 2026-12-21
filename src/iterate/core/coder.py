@@ -1244,6 +1244,7 @@ def _build_messages(
             direction=direction,
             predictions_csv=codegen.PREDICTIONS_CSV,
             metric_note=metric_guidance(metric),
+            better=_PROMPTS["better"]["minimize" if direction == "minimize" else "maximize"],
         )
     else:
         system = _PROMPTS["system"].format(

@@ -8,6 +8,8 @@ example drift apart, a live cell dies after training.
 
 from __future__ import annotations
 
+import ast
+import builtins
 import json
 from typing import TYPE_CHECKING, Any
 
@@ -86,6 +88,66 @@ def test_the_fit_example_runs_on_a_session_and_submits(tmp_path: Path, capsys: A
     assert len(submitted) == 1
     predictions = (session.workdir / codegen.PREDICTIONS_CSV).read_text().splitlines()
     assert len(predictions) == 6
+
+
+def _root(node: ast.expr) -> str | None:
+    while isinstance(node, ast.Subscript | ast.Attribute):
+        node = node.value
+    return node.id if isinstance(node, ast.Name) else None
+
+
+def _bound(tree: ast.AST, name: str) -> list[str]:
+    return [
+        ast.unparse(n.value)
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Assign) and [ast.unparse(t) for t in n.targets] == [name]
+    ]
+
+
+@pytest.mark.parametrize("task", ["classification", "regression"])
+def test_the_own_code_example_feeds_one_pair_of_pixels_and_leaves_the_preambles_alone(
+    task: str,
+) -> None:
+    """Two pairs for the same images in one cell is how a 12B came to write
+    predict(hold_px), a name neither of them has. The number example reads the
+    preamble's train_px and holdout_px, at IMAGE_SIZE. The class example names what
+    pixels(size) returns a pair of its own and reads no other: every live cell puts the
+    preamble's two back at IMAGE_SIZE and Run All does not, so rebinding them would
+    give a later cell one size live and another on Run All."""
+    tree = ast.parse(worked_cells(task)[1])
+    calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)]
+    names = [n for n in ast.walk(tree) if isinstance(n, ast.Name)]
+    stored = {n.id for n in names if isinstance(n.ctx, ast.Store)}
+    assert not stored & {"train_px", "holdout_px"}
+    fed = {_root(c.args[1]) for c in calls if c.func.id == "predict"}
+    fed |= {_root(c.args[0]) for c in calls if c.func.id == "as_input"}
+    sized = [c for c in calls if c.func.id == "pixels"]
+    if task == "regression":
+        assert sized == []
+        assert fed == {"train_px", "holdout_px"}
+        return
+    assert _bound(tree, "(train_at_size, holdout_at_size)") == ["pixels(size)"]
+    assert fed == {"train_at_size", "holdout_at_size"}
+    assert len(sized) == 1
+    assert _bound(tree, "cfg") == ["model.pretrained_cfg"]
+    sizes = ["cfg['input_size'][-1] if cfg.get('fixed_input_size') else IMAGE_SIZE"]
+    assert _bound(tree, "size") == sizes
+
+
+@pytest.mark.parametrize("task", ["classification", "regression"])
+def test_every_name_the_own_code_example_reads_is_bound(task: str, tmp_path: Path) -> None:
+    tree = ast.parse(worked_cells(task)[1])
+    names = [n for n in ast.walk(tree) if isinstance(n, ast.Name)]
+    bound = {n.id for n in names if isinstance(n.ctx, ast.Store)}
+    bound |= {
+        alias.asname or alias.name.split(".")[0]
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Import)
+        for alias in n.names
+    }
+    preamble = set(session_names(vision_session(tmp_path, per_class=2, holdout=2)))
+    read = {n.id for n in names if isinstance(n.ctx, ast.Load)}
+    assert read - bound - set(dir(builtins)) <= preamble
 
 
 # ─── the lever reader understands what the session printed ───────────────────

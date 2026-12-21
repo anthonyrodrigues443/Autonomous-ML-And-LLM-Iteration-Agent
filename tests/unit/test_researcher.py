@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -29,6 +30,8 @@ from iterate.core.researcher import (
     _catalog_listing,
     credited,
 )
+from iterate.core.scoring import direction
+from iterate.prompts import PROMPTS
 from iterate.schemas.llm import ChatResponse, ToolCall
 from iterate.targets import layers as arch
 
@@ -932,3 +935,123 @@ def test_each_version_of_a_family_is_its_own_catalog_line() -> None:
     families = {line.split(",")[0].strip()[:12] for line in listing.splitlines()}
     assert any(f.startswith("mobilenetv2") for f in families)
     assert any(f.startswith("mobilenetv3") for f in families)
+
+
+# ─── the goal follows the metric's direction ─────────────────────────────────
+
+
+class _AnswersEveryCall(_FakeLLM):
+    """Answers whichever tool a call offers and keeps every message it was sent."""
+
+    def __init__(self) -> None:
+        super().__init__([])
+        self.sent: list[str] = []
+
+    def chat(self, messages, *, tools=None, temperature=None, max_tokens=None) -> ChatResponse:  # type: ignore[no-untyped-def]
+        self.sent.extend(m.content for m in messages)
+        name = (tools or [])[0].name
+        args = {
+            "plan_queries": {"queries": ["q one"]},
+            "suggest_techniques": {"suggestions": [_NO_MODEL]},
+            "name_models": {"models": ["efficientnet_b0"]},
+            "choose_setup": {"metric": "accuracy", "why": "w"},
+        }[name]
+        return ChatResponse(
+            model="fake", content="", tool_calls=[ToolCall(id="c", name=name, arguments=args)]
+        )
+
+
+def _sent_on_a_run(family: str, metric: str) -> list[str]:
+    """Every message a run's Researcher sends: a first round, then a later one, which on
+    an image run also asks the catalog."""
+    llm = _AnswersEveryCall()
+    researcher = Researcher(
+        llm, metric=metric, direction=direction(metric), family=family, sources=[_FakeSource()]
+    )
+    researcher.research(profile="120 rows", tried=["one-hot encoding"])
+    researcher.research(profile="120 rows", tried=["one-hot encoding"], round=2)
+    return llm.sent
+
+
+_LOWER_IS_BETTER = [
+    ("tabular", "rmse"),
+    ("tabular", "mae"),
+    ("tabular", "log_loss"),
+    ("prompt", "mae"),
+    ("prompt", "rmse"),
+    ("vision", "rmse"),
+    ("vision", "mae"),
+    ("vision", "log_loss"),
+]
+_HIGHER_IS_BETTER = [
+    ("tabular", "f1"),
+    ("tabular", "accuracy"),
+    ("prompt", "f1"),
+    ("prompt", "accuracy"),
+    ("vision", "accuracy"),
+    ("vision", "f1"),
+]
+
+
+@pytest.mark.parametrize(("family", "metric"), _LOWER_IS_BETTER)
+def test_a_metric_where_lower_is_better_is_never_asked_to_be_raised(
+    family: str, metric: str
+) -> None:
+    sent = _sent_on_a_run(family, metric)
+    assert [m for m in sent if "raise" in m.lower()] == []
+    goals = [m for m in sent if "Goal:" in m]
+    assert len(goals) == 4  # the queries and the papers, on both rounds
+    assert all(f"Goal: lower '{metric}' on this dataset." in m for m in goals)
+    asked = {
+        "tabular": "searching for techniques that could lower it.",
+        "vision": f"fine-tuned on these images to lower '{metric}' (minimize);",
+    }
+    if family in asked:
+        assert sum(asked[family] in m for m in sent) == 2
+
+
+@pytest.mark.parametrize(("family", "metric"), _HIGHER_IS_BETTER)
+def test_a_metric_where_higher_is_better_is_still_asked_to_be_raised(
+    family: str, metric: str
+) -> None:
+    sent = _sent_on_a_run(family, metric)
+    goals = [m for m in sent if "Goal:" in m]
+    assert len(goals) == 4
+    assert all(f"Goal: raise '{metric}' on this dataset." in m for m in goals)
+    assert [m for m in sent if "lower" in m.lower()] == []
+    asked = {
+        "tabular": "searching for techniques that could raise it.",
+        "vision": f"fine-tuned on these images to raise '{metric}' (maximize);",
+    }
+    if family in asked:
+        assert sum(asked[family] in m for m in sent) == 2
+
+
+@pytest.mark.parametrize("family", ["tabular", "prompt", "vision"])
+def test_the_pass_that_chooses_the_metric_names_no_direction(family: str) -> None:
+    """Before a metric is chosen its direction is unknown, and the pass may choose rmse."""
+    llm = _AnswersEveryCall()
+    Researcher(llm, family=family, sources=[_FakeSource()]).research(
+        profile="120 rows",
+        choose_setup=True,
+        allowed_metrics=["accuracy", "rmse"],
+        suggest=family != "vision",
+        allow_without_papers=family == "vision",
+    )
+    text = "\n".join(llm.sent).lower()
+    assert "raise" not in text
+    assert "lower" not in text
+    said = "what improves that score" if family == "vision" else "goal: improve"
+    assert said in text
+
+
+def test_no_researcher_prompt_writes_a_direction_of_its_own() -> None:
+    """The verb comes from the metric, so no template may carry raise or lower itself."""
+    words = re.compile(r"\b(raise[sd]?|lower(s|ed)?)\b", re.IGNORECASE)
+    texts = {k: v for k, v in PROMPTS["researcher"].items() if isinstance(v, str)}
+    assert {k: words.findall(v) for k, v in texts.items() if words.search(v)} == {}
+    assert PROMPTS["researcher"]["verbs"] == {
+        "maximize": "raise",
+        "minimize": "lower",
+        "no_metric": "improve",
+    }
