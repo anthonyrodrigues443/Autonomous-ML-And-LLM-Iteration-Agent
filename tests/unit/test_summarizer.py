@@ -8,7 +8,11 @@ than raising (a digest must never cost the run).
 
 from __future__ import annotations
 
+import hashlib
+import json
 from typing import TYPE_CHECKING, Any
+
+import pytest
 
 from iterate.core.summarizer import Summarizer
 from iterate.schemas.experiment import Candidate, Experiment, ExperimentResult, Metrics
@@ -180,3 +184,52 @@ def test_an_insight_field_the_model_left_empty_stays_empty() -> None:
 
     assert digest.what_hurt == []
     assert digest.data_insights == []
+
+
+# ─── the words follow the metric's direction ─────────────────────────────────
+
+
+class _Heard(_FakeLLM):
+    """Keeps the tools each call offered as well as its messages."""
+
+    def __init__(self) -> None:
+        super().__init__([_digest_call(takeaway="t")])
+        self.tools: list[Any] = []
+
+    def chat(self, messages, *, tools=None, temperature=None, max_tokens=None) -> ChatResponse:  # type: ignore[no-untyped-def]
+        self.tools.extend(tools or [])
+        return super().chat(messages, tools=tools, temperature=temperature, max_tokens=max_tokens)
+
+
+def _sent(metric: str) -> tuple[str, dict[str, str]]:
+    """The system message the Summarizer sends on this metric, and its tool's fields."""
+    llm = _Heard()
+    Summarizer(llm, metric=metric).summarize(_experiment())
+    (tool,) = llm.tools
+    fields = {name: spec["description"] for name, spec in tool.parameters["properties"].items()}
+    return llm.calls[0][0].content or "", fields
+
+
+@pytest.mark.parametrize("metric", ["rmse", "mae", "log_loss"])
+def test_where_lower_is_better_a_fall_is_what_helped(metric: str) -> None:
+    """Told that what helped RAISED the score, a digest of an rmse run files the winning
+    change under what_hurt, which the Supervisor drops and the coder is told not to retry."""
+    system, fields = _sent(metric)
+    assert "what_helped: techniques or changes that LOWERED the score" in system
+    assert '"target encoding of high-cardinality columns: val 0.58 -> 0.55"' in system
+    assert "what_hurt: techniques that RAISED the score, did nothing, or errored" in system
+    assert fields["what_helped"].startswith("Techniques or changes that LOWERED the score")
+    assert '"target encoding: 0.58 -> 0.55"' in fields["what_helped"]
+    assert fields["what_hurt"].startswith("Techniques that RAISED the score")
+    assert '"ratio tenure/MonthlyCharges: 0.53 -> 0.62"' in fields["what_hurt"]
+
+
+# The system message and the tool's fields the Summarizer sent on an f1 run on main c23f0fe.
+_F1_ON_MAIN = "119df4179b9d534f07e12b30adc8d48922e744ce1f05f4c63e6a535ce820b981"
+
+
+def test_where_higher_is_better_the_summarizer_is_sent_what_main_sent() -> None:
+    system, fields = _sent("f1")
+    assert "what_helped: techniques or changes that RAISED the score" in system
+    sent = json.dumps([system, fields], sort_keys=True)
+    assert hashlib.sha256(sent.encode()).hexdigest() == _F1_ON_MAIN

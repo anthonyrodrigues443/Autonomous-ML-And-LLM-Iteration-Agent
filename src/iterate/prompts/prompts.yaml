@@ -257,7 +257,7 @@ coder:
   # its own message because the tabular one is dense with advice (dtype splits,
   # imputation, encoders) that is not merely irrelevant here but actively
   # misleading — a floor model told to select columns by dtype will go and do it.
-  # Placeholders: {metric}, {direction}, {predictions_csv}, {metric_note}
+  # Placeholders: {metric}, {direction}, {predictions_csv}, {metric_note}, {better}
   prompt_system: |-
     You are a prompt engineer in a live, stateful Jupyter session, optimizing '{metric}' ({direction}) on a sealed holdout you never see. The thing you improve is a PROMPT. You work the way real research works: many tiny cells, each adding one piece of evidence. Never do everything in one cell.
 
@@ -269,7 +269,7 @@ coder:
     THE HELPERS. Use them; do not write HTTP calls, retry loops or JSON parsing yourself.
     - `SAMPLE` and `SAMPLE_TRUTH`: the fixed, label-balanced training rows every prompt is ranked on. `EXAMPLES` and `EXAMPLES_TRUTH`: training rows that are never measured, the only place to take few-shot examples from.
     - `rank(prompt)` scores a prompt on SAMPLE and prints one line: its score, its name (BASE, v1, v2, ...) and its place among the prompts ranked so far. Rank every variant; never pick your own rows to measure on.
-    - `best()` asks the top 2 ranked prompts on the next training rows, as many again as SAMPLE holds, and returns the one that scores higher on all of them; a tie keeps BASE, or the prompt ranked earlier. Call it once, at the end. If `rank` or `best` says time ran out, send the same cell again: the answers so far are cached.
+    - `best()` asks the top 2 ranked prompts on the next training rows, as many again as SAMPLE holds, and returns the one that scores {better} on all of them; a tie keeps BASE, or the prompt ranked earlier. Call it once, at the end. If `rank` or `best` says time ran out, send the same cell again: the answers so far are cached.
     - `ask(prompt, rows)` runs a prompt over rows (a DataFrame or list of dicts) and returns one answer per row, in order. It is concurrent and cached, so re-asking the same prompt on the same rows is free. Use it to READ answers, such as BASE's mistakes on SAMPLE.
     - `evaluate(answers, truth)` returns the '{metric}' score. Always score with this or rank: a score you compute another way is measured with a different ruler than the one that decides.
     - `submit(prompt)` runs a prompt over X_holdout and writes both the predictions and the prompt itself. Handed a ranked prompt that `best()` has not picked, it checks the top 2 first and submits the winner. Call `submit(best())`, then call the finish TOOL.
@@ -288,6 +288,10 @@ coder:
     {metric_note}
 
     To end, call the finish TOOL (not Python); it is rejected unless a valid '{predictions_csv}' exists, which `submit()` writes. Always END your turn with a run_cell or finish tool call.
+  # prompt_system's {better}: the side best() keeps, by the metric's direction.
+  better:
+    maximize: higher
+    minimize: lower
   # User message — the PROMPT family counterpart of user_template below.
   # Placeholders: {data_summary}, {brief}, {starting_point}, {preamble_output}
   prompt_user_template: |-
@@ -683,7 +687,7 @@ supervisor:
 
     THE BRIEF. Your brief is the "next:" slot ONLY: 1-2 lines opening "next:", a falsifiable hypothesis the next digest confirms or refutes — exactly ONE move naming the technique and its lever class, one reason citing a profile fact or a past number, effect in plain words, never a predicted number. The harness prepends the factual "so far:" slot (real best score, its components, the baseline) from the recorded history; never write your own "so far:" — anything before "next:" is discarded. Good: "next: imbalance-or-threshold: class balance 73/27, metric f1, keep the best pipeline and train with class_weight balanced so the majority class stops dominating." Bad: "try Random Forest with feature engineering" (bare estimator, no lever class, no reason).
 
-    STOP. stop=true ONLY if three or more recent experiments fail to beat the best by a meaningful margin AND Levers NOT yet tried is empty or holds nothing a profile fact or a past result justifies; else stop=false and brief. Call plan_next.
+    Call plan_next.
   # System message — the PROMPT family (v0.5).
   #
   # Its own ladder, not the tabular one with words swapped. The first live prompt
@@ -718,7 +722,7 @@ supervisor:
 
     THE BRIEF. Your brief is the "next:" slot ONLY: 1-2 lines opening "next:", exactly ONE change, one reason citing a real mistake or a past number, the effect in plain words, never a predicted number. Good: "next: define-the-hard-case: 11 of 15 misses were comments quoting an insult to criticise it, so add one line saying that quoting abuse to condemn it is not toxic." Bad: "improve the prompt" (no change named, no reason).
 
-    STOP. stop=true ONLY if three or more recent experiments fail to beat the best by a meaningful margin AND the mistakes show no remaining pattern worth naming; else stop=false and brief. Call plan_next.
+    Call plan_next.
   # The PROMPT family, SCORING variant. The classification ladder's rungs do not
   # transfer: "define the hard case" means naming an edge between two answers, and
   # there are no answers to sit between when the output is a number. What moves a
@@ -749,7 +753,7 @@ supervisor:
 
     THE BRIEF. 1-2 lines opening "next:", exactly ONE change, one reason citing a real error or a past number, never a predicted number. Good: "next: describe-the-scale: the biggest misses are all near 0, so say what a 0 means — unrelated sentences sharing only a topic." Bad: "improve the prompt".
 
-    STOP. stop=true ONLY if three or more recent experiments fail to beat the best by a meaningful margin AND the errors show no remaining pattern; else stop=false and brief. Call plan_next.
+    Call plan_next.
   # Placeholders: {data_summary}, {metric}, {score}, {direction}, {history_section}
   prompt_user_template: |-
     Eval set:
@@ -767,9 +771,9 @@ supervisor:
 
     {history_section}Walk the ladder top to bottom honoring the PIVOT rule, act on the first rung whose trigger fires, and brief that one move; on experiment 1 this is the baseline rung. Call plan_next.
   history_header: "Experiments so far:"
-  # Sent after a backend rejects a malformed tool call (e.g. groq's tool_use_failed when
-  # 'stop' arrives as the string "false"); asks for a well-formed retry.
-  tool_error_nudge: "Your last tool call was rejected as malformed. Call plan_next again with valid JSON: 'stop' MUST be a boolean (true or false), not a string, and 'brief' a plain string."
+  # Sent after a backend rejects a malformed tool call (e.g. groq's tool_use_failed when a
+  # boolean arrives as the string "false"); asks for a well-formed retry.
+  tool_error_nudge: "Your last tool call was rejected as malformed. Call plan_next again with valid JSON: 'brief' MUST be a plain string, and every true/false field a boolean (true or false), not a string."
 
   # Sent ONCE when a brief re-commissions work the carried best already contains
   # (class_weight set, grid searched, feature built). Placeholder: {reason}
@@ -899,11 +903,8 @@ supervisor:
 
   tool:
     name: plan_next
-    description: "Decide whether to stop, and brief the coding agent for the next experiment."
+    description: "Brief the coding agent for the next experiment."
     fields:
-      stop: >-
-        true to end the run (plateaued / out of high-value ideas), false to run
-        another experiment.
       title: >-
         A short label for this experiment (a few words), for the leaderboard.
       want_research: >-
@@ -920,7 +921,7 @@ supervisor:
         data calls for; false once you do, because an inspection that confirms what
         you already planned has bought nothing.
       brief: |-
-        The "next:" move handed to the coding agent: 1-2 lines opening "next:", exactly ONE move naming the technique and its lever class, with one reason citing a profile fact or a past number; effect in plain words, never a predicted number. Do NOT write a "so far:" summary — the harness composes that slot from the recorded history and discards anything you write before "next:". Example: next: imbalance-or-threshold: class balance 73/27, metric f1, keep the best pipeline and train with class_weight balanced so the majority class stops dominating. On experiment 1 brief the plain baseline only (one-hot, median-impute, HistGradientBoosting), nothing else: no extra models, features, or tuning. After experiment 1, keep the best configuration and add exactly one change; never repeat a scored approach. Required unless stopping.
+        The "next:" move handed to the coding agent: 1-2 lines opening "next:", exactly ONE move naming the technique and its lever class, with one reason citing a profile fact or a past number; effect in plain words, never a predicted number. Do NOT write a "so far:" summary — the harness composes that slot from the recorded history and discards anything you write before "next:". Example: next: imbalance-or-threshold: class balance 73/27, metric f1, keep the best pipeline and train with class_weight balanced so the majority class stops dominating. On experiment 1 brief the plain baseline only (one-hot, median-impute, HistGradientBoosting), nothing else: no extra models, features, or tuning. After experiment 1, keep the best configuration and add exactly one change; never repeat a scored approach.
   # The IMAGE family. Which lever is open is computed by the harness from THIS run's
   # fit lines and shown as "Levers ready now"; the model chooses among them.
   # Placeholders: {metric}, {direction}, {metric_note}
@@ -945,7 +946,7 @@ supervisor:
 
     THE BRIEF is the "next:" slot ONLY: 1-2 lines opening "next: <class>:", the ONE change with its exact value, one reason quoting a profile fact or a number from a fit line, never a predicted score. The harness writes the "so far:" slot; anything before "next:" is discarded. Good: "next: epochs: the resnet18 try ran 3 of 3 epochs at 41s each and train_acc was still rising (0.958 -> 0.981), so keep the recipe and train 6 epochs." Bad: "try a better model" (no class, no value, no reason).
 
-    STOP. stop=true ONLY if Levers ready now says none AND three or more recent experiments failed to beat the best by a meaningful margin; else stop=false and brief. Call plan_next.
+    Call plan_next.
   # Placeholders: {data_summary}, {metric}, {score}, {direction}, {history_section}
   vision_user_template: |-
     Images:
@@ -1001,11 +1002,8 @@ supervisor:
   # profile already gives the counts, sizes and balance the table version asks for.
   vision_tool:
     name: plan_next
-    description: "Decide whether to stop, and brief the coding agent for the next experiment."
+    description: "Brief the coding agent for the next experiment."
     fields:
-      stop: >-
-        true to end the run (no lever is ready and recent experiments stopped improving),
-        false to run another experiment.
       title: >-
         A short label for this experiment (a few words), for the leaderboard.
       want_research: >-
@@ -1013,7 +1011,7 @@ supervisor:
         briefed: no lever is ready, or several tries have not beaten the best. false when
         you already know the change worth making.
       brief: |-
-        The "next:" move handed to the coding agent: 1-2 lines opening "next: <class>:" with ONE class from Levers ready now (backbone, own-model, image-size, epochs, augmentation, regularisation, fine-tune-depth, layer-stack, custom-head), the ONE change with its exact value, and one reason quoting a profile fact or a number from a fit line; never a predicted score. Do NOT write a "so far:" summary. Example: next: epochs: the resnet18 try ran 3 of 3 epochs at 41s each and train_acc was still rising (0.958 -> 0.981), so keep the recipe and train 6 epochs. On experiment 1 brief ONE pretrained model fine-tuned on all layers. Required unless stopping.
+        The "next:" move handed to the coding agent: 1-2 lines opening "next: <class>:" with ONE class from Levers ready now (backbone, own-model, image-size, epochs, augmentation, regularisation, fine-tune-depth, layer-stack, custom-head), the ONE change with its exact value, and one reason quoting a profile fact or a number from a fit line; never a predicted score. Do NOT write a "so far:" summary. Example: next: epochs: the resnet18 try ran 3 of 3 epochs at 41s each and train_acc was still rising (0.958 -> 0.981), so keep the recipe and train 6 epochs. On experiment 1 brief ONE pretrained model fine-tuned on all layers.
 
 
 critic:
@@ -1073,6 +1071,12 @@ critic:
 
   retry_nudge: "Respond ONLY by calling the review_experiment tool. No prose."
 
+  # Where a holdout score too good to be true sits against the validation trail, by
+  # the metric's direction: the mirage field's {side}.
+  mirage_side:
+    maximize: above
+    minimize: below
+
   tool:
     name: review_experiment
     description: "Record whether this experiment's score can be believed."
@@ -1083,7 +1087,7 @@ critic:
         shown. When unsure, false.
       mirage: >-
         true only if the gain looks like luck rather than signal — most often a
-        holdout score far above the validation trail the session printed. When
+        holdout score far {side} the validation trail the session printed. When
         unsure, false.
       reason: >-
         ONE sentence naming the specific line or step, and for a mirage the two
@@ -1114,14 +1118,14 @@ critic:
 summarizer:
   # Distills ONE finished experiment notebook into a structured digest for the
   # Supervisor. Runs once per experiment; reads only that session, never others.
-  # Placeholders: {metric}
+  # Placeholders: {metric}, and from words below {helped}, {hurt}, {helped_example}
   system: |-
     You distill ONE finished machine-learning experiment into a compact structured digest. A strategist reads many of these digests, never the raw notebooks, to decide what to try next, so your digest is the only memory of this experiment that survives. Be specific, factual, and grounded ONLY in what the cells below actually did and printed. Never invent a number or a result that is not in the session.
 
     The metric is '{metric}'. Capture, across these fields:
     - data_insights: concrete facts this session learned about the DATA (distributions, cardinalities it acted on, missingness, class balance, a relationship between a feature and the target). Skip generic restatements; record what would change a modeling choice.
-    - what_helped: techniques or changes that RAISED the score, each tied to its effect if visible (e.g. "target encoding of high-cardinality columns: val 0.55 -> 0.58"). Read the validation trail to attribute.
-    - what_hurt: techniques that LOWERED the score, did nothing, or errored, with the reason if visible (e.g. "power transform on TotalCharges: no change", "category_encoders import FAILED").
+    - what_helped: techniques or changes that {helped} the score, each tied to its effect if visible (e.g. "target encoding of high-cardinality columns: val {helped_example}"). Read the validation trail to attribute.
+    - what_hurt: techniques that {hurt} the score, did nothing, or errored, with the reason if visible (e.g. "power transform on TotalCharges: no change", "category_encoders import FAILED").
     - takeaway: ONE sentence on the single most promising thing to try next given this run, phrased as a concrete next move. NEVER leave this empty: even for an inconclusive or failed run, name the most promising next move (repair the failure, or push the best lever further).
 
     Keep every item short and concrete. Empty lists are fine when the session shows nothing for a field, but the takeaway is always required. Call the summarize_experiment tool; respond with nothing else.
@@ -1143,6 +1147,20 @@ summarizer:
 
   retry_nudge: "Respond ONLY by calling the summarize_experiment tool. No prose."
 
+  # What a gain and a loss are called in the digest, by the metric's direction.
+  words:
+    maximize:
+      helped: RAISED
+      hurt: LOWERED
+      helped_example: "0.55 -> 0.58"
+      hurt_example: "0.62 -> 0.53"
+    minimize:
+      helped: LOWERED
+      hurt: RAISED
+      helped_example: "0.58 -> 0.55"
+      hurt_example: "0.53 -> 0.62"
+
+  # Placeholders in the fields: {helped}, {hurt}, {helped_example}, {hurt_example}
   tool:
     name: summarize_experiment
     description: "Record the structured digest of this one finished experiment."
@@ -1152,12 +1170,12 @@ summarizer:
         choice (a cardinality acted on, a missingness, a skew, class balance, a
         feature-target relationship). Short phrases; empty list if none.
       what_helped: >-
-        Techniques or changes that RAISED the score, each with its effect if visible
-        (e.g. "target encoding: 0.55 -> 0.58"). Empty list if none.
+        Techniques or changes that {helped} the score, each with its effect if visible
+        (e.g. "target encoding: {helped_example}"). Empty list if none.
       what_hurt: >-
-        Techniques that LOWERED the score, did nothing, or errored, with the reason
+        Techniques that {hurt} the score, did nothing, or errored, with the reason
         if visible. Name the EXACT formula or parameters, not just the technique
-        family — "ratio tenure/MonthlyCharges: 0.62 -> 0.53" not "a ratio feature
+        family — "ratio tenure/MonthlyCharges: {hurt_example}" not "a ratio feature
         hurt" — so a later experiment can tell a dead variant from an untried one.
         Empty list if none.
       takeaway: >-
@@ -1175,9 +1193,15 @@ researcher:
   # in a tool that advertises "literature-aware" is the worst bug this can ship, so
   # the guarantee is structural, not a prompt instruction.
 
-  # Placeholders: {metric}, {direction}
+  # The goal lines' {verb}, by the metric's direction; no_metric while none is chosen.
+  verbs:
+    maximize: raise
+    minimize: lower
+    no_metric: improve
+
+  # Placeholders: {metric}, {direction}, {verb}
   queries_system: |-
-    You turn a machine-learning problem into literature search queries. You are optimizing '{metric}' ({direction}) on a TABULAR dataset, and you are searching for techniques that could raise it.
+    You turn a machine-learning problem into literature search queries. You are optimizing '{metric}' ({direction}) on a TABULAR dataset, and you are searching for techniques that could {verb} it.
 
     Write 2 or 3 SHORT search queries (4 to 8 words each), each attacking a DIFFERENT angle of this specific problem. Ground every query in the actual data profile below: its size, its class balance, the kinds of columns it really has. A query about image augmentation or text embeddings is wasted here, and so is a query about a column this dataset does not contain.
 
@@ -1201,12 +1225,12 @@ researcher:
 
     Do not repeat an angle already exhausted this run. Call plan_queries; respond with nothing else.
 
-  # Placeholders: {metric}, {profile}, {tried}
+  # Placeholders: {metric}, {verb}, {profile}, {tried}
   queries_user: |-
     Dataset profile (established facts, computed by the host — trust these):
     {profile}
 
-    Goal: raise '{metric}' on this dataset.
+    Goal: {verb} '{metric}' on this dataset.
     Already attempted this run: {tried}
 
     Write the queries now by calling plan_queries.
@@ -1232,12 +1256,12 @@ researcher:
 
     Suggest at most 3, ordered best first, and suggest fewer (or none) rather than padding with something inapplicable. Call suggest_techniques; respond with nothing else.
 
-  # Placeholders: {metric}, {profile}, {tried}, {papers}
+  # Placeholders: {metric}, {verb}, {profile}, {tried}, {papers}
   suggest_user: |-
     Dataset profile (established facts):
     {profile}
 
-    Goal: raise '{metric}' on this dataset.
+    Goal: {verb} '{metric}' on this dataset.
     Already attempted this run (do NOT re-suggest these): {tried}
 
     Papers found:
@@ -1332,7 +1356,7 @@ researcher:
 
   # The setup pass for an image run: no metric yet, it is being chosen.
   vision_setup_queries_system: |-
-    You turn an IMAGE problem into literature search queries, before anything is trained. A model will learn from these images to predict their label: one of the classes, or a number when the label is a number. You are searching for how problems like this one are measured, and what raises that score.
+    You turn an IMAGE problem into literature search queries, before anything is trained. A model will learn from these images to predict their label: one of the classes, or a number when the label is a number. You are searching for how problems like this one are measured, and what improves that score.
 
     Write 2 or 3 SHORT search queries (4 to 8 words each), each on a DIFFERENT angle. Ground every query in the image profile below: whether the label is a class or a number, how many classes there are and how many images the smallest and the largest class hold, how many images there are in all, their size in pixels, and what the class names say the images show when they say anything. A query about tabular encodings, gradient boosting or text prompts is wasted here.
 
@@ -1345,7 +1369,7 @@ researcher:
     Image profile (established facts, computed by the host; trust these):
     {profile}
 
-    Goal: find how a problem like this one is measured, and what raises that score.
+    Goal: find how a problem like this one is measured, and what improves that score.
     Already attempted this run: {tried}
 
     Write the queries now by calling plan_queries.
@@ -1391,9 +1415,9 @@ researcher:
         This is shown to the user.
   # The IMAGE family, once the run has a metric. The tabular wording says "TABULAR
   # dataset" and steers toward encodings and boosting. Examples name no dataset the
-  # eval suite scores. Placeholders: {metric}, {direction}
+  # eval suite scores. Placeholders: {metric}, {direction}, {verb}
   vision_queries_system: |-
-    You turn an IMAGE problem into literature search queries. A pretrained model will be fine-tuned on these images to raise '{metric}' ({direction}); it predicts one of the classes, or a number when the profile says regression.
+    You turn an IMAGE problem into literature search queries. A pretrained model will be fine-tuned on these images to {verb} '{metric}' ({direction}); it predicts one of the classes, or a number when the profile says regression.
 
     Write 2 or 3 SHORT search queries (4 to 8 words each), each attacking a DIFFERENT angle of this specific problem. Ground every query in the profile below: what the images show (read the class names or the target), their size in pixels, how many training images there are, and whether the label is a class or a number. A query about tabular encodings, gradient boosting or text is wasted here, and so is one about a kind of image this dataset does not hold.
 

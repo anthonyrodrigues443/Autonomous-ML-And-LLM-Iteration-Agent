@@ -34,6 +34,7 @@ from tests.unit.prompt_fixtures import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
     from pathlib import Path
 
     from iterate.core.spend import SpendLedger
@@ -1990,17 +1991,19 @@ def _budget_session(
     fail: Exception | None = None,
     stopped: str | None = None,
     call_usd: float = 1.0,
+    silent: Collection[str] = (),
 ) -> tuple[Any, TargetUnderTest, SpendLedger, InProcessKernel]:
     """A prompt session run in this process whose coder runs ``cells`` and then calls
     finish, against a model under test at $1 a call, weighed at ``call_usd`` before any
-    is counted. The host has opened a run capped at ``cap``, and stopped it for
-    ``stopped`` before the session; with ``counted`` False the kernel is not handed it."""
+    is counted, that never answers the records in ``silent``. The host has opened a run
+    capped at ``cap``, and stopped it for ``stopped`` before the session; with
+    ``counted`` False the kernel is not handed it."""
     dataset = comments(tmp_path)
     cache = tmp_path / "answers.db"
     ledger = open_ledger(cache, cap=cap, call_usd=call_usd)
     if stopped is not None:
         ledger.stop("tuning_budget", stopped)
-    under_test = TargetUnderTest(truth_of(dataset), fail=fail)
+    under_test = TargetUnderTest(truth_of(dataset), fail=fail, silent=silent)
     monkeypatch.setattr("iterate.llm.factory.build_client", lambda *a, **k: under_test)
     if counted:
         monkeypatch.setenv(TUNING_RUN_ENV, ledger.run)
@@ -2206,6 +2209,125 @@ def test_a_providers_spend_limit_ends_the_session_unscored_with_no_run_counted(
     assert len([c for c in out.cells if c.source == "agent"]) == 1
     assert not any(c.source == "fallback" for c in out.cells)
     assert under_test.calls == 1
+
+
+def test_a_session_whose_sample_missed_a_record_and_never_submitted_banks_its_floor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C1 on c23f0fe: the provider left a few of a rank's records unanswered, the same ones
+    each time they were asked, and a session that then ended with no predictions was
+    failed as the provider's. 1 record of 32 is not why: the floor is banked and scored."""
+    dataset = comments(tmp_path / "data")
+    silent = {str(dataset.train_features["text"].iloc[0])}
+    cells = ("rank(BASE)", "print(rank(BASE))")
+
+    out, under_test, _, kernel = _budget_session(
+        tmp_path, monkeypatch, cells, silent=silent, max_cells=len(cells)
+    )
+
+    ranked = "sample score 1.0000 for BASE on 31 records (1 the provider never answered)"
+    assert [c.stdout.startswith(ranked) for c in out.cells if c.source == "agent"] == [True] * 2
+    # 6 calls are the record's 3 tries, asked twice: the second rank asked it alone.
+    assert under_test.calls == 31 + 6 + 6
+    floor = [c for c in out.cells if c.source == "fallback"]
+    assert [c.stdout.split(" for ")[0] for c in floor] == [
+        "fallback banked the majority answer 'not toxic'"
+    ]
+    assert out.result.error is None
+    assert out.result.metrics is not None
+    assert out.result.metrics.primary_value == pytest.approx(
+        sum(str(label) == "not toxic" for label in dataset.test_target) / dataset.n_test
+    )
+    assert kernel.read_output(codegen.NO_REPLY_TXT) is None
+
+
+def test_a_session_the_provider_left_mostly_unanswered_is_still_not_scored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """20 of the sample's 32 records unanswered is past one in five: the provider is why
+    the session has no predictions, and no floor is banked in the prompts' place."""
+    dataset = comments(tmp_path / "data")
+    silent = {str(text) for text in dataset.train_features["text"].iloc[:20]}
+
+    out, _, _, _ = _budget_session(
+        tmp_path, monkeypatch, ("rank(BASE)",), silent=silent, max_cells=1
+    )
+
+    assert out.result.metrics is None
+    assert out.result.error == (
+        "not scored: the provider did not answer 20 of 32 records, each asked twice"
+    )
+    assert not any(c.source == "fallback" for c in out.cells)
+
+
+def test_a_floor_that_replays_a_submit_with_a_record_unanswered_is_scored_on_the_rest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The carried code's submit is held to the same line as any submit: 1 of the 8 held
+    out unanswered leaves it standing, scored on the other 7."""
+    dataset = comments(tmp_path / "data")
+    silent = {str(dataset.test_features["text"].iloc[0])}
+
+    out, _, _, kernel = _budget_session(
+        tmp_path,
+        monkeypatch,
+        ("print('looking')",),
+        silent=silent,
+        starting_code="submit(BASE)",
+        max_cells=1,
+    )
+
+    floor = [c for c in out.cells if c.source == "fallback"]
+    assert [c.code for c in floor] == ["submit(BASE)"]
+    assert out.result.error is None
+    assert out.result.metrics is not None
+    assert (out.result.metrics.primary_value, out.result.metrics.n_samples) == (1.0, 7)
+    assert json.loads(out.result.artifacts[codegen.PROMPT_JSON])["no_reply_rows"] == [0]
+    assert kernel.read_output(codegen.NO_REPLY_TXT) is None
+
+
+@pytest.mark.parametrize(
+    ("carried", "silent", "missed"),
+    [
+        ("answers = ask(BASE, X_train.head(3))\nsubmit(BASE)", 1, "1 of 3"),
+        (
+            "answers = ask(BASE, SAMPLE)\n"
+            "again = ask(BASE, SAMPLE[[a == NO_REPLY for a in answers]])\n"
+            "submit(BASE)",
+            1,
+            "1 of 1",
+        ),
+        ("rank(BASE)\nsubmit(BASE)", 8, "8 of 32"),
+    ],
+    ids=["three-rows", "asked-again-alone", "rank-past-the-line"],
+)
+def test_a_floor_whose_carried_submit_answered_every_record_is_scored_whatever_came_before(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, carried: str, silent: int, missed: str
+) -> None:
+    """A pass of the carried code left the note, and its submit then answered all 8 held
+    out. A finished submit stands in the floor as it does in the session; read whatever
+    the floor banked, the note failed it as the provider's."""
+    dataset = comments(tmp_path / "data")
+    texts = {str(text) for text in dataset.train_features["text"].iloc[:silent]}
+
+    out, _, _, kernel = _budget_session(
+        tmp_path,
+        monkeypatch,
+        ("print('looking')",),
+        silent=texts,
+        starting_code=carried,
+        max_cells=1,
+    )
+
+    floor = [c for c in out.cells if c.source == "fallback"]
+    assert [c.code for c in floor] == [carried]
+    assert kernel.read_output(codegen.NO_REPLY_TXT) == (
+        f"the provider did not answer {missed} records, each asked twice".encode()
+    )
+    assert out.result.error is None
+    assert out.result.metrics is not None
+    assert (out.result.metrics.primary_value, out.result.metrics.n_samples) == (1.0, 8)
+    assert json.loads(out.result.artifacts[codegen.PROMPT_JSON])["no_reply_rows"] == []
 
 
 class _ReadsKernel(_RouteKernel):

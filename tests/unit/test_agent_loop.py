@@ -273,12 +273,23 @@ def test_a_failing_summarizer_does_not_kill_the_run() -> None:
     assert result.best.digest is None
 
 
-def test_supervisor_stop_ends_the_loop_immediately() -> None:
-    sup = _FakeSupervisor([SupervisorDecision(True, "", "")])
-    result = _loop(sup, [], MaxIterations(5))
-    assert result.stopped_because == "supervisor"
+def test_a_stop_the_code_makes_ends_the_loop_at_once_under_its_own_reason() -> None:
+    mem = InMemoryMemory()
+    sup = _FakeSupervisor(
+        [SupervisorDecision(True, "over the serving budget", "", stopped_because="over_budget")]
+    )
+    result = _loop(sup, [], MaxIterations(5), memory=mem)
+    assert result.stopped_because == "over_budget"
     assert result.history == []
     assert result.best is None
+    assert mem._runs[result.run_id]["stopped_because"] == "over_budget"
+
+
+def test_a_stop_cannot_be_made_without_the_harness_naming_why() -> None:
+    with pytest.raises(ValueError, match="stopped_because"):
+        SupervisorDecision(True, "", "")
+    with pytest.raises(ValueError, match="stopped_because"):
+        SupervisorDecision(stop=True, title="t", brief="next: x")
 
 
 def _exp_with_cells(cells: list[Cell]) -> Experiment:
@@ -1120,15 +1131,41 @@ def test_the_budget_rounds_are_capped_apart_from_the_research_calls() -> None:
     assert [c["round"] for c in researcher.calls] == [1, 2]
 
 
-def test_the_models_own_stop_never_starts_a_round_trip() -> None:
+def test_a_stop_the_model_sends_never_starts_a_round_trip_or_ends_the_run() -> None:
+    """The model's plan_next has no stop field. One that sends stop=true and nothing else
+    anyway fails each iteration as a supervisor failure, after that one call, and patience
+    ends the run."""
+    from iterate.core.supervisor import Supervisor
+    from iterate.core.terminator import Composite, Patience
+    from iterate.schemas.llm import ChatResponse, ToolCall
+
+    class _OnlyStops:
+        calls = 0
+
+        def chat(self, messages: object, **kw: object) -> ChatResponse:
+            self.calls += 1
+            call = ToolCall(id=str(self.calls), name="plan_next", arguments={"stop": True})
+            return ChatResponse(model="m", tool_calls=[call])
+
     wall, _ = _linear_wall(20.0)
+    mem = InMemoryMemory()
+    client = _OnlyStops()
     researcher = _RoundTripResearcher(["efficientnet_b0"])
     result = _walled_loop(
-        _WalledSupervisor([SupervisorDecision(True, "", "")], wall), [], MaxIterations(5),
-        wall=wall, researcher=researcher,
+        Supervisor(client, metric="f1", wall=wall),  # type: ignore[arg-type]
+        [],
+        Composite(MaxIterations(5), Patience(3)),
+        wall=wall,
+        researcher=researcher,
+        memory=mem,
     )
-    assert result.stopped_because == "supervisor"
+    assert result.stopped_because == "patience"
+    assert result.history == []
     assert [c["round"] for c in researcher.calls] == [1]
+    assert client.calls == 3  # one per iteration: no retry loop inside an iteration
+    assert [
+        (f.iteration, f.current_model, f.error) for f in mem.proposer_failures("tabular-model")
+    ] == [(i, "supervisor", "plan_next returned no brief") for i in (1, 2, 3)]
 
 
 @pytest.mark.parametrize(

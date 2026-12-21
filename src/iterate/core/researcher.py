@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 from iterate.adapters.research import ArxivClient, OpenAlexClient, search_all
 from iterate.core import vision_levers as vl
+from iterate.core.scoring import direction as metric_direction
 from iterate.prompts import PROMPTS
 from iterate.schemas.llm import Message, ToolSpec
 from iterate.targets import layers as arch
@@ -237,6 +238,7 @@ class Researcher:
         self._client = client
         self._metric = metric
         self._direction = direction
+        self._verb = _goal_verb(metric)
         self._family = family
         self._sources: Sequence[PaperSource] = (
             sources
@@ -382,7 +384,7 @@ class Researcher:
 
     def _plan_queries(self, profile: str, tried: str) -> list[str]:
         # An image run with no metric yet is searching for how a problem like this one
-        # is measured; every other pass is searching for what raises a metric it has.
+        # is measured; every other pass is searching for what improves a metric it has.
         setup_pass = self._family == "vision" and not self._metric
         system = {"prompt": "prompt_queries_system", "vision": "vision_queries_system"}.get(
             self._family, "queries_system"
@@ -391,13 +393,13 @@ class Researcher:
             Message(
                 role="system",
                 content=_PROMPTS["vision_setup_queries_system" if setup_pass else system].format(
-                    metric=self._metric, direction=self._direction
+                    metric=self._metric, direction=self._direction, verb=self._verb
                 ),
             ),
             Message(
                 role="user",
                 content=_PROMPTS["setup_queries_user" if setup_pass else "queries_user"].format(
-                    metric=self._metric, profile=profile.strip(), tried=tried
+                    metric=self._metric, verb=self._verb, profile=profile.strip(), tried=tried
                 ),
             ),
         ]
@@ -419,7 +421,11 @@ class Researcher:
             Message(
                 role="user",
                 content=_PROMPTS["suggest_user"].format(
-                    metric=self._metric, profile=profile.strip(), tried=tried, papers=listing
+                    metric=self._metric,
+                    verb=self._verb,
+                    profile=profile.strip(),
+                    tried=tried,
+                    papers=listing,
                 ),
             ),
         ]
@@ -567,6 +573,14 @@ _NUMBER = re.compile(r"\d*\.\d+|\d+")
 _WIDTH_WORD = re.compile(r"filters|channels|units|neurons|feature maps|kernels|hidden", re.I)
 # The bracketed part of a layer, for taking a stack out of a suggestion that says more.
 _LAYER_CALL = re.compile(r"\b(conv|pool|dropout|linear)\s*\(\s*[\d.,\s]*\)", re.I)
+
+
+def _goal_verb(metric: str) -> str:
+    """raise or lower, as the metric's direction says; improve while no metric is chosen."""
+    try:
+        return str(_PROMPTS["verbs"][metric_direction(metric)])
+    except ValueError:
+        return str(_PROMPTS["verbs"]["no_metric"])
 
 
 def _stack_is_stated(technique: str, abstract: str) -> bool:

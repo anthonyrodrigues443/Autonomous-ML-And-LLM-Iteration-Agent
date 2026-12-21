@@ -14,7 +14,7 @@ from iterate import cli as cli_module
 from iterate.adapters.data import linking
 from iterate.cli import app
 from iterate.core.linker import Proposal
-from tests.unit.image_fixtures import class_tree, png, stub_image_run
+from tests.unit.image_fixtures import class_tree, png, stub_image_run, watch_install_and_link
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -363,6 +363,141 @@ def test_a_correction_goes_back_to_the_linker_and_a_yes_ends_it(
     assert sorted(q.name for q in (ws / "train").iterdir()) == ["x", "y"]
 
 
+def test_a_correction_to_labels_the_metric_cannot_score_is_said_and_a_yes_to_it_refused(
+    tmp_path: Path, fake_linker: type[_FakeLinker], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The plan on offer at the pause is two classes, which jaccard scores; the correction
+    makes it three. The refusal is said under the block that shows them, and the pause
+    asks again with no yes on offer. A yes to that plan is refused and the refusal said
+    again, and a no stops the run before torch or a file is touched."""
+    events = watch_install_and_link(monkeypatch)
+    root = _ambiguous(tmp_path / "birds")
+    fake_linker.script = ["species_code", "region"]
+    asked = _answers(monkeypatch, ["the label is region", "yes", "no"])
+    argv = ["run", "--data", str(root), "--metric", "jaccard", "--install"]
+    result = runner.invoke(app, argv)
+    assert result.exit_code == 1, result.output
+    assert asked == [
+        "yes to continue, no to stop, or say what to change",
+        "no to stop, or say what to change",
+        "no to stop, or say what to change",
+    ]
+    text = _plain(result.output)
+    refusal = "--metric jaccard cannot score a 3-class label"
+    assert text.index("target 'region'") < text.index(refusal)
+    assert text.count(refusal) == 2
+    assert len(fake_linker.calls) == 2
+    assert events == []
+    assert not _data_dir(tmp_path).exists()
+
+
+@pytest.mark.parametrize(
+    "answers",
+    [["the label is species_code", "yes"], ["yes", "the label is species_code", "yes"]],
+    ids=["corrected", "a-yes-first"],
+)
+def test_a_linker_plan_the_metric_cannot_score_can_be_corrected_at_the_pause(
+    tmp_path: Path,
+    fake_linker: type[_FakeLinker],
+    monkeypatch: pytest.MonkeyPatch,
+    loop_calls: list[dict[str, Any]],
+    answers: list[str],
+) -> None:
+    """The Linker's first pick is three regions, which jaccard cannot score. The refusal
+    is said under the block, the pause offers no yes until the labels can be scored, and
+    the person names the two-class column there, at once or after a yes it refused."""
+    events = watch_install_and_link(monkeypatch)
+    root = _ambiguous(tmp_path / "birds")
+    fake_linker.script = ["region", "species_code"]
+    asked = _answers(monkeypatch, answers)
+    argv = ["run", "--data", str(root), "--metric", "jaccard", "--install"]
+    result = runner.invoke(app, argv)
+    assert result.exit_code == 0, result.output
+    assert asked == ["no to stop, or say what to change"] * (len(answers) - 1) + [
+        "yes to continue, no to stop, or say what to change"
+    ]
+    assert len(fake_linker.calls) == 2
+    text = _plain(result.output)
+    said = text.index("--metric jaccard cannot score a 3-class label")
+    assert text.index("target 'region'") < said < text.index("target 'species_code'")
+    assert events == ["install True", "link"]
+    ws = next(p for p in _data_dir(tmp_path).iterdir() if p.name != "plans")
+    assert sorted(q.name for q in (ws / "train").iterdir()) == ["x", "y"]
+    assert len(loop_calls) == 1
+
+
+@pytest.mark.parametrize("terminal", [True, False], ids=["yes-at-a-terminal", "no-terminal"])
+def test_a_linker_plan_the_metric_cannot_score_is_refused_at_once_where_no_one_answers(
+    tmp_path: Path,
+    fake_linker: type[_FakeLinker],
+    monkeypatch: pytest.MonkeyPatch,
+    terminal: bool,
+) -> None:
+    """With --yes, or with no terminal to answer, nothing could correct the plan, so the
+    refusal is the run's last word, not a re-run with --yes that it would refuse too."""
+    events = watch_install_and_link(monkeypatch)
+    asked = _answers(monkeypatch, []) if terminal else []
+    root = _ambiguous(tmp_path / "birds")
+    fake_linker.script = ["region"]
+    argv = ["run", "--data", str(root), "--metric", "jaccard", "--install"]
+    result = runner.invoke(app, [*argv, "--yes"] if terminal else argv)
+    assert result.exit_code == 2, result.output
+    text = _plain(result.output)
+    assert "--metric jaccard cannot score a 3-class label" in text
+    assert "re-run with --yes" not in text
+    assert asked == []
+    assert len(fake_linker.calls) == 1
+    assert events == []
+    assert not _data_dir(tmp_path).exists()
+
+
+def test_a_drop_that_leaves_the_holdout_short_of_a_class_is_refused_before_the_install(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The holdout's two emu images are byte copies of training ones. A drop leaves it two
+    of the three classes: refused at once, since a plan the rules proved takes no
+    correction, before torch or a file is touched."""
+    events = watch_install_and_link(monkeypatch)
+    a = _class_tree(tmp_path / "train", per_class=5)
+    b = _class_tree(tmp_path / "test", per_class=2, seed=100)
+    for p in list((b / "emu").iterdir()):
+        p.unlink()
+    for i in range(2):
+        (b / "emu" / f"emu_twin_{i}.png").write_bytes((a / "emu" / f"emu_{i}.png").read_bytes())
+    asked = _answers(monkeypatch, ["drop", "yes"])
+    argv = ["run", "--train", str(a), "--holdout", str(b), "--metric", "accuracy", "--install"]
+    result = runner.invoke(app, argv)
+    assert result.exit_code == 2, result.output
+    assert len(asked) == 1
+    assert "drop to take the twins out of your holdout" in asked[0]
+    assert "the holdout holds 2 of the 3 training classes" in _plain(result.output)
+    assert events == []
+    assert not _data_dir(tmp_path).exists()
+
+
+def test_without_torch_and_without_install_the_linker_is_never_asked(
+    tmp_path: Path, fake_linker: type[_FakeLinker], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No torch and no --install is refused before a plan is made, so a folder the rules
+    cannot settle costs no Linker call for a run that cannot train."""
+    from iterate.adapters.compute import deps
+
+    asked: list[bool] = []
+    monkeypatch.setattr(deps, "installed", lambda: {"numpy": "2"})
+    monkeypatch.setattr(
+        deps, "ensure_torch", lambda *, consent: asked.append(consent) or "no torch"
+    )
+    root = _ambiguous(tmp_path / "birds")
+    fake_linker.script = ["species_code"]
+    result = runner.invoke(app, ["run", "--data", str(root), "--no-install", "--yes"])
+    assert result.exit_code == 2, result.output
+    assert asked == [False]
+    assert "no torch" in _plain(result.output)
+    assert fake_linker.built == 0
+    assert fake_linker.calls == []
+    assert not _data_dir(tmp_path).exists()
+
+
 def test_a_no_at_the_pause_writes_nothing(
     tmp_path: Path, fake_linker: type[_FakeLinker], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -582,8 +717,7 @@ def test_a_correction_reaches_only_the_folder_the_rules_refused(
     fake_linker.script = ["species_code", "region"]
     _answers(monkeypatch, ["for the holdout use region", "yes"])
     result = runner.invoke(app, ["run", "--train", str(a), "--holdout", str(b)])
-    # Two label columns that name different things: the link is the thing under test,
-    # and the run that follows it refuses labels no metric could score across the split.
+    # Two label columns that name different things: the link is the thing under test.
     assert "linked:" in _plain(result.output), result.output
     assert [c["root"].name for c in fake_linker.calls] == ["test", "test"]
     assert all(c["refusal"] for c in fake_linker.calls)
@@ -597,7 +731,11 @@ def test_a_correction_reaches_only_the_folder_the_rules_refused(
     fake_linker.script = ["species_code", "region"]
     _answers(monkeypatch, ["use region", "yes"])
     result = runner.invoke(app, ["run", "--train", str(a2), "--holdout", str(b2)])
-    assert "linked:" in _plain(result.output), result.output
+    # Three regions to train on and two labels in the holdout: refused under the block
+    # that shows them, before the link.
+    text = _plain(result.output)
+    assert "the holdout holds 2 of the 3 training classes" in text, result.output
+    assert "linked:" not in text
     assert [c["root"].name for c in fake_linker.calls] == ["train2", "train2"]
 
 
@@ -1204,9 +1342,14 @@ def test_a_copy_command_prints_on_a_line_of_its_own_that_pastes(tmp_path: Path) 
     subprocess.run(command, shell=True, check=True)
     copy = f"{root.resolve()}-copy"
     linked = runner.invoke(app, ["run", "--data", copy, "--yes"])
-    # The copied 'fox' holds the dog images byte for byte, so the split that follows
-    # the link leaves a holdout short of a class; the copy and the link are the point.
-    assert "linked:" in _plain(linked.output), linked.output
+    # The copied 'fox' holds the dog images byte for byte, so the split leaves a holdout
+    # short of a class, refused before the link copies a file; that the copy reads as a
+    # folder of four classes is the point.
+    text = _plain(linked.output)
+    assert "labels: the folder names (4 classes)" in text, linked.output
+    assert "the holdout holds 2 of the 4 training classes" in text
+    assert "linked:" not in text
+    assert not any(line.startswith("cp ") for line in linked.output.splitlines())
 
 
 def test_a_link_that_leads_nowhere_is_a_refusal_not_a_traceback(tmp_path: Path) -> None:

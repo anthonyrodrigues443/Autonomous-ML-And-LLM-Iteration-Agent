@@ -45,8 +45,9 @@ class RunResult:
     history: list[Experiment]
     best: Experiment | None
     # "max_iterations" | "patience" | "plateau" | "deadline" | "baseline_failed" |
-    # "supervisor" | "over_budget" | "tuning_budget" | "provider_spend_limit" |
-    # "stopped-by-user" | "interrupted"
+    # "over_budget" | "tuning_budget" | "provider_spend_limit" | "stopped-by-user" |
+    # "interrupted". An older run in memory may read "supervisor", from when the
+    # Supervisor's model could end a run.
     stopped_because: str
     run_id: str = ""  # the Memory run id; "" when the baseline failed before a run started
 

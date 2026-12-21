@@ -32,7 +32,7 @@ from iterate.llm.claude_models import forced_tool_refused
 from iterate.schemas.llm import Message, ToolSpec
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Mapping, Sequence
     from pathlib import Path
 
     from iterate.core.call_settings import CallSettings
@@ -57,6 +57,10 @@ _DEFAULT_RETRIES = 2
 
 _ANSWER_MAX_TOKENS = 64
 _FREE_TEXT_MAX_TOKENS = 512
+# A free-text answer's cap: its longest training answer at one token a byte, this many
+# times over, and room for the answer tool's call around it.
+_FREE_TEXT_SAFETY = 2
+_TOOL_CALL_ROOM = 32
 # Long enough for a rate limit's minute or a short outage to pass.
 _SECOND_ASK_WAIT = 30.0
 
@@ -605,6 +609,45 @@ def _answer_cap(
     return _ANSWER_MAX_TOKENS if labels or numeric_range else _FREE_TEXT_MAX_TOKENS
 
 
+@dataclass(frozen=True)
+class FreeTextCap:
+    """The tokens a free-text answer may take, and the longest training answer they were
+    sized from: its characters, and its bytes as `answer_bytes` counts them."""
+
+    tokens: int
+    longest_chars: int
+    longest_bytes: int
+
+    @property
+    def at_ceiling(self) -> bool:
+        """Whether the longest answer asks for more than the 512 a free-text answer gets."""
+        return _FREE_TEXT_SAFETY * self.longest_bytes + _TOOL_CALL_ROOM > self.tokens
+
+
+def cap_from_answers(answers: Iterable[object]) -> FreeTextCap:
+    """The cap for a free-text answer, from the training answers alone: twice the
+    longest, as `answer_bytes` counts it, and 32 tokens for the answer tool's call
+    around it, at least the 64 a label gets and at most 512. With no answer, 512."""
+    longest = max((str(answer) for answer in answers), key=answer_bytes, default=None)
+    if longest is None:
+        return FreeTextCap(_FREE_TEXT_MAX_TOKENS, 0, 0)
+    size = answer_bytes(longest)
+    sized = _FREE_TEXT_SAFETY * size + _TOOL_CALL_ROOM
+    return FreeTextCap(
+        min(_FREE_TEXT_MAX_TOKENS, max(_ANSWER_MAX_TOKENS, sized)), len(longest), size
+    )
+
+
+def answer_bytes(answer: str) -> int:
+    """The bytes of ``answer`` written as a JSON string, quotes included, with every
+    character outside ASCII as an escape: never fewer than the tokens the answer takes,
+    as the answer tool's argument or as plain text, on a tokenizer whose every token
+    holds at least a byte, as byte-level and byte-fallback ones do. An escape is longer
+    than its character's UTF-8 bytes, so the count holds whether a model writes such a
+    character as itself or as its escape."""
+    return len(json.dumps(answer))
+
+
 def _tool_for(
     labels: Sequence[str] | None,
     numeric_range: tuple[float | None, float | None] | None,
@@ -636,10 +679,12 @@ def _one(
     included: each was billed. With no ``settings`` the request is Day 7's.
 
     A refusal is not asked again: resent, it is refused again, and billed again. Nor is
-    a reply the cap cut where the model thought or was left to call the answer tool
-    itself, which the same cap cuts again, on any wire, or a 400 that names a field
-    iterate sent (a temperature, an effort, a forced answer tool): the request as sent
-    is refused the same on every try, and the probe settles it in one more call.
+    a reply the cap cut where the model thought, or, with ``settings``, was left to call
+    the answer tool itself or was asked for free text: the same cap cuts it again, on
+    any wire. Nor is a 400 that names a field iterate sent (a temperature, an effort, a
+    forced answer tool): the request as sent is refused the same on every try, and the
+    probe settles it in one more call. A label or a number cut at a forced tool is
+    asked again, as on Day 7.
     """
     messages = [
         Message(role="system", content=prompt.system),
@@ -724,8 +769,9 @@ def _one(
         # Read from the count where the reply gives one, else from thinking it returned
         # as text, which Groq's count may leave at 0.
         thought = reply.usage.thinking_tokens > 0 or reply.thought
+        free_text = not labels and not numeric_range
         if reply.finish_reason in _CUT and (
-            thought or (settings is not None and settings.tool == "auto")
+            thought or (settings is not None and (settings.tool == "auto" or free_text))
         ):
             return _Asked(
                 UNPARSEABLE,
@@ -1295,13 +1341,16 @@ __all__ = [
     "UNPARSEABLE",
     "AnswerCache",
     "AskStats",
+    "FreeTextCap",
     "NoReplyError",
     "PassTooBig",
     "ProviderSpendLimit",
     "TuningBudgetSpent",
+    "answer_bytes",
     "answer_tool",
     "ask",
     "call_key_for",
+    "cap_from_answers",
     "coerce",
     "make_ask",
     "refused_field",

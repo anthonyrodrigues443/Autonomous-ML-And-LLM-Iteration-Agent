@@ -3,7 +3,8 @@
 It reads the full run history (what was tried, the components used, the scores),
 COMPRESSES it into a short summary, and hands the coding agent a brief for the next
 experiment: 1-2 lines of "what's been learned so far" plus a specific strategy to
-try. It can also decide to stop.
+try. Its model has no say in when the run ends: patience, the iteration cap, --until,
+the budgets and the user decide that.
 
 For now the Supervisor is a single LLM that does this via its own tool
 (`plan_next`); the summarization work is a natural candidate to graduate into a
@@ -55,8 +56,11 @@ COMPARED_ON_COMMON = "compared_on_common_records"
 
 @dataclass(frozen=True)
 class SupervisorDecision:
-    """What to do next: stop, or run an experiment described by ``brief``."""
+    """What to do next: run the experiment ``brief`` describes, or stop for a reason the
+    harness names in ``stopped_because``."""
 
+    # Only the harness sets it, and never from the model's reply: the model's plan_next
+    # has no stop field, and a "stop" it sends anyway is not read.
     stop: bool
     title: str  # short label for the leaderboard
     brief: str  # the instruction handed to the coding agent (summary + strategy)
@@ -65,12 +69,18 @@ class SupervisorDecision:
     # before the next decide(); neither records a score or spends patience.
     want_research: bool = False
     want_inspect: bool = False
-    # Set by the harness, never read from the model's reply: "over_budget" when the
-    # serving budget took every open entry off the line and no model was asked.
+    # Set by the harness, never read from the model's reply, and on every stop:
+    # "over_budget" when the serving budget took every open entry off the line and no
+    # model was asked, "stopped-by-user" when the user stopped the run while the loop
+    # dealt with that empty line.
     stopped_because: str = ""
     # The earlier runs the model asked to read, by the ids the index shows. A reply that
     # names some is returned before any guard: the loop reads them and asks again.
     read_runs: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.stop and not self.stopped_because:
+            raise ValueError("a stop names the harness's reason in stopped_because")
 
 
 def _build_tool(family: str = "tabular", *, read_runs: bool = False) -> ToolSpec:
@@ -94,12 +104,11 @@ def _plan_tool(family: str) -> ToolSpec:
             parameters={
                 "type": "object",
                 "properties": {
-                    "stop": {"type": "boolean", "description": fields["stop"]},
                     "title": {"type": "string", "description": fields["title"]},
                     "brief": {"type": "string", "description": fields["brief"]},
                     "want_research": {"type": "boolean", "description": fields["want_research"]},
                 },
-                "required": ["stop", "brief"],
+                "required": ["brief"],
             },
         )
     tool = _PROMPTS["tool"]
@@ -110,7 +119,6 @@ def _plan_tool(family: str) -> ToolSpec:
         parameters={
             "type": "object",
             "properties": {
-                "stop": {"type": "boolean", "description": fields["stop"]},
                 "title": {"type": "string", "description": fields["title"]},
                 "brief": {"type": "string", "description": fields["brief"]},
                 "want_research": {
@@ -122,7 +130,7 @@ def _plan_tool(family: str) -> ToolSpec:
                     "description": fields["want_inspect"],
                 },
             },
-            "required": ["stop", "brief"],
+            "required": ["brief"],
         },
     )
 
@@ -344,8 +352,8 @@ class Supervisor:
                     max_tokens=self._max_tokens,
                 )
             except Exception as exc:  # the backend is an I/O boundary; never fatal here
-                # A backend reject (e.g. groq's tool_use_failed when a weak model emits
-                # `stop` as the string "false") must NOT crash the whole run: nudge a
+                # A backend reject (e.g. groq's tool_use_failed when a weak model emits a
+                # boolean as the string "false") must NOT crash the whole run: nudge a
                 # well-formed retry, and if it never lands, fall through to a graceful
                 # SupervisorError that the agent loop records as a proposer failure.
                 detail = f"backend error: {type(exc).__name__}: {exc}"
@@ -356,7 +364,7 @@ class Supervisor:
                 decision = _to_decision(call.arguments, read_runs=offers_reads)
                 if decision.read_runs:
                     return decision
-                if decision.stop or (not history and not vision):
+                if not history and not vision:
                     return decision  # experiment 1 has no so-far slot to ground
                 # Guards, in order. One corrective retry per violation; a second
                 # violation, or a spent budget, gets a deterministic fallback brief
@@ -527,8 +535,8 @@ class Supervisor:
                         dead_ends="" if vision else _dead_ends(history, carried_best),
                         family=self._family,
                     ),
-                    # Tabular and prompt runs keep reading the asks from a stopping or
-                    # first decision only, as they did before images arrived.
+                    # Tabular and prompt runs keep reading the asks from a first decision
+                    # only, as they did before images arrived.
                     want_research=wants_research if vision else False,
                 )
             detail = "model replied without calling plan_next"
@@ -1374,9 +1382,9 @@ def _carried_threshold(code: str) -> str | None:
 
 
 def _coerce_bool(value: Any) -> bool:
-    """A weak model often emits `stop` as the STRING "false"/"true" rather than a JSON
-    boolean. `bool("false")` is True — the dangerous default that would silently STOP a
-    run — so coerce textual booleans by meaning, not truthiness."""
+    """A weak model often emits a boolean field as the STRING "false"/"true" rather than
+    a JSON boolean. `bool("false")` is True, so coerce textual booleans by meaning, not
+    truthiness."""
     if isinstance(value, bool):
         return value
     if isinstance(value, str):
@@ -1385,14 +1393,15 @@ def _coerce_bool(value: Any) -> bool:
 
 
 def _to_decision(args: dict[str, Any], *, read_runs: bool = False) -> SupervisorDecision:
-    stop = _coerce_bool(args.get("stop"))
+    # A "stop" the model still sends (habit, or a reply recorded before the field went) is
+    # never read: only the harness ends a run, so a reply without a brief is malformed.
     brief = str(args.get("brief") or "").strip()
     title = str(args.get("title") or "").strip() or (brief[:60] or "experiment")
     asked = _run_ids(args.get("read_runs")) if read_runs else ()
-    if not stop and not brief and not asked:
-        raise SupervisorError("plan_next returned neither stop nor a brief")
+    if not brief and not asked:
+        raise SupervisorError("plan_next returned no brief")
     return SupervisorDecision(
-        stop=stop,
+        stop=False,
         title=title,
         brief=brief,
         want_research=_coerce_bool(args.get("want_research")),

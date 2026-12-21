@@ -71,6 +71,7 @@ if TYPE_CHECKING:
     )
     from iterate.core.orchestrator import RunResult
     from iterate.core.prices import InUse
+    from iterate.core.prompt_runtime import FreeTextCap
     from iterate.core.prompting import Prompt
     from iterate.core.serving import Priced, ProbeTokens, Wall
     from iterate.core.spend import SpendLedger
@@ -802,6 +803,52 @@ def _labels_as_holds(frames: LinkedFrames, labels_as: str | None) -> None:
             raise linking.LinkError(str(exc)) from exc
 
 
+def _unscorable(
+    both: Sides,
+    plan_: LinkPlan,
+    *,
+    labels_as: str | None,
+    metric: str | None,
+    average: str | None,
+) -> str | None:
+    """Why ``metric`` and ``average`` cannot score these labels, or None: the label checks
+    the run makes after the link, made on the rows the link would write, read back as the
+    run reads train.csv, so they answer before torch is installed or a file is copied.
+    Rows the loader itself would refuse are left to it."""
+    import io
+    import logging
+
+    import pandas as pd
+
+    from iterate.adapters.data import tabular
+    from iterate.core import setup as run_setup_mod
+    from iterate.core.scoring import task_for_metric
+
+    def read_back(frame: pd.DataFrame) -> pd.DataFrame:
+        return pd.read_csv(io.StringIO(frame[["image", "label"]].to_csv(index=False)))
+
+    holdout = both.frames.holdout
+    assert holdout is not None  # sides
+    # Logging is not set up yet, so a loader warning here would print raw; the run's own
+    # load says it once it is.
+    quiet = logging.getLogger(tabular.__name__)
+    was = quiet.disabled
+    quiet.disabled = True
+    try:
+        dataset = tabular.dataset_from_frames(
+            read_back(both.frames.train),
+            read_back(holdout),
+            "label",
+            task=task_for_metric(metric) if metric is not None else plan_.task,
+            labels_as=labels_as,
+        )
+    except ValueError:
+        return None
+    finally:
+        quiet.disabled = was
+    return run_setup_mod.refuse_labels(dataset, metric=metric, average=average)
+
+
 def _combined(
     plans: list[LinkPlan], inventories: list[Inventory], labels_as: str | None = None
 ) -> tuple[LinkedFrames, LinkPlan]:
@@ -884,6 +931,9 @@ def _link_folder(
     yes: bool,
     make_linker: Callable[[], Linker],
     labels_as: str | None = None,
+    metric: str | None = None,
+    average: str | None = None,
+    before_copy: Callable[[], None] | None = None,
 ) -> Any:
     """Link a folder of images to its labels before the run: rules first, a plan
     remembered from an earlier yes, the Linker where the rules could only say "one
@@ -893,7 +943,10 @@ def _link_folder(
     in plain English, `MAX_ROUNDS` corrections at most. Nothing the Linker says is
     shown before it was measured. With ``labels_as`` the block, the split and the
     checks read whole-number labels as it says, and labels it cannot name are refused
-    before the block. Returns the workspace."""
+    before the block. Labels ``metric`` and ``average`` cannot score are checked under
+    the block whenever its rows change: refused at once where nothing said at the pause
+    could change them, and otherwise said there, with a yes to them refused.
+    ``before_copy`` runs last before the copy. Returns the workspace."""
     from iterate.adapters.data import linking, monitor, workspace
     from iterate.core.linker import MAX_ROUNDS
 
@@ -974,6 +1027,8 @@ def _link_folder(
                     "training image, as before[/dim]"
                 )
     report: DataReport | None = None
+    checked: Sides | None = None
+    unscorable: str | None = None
     rounds = 0
     notes: list[str] = []
     while True:
@@ -999,6 +1054,18 @@ def _link_folder(
                 "[dim]remembered from an earlier yes; delete "
                 f"{escape(str(workspace.plan_path(sources, out=out_root)))} to link afresh[/dim]"
             )
+        if both is not checked:
+            unscorable = (
+                None
+                if both is None
+                else _unscorable(both, shown, labels_as=labels_as, metric=metric, average=average)
+            )
+            checked = both
+        if unscorable is not None:
+            if yes or recalled or not any(refusals) or not _stdin_owns_tty():
+                # Nothing said at the pause could change these labels.
+                raise typer.BadParameter(unscorable)
+            console.print(f"[dim]{escape(unscorable)}[/dim]")
         if both is None and (recalled or not any(refusals)):
             # Nothing a person could say here would change the split; only the data can.
             raise typer.BadParameter(refused_split)
@@ -1028,12 +1095,11 @@ def _link_folder(
             twins = next(
                 (f for f in report.findings if f.check == "twins" and f.severity == "warn"), None
             )
-        ask = "yes to continue, no to stop, or say what to change"
+        ask = "no to stop, or say what to change"
         if twins is not None:
-            ask = (
-                "yes to continue, no to stop, drop to take the twins out of your holdout, or say "
-                "what to change"
-            )
+            ask = "no to stop, drop to take the twins out of your holdout, or say what to change"
+        if unscorable is None:
+            ask = "yes to continue, " + ask
         answer = ""
         while not answer:
             answer = typer.prompt(ask, default="", show_default=False).strip()
@@ -1043,6 +1109,10 @@ def _link_folder(
         if word in ("y", "yes"):
             if both is None:
                 raise typer.BadParameter(refused_split)
+            if unscorable is not None:
+                # Refused, and said again above the next question: a correction can still
+                # name labels the metric scores.
+                continue
             break
         if word in ("n", "no"):
             raise typer.Exit(code=1)
@@ -1097,6 +1167,8 @@ def _link_folder(
 
     assert both is not None  # every break above has a split
     assert report is not None
+    if before_copy is not None:
+        before_copy()
     try:
         ws = workspace.write(shown, frames, sources=sources, out=out_root, both=both)
     except linking.LinkError as exc:
@@ -1291,12 +1363,17 @@ def run(
         "--target-max-tokens",
         min=1,
         help="Prompt runs only: the most the model under test may write for one record, "
-        "its thinking included. Default 64 for a label or a number and 512 for free text, "
-        "or 512 and 2,048 where the model is left to call the answer tool itself, as a "
-        "model that thinks first is; in the settings search, each level's own room: 512 at "
-        "low, 1,024 at medium, 2,048 at high and 4,096 above, four times each for free "
-        "text. Checked by the probe call before the run. Pins it, out of the settings "
-        "search: every setting it tries is sent with this room.",
+        "its thinking included. Default 64 for a label or a number; for free text, twice "
+        "the longest training answer at a token a byte, written as a JSON string (quotes "
+        "included, every character outside ASCII escaped), plus 32, between 64 and 512. "
+        "Where the model is left to call the answer tool itself, as a model that thinks "
+        "first is, 512 for a label or a number, and for free text 2,048 less what its sized "
+        "answer saves under 512, so its room to think stays; in the settings search, each "
+        "level's own room: 512 at low, 1,024 at medium, 2,048 at high and 4,096 above, and "
+        "for free text four times each, less the same saving. Checked by the probe call "
+        "before the run: a free-text answer it finds cut where the sizing saved room is "
+        "asked again with the rooms from before the saving, and the run goes on with them. "
+        "Pins it, out of the settings search: every setting it tries is sent with this room.",
     ),
     target_effort: str | None = typer.Option(
         None,
@@ -1680,7 +1757,7 @@ def run(
     # Rules alone where they can prove it; the Linker only where they could not,
     # so a rules-only folder never builds a client and needs no key.
     if folders:
-        _ensure_torch(install)
+        _refuse_without_torch(install)
 
         from iterate.core.linker import Linker
 
@@ -1704,6 +1781,9 @@ def run(
             yes=yes,
             make_linker=_make_linker,
             labels_as=labels_as,
+            metric=metric,
+            average=average,
+            before_copy=lambda: _ensure_torch(install),
         )
         # The linker's plan decided the task; re-reading numbered class folders as a
         # frame would lose it.
@@ -1875,6 +1955,8 @@ def run(
                 "--providers"
             )
         _dim(_settings_line(asking))
+        if (said_cap := _cap_line(asking)) is not None:
+            _dim(said_cap)
     wall = _build_wall(
         family=wall_family,
         budget=serving_budget,
@@ -2038,6 +2120,8 @@ def run(
             )
             console.print(f"[dim]{escape(_under_test_line(settled))}[/dim]")
             _dim(_settings_line(asking))
+            if (said_cap := _cap_line(asking)) is not None:
+                _dim(said_cap)
         else:
             assert asking is not None
             assert tuning_plan is not None
@@ -2063,6 +2147,8 @@ def run(
             probe_seconds = time.monotonic() - began
         if probe.settings is not None:
             asking = dataclasses.replace(asking, settings=probe.settings)
+        if probe.think_cap is not None:
+            asking = dataclasses.replace(asking, think_cap=probe.think_cap)
         if free_screen is None and target_effort is None:
             pinned = _search_pinned(
                 asking,
@@ -3532,6 +3618,15 @@ def _ensure_anthropic(consent: bool) -> None:
     console.print("[dim]installs: Anthropic's library is in[/dim]")
 
 
+def _refuse_without_torch(consent: bool) -> None:
+    """Refuses at once when torch is missing and the run may not install it; with
+    consent the install waits until a folder's labels are known to fit the metric."""
+    from iterate.adapters.compute import deps
+
+    if not consent and not set(deps.installed()) >= deps.FROZEN:
+        _ensure_torch(consent)
+
+
 def _ensure_torch(consent: bool) -> None:
     from iterate.adapters.compute import deps
 
@@ -4356,6 +4451,25 @@ def _screen_thinking(free: _FreeScreen) -> None:
             seat.thinking = _Thinking(found, f"{seat.name} ({call_settings.label(found)})")
 
 
+def _widen_thinking(seat: _Seat) -> None:
+    """Its thinking entrant, not probed yet, given its level's room again from the seat's
+    room to think, which a probe asked again after a cut widened, as the settings search
+    gives every other level."""
+    from iterate.core import call_settings
+
+    thinking, asking = seat.thinking, seat.asking
+    if thinking is None or thinking.setting is not None:
+        return
+    room = call_settings.level_cap(
+        call_settings.level_of(thinking.settings),
+        rules=asking.rules,
+        asked=asking.asked,
+        think_cap=asking.think_cap,
+    )
+    if room is not None:
+        thinking.settings = dataclasses.replace(thinking.settings, max_tokens=room)
+
+
 def _thinking_in(seat: _Seat) -> bool:
     """A model whose thinking entrant is still in."""
     return seat.thinking is not None and seat.thinking.left_out is None
@@ -4842,10 +4956,11 @@ def _screen_paid(
 ) -> _Chosen:
     """The paid part: the run's ledger opens with every candidate's own price, each is
     probed at its own settings, a probe cut at the default cap asked again with room to
-    think, and the tuning budget held again at what the probes measured. More than one
-    model left is screened, the serving budget held at each entrant's first pass, and the
-    one chosen is the best the tuning budget can still carry through its baseline and
-    first experiment."""
+    think (a free-text one cut at its sized room, with the rooms it had before, its
+    thinking entrant's among them), and the tuning budget held again at what the probes
+    measured. More than one model left is screened, the serving budget held at each
+    entrant's first pass, and the one chosen is the best the tuning budget can still
+    carry through its baseline and first experiment."""
     from iterate.core import call_settings, candidates, tuning
     from iterate.core.prompt_runtime import TuningBudgetSpent
     from iterate.llm import factory
@@ -4871,20 +4986,14 @@ def _screen_paid(
     for seat in probed:
         began = time.monotonic()
         verdict = _probe_seat(seat, sample, cache_path=cache_path, run=run, ledger=ledger)
-        if (
-            verdict.cut
-            and max_tokens is None
-            and seat.asking.settings.max_tokens < call_settings.THINK_CAP
-        ):
-            room = call_settings.THINK_CAP
+        cut_at = _probed_at(seat.asking, verdict)
+        if verdict.cut and max_tokens is None and (room := _room_after_cut(cut_at)) is not None:
             _dim(
-                f"probe of {seat.name}: it wrote all {seat.asking.settings.max_tokens} tokens "
+                f"probe of {seat.name}: it wrote all {cut_at.settings.max_tokens:,} tokens "
                 f"an answer is allowed, so it is asked again with room for {room:,}"
             )
-            seat.asking = dataclasses.replace(
-                seat.asking,
-                settings=dataclasses.replace(seat.asking.settings, max_tokens=room),
-            )
+            seat.asking = _widened(cut_at, room)
+            _widen_thinking(seat)
             began = time.monotonic()
             verdict = _probe_seat(seat, sample, cache_path=cache_path, run=run, ledger=ledger)
         seat.probe_seconds = time.monotonic() - began
@@ -8728,6 +8837,35 @@ def _settings_line(asking: _Asking) -> str:
     return line
 
 
+def _cap_line(asking: _Asking) -> str | None:
+    """What a free-text answer may take, sized from the training answers, e.g. 'free-text
+    answers capped at 86 tokens, sized from the longest training answer (25 characters)';
+    None for a label or a number, or a room --target-max-tokens pins."""
+    from iterate.core import call_settings
+
+    sized, room = asking.sized, asking.settings.max_tokens
+    if sized is None or asking.asked.max_tokens is not None:
+        return None
+    longest = f"the longest training answer ({sized.longest_chars:,} characters)"
+    why = (
+        f"the most a free-text answer gets, for {longest}"
+        if sized.at_ceiling
+        else f"sized from {longest}"
+    )
+    part = f"{sized.tokens:,}{',' if sized.at_ceiling else ''} {why}"
+    if room <= sized.tokens:
+        return f"free-text answers capped at {room:,} tokens, {why}"
+    if call_settings.thinks(asking.settings) or asking.settings.tool == "auto":
+        return (
+            f"free-text answers capped at {room:,} tokens: {part} and {room - sized.tokens:,} "
+            "to think or write first"
+        )
+    return (
+        f"free-text answers allowed {room:,} tokens: the probe needed more than the "
+        f"{sized.tokens:,} sized from {longest}"
+    )
+
+
 def _build_prompt_target(
     dataset: Any,
     *,
@@ -9273,12 +9411,25 @@ class _Asking:
     think_cap: int
     # Why the model's own page, which says how it thinks, could not be read.
     unread: str | None = None
+    # A free-text run's answer cap, sized from its training answers.
+    sized: FreeTextCap | None = None
 
     @property
     def tool(self) -> ToolSpec:
         from iterate.core.prompt_runtime import _tool_for
 
         return _tool_for(self.labels, self.numeric, strict=self.settings.strict)
+
+    @property
+    def answer_cap(self) -> int:
+        """The room a forced answer gets: the sized cap of a free-text run, else the cap
+        the labels give."""
+        return self.sized.tokens if self.sized is not None else self.default_cap
+
+    @property
+    def saved(self) -> int:
+        """The tokens the sized cap takes off the room a record had before it was sized."""
+        return self.default_cap - self.answer_cap
 
 
 @dataclass(frozen=True)
@@ -9299,7 +9450,9 @@ class _Probe:
     model that refused the forced answer tool is asked with tool_choice auto and a
     strict tool. ``tokens`` are its call's (in, out), where the reply said. ``served`` is
     what the chosen setting's first pass averaged a record, where the model screen or the
-    settings search asked one: the baseline's serving check reads it, not this probe."""
+    settings search asked one: the baseline's serving check reads it, not this probe.
+    ``think_cap`` is the room a shape with tool_choice auto had at the probe: a free-text
+    probe asked again after its sized cap cut it goes on with the room from before."""
 
     answer: AnswerSize
     in_factor: float
@@ -9311,6 +9464,7 @@ class _Probe:
     requests_left: int | None = None
     served: ProbeTokens | None = None
     calls_at: int | None = None
+    think_cap: int | None = None
 
 
 def _draw_sample(dataset: Any, *, metric: str | None) -> _Sample:
@@ -9406,19 +9560,25 @@ def _asking_for(
     from iterate.core.scoring import task_for_metric
     from iterate.llm import factory
     from iterate.llm.openai_responses import MIN_OUTPUT_TOKENS
-    from iterate.targets.prompt import label_set, numeric_range
+    from iterate.targets.prompt import free_text_cap, label_set, numeric_range
 
     kind = task_for_metric(metric) if metric is not None else dataset.task
     # The target that is built below says so when a label set is too large to send.
     labels = label_set(dataset, warn=False) if kind == "classification" else None
     numeric = numeric_range(dataset) if kind == "regression" else None
     default_cap = _answer_cap(labels, numeric)
-    think_cap = call_settings.THINK_CAP if labels or numeric else call_settings.THINK_CAP_FREE_TEXT
+    sized = None if labels or numeric else free_text_cap(dataset)
+    answer_cap = sized.tokens if sized is not None else default_cap
+    think_cap = (
+        call_settings.THINK_CAP_FREE_TEXT - (default_cap - answer_cap)
+        if sized is not None
+        else call_settings.THINK_CAP
+    )
     asked = call_settings.AskedSettings(max_tokens=max_tokens, effort=effort)
     provider = factory.provider_name(backend, under_test.base_url)
     if rules is None:
         rules = call_settings.rules_for_run(provider, model, card=card, thinks=thinks)
-    settings = call_settings.resolve(asked, rules, default_cap=default_cap, think_cap=think_cap)
+    settings = call_settings.resolve(asked, rules, default_cap=answer_cap, think_cap=think_cap)
     if factory.responses_wire(provider, settings) and settings.max_tokens < MIN_OUTPUT_TOKENS:
         raise call_settings.SettingsRefused(
             f"--target-max-tokens {settings.max_tokens}: OpenAI's Responses API takes "
@@ -9442,6 +9602,7 @@ def _asking_for(
         rules=rules,
         asked=asked,
         think_cap=think_cap,
+        sized=sized,
     )
 
 
@@ -9671,7 +9832,7 @@ def _settled_refusal(asking: _Asking, setting: str) -> tuple[CallSettings, str]:
         higher = resolve(
             dataclasses.replace(asking.asked, effort=taken[0]),
             rules,
-            default_cap=asking.default_cap,
+            default_cap=asking.answer_cap,
             think_cap=asking.think_cap,
         )
         if settings.temperature is None:
@@ -9699,7 +9860,9 @@ def _probe_target(
     session's first rank finds it and counted in the run's spend, on every provider. It
     shows the model can answer inside the cap, and measures the call the estimate is
     sized from. Refused, saying what it cost, when it got no usable answer or the
-    answer took the whole cap.
+    answer took the whole cap, except that a free-text answer cut at the cap sized from
+    the training answers is asked once more with the room it had before, and the run
+    goes on with that room.
 
     A Claude model that answers a forced answer tool with Anthropic's free 400 is asked
     once more with tool_choice auto and a strict tool, and the run goes on with those
@@ -9715,16 +9878,72 @@ def _probe_target(
         free=plan.free,
         pinned=True,
     )
+    cut_at = _probed_at(asking, verdict)
+    if (
+        verdict.cut
+        and asking.saved
+        and asking.asked.max_tokens is None
+        and (room := _room_after_cut(cut_at)) is not None
+    ):
+        _dim(
+            f"probe: it wrote all {cut_at.settings.max_tokens:,} tokens a free-text answer is "
+            f"allowed, so it is asked again with room for {room:,}"
+        )
+        verdict = probe_candidate(
+            _widened(cut_at, room),
+            sample,
+            cache_path=cache_path,
+            run=run,
+            ledger=ledger,
+            who=f"{plan.provider} {plan.model}",
+            free=plan.free,
+            pinned=True,
+        )
     if verdict.probe is None:
         _refuse_after_probe(ledger, f"{verdict.why} {verdict.cost}")
     return verdict.probe
+
+
+def _probed_at(asking: _Asking, verdict: _Verdict) -> _Asking:
+    """``asking`` at the settings its probe was last asked at, which a free 400 the probe
+    settled moves off the ones it started at."""
+    if verdict.settings is None:
+        return asking
+    return dataclasses.replace(asking, settings=verdict.settings)
+
+
+def _room_after_cut(asking: _Asking) -> int | None:
+    """The room a probe its cap cut is asked again with: 512 for a cap under it, else
+    the room a free-text record had before its answer cap was sized from the training
+    answers. Either is never past what the model writes, and None where that is no more
+    room."""
+    from iterate.core import call_settings
+
+    cap = asking.settings.max_tokens
+    room = call_settings.THINK_CAP if cap < call_settings.THINK_CAP else cap + asking.saved
+    if asking.rules.max_output is not None:
+        room = min(room, asking.rules.max_output)
+    return room if room > cap else None
+
+
+def _widened(asking: _Asking, room: int) -> _Asking:
+    """``asking`` sent with ``room``, and with the room a shape with tool_choice auto had
+    before a free-text answer cap was sized, so a forced tool the model refuses moves to
+    tool auto with that room too."""
+    return dataclasses.replace(
+        asking,
+        settings=dataclasses.replace(asking.settings, max_tokens=room),
+        think_cap=asking.think_cap + asking.saved,
+    )
 
 
 @dataclass(frozen=True)
 class _Verdict:
     """What one model's probe found: the probe where it answered, else why it cannot be
     asked, without what it cost; ``cost`` is that, as a sentence. ``cut`` when the answer
-    took the whole cap; ``refused`` the field a 400 named that was not settled."""
+    took the whole cap; ``refused`` the field a 400 named that was not settled.
+    ``settings`` are the ones it was last asked at: a forced tool, a temperature or an
+    effort refused with a free 400 moves them off the ones it started at."""
 
     probe: _Probe | None
     why: str | None
@@ -9734,6 +9953,7 @@ class _Verdict:
     usd: float | None
     cut: bool = False
     refused: str | None = None
+    settings: CallSettings | None = None
 
 
 def _spend_of(ledger: SpendLedger, scope: str, model: str) -> tuple[int, float | None, bool]:
@@ -9818,7 +10038,7 @@ def probe_candidate(
         if usd is not None:
             usd -= before[1] or 0.0
         word, cost = _probe_words(calls, usd, free=free)
-        return _Verdict(probe, why, cost, word, calls, usd, cut, refused)
+        return _Verdict(probe, why, cost, word, calls, usd, cut, refused, settings)
 
     ask = make_ask(
         columns=asking.columns,
@@ -9967,6 +10187,7 @@ def probe_candidate(
             tokens=(tokens_in, tokens_out) if measured else None,
             requests_left=stats.requests_left,
             calls_at=_spend_of(ledger, scope, asking.model)[0],
+            think_cap=asking.think_cap,
         ),
     )
 

@@ -174,10 +174,10 @@ def _validate_predictions(preds: bytes | None, n_test: int) -> str | None:
     front-half checks as scoring, run at finish time so we don't end empty-handed."""
     if not preds:
         return "predictions.csv was not found in the working directory"
-    raw = preds.decode(errors="replace").strip()
-    if not raw:
+    raw = preds.decode(errors="replace")
+    if not raw.strip():
         return "predictions.csv is empty"
-    lines = raw.splitlines()
+    lines = codegen.prediction_rows(raw, expected=n_test)
     count = len(lines)
     if count != n_test:
         return f"expected {n_test} predictions (one per holdout row), found {count}"
@@ -415,7 +415,7 @@ class CodingAgent:
             # carried code would call the model again, and what a cell wrote after the
             # stop did not come from it.
             if (spent := self._budget_spent()) is not None and not self._submitted_whole(
-                preds, unusable=unusable
+                preds, unusable=unusable, n_test=dataset.n_test
             ):
                 return _not_scored(experiment_id, spent, cells)
             missed = self._kernel.read_output(codegen.NO_REPLY_TXT) if unusable else None
@@ -428,11 +428,17 @@ class CodingAgent:
                 )
                 preds = self._kernel.read_output(codegen.PREDICTIONS_CSV)
                 probs = self._kernel.read_output(codegen.PROBABILITIES_CSV)
-                # The carried code asks the provider too, and the budget can stop it.
-                missed = self._kernel.read_output(codegen.NO_REPLY_TXT)
-                if (spent := self._budget_spent()) is not None and not self._submitted_whole(
-                    preds, unusable=self._unusable(preds, probs, dataset.n_test)
-                ):
+                whole = self._submitted_whole(
+                    preds,
+                    unusable=self._unusable(preds, probs, dataset.n_test),
+                    n_test=dataset.n_test,
+                )
+                # The carried code asks the provider too, and the budget can stop it. A
+                # submit it finished stands, as in the session; the canned floor's
+                # prompt.json holds no fingerprint, so it is never banked for a prompt
+                # the provider left unanswered.
+                missed = None if whole else self._kernel.read_output(codegen.NO_REPLY_TXT)
+                if (spent := self._budget_spent()) is not None and not whole:
                     return _not_scored(experiment_id, spent, cells)
             if missed is not None:
                 # The prompts were not answered in full, and a floor banked in their
@@ -456,8 +462,8 @@ class CodingAgent:
                     codegen.PROMPT_JSON: submitted.decode(errors="replace"),
                 }
                 if swapped := codegen.submission_was_swapped(
-                    submitted, preds
-                ) or codegen.unreported_no_reply(submitted, preds):
+                    submitted, preds, expected=dataset.n_test
+                ) or codegen.unreported_no_reply(submitted, preds, expected=dataset.n_test):
                     # Predictions on disk are not the ones `submit()` produced, so
                     # they did not come from the model under test. Verifiable, so a
                     # hard rejection rather than a Critic flag.
@@ -465,7 +471,7 @@ class CodingAgent:
                     result = result.model_copy(update={"error": swapped, "metrics": None})
                 result = result.model_copy(update={"artifacts": artifacts})
             elif self._family == "prompt" and (
-                unreported := codegen.unreported_no_reply(None, preds)
+                unreported := codegen.unreported_no_reply(None, preds, expected=dataset.n_test)
             ):
                 result = result.model_copy(update={"error": unreported, "metrics": None})
             if (
@@ -515,7 +521,7 @@ class CodingAgent:
             return None
         return self._kernel.read_output(codegen.TUNING_BUDGET_TXT)
 
-    def _submitted_whole(self, preds: bytes | None, *, unusable: bool) -> bool:
+    def _submitted_whole(self, preds: bytes | None, *, unusable: bool, n_test: int) -> bool:
         """Whether the predictions on disk are the ones a finished `submit()` wrote: its
         prompt.json holds their fingerprint. The floor's prompt.json holds none."""
         if unusable:
@@ -525,7 +531,9 @@ class CodingAgent:
             recorded = json.loads(submitted or b"{}").get("answers_sha256")
         except (ValueError, TypeError, AttributeError):
             return False
-        return bool(recorded) and not codegen.submission_was_swapped(submitted, preds)
+        return bool(recorded) and not codegen.submission_was_swapped(
+            submitted, preds, expected=n_test
+        )
 
     def _keep(self, recipe_json: bytes, experiment_id: str) -> None:
         """The network recipe.json names, copied out before `close()` deletes the kernel's
@@ -1240,6 +1248,7 @@ def _build_messages(
             direction=direction,
             predictions_csv=codegen.PREDICTIONS_CSV,
             metric_note=metric_guidance(metric),
+            better=_PROMPTS["better"]["minimize" if direction == "minimize" else "maximize"],
         )
     else:
         system = _PROMPTS["system"].format(

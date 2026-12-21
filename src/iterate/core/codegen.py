@@ -8,6 +8,8 @@ labels. A code candidate is a `Candidate` whose ``changes`` carries ``"code"``.
 from __future__ import annotations
 
 import ast
+import csv
+import io
 import json
 import re
 import sys
@@ -42,9 +44,10 @@ PROMPT_JSON = "prompt.json"
 # and per `best()` (the top 2's scores on the rows they were checked on). What the
 # session tried, beside what it submitted.
 BOARD_JSONL = "board.jsonl"
-# Written when the provider left records of a session's pass unanswered. Read only when
-# the session ends with no predictions, so a full submission still stands, and a floor
-# is never banked in the place of prompts that were not answered.
+# Written when the provider left more than one record in five of a session's pass
+# unanswered, as many as refuse a submit. Read only when the session ends with no
+# predictions, so a full submission still stands, and a floor is never banked in the
+# place of prompts that were not answered.
 NO_REPLY_TXT = "no_reply.txt"
 # Written when the tuning budget, or the provider's own spend limit, stopped a pass. The
 # session ends at the next cell, and it is scored only on a submit that was complete
@@ -226,7 +229,7 @@ def prompt_session_preamble(settings_line: str | None = None) -> str:
     settings search chose the settings every call sends. ``ask`` runs a prompt over records against the one model
     under test, ``evaluate`` scores with the RUN'S metric, ``rank`` scores a prompt on
     the sample, ``best`` checks the top 2 on a second chunk of the same size and returns
-    the one with the higher score on the two chunks together, and ``submit`` runs the prompt
+    the one that scores better on the two chunks together, and ``submit`` runs the prompt
     over the holdout and writes predictions and prompt together, so a prompt cannot be
     submitted apart from the predictions it produced. A ranked prompt the check has not
     picked is checked first, and the winner is submitted.
@@ -295,7 +298,7 @@ def prompt_session_preamble(settings_line: str | None = None) -> str:
         "kind=_sample_kind)\n"
         "_short = _slices.short_labels(_order, y_train.tolist(), _base_n, kind=_sample_kind)\n"
         f"_BOARD_JSONL = {BOARD_JSONL!r}\n"
-        "def _ask_with_stats(prompt, rows, strict=True, after=0):\n"
+        "def _ask_with_stats(prompt, rows, strict=True, after=0, held=0):\n"
         "    frame = rows.to_dict(orient='records') if hasattr(rows, 'to_dict') else list(rows)\n"
         "    stats = AskStats()\n"
         "    began = _monotonic()\n"
@@ -323,11 +326,13 @@ def prompt_session_preamble(settings_line: str | None = None) -> str:
         "            _f.write(str(_missed))\n"
         "        raise\n"
         # Read only if the session ends with no predictions: then the provider, not the
-        # prompt, is why, and no floor is banked in the prompt's place.
-        "    if stats.no_reply:\n"
+        # prompt, is why, and no floor is banked in the prompt's place. That holds only past
+        # one record in five of the pass, where a submit is refused. A rank asks only the
+        # records it holds no answer for, so `held` counts the others, as cached ones count.
+        "    if stats.no_reply * 5 > len(frame) + held:\n"
         f"        with open({NO_REPLY_TXT!r}, 'w') as _f:\n"
-        "            _f.write(f'the provider did not answer {stats.no_reply} of {len(frame)} "
-        "records, each asked twice')\n"
+        "            _f.write(f'the provider did not answer {stats.no_reply} of "
+        "{len(frame) + held} records, each asked twice')\n"
         "    if stats.calls:\n"
         "        _clock[0] += _monotonic() - began\n"
         "        _clock[1] += stats.calls\n"
@@ -451,7 +456,7 @@ _WORKED_EXAMPLE = [
 ]
 
 # rank() scores one prompt on SAMPLE. best() asks the top 2 by that score on the next rows
-# of the same order, as many again, and returns the one with the higher score on the two
+# of the same order, as many again, and returns the one that scores better on the two
 # chunks together; a tie keeps BASE, or the prompt ranked earlier. submit() of a ranked
 # prompt runs the same check unless it already picked that prompt for the same top 2. Each
 # stops before the cell's time limit and goes on from the answers it has when sent again;
@@ -500,8 +505,9 @@ def _fill(prompt, rows):
                      cached_only=True)
         have.update((p, a) for p, a in zip(todo, found) if a != NO_REPLY)
 def _answers_on(prompt, rows, after=0):
+    held = sum(a != NO_REPLY for a in _held.get(_pid(prompt), {}).values())
     out, stats = _ask_with_stats(prompt, _pristine_inputs['X_train'].iloc[rows],
-                                 strict=False, after=after)
+                                 strict=False, after=after, held=held)
     # A refusal or a reply cut at the cap is the prompt's to fix, so it is said.
     if stats.refusals or stats.cut:
         print('ask:', stats.summary())
@@ -808,12 +814,16 @@ def fallback_baseline(task: str, *, with_proba: bool = False) -> str:
     )
 
 
-def submission_was_swapped(prompt_json: bytes | None, predictions: bytes | None) -> str | None:
+def submission_was_swapped(
+    prompt_json: bytes | None, predictions: bytes | None, *, expected: int | None = None
+) -> str | None:
     """Why the scored predictions are not the ones `submit()` produced, or None.
 
     `submit()` records the sha256 of the answers the model gave. If predictions.csv
     no longer matches, a later cell replaced it — a hardcoded rule, a lookup, a
     hand-edited file. That would score, and it would not be prompt engineering.
+    The file is read as the scorer reads it, ``expected`` the holdout's size, so the
+    answers fingerprinted are the ones scored.
 
     Absent fingerprint means an older or hand-written submission, which is not
     evidence of anything and passes.
@@ -828,7 +838,8 @@ def submission_was_swapped(prompt_json: bytes | None, predictions: bytes | None)
         return None
     import hashlib
 
-    actual = hashlib.sha256(predictions.decode(errors="replace").strip().encode()).hexdigest()
+    rows = prediction_rows(predictions.decode(errors="replace"), expected=expected)
+    actual = hashlib.sha256(chr(10).join(rows).encode()).hexdigest()
     if actual == recorded:
         return None
     return (
@@ -837,13 +848,16 @@ def submission_was_swapped(prompt_json: bytes | None, predictions: bytes | None)
     )
 
 
-def unreported_no_reply(prompt_json: bytes | None, predictions: bytes | None) -> str | None:
+def unreported_no_reply(
+    prompt_json: bytes | None, predictions: bytes | None, *, expected: int | None = None
+) -> str | None:
     """Why predictions.csv marks records as never answered that `submit()` did not
     report, or None. A record marked so is left out of the score, which a cell could
-    use to drop the hard ones."""
+    use to drop the hard ones. ``expected``, the holdout's size, reads the rows as the
+    scorer does."""
     from iterate.core.prompt_runtime import NO_REPLY
 
-    rows = (predictions or b"").decode(errors="replace").strip().splitlines()
+    rows = prediction_rows((predictions or b"").decode(errors="replace"), expected=expected)
     marked = {i for i, row in enumerate(rows) if row.strip() == NO_REPLY}
     if not marked:
         return None
@@ -1002,22 +1016,20 @@ def vision_worked_example(task: str) -> list[str]:
     if task == "regression":
         body = [
             "  model = timm.create_model(NAME, pretrained=True, num_classes=1).to(DEVICE)",
-            "  size = IMAGE_SIZE",
-            "  train_x, hold_x = pixels(size)",
             "  centre = float(labels[FIT_IDX].mean()); spread = float(labels[FIT_IDX].std())",
             "  opt = torch.optim.AdamW(model.parameters(), lr=3e-4)",
             "  t0 = time.perf_counter()",
             "  for epoch in range(3):",
             "      model.train()",
             "      for rows in batches(FIT_IDX, 64):",
-            "          out = model(as_input(train_x[rows])).reshape(-1)",
+            "          out = model(as_input(train_px[rows])).reshape(-1)",
             "          loss = F.mse_loss(out, (as_labels(rows) - centre) / spread)",
             "          opt.zero_grad(); loss.backward(); opt.step()",
             "      if seconds_left() < (time.perf_counter() - t0) / (epoch + 1):",
             "          break",
-            "  val = predict(model, train_x[VAL_IDX]) * spread + centre",
-            "  evaluate(val, model=NAME, image_size=size, epochs=epoch + 1)",
-            "  submit_numbers(predict(model, hold_x) * spread + centre, model=NAME)",
+            "  val = predict(model, train_px[VAL_IDX]) * spread + centre",
+            "  evaluate(val, model=NAME, image_size=IMAGE_SIZE, epochs=epoch + 1)",
+            "  submit_numbers(predict(model, holdout_px) * spread + centre, model=NAME)",
             "",
             "Train on scaled labels, as fit() does, and give evaluate() and",
             "submit_numbers() numbers in the label's own units.",
@@ -1028,19 +1040,20 @@ def vision_worked_example(task: str) -> list[str]:
             "num_classes=len(CLASSES)).to(DEVICE)",
             "  cfg = model.pretrained_cfg",
             "  size = cfg['input_size'][-1] if cfg.get('fixed_input_size') else IMAGE_SIZE",
-            "  train_x, hold_x = pixels(size)",
+            "  train_at_size, holdout_at_size = pixels(size)",
             "  opt = torch.optim.AdamW(model.parameters(), lr=3e-4)",
             "  t0 = time.perf_counter()",
             "  for epoch in range(3):",
             "      model.train()",
             "      for rows in batches(FIT_IDX, 64):",
-            "          loss = F.cross_entropy(model(as_input(train_x[rows])), as_labels(rows))",
+            "          loss = F.cross_entropy(model(as_input(train_at_size[rows])), "
+            "as_labels(rows))",
             "          opt.zero_grad(); loss.backward(); opt.step()",
             "      if seconds_left() < (time.perf_counter() - t0) / (epoch + 1):",
             "          break",
-            "  evaluate(predict(model, train_x[VAL_IDX]), model=NAME, image_size=size, "
+            "  evaluate(predict(model, train_at_size[VAL_IDX]), model=NAME, image_size=size, "
             "epochs=epoch + 1)",
-            "  submit_probabilities(predict(model, hold_x), model=NAME)",
+            "  submit_probabilities(predict(model, holdout_at_size), model=NAME)",
         ]
     return [
         *common,
@@ -1461,6 +1474,25 @@ def parse_probabilities(probabilities_csv: bytes | None, *, expected: int) -> li
     return rows
 
 
+def prediction_rows(text: str, *, expected: int | None = None) -> list[str]:
+    """One prediction per row. A file pandas wrote, as every writer in iterate does,
+    reads back exactly: a value with a comma, a quote, a line break or a space at
+    either end comes back as written, and only the line ends after the last row go.
+    A hand-written file of plain lines reads one value a line unless a value opens
+    with a double quote. A row left unquoted, commas and all, is one prediction, and
+    a file only plain lines give ``expected`` rows is read as plain lines."""
+    text = text.rstrip("\r\n")
+    try:
+        rows = [",".join(row) for row in csv.reader(io.StringIO(text))]
+    except csv.Error:
+        return text.splitlines()
+    if expected is not None and len(rows) != expected:
+        lines = text.splitlines()
+        if len(lines) == expected:
+            return lines
+    return rows
+
+
 def score_predictions(
     dataset: TabularDataset,
     predictions_csv: bytes | None,
@@ -1480,11 +1512,11 @@ def score_predictions(
     """
     if not predictions_csv:
         return _failed(experiment_id, "no predictions file produced")
-    raw = predictions_csv.decode(errors="replace").strip()
-    if not raw:
+    raw = predictions_csv.decode(errors="replace")
+    if not raw.strip():
         return _failed(experiment_id, "predictions file was empty")
-    preds = raw.splitlines()
     expected = dataset.n_test
+    preds = prediction_rows(raw, expected=expected)
     if len(preds) != expected:
         return _failed(experiment_id, f"expected {expected} predictions, got {len(preds)}")
     truth = dataset.test_target
@@ -1495,9 +1527,11 @@ def score_predictions(
 
         # A record the provider never answered is left out of the score, and kept in
         # order so another pass can be compared on the records both got an answer for.
-        answers = [p.strip() for p in preds]
-        artifacts[ANSWERS_JSON] = json.dumps(answers)
-        kept = [i for i, a in enumerate(answers) if a != NO_REPLY]
+        # That comparison reads a marker exactly, so one a cell wrote with spaces around
+        # it is stored without them.
+        preds = [p.strip() if p.strip() in (NO_REPLY, UNPARSEABLE) else p for p in preds]
+        artifacts[ANSWERS_JSON] = json.dumps(preds)
+        kept = [i for i, p in enumerate(preds) if p != NO_REPLY]
         if (expected - len(kept)) * 5 > expected:
             return _failed(
                 experiment_id,
@@ -1505,7 +1539,7 @@ def score_predictions(
                 "more than one in five is too many to score",
             )
         # As the host does: every record unusable is a broken pass, not a score of 0.
-        if all(answers[i] == UNPARSEABLE for i in kept):
+        if all(preds[i] == UNPARSEABLE for i in kept):
             return _failed(experiment_id, "every record came back unusable")
         if len(kept) < expected:
             preds, truth = [preds[i] for i in kept], truth.iloc[kept]
@@ -1534,7 +1568,8 @@ def score_predictions(
         if open_vocabulary:
             y_true, y_pred = _as_the_host_scores(preds, truth, dataset, task=task)
         else:
-            y_true, y_pred = truth.to_numpy(), _coerce(preds, target=truth, task=task)
+            y_true = truth.to_numpy()
+            y_pred = _coerce(preds, target=truth, task=task)
         values = score(
             task,
             y_true,
@@ -1550,7 +1585,7 @@ def score_predictions(
             try:
                 values = score(
                     task_for_metric(metric),
-                    truth.to_numpy(),
+                    y_true,
                     y_pred,
                     average=average,
                     include=(metric,),
@@ -1578,7 +1613,8 @@ def _as_the_host_scores(
 ) -> tuple[Any, list[Any]]:
     """A prompt's answers scored as the host scores them: an unusable one is a wrong
     label, or the training median on a number. Cast to the column's type, one would
-    fail the whole pass on an integer label."""
+    fail the whole pass on an integer label. A label is compared exactly, as the
+    session's `evaluate` compares it."""
     import pandas as pd
 
     from iterate.core.prompt_runtime import UNPARSEABLE
@@ -1588,13 +1624,14 @@ def _as_the_host_scores(
         floor = float(known.median()) if len(known) else 0.0
         numbers = [floor if p.strip() == UNPARSEABLE else float(p) for p in preds]
         return pd.to_numeric(truth, errors="coerce").to_numpy(), numbers
-    return truth.astype(str).to_numpy(), [p.strip() for p in preds]
+    return truth.astype(str).to_numpy(), list(preds)
 
 
 def _coerce(preds: list[str], *, target: object, task: str) -> list[int | float | str]:
     """Coerce string predictions to the holdout target's own type, so labels line
     up (e.g. int 0/1 vs string "0"/"1" would otherwise be a 'mixed types' error).
-    A number to predict stays a float whatever the column's dtype."""
+    A number to predict stays a float whatever the column's dtype. A text label stays
+    as read, spaces at either end included, as the model that wrote it holds it."""
     if task == "regression":
         return [float(p) for p in preds]
     kind = getattr(getattr(target, "dtype", None), "kind", "O")
@@ -1604,7 +1641,7 @@ def _coerce(preds: list[str], *, target: object, task: str) -> list[int | float 
         return [bool(int(float(p))) for p in preds]
     if kind == "f":  # continuous (regression) or float labels
         return [float(p) for p in preds]
-    return [p.strip() for p in preds]  # string / categorical labels
+    return list(preds)  # string / categorical labels
 
 
 def _failed(experiment_id: str, reason: str) -> ExperimentResult:
@@ -1632,6 +1669,7 @@ __all__ = [
     "is_code_candidate",
     "package_for_import",
     "parse_probabilities",
+    "prediction_rows",
     "required_imports",
     "runs_installer",
     "score_predictions",

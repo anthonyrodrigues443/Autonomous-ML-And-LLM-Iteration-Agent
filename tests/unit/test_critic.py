@@ -10,9 +10,14 @@ No network, no real model: the LLM is a scripted fake.
 
 from __future__ import annotations
 
+import hashlib
+import json
 from typing import Any
 
+import pytest
+
 from iterate.core.critic import FLAGGED, REJECTED, Critic, Verdict, stamp, was_rejected
+from iterate.core.scoring import direction
 from iterate.schemas.experiment import Candidate, Experiment, ExperimentResult, Metrics
 from iterate.schemas.llm import ChatResponse, ToolCall
 
@@ -351,3 +356,44 @@ def test_the_comparison_reaches_the_prompt() -> None:
     prompt = llm.seen[0]
     assert "Host comparison" in prompt
     assert "BETTER than" in prompt
+
+
+class _Offered(_FakeLLM):
+    """Keeps the tools each call offered."""
+
+    def __init__(self) -> None:
+        super().__init__([{"leak": False, "mirage": False, "reason": ""}])
+        self.tools: list[Any] = []
+
+    def chat(self, messages, *, tools=None, temperature=None, max_tokens=None) -> ChatResponse:  # type: ignore[no-untyped-def]
+        self.tools.extend(tools or [])
+        return super().chat(messages, tools=tools, temperature=temperature, max_tokens=max_tokens)
+
+
+def _offered(metric: str) -> Any:
+    llm = _Offered()
+    Critic(llm, metric=metric, direction=direction(metric)).review(_experiment())
+    (tool,) = llm.tools
+    return tool
+
+
+@pytest.mark.parametrize(
+    ("metric", "side"), [("rmse", "below"), ("log_loss", "below"), ("f1", "above")]
+)
+def test_the_mirage_field_points_where_a_holdout_too_good_to_be_true_sits(
+    metric: str, side: str
+) -> None:
+    """On an rmse run a holdout far above validation is a worse model, which the system
+    message says is NOT a mirage; the field must not say the opposite."""
+    mirage = _offered(metric).parameters["properties"]["mirage"]["description"]
+    assert f"most often a holdout score far {side} the validation trail" in mirage
+
+
+# The tool the Critic offered on an f1 run on main c23f0fe.
+_F1_TOOL_ON_MAIN = "f968a995dda321d132a4383aa60981b7e30bebafd6f89750d92e092ed50d4616"
+
+
+def test_where_higher_is_better_the_critic_offers_the_tool_main_offered() -> None:
+    tool = _offered("f1")
+    sent = json.dumps([tool.name, tool.description, tool.parameters], sort_keys=True)
+    assert hashlib.sha256(sent.encode()).hexdigest() == _F1_TOOL_ON_MAIN

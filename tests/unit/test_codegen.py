@@ -18,6 +18,7 @@ from iterate.adapters.compute.runner import LocalCodeRunner
 from iterate.adapters.data.tabular import load_csv
 from iterate.core import codegen
 from iterate.core.prompt_runtime import (
+    NO_REPLY,
     TUNING_RUN_ENV,
     NoReplyError,
     PassTooBig,
@@ -973,6 +974,44 @@ def test_a_providers_spend_limit_ends_the_pass_the_same_way(
     assert not (folder / codegen.NO_REPLY_TXT).exists()
 
 
+@pytest.mark.parametrize(("records", "note"), [(5, False), (4, True)])
+def test_a_sample_leaves_the_note_only_past_one_record_in_five_unanswered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, records: int, note: bool
+) -> None:
+    """The note says the provider is why a session ended with no predictions, so it is
+    left where a submit of the pass would be refused: 1 of 4 unanswered, not 1 of 5."""
+    dataset = comments(tmp_path / "data")
+    silent = {str(dataset.train_features["text"].iloc[0])}
+    ns, _, folder = _prompt_session(tmp_path, monkeypatch, silent=silent)
+
+    answers = ns["ask"](ns["BASE"], ns["X_train"].head(records))
+
+    assert answers[0] == NO_REPLY
+    assert (folder / codegen.NO_REPLY_TXT).exists() is note
+
+
+@pytest.mark.parametrize(("silent", "refused"), [(1, False), (2, True)])
+def test_a_submit_leaves_the_note_only_when_it_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, silent: int, refused: bool
+) -> None:
+    """1 of the 8 held out records unanswered: the submit stands, records row 0 as never
+    answered, and leaves no note. 2 of 8 is past one in five: the submit is refused, and
+    the note is the refusal's own words."""
+    dataset = comments(tmp_path / "data")
+    held_out = [str(text) for text in dataset.test_features["text"]]
+    ns, _, folder = _prompt_session(tmp_path, monkeypatch, silent=held_out[:silent])
+
+    if refused:
+        with pytest.raises(NoReplyError) as error:
+            ns["submit"](ns["BASE"])
+        assert (folder / codegen.NO_REPLY_TXT).read_text() == str(error.value)
+        assert str(error.value).endswith("more than one in five is too many to score")
+    else:
+        ns["submit"](ns["BASE"])
+        assert json.loads((folder / codegen.PROMPT_JSON).read_text())["no_reply_rows"] == [0]
+    assert (folder / codegen.NO_REPLY_TXT).exists() is refused
+
+
 def test_the_run_token_is_not_a_variable_the_coder_sees() -> None:
     """The namespace listing shows every plain value a cell defines."""
     preamble = codegen.prompt_session_preamble()
@@ -1154,6 +1193,23 @@ def _base_right(ns: dict[str, Any], size: int) -> float:
 
 def _last(capsys: pytest.CaptureFixture[str], count: int = 1) -> list[str]:
     return capsys.readouterr().out.splitlines()[-count:]
+
+
+def _silent_on(ids: set[int]) -> Any:
+    """A rule that answers every review right but those in ``ids``, which get Ollama's 500
+    on every try, as gemma4's few unanswered records did at temperature 0."""
+
+    def rule(i: int) -> str:
+        if i in ids:
+            raise RuntimeError("500: expected '{' in tool call")
+        return _review_truth(i)
+
+    return rule
+
+
+def _note(folder: Path) -> str | None:
+    path = folder / codegen.NO_REPLY_TXT
+    return path.read_text() if path.exists() else None
 
 
 def test_the_sample_is_drawn_and_checked_before_any_call(
@@ -2525,6 +2581,61 @@ def test_a_variant_the_provider_never_answers_is_not_ranked(
     with pytest.raises(NoReplyError):
         ns["submit"](silent)
     assert "never ranked" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("missed", "note"),
+    [(3, None), (25, "the provider did not answer 25 of 100 records, each asked twice")],
+)
+def test_a_rank_that_asks_again_only_what_it_missed_weighs_them_on_its_whole_sample(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    missed: int,
+    note: str | None,
+) -> None:
+    """C1 on c23f0fe: at temperature 0 Ollama's 500 left the same 6 of gemma4's 750 sample
+    records unanswered each time they were asked. A rank asks only what it holds no answer
+    for, so the second rank here asks the ones it missed alone and weighs them on all 100,
+    each once: 3 of 100 leaves no note, where 3 of 3 would, and 25 of 100 is past one in
+    five and leaves it."""
+    ns, model, folder = _rank_session(tmp_path, monkeypatch)
+    gaps = set(_sample_ids(ns, 100)[:missed])
+    variant = _variant(ns, model, "patchy", _silent_on(gaps))
+    ns["rank"](variant)
+    assert _note(folder) == note
+    (folder / codegen.NO_REPLY_TXT).unlink(missing_ok=True)
+    first = len(model.asked_by("patchy"))
+    ns["rank"](variant)
+
+    ranked = (
+        f"sample score 1.0000 for v1 on {100 - missed} records ({missed} the provider never "
+        "answered); 1st of 1 ranked so far"
+    )
+    assert set(model.asked_by("patchy")[first:]) == gaps
+    assert _last(capsys, 2) == [ranked, ranked]
+    assert _note(folder) == note
+
+
+@pytest.mark.parametrize(("missed", "count"), [(0, "100 of 200"), (3, "103 of 200")])
+def test_a_check_the_provider_stops_answering_leaves_the_note_on_its_whole_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missed: int, count: str
+) -> None:
+    """v1 answered all but ``missed`` of its 100 sample records, then nothing more: the
+    check asks those again and the 100 rows past the sample. Past one in five of the 200
+    it weighs v1 on, each record counted once, and the note says so."""
+    ns, model, folder = _rank_session(tmp_path, monkeypatch)
+    variant = _variant(ns, model, "goes silent", _silent_on(set(_sample_ids(ns, 100)[:missed])))
+    ns["rank"](ns["BASE"])
+    ns["rank"](variant)
+
+    def outage(i: int) -> str:
+        raise RuntimeError("503")
+
+    model.rules["goes silent"] = outage
+
+    assert ns["best"]() == variant
+    assert _note(folder) == f"the provider did not answer {count} records, each asked twice"
 
 
 def test_a_rank_whose_prompt_claude_refuses_says_so_and_why(

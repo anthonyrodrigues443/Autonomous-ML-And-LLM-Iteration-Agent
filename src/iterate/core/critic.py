@@ -63,9 +63,13 @@ class Verdict:
         return ""
 
 
-def _build_tool() -> ToolSpec:
+def _build_tool(metric: str = "") -> ToolSpec:
     spec = _PROMPTS["tool"]
     fields = spec["fields"]
+    try:
+        side = _PROMPTS["mirage_side"][metric_direction(metric)]
+    except ValueError:
+        side = _PROMPTS["mirage_side"]["maximize"]
     return ToolSpec(
         name=spec["name"],
         description=spec["description"],
@@ -73,7 +77,7 @@ def _build_tool() -> ToolSpec:
             "type": "object",
             "properties": {
                 "leak": {"type": "boolean", "description": fields["leak"]},
-                "mirage": {"type": "boolean", "description": fields["mirage"]},
+                "mirage": {"type": "boolean", "description": fields["mirage"].format(side=side)},
                 "reason": {"type": "string", "description": fields["reason"]},
             },
             "required": ["leak", "mirage"],
@@ -110,6 +114,7 @@ class Critic:
         self._metric = metric
         self._family = family
         self._direction = direction
+        self._tool = _build_tool(metric)
         self._temperature = temperature
         self._max_tokens = max_tokens
 
@@ -177,11 +182,11 @@ class Critic:
         for attempt in range(2):
             response = self._client.chat(
                 messages,
-                tools=[REVIEW_EXPERIMENT],
+                tools=[self._tool],
                 temperature=self._temperature,
                 max_tokens=self._max_tokens,
             )
-            call = next((c for c in response.tool_calls if c.name == REVIEW_EXPERIMENT.name), None)
+            call = next((c for c in response.tool_calls if c.name == self._tool.name), None)
             if call is not None:
                 return dict(call.arguments)
             if attempt == 0:

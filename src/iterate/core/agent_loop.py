@@ -197,7 +197,8 @@ def run_supervised(
     # What this run ran on, kept in memory for the runs after it to read.
     run_record: RunRecord | None = None,
 ) -> RunResult:
-    """Run the Supervisor + Coder loop until the terminator (or supervisor) stops.
+    """Run the Supervisor + Coder loop until the terminator, the user or the serving
+    budget stops it; the Supervisor's model never does.
 
     The optional collaborators never raise into the loop. ``summarizer`` attaches a
     digest to each experiment before it is recorded. ``researcher`` runs when the
@@ -454,7 +455,7 @@ def run_supervised(
                             controller.requeue_brief_note(note)
                 else:
                     if decision.stop:
-                        stopped_because = decision.stopped_because or "supervisor"
+                        stopped_because = decision.stopped_because
                         break
                     if controller is not None:
                         controller.emit(
