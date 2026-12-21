@@ -596,6 +596,18 @@ def test_a_link_to_the_network_this_run_replaces_does_not_keep_its_old_copy(
     assert not copy.exists()
 
 
+def test_the_copy_of_the_file_a_link_at_the_output_points_to_stays(tmp_path: Path) -> None:
+    """--output pets.pt is a link to pets.pth, whose copy an earlier run made. Delivery
+    replaces the link and leaves pets.pth as it was, so its copy stays."""
+    owner = tmp_path / "pets.pth"
+    owner.write_bytes(b"the network an earlier run saved")
+    writing = tmp_path / "pets.pt"
+    writing.symlink_to(owner.name)
+    copy = _copy_of(tmp_path / "pets.int8.pt", owner)
+    assert int8.clear_stale(copy, writing=writing) == ()
+    assert copy.exists()
+
+
 def test_the_name_this_run_writes_in_another_case_is_the_network_it_replaces(
     tmp_path: Path,
 ) -> None:
@@ -1081,6 +1093,56 @@ def test_a_press_the_moment_the_runs_ctrl_c_handler_is_back_finds_the_steps_pres
     assert outcome.block["skipped"]
     assert presses == [1]
     assert counted_at_press == [1]
+
+
+def _raise_as_ctrl_c_goes_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A Ctrl-C that lands the moment the step starts to put Ctrl-C's handler back."""
+    real_restore = int8._restore
+
+    def restore(handlers: Any) -> None:
+        if signal.SIGINT in handlers:
+            signal.raise_signal(signal.SIGINT)
+        real_restore(handlers)
+
+    monkeypatch.setattr(int8, "_restore", restore)
+
+
+@posix
+def test_a_ctrl_c_left_at_its_default_is_a_kill_even_as_its_handler_goes_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, handlers: None
+) -> None:
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    _raise_as_ctrl_c_goes_back(monkeypatch)
+    outcome = int8.make(
+        _weights(tmp_path),
+        {"backbone": "convnext_tiny", "image_size": 64},
+        step=_step(),
+        metric="accuracy",
+        recorded=0.9,
+        say=lambda line: None,
+    )
+    assert outcome.killed_by == signal.SIGINT
+
+
+@posix
+def test_a_press_as_the_runs_ctrl_c_handler_goes_back_is_counted_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, handlers: None
+) -> None:
+    presses: list[int] = []
+    reached_the_run: list[int] = []
+    signal.signal(signal.SIGINT, lambda signum, frame: reached_the_run.append(1))
+    _raise_as_ctrl_c_goes_back(monkeypatch)
+    outcome = int8.make(
+        _weights(tmp_path),
+        {"backbone": "convnext_tiny", "image_size": 64},
+        step=_step(on_stop=lambda: presses.append(1)),
+        metric="accuracy",
+        recorded=0.9,
+        say=lambda line: None,
+    )
+    assert outcome.killed_by is None
+    assert presses == [1]
+    assert reached_the_run == []
 
 
 _KILLED_HOST = """

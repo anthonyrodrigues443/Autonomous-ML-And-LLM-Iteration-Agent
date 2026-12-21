@@ -451,19 +451,31 @@ def make(
         with _LOCK:
             _STATE["live"] = False
             _STATE.pop("proc", None)
-        # Kill signals go back first, so none is noted too late to be sent again; Ctrl-C
-        # goes back last, once a press after the step's last check counts as the run's.
-        _restore({sig: h for sig, h in before.items() if sig != signal.SIGINT})
-        with _LOCK:
-            killed_by = _STATE.get("signal")
-            late = bool(_STATE.get("stopped")) and not _STATE.get("counted")
-            if late and killed_by is None:
-                _STATE["counted"] = True
-        if late and killed_by is None and step.on_stop is not None:
-            with contextlib.suppress(Exception):
-                step.on_stop()
-        _restore({sig: h for sig, h in before.items() if sig == signal.SIGINT})
+            kills = _STATE.get("kills", frozenset())
+        # Kill signals go back first, so none is noted too late to be sent again; a Ctrl-C
+        # the run handles goes back last, once a press after the step's last check counts
+        # as the run's, and a press that came while it went back is counted then.
+        first = {sig: h for sig, h in before.items() if sig in kills or sig != signal.SIGINT}
+        _restore(first)
+        killed_by = _late_press(step)
+        _restore({sig: h for sig, h in before.items() if sig not in first})
+        if killed_by is None:
+            killed_by = _late_press(step)
     return outcome if killed_by is None else replace(outcome, killed_by=killed_by)
+
+
+def _late_press(step: Step) -> int | None:
+    """The kill signal the step noted, if one came; else a press it noted after its last
+    check is counted as the run's, once."""
+    with _LOCK:
+        killed_by = _STATE.get("signal")
+        late = killed_by is None and bool(_STATE.get("stopped")) and not _STATE.get("counted")
+        if late:
+            _STATE["counted"] = True
+    if late and step.on_stop is not None:
+        with contextlib.suppress(Exception):
+            step.on_stop()
+    return killed_by
 
 
 def _make(
@@ -900,12 +912,14 @@ def _made_from(copy: Path, *, besides: Path) -> Path | None:
 
 
 def _same(path: Path, other: Path) -> bool:
-    """Whether the two name one file: a link to it, or the same name in another case on a
-    volume that ignores case. When either is missing, whether their names match."""
+    """Whether `path` is the file named `other`: a link to it, or the same name in another
+    case on a volume that ignores case. A link at `other` is that link, which delivery
+    replaces, never the file it points to. When either is missing, whether the names match."""
     try:
-        return os.path.samefile(path, other)
+        found, named = os.stat(path), os.lstat(other)
     except OSError:
         return path.name == other.name
+    return (found.st_dev, found.st_ino) == (named.st_dev, named.st_ino)
 
 
 def _source_sha256(path: Path) -> str | None:
