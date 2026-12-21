@@ -71,6 +71,7 @@ if TYPE_CHECKING:
     )
     from iterate.core.orchestrator import RunResult
     from iterate.core.prices import InUse
+    from iterate.core.prompt_runtime import FreeTextCap
     from iterate.core.prompting import Prompt
     from iterate.core.serving import Priced, ProbeTokens, Wall
     from iterate.core.spend import SpendLedger
@@ -1291,12 +1292,15 @@ def run(
         "--target-max-tokens",
         min=1,
         help="Prompt runs only: the most the model under test may write for one record, "
-        "its thinking included. Default 64 for a label or a number and 512 for free text, "
-        "or 512 and 2,048 where the model is left to call the answer tool itself, as a "
-        "model that thinks first is; in the settings search, each level's own room: 512 at "
-        "low, 1,024 at medium, 2,048 at high and 4,096 above, four times each for free "
-        "text. Checked by the probe call before the run. Pins it, out of the settings "
-        "search: every setting it tries is sent with this room.",
+        "its thinking included. Default 64 for a label or a number; for free text, twice "
+        "the longest training answer counted a token a byte, plus 32, between 64 and 512. "
+        "Where the model is left to call the answer tool itself, as a model that thinks "
+        "first is, 512 for a label or a number and 2,048 for free text; in the settings "
+        "search, each level's own room: 512 at low, 1,024 at medium, 2,048 at high and "
+        "4,096 above, four times each for free text. Free text's rooms there are less "
+        "what its sized answer saves under 512, so its room to think stays. Checked by the "
+        "probe call before the run. Pins it, out of the settings search: every setting it "
+        "tries is sent with this room.",
     ),
     target_effort: str | None = typer.Option(
         None,
@@ -1875,6 +1879,8 @@ def run(
                 "--providers"
             )
         _dim(_settings_line(asking))
+        if (said_cap := _cap_line(asking)) is not None:
+            _dim(said_cap)
     wall = _build_wall(
         family=wall_family,
         budget=serving_budget,
@@ -2038,6 +2044,8 @@ def run(
             )
             console.print(f"[dim]{escape(_under_test_line(settled))}[/dim]")
             _dim(_settings_line(asking))
+            if (said_cap := _cap_line(asking)) is not None:
+                _dim(said_cap)
         else:
             assert asking is not None
             assert tuning_plan is not None
@@ -4842,10 +4850,11 @@ def _screen_paid(
 ) -> _Chosen:
     """The paid part: the run's ledger opens with every candidate's own price, each is
     probed at its own settings, a probe cut at the default cap asked again with room to
-    think, and the tuning budget held again at what the probes measured. More than one
-    model left is screened, the serving budget held at each entrant's first pass, and the
-    one chosen is the best the tuning budget can still carry through its baseline and
-    first experiment."""
+    think (a free-text one cut at its sized room, with the room it had before), and the
+    tuning budget held again at what the probes measured. More than one model left is
+    screened, the serving budget held at each entrant's first pass, and the one chosen is
+    the best the tuning budget can still carry through its baseline and first
+    experiment."""
     from iterate.core import call_settings, candidates, tuning
     from iterate.core.prompt_runtime import TuningBudgetSpent
     from iterate.llm import factory
@@ -4874,17 +4883,13 @@ def _screen_paid(
         if (
             verdict.cut
             and max_tokens is None
-            and seat.asking.settings.max_tokens < call_settings.THINK_CAP
+            and (room := _room_after_cut(seat.asking)) is not None
         ):
-            room = call_settings.THINK_CAP
             _dim(
                 f"probe of {seat.name}: it wrote all {seat.asking.settings.max_tokens} tokens "
                 f"an answer is allowed, so it is asked again with room for {room:,}"
             )
-            seat.asking = dataclasses.replace(
-                seat.asking,
-                settings=dataclasses.replace(seat.asking.settings, max_tokens=room),
-            )
+            seat.asking = _widened(seat.asking, room)
             began = time.monotonic()
             verdict = _probe_seat(seat, sample, cache_path=cache_path, run=run, ledger=ledger)
         seat.probe_seconds = time.monotonic() - began
@@ -8728,6 +8733,35 @@ def _settings_line(asking: _Asking) -> str:
     return line
 
 
+def _cap_line(asking: _Asking) -> str | None:
+    """What a free-text answer may take, sized from the training answers, e.g. 'free-text
+    answers capped at 86 tokens, sized from the longest training answer (25 characters)';
+    None for a label or a number, or a room --target-max-tokens pins."""
+    from iterate.core import call_settings
+
+    sized, room = asking.sized, asking.settings.max_tokens
+    if sized is None or asking.asked.max_tokens is not None:
+        return None
+    longest = f"the longest training answer ({sized.longest_chars:,} characters)"
+    why = (
+        f"the most a free-text answer gets, for {longest}"
+        if sized.at_ceiling
+        else f"sized from {longest}"
+    )
+    part = f"{sized.tokens:,}{',' if sized.at_ceiling else ''} {why}"
+    if room <= sized.tokens:
+        return f"free-text answers capped at {room:,} tokens, {why}"
+    if call_settings.thinks(asking.settings) or asking.settings.tool == "auto":
+        return (
+            f"free-text answers capped at {room:,} tokens: {part} and {room - sized.tokens:,} "
+            "to think or write first"
+        )
+    return (
+        f"free-text answers allowed {room:,} tokens: the probe needed more than the "
+        f"{sized.tokens:,} sized from {longest}"
+    )
+
+
 def _build_prompt_target(
     dataset: Any,
     *,
@@ -9273,12 +9307,25 @@ class _Asking:
     think_cap: int
     # Why the model's own page, which says how it thinks, could not be read.
     unread: str | None = None
+    # A free-text run's answer cap, sized from its training answers.
+    sized: FreeTextCap | None = None
 
     @property
     def tool(self) -> ToolSpec:
         from iterate.core.prompt_runtime import _tool_for
 
         return _tool_for(self.labels, self.numeric, strict=self.settings.strict)
+
+    @property
+    def answer_cap(self) -> int:
+        """The room a forced answer gets: the sized cap of a free-text run, else the cap
+        the labels give."""
+        return self.sized.tokens if self.sized is not None else self.default_cap
+
+    @property
+    def saved(self) -> int:
+        """The tokens the sized cap takes off the room a record had before it was sized."""
+        return self.default_cap - self.answer_cap
 
 
 @dataclass(frozen=True)
@@ -9406,19 +9453,25 @@ def _asking_for(
     from iterate.core.scoring import task_for_metric
     from iterate.llm import factory
     from iterate.llm.openai_responses import MIN_OUTPUT_TOKENS
-    from iterate.targets.prompt import label_set, numeric_range
+    from iterate.targets.prompt import free_text_cap, label_set, numeric_range
 
     kind = task_for_metric(metric) if metric is not None else dataset.task
     # The target that is built below says so when a label set is too large to send.
     labels = label_set(dataset, warn=False) if kind == "classification" else None
     numeric = numeric_range(dataset) if kind == "regression" else None
     default_cap = _answer_cap(labels, numeric)
-    think_cap = call_settings.THINK_CAP if labels or numeric else call_settings.THINK_CAP_FREE_TEXT
+    sized = None if labels or numeric else free_text_cap(dataset)
+    answer_cap = sized.tokens if sized is not None else default_cap
+    think_cap = (
+        call_settings.THINK_CAP_FREE_TEXT - (default_cap - answer_cap)
+        if sized is not None
+        else call_settings.THINK_CAP
+    )
     asked = call_settings.AskedSettings(max_tokens=max_tokens, effort=effort)
     provider = factory.provider_name(backend, under_test.base_url)
     if rules is None:
         rules = call_settings.rules_for_run(provider, model, card=card, thinks=thinks)
-    settings = call_settings.resolve(asked, rules, default_cap=default_cap, think_cap=think_cap)
+    settings = call_settings.resolve(asked, rules, default_cap=answer_cap, think_cap=think_cap)
     if factory.responses_wire(provider, settings) and settings.max_tokens < MIN_OUTPUT_TOKENS:
         raise call_settings.SettingsRefused(
             f"--target-max-tokens {settings.max_tokens}: OpenAI's Responses API takes "
@@ -9442,6 +9495,7 @@ def _asking_for(
         rules=rules,
         asked=asked,
         think_cap=think_cap,
+        sized=sized,
     )
 
 
@@ -9671,7 +9725,7 @@ def _settled_refusal(asking: _Asking, setting: str) -> tuple[CallSettings, str]:
         higher = resolve(
             dataclasses.replace(asking.asked, effort=taken[0]),
             rules,
-            default_cap=asking.default_cap,
+            default_cap=asking.answer_cap,
             think_cap=asking.think_cap,
         )
         if settings.temperature is None:
@@ -9699,7 +9753,9 @@ def _probe_target(
     session's first rank finds it and counted in the run's spend, on every provider. It
     shows the model can answer inside the cap, and measures the call the estimate is
     sized from. Refused, saying what it cost, when it got no usable answer or the
-    answer took the whole cap.
+    answer took the whole cap, except that a free-text answer cut at the cap sized from
+    the training answers is asked once more with the room it had before, and the run
+    goes on with that room.
 
     A Claude model that answers a forced answer tool with Anthropic's free 400 is asked
     once more with tool_choice auto and a strict tool, and the run goes on with those
@@ -9715,9 +9771,55 @@ def _probe_target(
         free=plan.free,
         pinned=True,
     )
+    if (
+        verdict.cut
+        and asking.saved
+        and asking.asked.max_tokens is None
+        and (room := _room_after_cut(asking)) is not None
+    ):
+        _dim(
+            f"probe: it wrote all {asking.settings.max_tokens:,} tokens a free-text answer is "
+            f"allowed, so it is asked again with room for {room:,}"
+        )
+        verdict = probe_candidate(
+            _widened(asking, room),
+            sample,
+            cache_path=cache_path,
+            run=run,
+            ledger=ledger,
+            who=f"{plan.provider} {plan.model}",
+            free=plan.free,
+            pinned=True,
+        )
     if verdict.probe is None:
         _refuse_after_probe(ledger, f"{verdict.why} {verdict.cost}")
     return verdict.probe
+
+
+def _room_after_cut(asking: _Asking) -> int | None:
+    """The room a probe its cap cut is asked again with: 512 for a cap under it, else
+    the room a free-text record had before its answer cap was sized from the training
+    answers, never past what the model writes. None where that is no more room."""
+    from iterate.core import call_settings
+
+    cap = asking.settings.max_tokens
+    if cap < call_settings.THINK_CAP:
+        return call_settings.THINK_CAP
+    room = cap + asking.saved
+    if asking.rules.max_output is not None:
+        room = min(room, asking.rules.max_output)
+    return room if room > cap else None
+
+
+def _widened(asking: _Asking, room: int) -> _Asking:
+    """``asking`` sent with ``room``, and with the room a shape with tool_choice auto had
+    before a free-text answer cap was sized, so a forced tool the model refuses moves to
+    tool auto with that room too."""
+    return dataclasses.replace(
+        asking,
+        settings=dataclasses.replace(asking.settings, max_tokens=room),
+        think_cap=asking.think_cap + asking.saved,
+    )
 
 
 @dataclass(frozen=True)

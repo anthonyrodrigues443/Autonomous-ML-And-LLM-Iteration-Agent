@@ -14,8 +14,9 @@ if TYPE_CHECKING:
     from datetime import date
 
 EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
-# The room for a label or a number, and for free text, where the model calls the answer
-# tool itself and so may think or write before it calls it.
+# The room for a label or a number, and for free text with 512 tokens for its answer,
+# where the model calls the answer tool itself and so may think or write before it calls
+# it. A free-text answer cap sized under 512 takes what it saves off THINK_CAP_FREE_TEXT.
 THINK_CAP = 512
 THINK_CAP_FREE_TEXT = 2048
 ThinkingOff = Literal["not_needed", "disabled", "between_tools", "cannot"]
@@ -350,7 +351,7 @@ def lower_effort_taken(settings: CallSettings, rules: ModelRules | None = None) 
 
 
 # The room each level gets in the settings search: a level thinks longer than the one
-# below it. Free text gets THINK_CAP_FREE_TEXT over THINK_CAP times as much.
+# below it.
 LEVEL_CAPS = {"low": 512, "medium": 1024, "high": 2048}
 ABOVE_HIGH_CAP = 4096
 # A probe the cap cut is asked once more with this many times the room.
@@ -397,11 +398,17 @@ def thinks(settings: CallSettings) -> bool:
 
 def level_cap(level: str, *, rules: ModelRules, asked: AskedSettings, think_cap: int) -> int | None:
     """The room a level is given in the settings search, or None where the model writes
-    less than the level needs. A pinned --target-max-tokens is every level's room."""
+    less than the level needs. A pinned --target-max-tokens is every level's room.
+
+    A ``think_cap`` above THINK_CAP is free text's: each level's room THINK_CAP_FREE_TEXT
+    over THINK_CAP times over, less what ``think_cap`` is under THINK_CAP_FREE_TEXT, the
+    tokens its answer cap, sized from the training answers, saves. Only the answer's part
+    shrinks: the room to think is the same at every level."""
     if asked.max_tokens is not None:
         return asked.max_tokens
     room = LEVEL_CAPS.get(level, LEVEL_CAPS["medium"] if level == "on" else ABOVE_HIGH_CAP)
-    room = room * think_cap // THINK_CAP
+    if think_cap > THINK_CAP:
+        room = room * (THINK_CAP_FREE_TEXT // THINK_CAP) - (THINK_CAP_FREE_TEXT - think_cap)
     if rules.max_output is not None:
         room = min(room, rules.max_output)
     return room if room >= 1 else None
