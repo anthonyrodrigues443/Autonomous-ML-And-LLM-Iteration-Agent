@@ -44,9 +44,10 @@ PROMPT_JSON = "prompt.json"
 # and per `best()` (the top 2's scores on the rows they were checked on). What the
 # session tried, beside what it submitted.
 BOARD_JSONL = "board.jsonl"
-# Written when the provider left records of a session's pass unanswered. Read only when
-# the session ends with no predictions, so a full submission still stands, and a floor
-# is never banked in the place of prompts that were not answered.
+# Written when the provider left more than one record in five of a session's pass
+# unanswered, as many as refuse a submit. Read only when the session ends with no
+# predictions, so a full submission still stands, and a floor is never banked in the
+# place of prompts that were not answered.
 NO_REPLY_TXT = "no_reply.txt"
 # Written when the tuning budget, or the provider's own spend limit, stopped a pass. The
 # session ends at the next cell, and it is scored only on a submit that was complete
@@ -297,7 +298,7 @@ def prompt_session_preamble(settings_line: str | None = None) -> str:
         "kind=_sample_kind)\n"
         "_short = _slices.short_labels(_order, y_train.tolist(), _base_n, kind=_sample_kind)\n"
         f"_BOARD_JSONL = {BOARD_JSONL!r}\n"
-        "def _ask_with_stats(prompt, rows, strict=True, after=0):\n"
+        "def _ask_with_stats(prompt, rows, strict=True, after=0, held=0):\n"
         "    frame = rows.to_dict(orient='records') if hasattr(rows, 'to_dict') else list(rows)\n"
         "    stats = AskStats()\n"
         "    began = _monotonic()\n"
@@ -325,11 +326,13 @@ def prompt_session_preamble(settings_line: str | None = None) -> str:
         "            _f.write(str(_missed))\n"
         "        raise\n"
         # Read only if the session ends with no predictions: then the provider, not the
-        # prompt, is why, and no floor is banked in the prompt's place.
-        "    if stats.no_reply:\n"
+        # prompt, is why, and no floor is banked in the prompt's place. That holds only past
+        # one record in five of the pass, where a submit is refused. A rank asks only the
+        # records it holds no answer for, so `held` counts the others, as cached ones count.
+        "    if stats.no_reply * 5 > len(frame) + held:\n"
         f"        with open({NO_REPLY_TXT!r}, 'w') as _f:\n"
-        "            _f.write(f'the provider did not answer {stats.no_reply} of {len(frame)} "
-        "records, each asked twice')\n"
+        "            _f.write(f'the provider did not answer {stats.no_reply} of "
+        "{len(frame) + held} records, each asked twice')\n"
         "    if stats.calls:\n"
         "        _clock[0] += _monotonic() - began\n"
         "        _clock[1] += stats.calls\n"
@@ -502,8 +505,9 @@ def _fill(prompt, rows):
                      cached_only=True)
         have.update((p, a) for p, a in zip(todo, found) if a != NO_REPLY)
 def _answers_on(prompt, rows, after=0):
+    held = sum(a != NO_REPLY for a in _held.get(_pid(prompt), {}).values())
     out, stats = _ask_with_stats(prompt, _pristine_inputs['X_train'].iloc[rows],
-                                 strict=False, after=after)
+                                 strict=False, after=after, held=held)
     # A refusal or a reply cut at the cap is the prompt's to fix, so it is said.
     if stats.refusals or stats.cut:
         print('ask:', stats.summary())

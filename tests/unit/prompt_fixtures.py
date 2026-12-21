@@ -24,6 +24,7 @@ from iterate.core.spend import SpendLedger
 from iterate.schemas.llm import ChatResponse, ToolCall, Usage
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
     from pathlib import Path
 
     import pytest
@@ -81,8 +82,10 @@ def meta_json(dataset: TabularDataset, cache_path: Path) -> bytes:
 
 class TargetUnderTest:
     """The model under test. A record named in ``unusable`` gets that many unusable
-    replies, 30 tokens out each, before its right answer; every other reply is the
-    right answer. ``fail`` is raised on every call instead."""
+    replies, 30 tokens out each, before its right answer; a record named in ``silent``
+    gets no reply on any try, as Ollama's 500 left a few of gemma4's records at
+    temperature 0; every other reply is the right answer. ``fail`` is raised on every
+    call instead."""
 
     def __init__(
         self,
@@ -91,11 +94,13 @@ class TargetUnderTest:
         unusable: dict[str, int] | None = None,
         fail: Exception | None = None,
         tokens: tuple[int, int] = (100, 1),
+        silent: Collection[str] = (),
     ) -> None:
         self._truth = truth
         self._unusable = dict(unusable or {})
         self._fail = fail
         self._tokens = tokens
+        self._silent = frozenset(silent)
         self.calls = 0
 
     @property
@@ -114,6 +119,8 @@ class TargetUnderTest:
         if self._fail is not None:
             raise self._fail
         text = str(messages[-1].content)
+        if text in self._silent:
+            raise RuntimeError("500: expected '{' in tool call")
         prompt_tokens, completion_tokens = self._tokens
         answer = self._truth.get(text, "toxic")
         if self._unusable.get(text, 0) > 0:

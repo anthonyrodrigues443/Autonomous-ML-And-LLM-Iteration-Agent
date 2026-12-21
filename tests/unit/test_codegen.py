@@ -18,6 +18,7 @@ from iterate.adapters.compute.runner import LocalCodeRunner
 from iterate.adapters.data.tabular import load_csv
 from iterate.core import codegen
 from iterate.core.prompt_runtime import (
+    NO_REPLY,
     TUNING_RUN_ENV,
     NoReplyError,
     PassTooBig,
@@ -971,6 +972,42 @@ def test_a_providers_spend_limit_ends_the_pass_the_same_way(
         f"{why}; the provider takes no more calls from this account, so call the finish tool now"
     )
     assert not (folder / codegen.NO_REPLY_TXT).exists()
+
+
+@pytest.mark.parametrize(("records", "note"), [(5, False), (4, True)])
+def test_a_sample_leaves_the_note_only_past_one_record_in_five_unanswered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, records: int, note: bool
+) -> None:
+    """The note says the provider is why a session ended with no predictions, so it is
+    left where a submit of the pass would be refused: 1 of 4 unanswered, not 1 of 5."""
+    dataset = comments(tmp_path / "data")
+    silent = {str(dataset.train_features["text"].iloc[0])}
+    ns, _, folder = _prompt_session(tmp_path, monkeypatch, silent=silent)
+
+    answers = ns["ask"](ns["BASE"], ns["X_train"].head(records))
+
+    assert answers[0] == NO_REPLY
+    assert (folder / codegen.NO_REPLY_TXT).exists() is note
+
+
+@pytest.mark.parametrize(("silent", "refused"), [(1, False), (2, True)])
+def test_a_submit_leaves_the_note_only_when_it_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, silent: int, refused: bool
+) -> None:
+    """1 of the 8 held out records unanswered: the submit stands, scored on the other 7,
+    and leaves no note. 2 of 8 is past one in five: the submit is refused, and the note
+    says why."""
+    dataset = comments(tmp_path / "data")
+    held_out = [str(text) for text in dataset.test_features["text"]]
+    ns, _, folder = _prompt_session(tmp_path, monkeypatch, silent=held_out[:silent])
+
+    if refused:
+        with pytest.raises(NoReplyError):
+            ns["submit"](ns["BASE"])
+    else:
+        ns["submit"](ns["BASE"])
+        assert json.loads((folder / codegen.PROMPT_JSON).read_text())["no_reply_rows"] == [0]
+    assert (folder / codegen.NO_REPLY_TXT).exists() is refused
 
 
 def test_the_run_token_is_not_a_variable_the_coder_sees() -> None:
@@ -2525,6 +2562,55 @@ def test_a_variant_the_provider_never_answers_is_not_ranked(
     with pytest.raises(NoReplyError):
         ns["submit"](silent)
     assert "never ranked" in capsys.readouterr().out
+
+
+def test_a_rank_that_asks_again_only_what_it_missed_weighs_them_on_its_whole_sample(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """C1 on c23f0fe: at temperature 0 Ollama's 500 left the same 6 of gemma4's 750 sample
+    records unanswered each time they were asked. A rank asks only what it holds no answer
+    for, so the second rank here asks the 3 it missed alone: 3 of 100, not 3 of 3."""
+    ns, model, folder = _rank_session(tmp_path, monkeypatch)
+    gaps = set(_sample_ids(ns, 100)[:3])
+
+    def patchy(i: int) -> str:
+        if i in gaps:
+            raise RuntimeError("500: expected '{' in tool call")
+        return _review_truth(i)
+
+    variant = _variant(ns, model, "patchy", patchy)
+    ns["rank"](variant)
+    first = len(model.asked_by("patchy"))
+    ns["rank"](variant)
+
+    ranked = (
+        "sample score 1.0000 for v1 on 97 records (3 the provider never answered); 1st of 1 "
+        "ranked so far"
+    )
+    assert set(model.asked_by("patchy")[first:]) == gaps
+    assert _last(capsys, 2) == [ranked, ranked]
+    assert not (folder / codegen.NO_REPLY_TXT).exists()
+
+
+def test_a_check_the_provider_stops_answering_leaves_the_note_on_its_whole_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """v1 answered its 100 sample records, then none of the 100 more the check asks: past
+    one in five of the 200 the check weighs it on, and the note says so."""
+    ns, model, folder = _rank_session(tmp_path, monkeypatch)
+    variant = _variant(ns, model, "goes silent", _review_truth)
+    ns["rank"](ns["BASE"])
+    ns["rank"](variant)
+
+    def outage(i: int) -> str:
+        raise RuntimeError("503")
+
+    model.rules["goes silent"] = outage
+
+    assert ns["best"]() == variant
+    assert (folder / codegen.NO_REPLY_TXT).read_text() == (
+        "the provider did not answer 100 of 200 records, each asked twice"
+    )
 
 
 def test_a_rank_whose_prompt_claude_refuses_says_so_and_why(
