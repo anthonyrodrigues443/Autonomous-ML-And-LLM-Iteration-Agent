@@ -126,6 +126,6 @@ scored on 1,636 holdout images, since each run left out 2 that were byte copies 
 training images.
 
 It is one run a side, on one dataset, on one Mac, so it is not a benchmark. Every
-price here is the Pricer's estimate, not a bill: AWS's own list, fetched by the run,
-and GCP's rows shipped with the package on 2026-09-25, compared because no cloud was
-saved.
+price here is the Pricer's estimate, not a bill: AWS's own list, refreshed on
+2026-12-21, and GCP's rows shipped with the package on 2026-09-25, compared because no
+cloud was saved.

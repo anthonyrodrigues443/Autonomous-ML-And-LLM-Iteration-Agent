@@ -148,7 +148,7 @@ price here is the Pricer's estimate, not a bill.
 
 **The times behind these prices are rough.** At this rate one box has 6.0 ms for a request.
 The Pricer takes 6.87 ms for resnet18 at 64 px, so it asks for two boxes. Timed again on the
-same Mac earlier that day, resnet18 took 2.7 to 3.7 ms, which is one box at about $12.26 a
+same Mac earlier that day, resnet18 took 2.7 to 2.8 ms, which is one box at about $12.26 a
 month: on those times this budget would have kept it. efficientnet_b0 at 128 px took 53 to
 54 ms where the Pricer takes 16.8, so try 2 would be further over the budget. The winner,
 efficientnet_lite0, was not timed again. LIMITATIONS.md has the numbers.

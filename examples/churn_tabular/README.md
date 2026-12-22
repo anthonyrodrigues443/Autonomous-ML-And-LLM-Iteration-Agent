@@ -16,29 +16,31 @@ as a runnable notebook.
 python examples/churn_tabular/prepare.py
 
 # 2. Run the agent (needs Ollama running with gemma4:12b, or pass --backend).
-iterate run --data examples/churn_tabular/data.clean.csv --target Churn --metric f1
+iterate run --data examples/churn_tabular/data.clean.csv --target Churn --metric f1 --model gemma4:12b
 
 # The full research journey, one notebook per iteration:
 iterate run --data examples/churn_tabular/data.clean.csv --target Churn --metric f1 \
-            --notebooks all
+            --model gemma4:12b --notebooks all
 ```
 
-Representative output (exact levers/scores vary run to run; the loop and its
-guards are what is deterministic):
+What a run prints, trimmed: two iterations (`--max-iterations 2`) on 2026-12-21, on the
+final v0.7 code, with a local gemma4:12b on an Apple M5. The baseline scored f1 0.5676.
+Exact levers and scores vary run to run; the loop and its guards are what is
+deterministic.
 
 ```
-coder[iter-02]: cell 5 ok (0.4s, 2/300s budget)
-agent loop: iteration 2 'Imbalance Weighting' -> f1=0.6140
-
-  iter   model                            f1    delta
-  base   baseline                     0.5676        -
-     1   Baseline Model               0.6251  +0.0575
-     2   Class Weight Balancing       0.6251  +0.0575
-     3   Hyperparameter Tuning        0.6279  +0.0603
-     4   Model Swap - XGBoost <- best 0.6312  +0.0636
-
-  stopped: max_iterations
-  best: Model Swap - XGBoost (f1=0.6312, +0.0636 vs baseline)
+agent loop: iteration 1 'Baseline HistGradientBoosting' -> f1=0.5620
+...
+agent loop: iteration 2 'Balanced Weights for Imbalance' -> f1=0.6169
+...
+│    1 │ Baseline HistGradientBoosting          │ 0.5620 │     ↓ -0.0056 │
+│    2 │ Balanced Weights for Imbalance  ← best │ 0.6169 │     ↑ +0.0493 │
+...
+stopped: max_iterations
+operating: no API fees on ollama gemma4:12b, 40 harness calls, 234k tokens in and 5.4k out, 15 min in calls; by role and experiment: iterate cost 1f68d382
+best: Balanced Weights for Imbalance (f1=0.6169, +0.0493 vs baseline)
+serving: about $6.13 a month at 1,000 requests an hour on aws t4g.micro, prices: aws refreshed 2026-12-21 (us-east-1), gcp shipped 2026-09-25 (us-central1)
+  basis: boosting pipeline (HistGradientBoostingClassifier) on 19 features
 ```
 
 Then open `.iterate/runs/<run_id>/best.ipynb`: the winning session as a runnable
@@ -108,8 +110,8 @@ between the two, run `iterate prices refresh` first.
 The agent **writes its own training code**: any model, any preprocessing, its
 call. The harness bounds the process (kernel budgets, sealed holdout, validity
 gates, a floor submission), never the solution space. It does **not** clean your
-data; auto-discovery and cleaning come later on the roadmap (see the repo
-`README.md` roadmap table and `LIMITATIONS.md` for the honest boundary list).
+data, and no release on the roadmap does. Auto-discovery is planned for v0.9 (see the
+repo `README.md` roadmap table and `LIMITATIONS.md` for the honest boundary list).
 
 ## On data prep
 
