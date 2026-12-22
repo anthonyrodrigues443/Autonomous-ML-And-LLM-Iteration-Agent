@@ -92,7 +92,7 @@ app = typer.Typer(
     name="iterate",
     help=(
         "Autonomous research-aware iteration agent for ML models and LLM prompts. "
-        "See https://github.com/anthonyrodrigues443/iterate"
+        "See https://github.com/anthonyrodrigues443/Autonomous-ML-And-LLM-Iteration-Agent"
     ),
     no_args_is_help=True,
 )
