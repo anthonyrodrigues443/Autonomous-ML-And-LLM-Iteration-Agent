@@ -6,8 +6,10 @@ labelled with the storm's maximum sustained wind in knots. Source Cooperative se
 the frames file by file, and no account is needed.
 
 ```bash
-python prepare.py              # about 250 MB: downloads, verifies, writes images/, train.csv, holdout.csv
-python prepare.py --every 12   # half as many frames
+# about 250 MB: downloads, verifies, writes images/, train.csv, holdout.csv
+python prepare.py
+# or half as many frames
+python prepare.py --every 12
 ```
 
 `train.csv` and `holdout.csv` each have two columns: `image`, a path relative to this

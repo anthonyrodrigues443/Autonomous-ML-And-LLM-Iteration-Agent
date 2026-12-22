@@ -6,7 +6,9 @@ highway, industrial, pasture, permanent crop, residential, river, sea or lake. O
 95 MB zip from Zenodo, no account needed, MIT licensed per the Zenodo record.
 
 ```bash
-python prepare.py            # downloads, verifies the checksum, writes images/ and data.csv
+# downloads, verifies the checksum, writes images/ and data.csv
+python prepare.py
+# or at most 500 images a class
 python prepare.py --per-class 500
 ```
 

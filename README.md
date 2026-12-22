@@ -8,7 +8,8 @@
 [![License](https://img.shields.io/github/license/anthonyrodrigues443/Autonomous-ML-And-LLM-Iteration-Agent)](https://github.com/anthonyrodrigues443/Autonomous-ML-And-LLM-Iteration-Agent/blob/v0.7.0/LICENSE)
 
 ```bash
-pip install iterate-ai     # in a virtual environment, Python 3.11 or newer: Quick start below
+# in a virtual environment, Python 3.11 or newer: Quick start below
+pip install iterate-ai
 
 # the examples below are in the repo, not in the package: clone it and cd into it first
 git clone https://github.com/anthonyrodrigues443/Autonomous-ML-And-LLM-Iteration-Agent
@@ -27,7 +28,8 @@ iterate run --data examples/toxicity_jigsaw/data.csv --target label \
 # the same loop on images: a CSV of image paths and labels, or a folder laid out however it came
 # (python examples/flowers102/prepare.py builds that CSV first, no account needed)
 iterate run --data examples/flowers102/data.csv --target label --metric accuracy
-iterate run --data path/to/your_image_folder      # no --target: the labels are found for you
+# a folder needs no --target: the labels are found for you
+iterate run --data path/to/your_image_folder
 ```
 
 `iterate` runs an autonomous experiment loop on your ML problem. The agent **writes and runs its own training code**, cell by cell, in a live Jupyter kernel: a Supervisor reads the run history and briefs one experiment, a coding agent executes it against real cell outputs and real tracebacks, a Summarizer distills every finished notebook so the next one inherits what worked and what failed. In v0.3 you **talk to it while it runs**: a terminal UI streams the session as a live transcript (syntax-highlighted cells, scores, briefs) over a pinned input box, and anything you type in plain English becomes a question answered from the run's notebooks, a steer for the current experiment, or a standing rule every later experiment respects. In v0.5 the same loop iterates an **LLM prompt**: give it a labelled eval set and one line saying what the job is, and the agent writes a prompt, measures it, reads what it got wrong, and rewrites it. In v0.6 it trains an **image model**: give it a folder of images or a CSV of image paths, and the run starts from a plain CNN trained from zero, then the agent fine-tunes pretrained backbones or writes its own torch code, for classes or for numbers. In v0.7 it prices what the winner costs to serve: give a **serving budget** and the run recommends the best-scoring model you can afford to serve, and on a prompt run it can pick the model and its settings among the providers you allow, then tune the prompt on that pair. Every submission is scored on a sealed holdout, every attempt persists in memory, and the winner ships as a runnable notebook, or as `prompts.yaml` on a prompt run. 6,173 unit tests across 135 files; 65 of them need torch, a few need a Mac, and CI runs the rest on every pull request and every push to main.
@@ -142,8 +144,11 @@ A prompt eval set is a CSV like any other: input columns plus one column holding
 
 ```bash
 iterate run --data eval.csv --target label --task "decide whether this ticket is urgent"
-iterate run --data eval.csv --target label --task "..." --prompt-file current_prompt.txt   # start from the prompt you ship today
+# start from the prompt you ship today
+iterate run --data eval.csv --target label --task "..." --prompt-file current_prompt.txt
+# a number as the answer
 iterate run --data pairs.csv --target score --task "rate how similar the two sentences are, 0 to 5" --metric pearson
+# one model answers with the prompt, another runs the loop
 iterate run --data eval.csv --target label --task "..." --target-model gemma4:12b --target-backend ollama --model openai/gpt-oss-120b --backend groq
 ```
 
@@ -246,11 +251,15 @@ An image dataset is a table like any other: one column of image paths, one colum
 - **It trains on this machine.** `--compute e2b` is refused for an image run: the sandbox has no GPU and none of your images. On a Mac every cell still runs inside the macOS sandbox.
 
 ```bash
-iterate run --data examples/flowers102/data.csv --target label --metric accuracy     # a CSV of image paths, classes
+# a CSV of image paths, classes
+iterate run --data examples/flowers102/data.csv --target label --metric accuracy
+# your own split, a number label
 iterate run --train examples/cyclone_wind/train.csv --holdout examples/cyclone_wind/holdout.csv \
-            --target label --metric rmse                                             # your own split, a number label
-iterate run --data path/to/image_folder                                              # a folder: the labels are found for you
-iterate run --data path/to/image_folder --labels labels.csv --key image_id --target breed   # or name the label table yourself
+            --target label --metric rmse
+# a folder: the labels are found for you
+iterate run --data path/to/image_folder
+# or name the label table yourself
+iterate run --data path/to/image_folder --labels labels.csv --key image_id --target breed
 ```
 
 An image run takes tens of minutes. Four live runs on a local gemma4:12b and an Apple M5 took 29 to 49 minutes for 2 or 3 iterations. EuroSAT, 27,000 satellite tiles, went from `f1_macro` 0.948 to 0.985 in a 3-iteration run of 43 minutes. Storm wind speed went from rmse 13.12 knots to 9.16 against a measured ceiling of 8.87, in 2 iterations and 48.5 minutes (main 6485be3, before the keep-best guard, machine under memory pressure). Flowers102, 102 flower species, went from accuracy 0.554 to 0.981 in 3 iterations and 39 minutes. That is past the 0.974 our own ceiling sweep had found, by 0.7 points where one standard error is 0.4: the agent fine-tuned convnext_tiny at 224 px, a pairing the sweep never ran. It is GPU compatible: Apple GPUs (MPS) and NVIDIA GPUs (CUDA), and it falls back to CPU. On a 12B the agent mostly steers `fit()`. Of the live image sessions on gemma4:12b that the record counts one by one, 1 of the 11 before the v0.6 hold wrote torch of its own, 5 of the 13 in the wall runs of 2026-09-26 to 28 did (2 of them won their run), and 6 of the 12 in the four image runs on the final v0.7 code of 2026-12-21 and 22 did (1 of them won its run, where the serving budget had taken `fit()`'s resnet18 off the line). The first that did scored below the `fit()` best of its run, 0.9478 against 0.9848. Most of the gain is pretrained features, which is what transfer learning is. Labels are classes or numbers only: no detection, no segmentation.
@@ -277,13 +286,13 @@ iterate run --data examples/eurosat/data.csv --target label --metric accuracy \
             --requests-per-hour 600000 --serving-budget 20
 
 # a prompt run that picks its model among the providers you allow, under both budgets
-# (python examples/tweet_irony/prepare.py builds its CSV first, no account needed; the run itself calls
+# (python examples/tweet_irony/prepare.py builds its CSV first, no account needed, and the run itself calls
 #  paid models: set ANTHROPIC_API_KEY and OPENAI_API_KEY, and pip install 'iterate-ai[anthropic]' for Claude)
 iterate run --data examples/tweet_irony/data.csv --target verdict --metric f1 \
             --task "decide whether this tweet is ironic" --providers anthropic,openai \
             --tuning-budget 3 --serving-budget 100 --max-iterations 1
 
-# what the harness's own calls cost the latest run, by role and by experiment
+# what the calls of the harness cost the latest run, by role and by experiment
 iterate cost
 ```
 
@@ -307,34 +316,42 @@ What the runs show: under the budget the prompt run ended on a model and a promp
 **Local-first. $0. No API keys required.**
 
 ```bash
-# 1. Install the Ollama app from https://ollama.com/download and open it (one-time);
-#    the app runs the local model server at localhost:11434. Then pull a model:
-ollama pull gemma4:12b         # the local model every release since v0.2 is validated on
+# 1. Install the Ollama app from https://ollama.com/download and open it, once:
+#    the app runs the local model server at localhost:11434. Then pull the local model
+#    every release since v0.2 is validated on:
+ollama pull gemma4:12b
 
 # 2. In a virtual environment, install iterate: Python 3.11 or newer, tested on 3.12
 #    (pulls scikit-learn / XGBoost / LightGBM), then save your defaults once.
-#    A Mac's own python3 is 3.9, too old, and XGBoost and LightGBM also need OpenMP there.
+#    The python3 that comes with a Mac is 3.9, too old, and XGBoost and LightGBM also need OpenMP there.
 #    Homebrew (https://brew.sh) has both: brew install python@3.12 libomp
-python3.12 -m venv .venv       # or your own python3, if it is 3.11 or newer
-source .venv/bin/activate      # again in each new terminal
-pip install iterate-ai         # "iterate" was taken on PyPI; the command is still `iterate`
-iterate setup                  # the harness, compute, prompt providers, keys and your cloud;
-                               # at "Model name" type gemma4:12b (blank there means qwen3:14b), blank keeps the rest
+#    Your own python3 will do in place of python3.12 if it is 3.11 or newer.
+python3.12 -m venv .venv
+# again in each new terminal:
+source .venv/bin/activate
+# "iterate" was taken on PyPI, so the package is iterate-ai and the command is iterate
+pip install iterate-ai
+# asks for the harness, compute, prompt providers, keys and your cloud. At "Model name"
+# type gemma4:12b (blank there means qwen3:14b), blank keeps the rest
+iterate setup
 
-# 3. Prepare a tabular CSV on this machine (your standard ML data cleaning; a link is refused) and run
+# 3. Prepare a tabular CSV on this machine (your standard ML data cleaning, a link is refused) and run
 iterate run --data train.clean.csv --target churn --metric f1 --model gemma4:12b
-iterate cost                   # what the harness's own calls cost that run, by role and by experiment
+# what the calls of the harness cost that run, by role and by experiment
+iterate cost
 
 # 3b. Or iterate a prompt: a labelled eval set + one line saying what the job is
 #     (the example scripts are in the repo, not in the package: clone it first, for 3c too)
 git clone https://github.com/anthonyrodrigues443/Autonomous-ML-And-LLM-Iteration-Agent
 cd Autonomous-ML-And-LLM-Iteration-Agent
-python examples/toxicity_jigsaw/prepare.py     # builds examples/toxicity_jigsaw/data.csv, no account needed
+# builds examples/toxicity_jigsaw/data.csv, no account needed
+python examples/toxicity_jigsaw/prepare.py
 iterate run --data examples/toxicity_jigsaw/data.csv --target label --model gemma4:12b \
             --task "decide whether this Wikipedia comment is toxic" --metric f1
 
 # 3c. Or train an image model: a CSV of image paths (or a folder of images, no --target)
-python examples/flowers102/prepare.py          # downloads Oxford Flowers102 (329 MiB), no account needed
+# downloads Oxford Flowers102 (329 MiB), no account needed
+python examples/flowers102/prepare.py
 iterate run --data examples/flowers102/data.csv --target label --metric accuracy --model gemma4:12b
 #     needs torch: pass --install (a blank at setup said no), or pip install 'iterate-ai[vision]'
 ```
@@ -345,17 +362,18 @@ iterate run --data examples/flowers102/data.csv --target label --metric accuracy
 # Run the generated code in an isolated cloud sandbox instead of locally:
 iterate run --data train.clean.csv --target churn --metric f1 --compute e2b
 
-# Use a cloud LLM backend (aliases: groq, together, deepseek, openai). On openai use a gpt-4.x
-# model: the ones that think refuse a field iterate sends, so they cannot run the loop yet.
+# Use a cloud LLM backend (aliases: groq, together, deepseek, openai). On openai use a gpt-4.1 or
+# gpt-4o model, until OpenAI shuts them down on 2027-01-14: the ones that think refuse a field
+# iterate sends, so they cannot run the loop yet.
 iterate run --data train.clean.csv --target churn --metric f1 \
             --backend groq --model openai/gpt-oss-120b --api-key "$GROQ_API_KEY"
 
-# Or Claude, through Anthropic's OpenAI-compatible address (reads ANTHROPIC_API_KEY):
+# Or Claude, through the OpenAI-compatible address of Anthropic (reads ANTHROPIC_API_KEY):
 iterate run --data train.clean.csv --target churn --metric f1 \
             --backend openai-compatible --base-url https://api.anthropic.com/v1/ \
             --model claude-sonnet-5-6
 
-# Bound the whole run; keep every iteration's notebook:
+# Bound the whole run, and keep the notebook of every iteration:
 iterate run --data train.clean.csv --target churn --metric f1 \
             --until 30m --notebooks all
 ```

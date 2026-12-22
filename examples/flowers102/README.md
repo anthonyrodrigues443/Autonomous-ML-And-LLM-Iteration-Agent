@@ -5,7 +5,9 @@ species, 40 to 258 per class. One 329 MiB archive and a 502-byte label file from
 Oxford's Visual Geometry Group, no account needed.
 
 ```bash
-python prepare.py            # downloads, verifies both checksums, writes images/ and data.csv
+# downloads, verifies both checksums, writes images/ and data.csv
+python prepare.py
+# or at most 40 images a class
 python prepare.py --per-class 40
 ```
 
@@ -99,7 +101,7 @@ serving: about $12.26 a month at 100,000 requests an hour on aws t4g.small, with
   basis: one request takes about 26.3 ms, measured on an Apple M5 with two threads and taken as a 2-vCPU box
   also: gcp e2-small $12.26
   cloud: none saved, so AWS and GCP were compared; save yours with `iterate setup` to price only there
-int8 copy: accuracy 0.9768 on the CPU, the same as fp32's 0.9768 (recorded 0.9768; one image of 1,636 is 0.0006); 11.0 MB against 42.9 MB; runs on the CPU only; priced as fp32, since no int8 speed was measured on the x86 boxes the prices are for
+int8 copy: accuracy 0.9768 on the CPU, the same as fp32's 0.9768 (recorded 0.9768; one image of 1,636 is 0.0006); 11.0 MB against 42.9 MB; runs on the CPU only; priced as fp32
 ```
 
 | | no budget | `--serving-budget 20` |

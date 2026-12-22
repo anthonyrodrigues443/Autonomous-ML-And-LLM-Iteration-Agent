@@ -8,7 +8,9 @@ binary task hides.
 
 ```bash
 cd examples/intent_clinc150
-python prepare.py                        # 1200 rows, the 20 most common intents
+# 1200 rows, the 20 most common intents
+python prepare.py
+# or more of both
 python prepare.py --intents 50 --rows 2000
 ```
 

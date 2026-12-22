@@ -58,7 +58,8 @@ internal tooling, never part of the installed package.
 
 ```bash
 cd examples/churn_tabular
-python prepare.py                 # one-time: cleans the raw Kaggle CSV
+# one-time: cleans the raw Kaggle CSV
+python prepare.py
 iterate run --data data.clean.csv --target Churn --metric f1
 ```
 
@@ -72,16 +73,19 @@ sealed holdout, and `best.ipynb`.
 
 ```bash
 cd examples/flowers102
-python prepare.py                 # one-time: downloads, verifies, writes images/ and data.csv
+# one-time: downloads, verifies, writes images/ and data.csv
+python prepare.py
 iterate run --data data.csv --target label --metric accuracy
 
 cd ../eurosat
-python prepare.py                 # one-time: a 95 MB zip, the same shape
+# one-time: a 95 MB zip, the same shape
+python prepare.py
 iterate run --data data.csv --target label --metric accuracy \
   --requests-per-hour 600000 --serving-budget 20
 
 cd ../cyclone_wind
-python prepare.py                 # about 250 MB: writes train.csv and holdout.csv, split by storm
+# about 250 MB: writes train.csv and holdout.csv, split by storm
+python prepare.py
 iterate run --train train.csv --holdout holdout.csv --target label --metric rmse
 ```
 
@@ -103,7 +107,7 @@ GPU compatible: Apple (MPS) and NVIDIA (CUDA).
 No code needed: any prepared CSV works directly.
 
 ```bash
-iterate run --data your_data.clean.csv --target <label_column> --metric f1
+iterate run --data your_data.clean.csv --target your_label_column --metric f1
 ```
 
 Requirements: one row per sample, the target as a column, categoricals as strings,
@@ -114,8 +118,10 @@ you). Classification metrics: `f1`, `accuracy`, `precision`, `recall`. Regressio
 ## Bringing your own images
 
 ```bash
-iterate run --data path/to/image_folder                 # the labels are found by rules and shown to you before anything trains
-iterate run --data your_images.csv --target <label_column> --metric accuracy
+# the labels are found by rules and shown to you before anything trains
+iterate run --data path/to/image_folder
+# or a CSV of image paths and the column with the label
+iterate run --data your_images.csv --target your_label_column --metric accuracy
 ```
 
 A folder can be laid out however it came: class folders, a label table beside the
