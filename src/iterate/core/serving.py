@@ -955,12 +955,12 @@ def _capacity_basis(chosen: HostCost, facts: ServingFacts, ref: CpuReference) ->
     table = ref.backbone_ms.get(facts.backbone or "")
     if table is None:
         how = "scaled by multiply-adds from resnet18 measured"
+    elif str(facts.image_size) not in table:
+        how = "interpolated between sizes measured"
     elif facts.backbone in ref.scaled_from_resnet50:
         how = "scaled from its share of resnet50's time, both measured"
-    elif str(facts.image_size) in table:
-        how = "measured"
     else:
-        how = "interpolated between sizes measured"
+        how = "measured"
     return [f"one request takes about {per_request:.1f} ms, {how} on {ref.measured_on} and {box}"]
 
 

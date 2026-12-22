@@ -741,6 +741,14 @@ def test_the_three_networks_fit_trains_keep_their_prices_to_the_cent(
     assert profile.basis[-1].startswith(f"one request takes {line}")
 
 
+@pytest.mark.parametrize("backbone", ["resnet18", "resnet50", "convnext_tiny"])
+def test_a_size_with_no_row_is_called_interpolated(backbone: str) -> None:
+    facts = serving.facts_from_recipe({"backbone": backbone, "image_size": 160})
+    line = serving.profile(facts, 1_000, prices.load()).basis[-1]
+
+    assert "ms, interpolated between sizes measured on " in line
+
+
 def test_an_image_network_cheapest_on_a_gpu_is_priced_there_by_multiply_adds() -> None:
     facts = serving.facts_from_model_name("efficientnet_b0_gn", 224)
     profile = serving.profile(facts, 2_000_000, prices.load())
