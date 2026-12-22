@@ -883,8 +883,8 @@ def _seconds_per_request(host: Host, facts: ServingFacts, ref: CpuReference) -> 
 
 
 def _cpu_ms(facts: ServingFacts, ref: CpuReference) -> float | None:
-    """Measured for the pinned backbones at the sizes measured; scaled by multiply-adds
-    from resnet18's measured rate for a stack the table has no row for."""
+    """The table's row for a pinned backbone, read between sizes by `_interpolate`; scaled
+    by multiply-adds from resnet18's row for a stack the table does not have."""
     backbone, image_size = facts.backbone or "", facts.image_size or 0
     macs = facts.multiply_adds or 0
     if facts.reference_ms:
