@@ -64,8 +64,8 @@ _TOOL_CALL_ROOM = 32
 # Long enough for a rate limit's minute or a short outage to pass.
 _SECOND_ASK_WAIT = 30.0
 
-# What a provider says when it turns down the model's own tool call: Ollama's 500 for
-# a call it could not parse. The model answered.
+# What a provider says when it turns down the model's own tool call. The model answered.
+# Ollama has more ways to say it than this one: `unreadable_tool_call` knows them.
 _TURNED_DOWN = ("tool_use_failed", "error parsing tool call")
 # A request the provider will not take as it was sent: too long for the context, a
 # tool call the model malformed (groq's 400). Left out, a prompt that provoked it would
@@ -851,8 +851,15 @@ def _said(exc: BaseException) -> str:
 def _turned_down(exc: BaseException) -> bool:
     """The provider replied, and what it refused was the request as sent or the
     model's own tool call: an answer the prompt earned, not a record left unanswered."""
-    if _status(exc) in _REFUSED_AS_SENT:
+    from httpx import HTTPStatusError
+
+    from iterate.llm.ollama_client import unreadable_tool_call
+
+    if _status(exc) in _REFUSED_AS_SENT or unreadable_tool_call(exc):
         return True
+    # httpx's own error comes from Ollama's client alone, and its body can quote the record.
+    if isinstance(exc, HTTPStatusError):
+        return False
     said = _said(exc)
     return any(words in said for words in _TURNED_DOWN)
 

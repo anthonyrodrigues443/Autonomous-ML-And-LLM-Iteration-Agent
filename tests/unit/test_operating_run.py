@@ -1127,9 +1127,9 @@ def test_what_the_user_types_inside_a_session_is_booked_to_the_supervisor(
 
 
 class _Ollama:
-    """Every Ollama client `build_client` makes. The harness's, built with no settings,
-    answers in plain words; the model under test's, built with its settings, answers the
-    answer tool. Each side's calls are counted."""
+    """Every Ollama client `build_client` makes. The harness's answers in plain words; the
+    model under test's, which is marked as such, answers the answer tool. Each side's
+    calls are counted."""
 
     lock = threading.Lock()
     counted: ClassVar[dict[str, int]] = {}
@@ -1140,11 +1140,9 @@ class _Ollama:
         model: str | None = None,
         think: bool = False,
         settings: Any = None,
+        under_test: bool = False,
     ) -> None:
-        self._model, self._side = (
-            model or "h-model",
-            "target" if settings is not None else "harness",
-        )
+        self._model, self._side = model or "h-model", "target" if under_test else "harness"
 
     @property
     def model(self) -> str:

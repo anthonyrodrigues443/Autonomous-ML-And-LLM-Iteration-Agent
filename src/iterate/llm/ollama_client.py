@@ -13,6 +13,8 @@ Verified 2026-05-29: `/v1` ignores `think:false`, the `/no_think` soft prompt, a
 
 from __future__ import annotations
 
+import logging
+import re
 from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
@@ -26,8 +28,24 @@ if TYPE_CHECKING:
     from iterate.core.call_settings import CallSettings
     from iterate.schemas.llm import Message, ToolSpec
 
+log = logging.getLogger(__name__)
+
 # Transient connection/timeout failures worth retrying; HTTP 4xx/5xx are not.
 _RETRYABLE = (httpx.ConnectError, httpx.TimeoutException, httpx.RemoteProtocolError)
+
+# How often the harness asks again for a tool call Ollama could not read.
+_ASKS_AGAIN = 2
+
+# How Ollama's error starts when it could not read a tool call: each model's parser has
+# its own words. What the model or the user wrote is only ever quoted after them.
+_UNREADABLE = re.compile(
+    r"(?:\w+: |llama-server returned )?"
+    r"(?:(?:error parsing|failed to parse|invalid|incomplete|unterminated|empty) "
+    r"(?:[A-Z]\w+ )*tool (?:call|arguments)\b"
+    r"|invalid arguments in call to tool\b"
+    r"|expected '[^']+' in tool call\b"
+    r"|expected 'call:' prefix)"
+)
 
 
 class OllamaClient:
@@ -46,6 +64,7 @@ class OllamaClient:
         think: bool = False,
         num_ctx: int | None = None,
         settings: CallSettings | None = None,
+        under_test: bool = False,
     ) -> None:
         defaults = get_settings()
         self._host = (host if host is not None else defaults.ollama_host).rstrip("/")
@@ -56,6 +75,8 @@ class OllamaClient:
         # The model under test's settings, which decide its thinking on every call; the
         # harness's own client passes none and thinks as ``think`` says.
         self._settings = settings
+        # Not read off the settings: a notebook delivered before Day 8 passes none.
+        self._under_test = under_test
 
     @property
     def model(self) -> str:
@@ -85,7 +106,24 @@ class OllamaClient:
         if max_tokens is not None:
             options["num_predict"] = max_tokens
         payload["options"] = options
-        return self._to_chat_response(self._post(payload))
+        return self._to_chat_response(self._ask(payload))
+
+    def _ask(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Ollama's reply, asked for again when it could not read the model's tool call.
+        Never for the model under test: a garbled call is the answer its prompt earned."""
+        for again in range(1, _ASKS_AGAIN + 1):
+            try:
+                return self._post(payload)
+            except httpx.HTTPStatusError as exc:
+                if self._under_test or not unreadable_tool_call(exc):
+                    raise
+                log.warning(
+                    "%s wrote a tool call Ollama could not read; asking again (%d of %d)",
+                    self._model,
+                    again,
+                    _ASKS_AGAIN,
+                )
+        return self._post(payload)
 
     @retry(
         retry=retry_if_exception_type(_RETRYABLE),
@@ -161,4 +199,18 @@ def think_for(settings: CallSettings | None, *, default: bool | str = False) -> 
     return settings.effort if settings.effort is not None and settings.effort != "none" else True
 
 
-__all__ = ["OllamaClient", "think_for"]
+def unreadable_tool_call(exc: BaseException) -> bool:
+    """Whether Ollama answered HTTP 500 because it could not read the tool call the model
+    wrote, on its own API or the OpenAI-compatible one."""
+    response: Any = getattr(exc, "response", None)
+    if getattr(response, "status_code", None) != 500:
+        return False
+    try:
+        error = response.json()["error"]
+    except Exception:
+        return False
+    said = error.get("message") if isinstance(error, dict) else error
+    return isinstance(said, str) and _UNREADABLE.match(said) is not None
+
+
+__all__ = ["OllamaClient", "think_for", "unreadable_tool_call"]

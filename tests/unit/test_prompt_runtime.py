@@ -3,6 +3,7 @@ a row the provider never answered never scored."""
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 import time
@@ -30,6 +31,7 @@ from iterate.core.prompt_runtime import (
 from iterate.core.prompting import Prompt, render
 from iterate.core.spend import SpendLedger
 from iterate.schemas.llm import ChatResponse, ToolCall, Usage
+from tests.unit.ollama_fixtures import OTHER_500S, UNREADABLE, body_of, stand_in
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -320,6 +322,84 @@ def test_a_tool_call_the_provider_turns_down_is_the_models_answer() -> None:
 
     assert answers == [UNPARSEABLE, UNPARSEABLE]
     assert (stats.no_reply, stats.unparseable) == (0, 2)
+
+
+def _on_ollama(
+    monkeypatch: pytest.MonkeyPatch, rows: list[dict[str, str]], *, refused: str, said: str
+) -> tuple[list[str], AskStats, int]:
+    """A pass over ``rows`` by a model under test on Ollama, which answers every record but
+    ``refused``, whose requests all get an HTTP 500 that says ``said``: the answers, the
+    pass's stats and the requests made."""
+    from iterate.core.prompt_runtime import make_ask
+
+    call = {"function": {"name": "answer", "arguments": {"value": "toxic"}}}
+    good = {"message": {"tool_calls": [call]}, "prompt_eval_count": 50, "eval_count": 8}
+
+    def answer(payload: dict[str, Any]) -> tuple[int, str]:
+        if payload["messages"][-1]["content"] == refused:
+            return 500, body_of(said)
+        return 200, json.dumps(good)
+
+    sent = stand_in(monkeypatch, answer)
+    stats = AskStats()
+    bound = make_ask(columns=["text"], labels=LABELS, backend="ollama", model="gemma4:12b")
+    return bound(PROMPT, rows, stats=stats), stats, len(sent)
+
+
+@pytest.mark.parametrize("said", UNREADABLE)
+def test_a_tool_call_ollama_could_not_read_is_scored_as_a_wrong_answer(
+    said: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Left out of the score, a prompt could drop its hard records by provoking one."""
+    from iterate.core import prompt_runtime
+
+    slept: list[float] = []
+    monkeypatch.setattr(prompt_runtime.time, "sleep", slept.append)
+
+    answers, stats, requests = _on_ollama(monkeypatch, ROWS, refused="you are awful", said=said)
+
+    assert answers == [UNPARSEABLE, "toxic"]
+    assert (stats.no_reply, stats.unparseable) == (0, 1)
+    # The three tries any unusable answer gets, and the other record's one.
+    assert requests == 4
+    assert slept == []
+
+
+@pytest.mark.parametrize("said", OTHER_500S)
+def test_any_other_500_of_ollamas_leaves_the_record_unanswered(
+    said: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rows = [{"text": f"comment {i}"} for i in range(5)]
+
+    answers, stats, requests = _on_ollama(monkeypatch, rows, refused="comment 3", said=said)
+
+    assert answers == ["toxic", "toxic", "toxic", NO_REPLY, "toxic"]
+    assert (stats.no_reply, stats.unparseable) == (1, 0)
+    # Three tries in the pass, three more when it is asked again.
+    assert requests == 4 + 6
+
+
+@pytest.mark.parametrize("said", UNREADABLE)
+def test_ollamas_openai_compatible_api_says_it_in_the_same_words(said: str) -> None:
+    import httpx
+    import openai
+
+    error = {"message": said, "type": "api_error", "param": None, "code": None}
+    request = httpx.Request("POST", "http://localhost:11434/v1/chat/completions")
+    refused = openai.InternalServerError(
+        f"Error code: 500 - {{'error': {error}}}",
+        response=httpx.Response(500, request=request, json={"error": error}),
+        body=error,
+    )
+    client = ByRow({"you are awful": [refused] * 3, "have a nice day": [_tool_reply("not toxic")]})
+    stats = AskStats()
+
+    answers = ask(
+        PROMPT, ROWS, client_factory=lambda: client, columns=["text"], labels=LABELS, stats=stats
+    )
+
+    assert answers == [UNPARSEABLE, "not toxic"]
+    assert (stats.no_reply, stats.unparseable) == (0, 1)
 
 
 def test_a_record_with_any_reply_is_the_models_answer() -> None:
