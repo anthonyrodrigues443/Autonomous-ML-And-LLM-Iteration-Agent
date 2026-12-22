@@ -153,8 +153,10 @@ The Pricer takes 6.87 ms for resnet18 at 64 px, so it asks for two boxes: a box 
 than the one it stands for would have kept resnet18. The winner's 5.8 ms above is what the
 run printed on 2026-12-21. The next day convnext_tiny's time was corrected, and that lowered
 the Pricer's time for the agent's own networks at small sizes, so v0.7.0 reads the winner at
-5.3 ms. Timed itself that day, against resnet50, the winner comes to 5.7. Every price on this
-page stays the same. convnext_atto was turned away at $25 and would fit by its own time.
+5.3 ms. The winner's own time, measured that day against resnet50, comes to 5.7. Every price
+on this page stays the same. convnext_atto was turned away at $25 and would fit by its own
+time. But the one cloud box checked was timed at 224 px, not at 64. Set against resnet50's
+224 px time, the winner comes to 7 to 8 ms: two boxes, about $25, over the $20 budget.
 LIMITATIONS.md has the numbers.
 
 **License:** MIT, per the Zenodo record. Cite: Helber, Bischke, Dengel, Borth. "EuroSAT: A Novel Dataset and
