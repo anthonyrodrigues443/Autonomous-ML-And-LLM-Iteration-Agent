@@ -149,11 +149,13 @@ price. The 0.9861 above ran at 1,000 requests an hour, so the two are not a pair
 price here is the Pricer's estimate, not a bill.
 
 **The times behind these prices are rough.** At this rate one box has 6.0 ms for a request.
-The Pricer takes 6.87 ms for resnet18 at 64 px, so it asks for two boxes. Timed again on the
-same Mac earlier that day, resnet18 took 2.7 to 2.8 ms, which is one box at about $12.26 a
-month: on those times this budget would have kept it. efficientnet_b0 at 128 px took 53 to
-54 ms where the Pricer takes 16.8, so try 2 would be further over the budget. The winner,
-efficientnet_lite0, was not timed again. LIMITATIONS.md has the numbers.
+The Pricer takes 6.87 ms for resnet18 at 64 px, so it asks for two boxes: a box 15% faster
+than the one it stands for would have kept resnet18. The winner's 5.8 ms above is what the
+run printed on 2026-12-21. The next day convnext_tiny's time was corrected, and that lowered
+the Pricer's time for the agent's own networks at small sizes, so v0.7.0 reads the winner at
+5.3 ms. Timed itself that day, against resnet50, the winner comes to 5.7. Every price on this
+page stays the same. convnext_atto was turned away at $25 and would fit by its own time.
+LIMITATIONS.md has the numbers.
 
 **License:** MIT, per the Zenodo record. Cite: Helber, Bischke, Dengel, Borth. "EuroSAT: A Novel Dataset and
 Deep Learning Benchmark for Land Use and Land Cover Classification." IEEE JSTARS
