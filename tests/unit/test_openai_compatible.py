@@ -16,6 +16,7 @@ import httpx
 import pytest
 from openai import (
     APIConnectionError,
+    APIStatusError,
     APITimeoutError,
     BadRequestError,
     InternalServerError,
@@ -455,8 +456,29 @@ def test_a_harness_model_that_refuses_a_temperature_is_sent_none_from_then_on(
     assert _temperatures(sent) == [0.4, None, None]
     assert sent[1] == {k: v for k, v in sent[0].items() if k != "temperature"}
     assert _logged(caplog) == [
-        "claude-opus-5-6 does not take a temperature, so the harness sends it none from here on"
+        "claude-opus-5-6 does not take a temperature, so the harness sends it none"
     ]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        {"message": "invalid temperature: only 1 is allowed for this model"},
+        {"message": "invalid temperature: only 1 is allowed for this model", "param": ""},
+        {
+            "message": "Unsupported parameter: 'temperature' is not supported with this model.",
+            "param": "temperature",
+            "code": "unsupported_parameter",
+        },
+    ],
+    ids=["no param", "an empty param", "another code"],
+)
+def test_a_temperature_refused_in_other_words_is_taken_off_too(error: dict[str, Any]) -> None:
+    client = _harness()
+    sent = _wire(client, _refusing(error))
+
+    assert client.chat(_ASK, temperature=0.4).content == "ok"
+    assert _temperatures(sent) == [0.4, None]
 
 
 def test_a_model_that_takes_its_temperature_is_sent_each_one(
@@ -517,12 +539,23 @@ def test_the_model_under_tests_refused_temperature_is_raised(
     "reply",
     [
         {"json": {"error": {"message": "max_tokens: 64001 > 64000", "param": None}}},
+        {"json": {"error": {"message": "`top_p` is deprecated for this model.", "param": None}}},
         {"json": {"error": {"message": "'top_p' beside 'temperature'", "param": "top_p"}}},
         {
             "json": {
                 "error": {
-                    "message": "Failed to call a function. See 'failed_generation'.",
+                    "message": "tool call validation failed: attempted to call tool "
+                    "'temperature_stats' which was not in request.tools",
                     "code": "tool_use_failed",
+                    "failed_generation": "<function=temperature_stats>",
+                }
+            }
+        },
+        {
+            "json": {
+                "error": {
+                    "message": "Failed to generate JSON. See 'failed_generation'.",
+                    "code": "json_validate_failed",
                     "failed_generation": "df['temperature'].mean()",
                 }
             }
@@ -538,7 +571,15 @@ def test_the_model_under_tests_refused_temperature_is_raised(
         },
         {"text": "Bad Request"},
     ],
-    ids=["another cause", "another field named", "groq failed call", "vllm echo", "no json"],
+    ids=[
+        "another cause",
+        "the same words of another field",
+        "another field named",
+        "groq made-up tool",
+        "outside the message",
+        "vllm echo",
+        "no json",
+    ],
 )
 def test_a_400_that_is_not_about_the_temperature_is_raised_at_once(
     reply: dict[str, Any], caplog: pytest.LogCaptureFixture
@@ -567,6 +608,45 @@ def test_a_400_on_a_request_with_no_temperature_is_raised_at_once(error: dict[st
     with pytest.raises(BadRequestError):
         client.chat(_ASK, temperature=0.4)
     assert _temperatures(sent) == [None, 0.4, None]
+
+
+def test_the_second_requests_own_error_is_raised_and_the_refusal_is_remembered(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    replies = iter(
+        [
+            _refused(_ANTHROPIC_REFUSES),
+            _refused({"message": "prompt is too long: 210000 tokens > 200000 maximum"}),
+            _refused(_ANTHROPIC_REFUSES),
+        ]
+    )
+    client = _harness()
+    sent = _wire(client, lambda body: next(replies))
+
+    for words in ("prompt is too long", "deprecated"):
+        with pytest.raises(BadRequestError, match=words):
+            client.chat(_ASK, temperature=0.4)
+
+    assert _temperatures(sent) == [0.4, None, None]
+    assert len(_logged(caplog)) == 1
+
+
+@pytest.mark.parametrize(("status", "tries"), [(404, 1), (422, 1), (429, 3), (529, 3)])
+def test_the_same_words_with_another_status_are_raised(
+    status: int, tries: int, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import tenacity
+
+    monkeypatch.setattr(OpenAICompatibleClient._create.retry, "wait", tenacity.wait_none())  # type: ignore[attr-defined]
+    client = _harness()
+    sent = _wire(client, lambda body: httpx.Response(status, json={"error": _ANTHROPIC_REFUSES}))
+
+    with pytest.raises(APIStatusError) as raised:
+        client.chat(_ASK, temperature=0.4)
+
+    assert raised.value.status_code == status
+    assert _temperatures(sent) == [0.4] * tries
+    assert _logged(caplog) == []
 
 
 def test_transient_errors_are_tried_again_before_and_after_a_refused_temperature(

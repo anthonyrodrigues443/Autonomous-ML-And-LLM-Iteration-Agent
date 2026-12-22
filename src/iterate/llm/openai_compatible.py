@@ -67,8 +67,9 @@ def _refuses_temperature(exc: BadRequestError) -> bool:
     if exc.param:
         return exc.param == "temperature"
     said = str(field(exc.body, "message"))
-    # vLLM's words can hold the whole request, its temperature beside its messages.
-    return "temperature" in said and "'messages'" not in said
+    # A 400's words can quote other text: on Groq the tool call the model wrote, on vLLM
+    # the whole request, its temperature beside its messages.
+    return "temperature" in said and exc.code != "tool_use_failed" and "'messages'" not in said
 
 
 def keep_openais_own_at_home(client: OpenAI, base_url: str) -> OpenAI:
@@ -256,14 +257,14 @@ class OpenAICompatibleClient:
         try:
             completion = self._create(oai_messages, params)
         except BadRequestError as exc:
-            # For the harness alone: a run measures the model under test at the temperature
-            # it sends, so that model's refusal is raised.
+            # For the harness alone. The model under test is measured at the temperature it
+            # is sent, so its refusal is raised.
             harness = self._provider is None and self._settings is None
             if not (harness and "temperature" in params and _refuses_temperature(exc)):
                 raise
             self._takes_temperature = False
             log.warning(
-                "%s does not take a temperature, so the harness sends it none from here on",
+                "%s does not take a temperature, so the harness sends it none",
                 self._model,
             )
             del params["temperature"]
