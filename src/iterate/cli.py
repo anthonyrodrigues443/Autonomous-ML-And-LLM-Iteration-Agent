@@ -92,7 +92,7 @@ app = typer.Typer(
     name="iterate",
     help=(
         "Autonomous research-aware iteration agent for ML models and LLM prompts. "
-        "See https://github.com/anthonyrodrigues443/iterate"
+        "See https://github.com/anthonyrodrigues443/Autonomous-ML-And-LLM-Iteration-Agent"
     ),
     no_args_is_help=True,
 )
@@ -1569,7 +1569,7 @@ def run(
         ),
     ),
 ) -> None:
-    """Run the agent on a tabular dataset."""
+    """Run the agent on a table, an LLM prompt or a folder of images."""
     # An install saved by the last run may move numpy, pandas or scikit-learn, which
     # this process must not have loaded yet.
     _install_saved_packages(install=install, compute=compute)

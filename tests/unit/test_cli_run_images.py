@@ -1302,7 +1302,7 @@ def test_a_fit_winner_gets_an_int8_copy_beside_best_model_pt_and_said_after_serv
     said = (
         f"int8 copy: accuracy 1.0000 on the CPU, the same as fp32's 1.0000 (recorded 0.9000; "
         f"one image of {n} is {1 / n:.4f}); 0.0 MB against 0.1 MB; runs on the CPU only; priced "
-        "as fp32, since no int8 speed was measured on the x86 boxes the prices are for"
+        "as fp32, since no int8 speed was measured on the machines the prices are for"
     )
     order = [
         "saved best model",

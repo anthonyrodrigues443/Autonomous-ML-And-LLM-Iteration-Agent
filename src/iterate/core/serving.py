@@ -295,9 +295,8 @@ def _time_moved(ref: CpuReference, published: int, size: int) -> tuple[float, st
 
 
 def _size_curve(ref: CpuReference) -> dict[str, float] | None:
-    """At each size measured under 224 px, the largest share of its 224 px time any
-    measured network took there, so the curve errs dear; None when no network was
-    measured both at 224 px and under it."""
+    """At each size under 224 px, the largest share of its 224 px row any network in the
+    table has there; None when no network has a row both at 224 px and under it."""
     curve: dict[str, float] = {}
     for table in ref.backbone_ms.values():
         full = table.get(str(REFERENCE_SIZE))
@@ -884,8 +883,8 @@ def _seconds_per_request(host: Host, facts: ServingFacts, ref: CpuReference) -> 
 
 
 def _cpu_ms(facts: ServingFacts, ref: CpuReference) -> float | None:
-    """Measured for the pinned backbones at the sizes measured; scaled by multiply-adds
-    from resnet18's measured rate for a stack the table has no row for."""
+    """The table's row for a pinned backbone, read between sizes by `_interpolate`; scaled
+    by multiply-adds from resnet18's row for a stack the table does not have."""
     backbone, image_size = facts.backbone or "", facts.image_size or 0
     macs = facts.multiply_adds or 0
     if facts.reference_ms:
@@ -956,10 +955,12 @@ def _capacity_basis(chosen: HostCost, facts: ServingFacts, ref: CpuReference) ->
     table = ref.backbone_ms.get(facts.backbone or "")
     if table is None:
         how = "scaled by multiply-adds from resnet18 measured"
-    elif str(facts.image_size) in table:
-        how = "measured"
-    else:
+    elif str(facts.image_size) not in table:
         how = "interpolated between sizes measured"
+    elif facts.backbone in ref.scaled_from_resnet50:
+        how = "scaled from its share of resnet50's time, both measured"
+    else:
+        how = "measured"
     return [f"one request takes about {per_request:.1f} ms, {how} on {ref.measured_on} and {box}"]
 
 

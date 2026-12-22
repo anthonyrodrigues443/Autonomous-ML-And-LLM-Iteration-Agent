@@ -26,20 +26,20 @@ This split is deliberate. The highest-value engineering work is judgment — cho
 
 Every build session runs the same loop:
 
-1. **Research** — before any code, the decision gets researched (libraries, papers, alternatives) and the reasoning is written down in [RESEARCH_LOG.md](RESEARCH_LOG.md), in my own words.
-2. **Plan** — the AI drafts a concrete, step-level plan from the day's goal in the BUILD_LOG roadmap, in a fixed shape: the goal and who it helps, then every file it will write with one line on what goes in it, then how those parts connect to each other.
-3. **Review + redirect** — I read the plan and approve it, push back on it, or change the approach. No code is written before this. This is where the real decisions land.
-4. **Implement** — the AI writes the code and tests against the agreed plan.
-5. **Review** — I read the diff. If something is off, it goes back to step 4.
-6. **Log + ship** — the public docs are updated, a pull request is opened, reviewed, and merged. One reviewable PR per unit of work.
+1. **Research:** before any code, the decision gets researched (libraries, papers, alternatives, replays of recorded runs). What it finds goes into the plan, and some of the bigger calls also get a sourced write-up in [RESEARCH_LOG.md](RESEARCH_LOG.md), in my own words.
+2. **Plan:** the AI drafts a concrete, step-level plan from the day's goal in the BUILD_LOG roadmap, in a fixed shape: the goal and who it helps, then every file it will write with one line on what goes in it, then how those parts connect to each other.
+3. **Review + redirect:** I read the plan and approve it, push back on it, or change the approach. No code is written before this. This is where the real decisions land.
+4. **Implement:** the AI writes the code and tests against the agreed plan.
+5. **Review:** I read the diff. If something is off, it goes back to step 4.
+6. **Log + ship:** the public docs are updated, a pull request is opened, reviewed, and merged. One reviewable PR per unit of work.
 
 ## What keeps it from being AI slop
 
 A workflow that leans on an AI is only as good as its guardrails. The ones this project holds to:
 
-- **Research before code.** Every meaningful decision has a RESEARCH_LOG entry with sources and the alternatives I rejected — not vibes.
+- **Research before code.** Each day's plan is researched before any code is written: papers, alternatives, and replays of recorded runs, with what was measured in that day's BUILD_LOG entry. RESEARCH_LOG.md holds the longer write-ups, with sources and the alternatives I rejected, for some of the bigger calls, not all of them.
 - **Measure, don't assume.** When the model tests felt slow, the lazy call was "it's my laptop." Measuring instead found a ~200x thread-oversubscription bug that would have crippled the agentic loop.
-- **Correctness by construction.** Data is split *before* any preprocessing, so there is no leakage path; dynamic model imports are allow-listed to trusted libraries, so there is no arbitrary-code execution.
+- **Correctness by construction.** Data is split *before* any preprocessing, and the agent's code gets the holdout without its labels. With `--spec` a model comes only from an allow-listed library (scikit-learn, XGBoost, LightGBM). By default the agent writes and runs its own code: on a Mac in the macOS sandbox, which lets the kernel open only its own folder, the files its run gave it, its Python, the system's libraries and iterate's weights folder (the network stays open); with `--compute e2b` in e2b's cloud sandbox; on any other platform nothing confines it yet.
 - **Reversible by default.** Incremental versioned releases, one PR per slice, a full audit trail in git plus the logs.
 - **I have to understand it.** I do not merge code I cannot explain. If a review turns up something I do not follow, it gets explained before it ships.
 

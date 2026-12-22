@@ -183,10 +183,16 @@ def build_client(
     is the CLI layer's job — this factory just dispatches.
 
     ``settings`` and ``provider`` are the model under test's, which its client builds
-    each request from.
+    each request from. The harness's client is given neither.
     """
     if name == "ollama":
-        return OllamaClient(host=base_url, model=model, think=think, settings=settings)
+        return OllamaClient(
+            host=base_url,
+            model=model,
+            think=think,
+            settings=settings,
+            under_test=provider is not None,
+        )
     if name in _OPENAI_COMPATIBLE_ALIASES:
         if think:
             logger.warning(
@@ -209,7 +215,10 @@ def not_a_harness(name: str) -> str:
     """Why a provider cannot run the loop."""
     return (
         f"{name} runs as the model under test of a prompt run (--target-backend {name}); "
-        f"as the harness that runs the loop it comes in v1.0. Harness backends: "
+        f"as the harness that runs the loop it comes in v1.0. Until then Claude runs the loop "
+        f"with --backend openai-compatible --base-url https://api.anthropic.com/v1/ "
+        f"--model claude-sonnet-5-6. "
+        f"Harness backends: "
         f"{', '.join(harness_backends())}"
     )
 
@@ -902,7 +911,12 @@ def build_target_client(
     its name (GPT-5.6 and later)."""
     if backend == "ollama":
         return build_client(
-            backend, model=model, base_url=base_url, api_key=None, settings=settings
+            backend,
+            model=model,
+            base_url=base_url,
+            api_key=None,
+            settings=settings,
+            provider=backend,
         )
     if _PROVIDERS.get(backend, _Known("")).wire == "anthropic":
         found = Provider(

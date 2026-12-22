@@ -7,11 +7,14 @@ from typing import Any
 
 import pytest
 
+from iterate.core.call_settings import CallSettings
 from iterate.llm import factory
 from iterate.llm.factory import UnknownBackendError, build_client, resolve_base_url
 from iterate.llm.ollama_client import OllamaClient
 from iterate.llm.openai_compatible import OpenAICompatibleClient
+from iterate.schemas.llm import Message
 from iterate.userconfig import SavedProvider
+from tests.unit.ollama_fixtures import GARBLED_ANSWER, stand_in
 
 pytestmark = pytest.mark.unit
 
@@ -346,10 +349,35 @@ def test_the_target_client_is_always_given_its_address_and_its_key(
             "base_url": "http://box:11434",
             "api_key": None,
             "settings": None,
+            "provider": "ollama",
         },
     ]
     with pytest.raises(factory.ProviderError, match="groq has no key here: set GROQ_API_KEY"):
         factory.build_target_client("groq", model="m", base_url=None, api_key=None)
+
+
+@pytest.mark.parametrize("settings", [None, CallSettings(max_tokens=64)])
+def test_only_the_harness_asks_ollama_again_for_a_tool_call_it_could_not_read(
+    settings: CallSettings | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Told apart whatever the settings: a notebook delivered before Day 8 gives the model
+    under test none."""
+    import httpx
+
+    sent = stand_in(monkeypatch, lambda payload: (500, GARBLED_ANSWER))
+    asked = [Message(role="user", content="go")]
+
+    with pytest.raises(httpx.HTTPStatusError):
+        build_client("ollama", model="m", settings=settings).chat(asked)
+    assert len(sent) == 3
+
+    sent.clear()
+    under_test = factory.build_target_client(
+        "ollama", model="m", base_url=None, api_key=None, settings=settings
+    )
+    with pytest.raises(httpx.HTTPStatusError):
+        under_test.chat(asked)
+    assert len(sent) == 1
 
 
 def test_a_notebook_from_before_v07_finds_its_server_where_that_run_did(
@@ -621,8 +649,15 @@ def test_claude_is_a_provider_for_the_model_under_test_and_not_a_harness() -> No
         "sk-ant-key",
     )
     assert factory.cache_scope("anthropic", None) == "anthropic|api.anthropic.com"
-    with pytest.raises(factory.UnknownBackendError, match=r"comes in v1\.0"):
+    with pytest.raises(factory.UnknownBackendError, match=r"comes in v1\.0") as refused:
         factory.build_client("anthropic", model="claude-haiku-4-5", api_key="k")
+    # The way in that works today, as the person would type it.
+    way = (
+        "--backend openai-compatible --base-url https://api.anthropic.com/v1/ "
+        "--model claude-sonnet-5-6"
+    )
+    assert way in str(refused.value)
+    assert factory.alias_for_base_url(way.split()[3]) == "anthropic"
 
 
 def test_the_harnesss_key_fields_are_read_off_the_same_rows() -> None:

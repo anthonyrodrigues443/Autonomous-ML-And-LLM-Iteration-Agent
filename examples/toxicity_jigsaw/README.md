@@ -1,8 +1,9 @@
-# Toxicity (Jigsaw) — prompt iteration
+# Toxicity (Jigsaw): prompt iteration
 
 Binary text classification. The agent writes a prompt that decides whether a
 Wikipedia comment is toxic, measures it on training rows, reads what it got wrong,
-and rewrites it. The winner is scored once on a sealed holdout.
+and rewrites it. The starting prompt and every prompt it submits are scored on the
+whole sealed holdout, whose answers the session never sees.
 
 ## Get the data
 
@@ -21,7 +22,7 @@ comment,label
 ```
 
 The raw download and the prepared file are both gitignored. `prepare.py` is the
-tracked, reproducible artifact — and the prepared set is 750 genuinely abusive
+tracked, reproducible artifact, and the prepared set is 750 genuinely abusive
 comments, which is not something to keep in a public repo when a script rebuilds it
 in seconds.
 
@@ -30,11 +31,18 @@ in seconds.
 ```bash
 iterate run --data data.csv --target label \
   --task "decide whether this Wikipedia comment is toxic" \
-  --metric f1
+  --metric f1 --model gemma4:12b
 ```
 
-Add `--prompt-file my_prompt.txt` to start from a prompt you already use, and
-`--target-model` to tune a model other than the one driving the run.
+Add `--prompt-file my_prompt.txt` to start from a prompt you already use.
+`--target-model` tunes a model other than the one driving the run (with
+`--target-backend` naming its provider when it is a paid one), and `--tuning-budget`
+caps what a paid model's calls cost. Or let iterate pick the model: with
+`--providers anthropic,openai --tuning-budget 2` it lists those providers' models,
+leaves out the ones the budget cannot carry, screens the rest on your data, picks
+one by its score and tunes the prompt for it. A provider you hold no key for is left
+out. Add `--serving-budget 100` and a model that would serve for more than $100 a
+month at 1,000 requests an hour is left out too.
 
 ## What the prep does, and why
 
@@ -57,5 +65,5 @@ finishes. The first paragraph settles almost every one of these judgements.
 ## Source
 
 [thesofakillers/jigsaw-toxic-comment-classification-challenge](https://huggingface.co/datasets/thesofakillers/jigsaw-toxic-comment-classification-challenge)
-on Hugging Face — the Kaggle "Toxic Comment Classification Challenge" training
+on Hugging Face: the Kaggle "Toxic Comment Classification Challenge" training
 split. CC0, with the comment text under Wikipedia's CC-BY-SA-3.0.

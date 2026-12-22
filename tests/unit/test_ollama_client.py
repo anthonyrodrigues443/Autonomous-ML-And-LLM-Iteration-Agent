@@ -2,14 +2,26 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+import json
+from typing import Any
 
+import httpx
+import pytest
+
+from iterate.core.call_settings import CallSettings
 from iterate.llm.base import LLMClient
-from iterate.llm.ollama_client import OllamaClient
+from iterate.llm.ollama_client import OllamaClient, unreadable_tool_call
 from iterate.schemas.llm import Message, ToolSpec
-
-if TYPE_CHECKING:
-    import pytest
+from tests.unit.ollama_fixtures import (
+    GARBLED_ANSWER,
+    GARBLED_CELLS,
+    OTHER_500S,
+    UNREADABLE,
+    body_of,
+    error_of,
+    in_turn,
+    stand_in,
+)
 
 _TOOL = ToolSpec(name="propose_candidate", description="Propose.", parameters={"type": "object"})
 
@@ -145,3 +157,151 @@ def test_plain_content_no_tool_call(monkeypatch: pytest.MonkeyPatch) -> None:
     assert resp.content == "hello"
     assert not resp.has_tool_calls
     assert resp.finish_reason == "stop"
+
+
+# ─── a tool call Ollama could not read ───────────────────────────────────────
+
+_ASK = [Message(role="user", content="go")]
+_GOOD = (200, json.dumps(_NATIVE_TOOL_REPLY))
+# No parser of 0.40.21 says these; one of another version could.
+_LATER = ("gemma5: unterminated tool call", "expected '}' in tool call")
+# Close to a parser's words, and not about a tool call the model wrote.
+_CLOSE = (
+    "anthropic: invalid tool schema",
+    "invalid tool calls in the request",
+    "invalid message before tool call 2",
+    "expected 'sha256:' prefix",
+    "tool 'answer' is not supported by this model",
+    "Failed to parse tool call arguments as JSON: unexpected end of input",
+)
+
+
+def _lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.name == "iterate.llm.ollama_client"]
+
+
+@pytest.mark.parametrize("body", [*GARBLED_CELLS, GARBLED_ANSWER])
+def test_the_harness_asks_the_same_again_for_a_tool_call_ollama_could_not_read(
+    body: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    sent = stand_in(monkeypatch, in_turn((500, body), _GOOD))
+
+    reply = OllamaClient(model="gemma4:12b").chat(_ASK, tools=[_TOOL], temperature=0.7)
+
+    assert reply.tool_calls[0].name == "propose_candidate"
+    assert len(sent) == 2
+    assert sent[0] == sent[1]
+    assert _lines(caplog) == [
+        "gemma4:12b wrote a tool call Ollama could not read; asking again (1 of 2)"
+    ]
+
+
+def test_the_harness_asks_twice_more_at_most_then_raises_ollamas_error(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    sent = stand_in(monkeypatch, in_turn(*((500, body) for body in GARBLED_CELLS)))
+
+    with pytest.raises(httpx.HTTPStatusError) as caught:
+        OllamaClient(host="http://localhost:11434", model="gemma4:12b").chat(_ASK, tools=[_TOOL])
+
+    assert len(sent) == 3
+    assert caught.value.response.text == GARBLED_CELLS[2]
+    assert str(caught.value) == str(error_of(GARBLED_CELLS[2]))
+    assert _lines(caplog) == [
+        "gemma4:12b wrote a tool call Ollama could not read; asking again (1 of 2)",
+        "gemma4:12b wrote a tool call Ollama could not read; asking again (2 of 2)",
+    ]
+
+
+@pytest.mark.parametrize("settings", [None, CallSettings(max_tokens=64)])
+def test_the_model_under_test_is_not_asked_again_for_it(
+    settings: CallSettings | None,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    sent = stand_in(monkeypatch, in_turn((500, GARBLED_ANSWER)))
+
+    with pytest.raises(httpx.HTTPStatusError):
+        OllamaClient(model="gemma4:12b", settings=settings, under_test=True).chat(_ASK)
+
+    assert len(sent) == 1
+    assert _lines(caplog) == []
+
+
+@pytest.mark.parametrize(
+    ("status", "said"),
+    [
+        *((500, said) for said in OTHER_500S),
+        (404, "model 'gemma4:12b' not found"),
+        (400, "invalid tool call arguments"),
+        (503, "server busy, please try again.  maximum pending requests exceeded"),
+    ],
+)
+def test_the_harness_never_asks_again_for_any_other_http_error(
+    status: int, said: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    sent = stand_in(monkeypatch, in_turn((status, body_of(said))))
+
+    with pytest.raises(httpx.HTTPStatusError) as caught:
+        OllamaClient().chat(_ASK)
+
+    assert caught.value.response.status_code == status
+    assert len(sent) == 1
+    assert _lines(caplog) == []
+
+
+@pytest.mark.parametrize("before", [[], [(500, GARBLED_ANSWER)]], ids=["first", "asked again"])
+@pytest.mark.parametrize(
+    "dropped", [httpx.ConnectError, httpx.ReadTimeout, httpx.RemoteProtocolError]
+)
+def test_a_dropped_connection_keeps_its_three_attempts(
+    dropped: type[httpx.TransportError],
+    before: list[tuple[int, str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tenacity
+
+    monkeypatch.setattr(OllamaClient._post.retry, "wait", tenacity.wait_none())  # type: ignore[attr-defined]
+    sent = stand_in(monkeypatch, in_turn(*before, *[dropped("dropped")] * 3))
+
+    with pytest.raises(dropped):
+        OllamaClient().chat(_ASK)
+
+    assert len(sent) == len(before) + 3
+
+
+@pytest.mark.parametrize("said", [*UNREADABLE, *_LATER])
+def test_an_unreadable_tool_call_is_known_in_its_parsers_words(said: str) -> None:
+    wrapped = {"message": said, "type": "api_error", "param": None, "code": None}
+
+    assert unreadable_tool_call(error_of(body_of(said)))
+    assert unreadable_tool_call(error_of(json.dumps({"error": wrapped})))
+    for status in (400, 503):
+        assert not unreadable_tool_call(error_of(body_of(said), status=status))
+
+
+def test_another_providers_500_in_the_same_words_is_not_ollamas() -> None:
+    said = "failed to parse JSON: invalid character '<' looking for beginning of value"
+    error = {"message": said, "type": "server_error", "param": None, "code": None}
+
+    assert not unreadable_tool_call(error_of(json.dumps({"error": error})))
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        *map(body_of, (*OTHER_500S, *_CLOSE)),
+        "",
+        "<html>tool call</html>",
+        "[]",
+        '{"error":null}',
+        '"error"',
+    ],
+)
+def test_no_other_500_reads_as_an_unreadable_tool_call(body: str) -> None:
+    assert not unreadable_tool_call(error_of(body))
+
+
+def test_an_error_with_no_answer_is_not_an_unreadable_tool_call() -> None:
+    assert not unreadable_tool_call(httpx.ReadTimeout("expected '{' in tool call"))
+    assert not unreadable_tool_call(RuntimeError("expected '{' in tool call"))

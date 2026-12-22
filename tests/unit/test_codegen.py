@@ -1196,12 +1196,12 @@ def _last(capsys: pytest.CaptureFixture[str], count: int = 1) -> list[str]:
 
 
 def _silent_on(ids: set[int]) -> Any:
-    """A rule that answers every review right but those in ``ids``, which get Ollama's 500
-    on every try, as gemma4's few unanswered records did at temperature 0."""
+    """A rule that answers every review right but those in ``ids``, which get no reply on
+    any try."""
 
     def rule(i: int) -> str:
         if i in ids:
-            raise RuntimeError("500: expected '{' in tool call")
+            raise RuntimeError("503")
         return _review_truth(i)
 
     return rule

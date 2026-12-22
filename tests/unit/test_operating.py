@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import json
 import sqlite3
 import sys
 import threading
@@ -17,6 +18,7 @@ import uuid
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
+import httpx
 import pytest
 
 from iterate.core import api_prices, operating
@@ -47,9 +49,11 @@ from iterate.core.prompt_runtime import AnswerCache
 from iterate.core.spend import SpendLedger
 from iterate.core.summarizer import Summarizer
 from iterate.core.tuning import per_call_usd
+from iterate.llm.ollama_client import OllamaClient
 from iterate.schemas.experiment import Candidate, Experiment, ExperimentResult, Metrics
 from iterate.schemas.llm import ChatResponse, Message, ToolCall, Usage
 from iterate.schemas.serving import Host
+from tests.unit.ollama_fixtures import GARBLED_CELLS, in_turn, stand_in
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -164,6 +168,42 @@ def test_a_call_that_raises_is_counted_failed_and_the_same_exception_comes_back(
     assert (counts.tokens_in, counts.tokens_out) == (0, 0)
     assert counts.seconds == pytest.approx(2.5)
     assert counts.usd == pytest.approx(0.0)
+
+
+def test_a_call_ollama_was_asked_again_is_one_call_with_the_seconds_of_every_try(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A tool call Ollama could not read comes back with no token counts, so the tokens
+    are those of the reply that could be read."""
+    clock = iter([10.0, 45.0])
+    monkeypatch.setattr(operating, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    read = {"message": {"content": "ok"}, "prompt_eval_count": 389, "eval_count": 116}
+    stand_in(monkeypatch, in_turn((500, GARBLED_CELLS[0]), (200, json.dumps(read))))
+    tally = OperatingTally(_harness())
+
+    RoleClient(OllamaClient(model="gemma4:12b"), CODER, tally).chat(_messages())
+
+    counts = tally.totals()
+    assert (counts.calls, counts.failed, counts.no_usage) == (1, 0, 0)
+    assert (counts.tokens_in, counts.tokens_out) == (389, 116)
+    assert counts.seconds == pytest.approx(35.0)
+
+
+def test_a_call_ollama_could_read_on_no_try_is_one_failed_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = iter([10.0, 70.0])
+    monkeypatch.setattr(operating, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    stand_in(monkeypatch, in_turn(*((500, body) for body in GARBLED_CELLS)))
+    tally = OperatingTally(_harness())
+
+    with pytest.raises(httpx.HTTPStatusError):
+        RoleClient(OllamaClient(model="gemma4:12b"), CODER, tally).chat(_messages())
+
+    counts = tally.totals()
+    assert (counts.calls, counts.failed, counts.no_usage) == (1, 1, 0)
+    assert (counts.tokens_in, counts.tokens_out) == (0, 0)
+    assert counts.seconds == pytest.approx(60.0)
 
 
 @pytest.mark.parametrize("cut", [KeyboardInterrupt(), SystemExit(1)])

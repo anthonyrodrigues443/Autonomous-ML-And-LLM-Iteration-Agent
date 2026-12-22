@@ -5,7 +5,9 @@ species, 40 to 258 per class. One 329 MiB archive and a 502-byte label file from
 Oxford's Visual Geometry Group, no account needed.
 
 ```bash
-python prepare.py            # downloads, verifies both checksums, writes images/ and data.csv
+# downloads, verifies both checksums, writes images/ and data.csv
+python prepare.py
+# or at most 40 images a class
 python prepare.py --per-class 40
 ```
 
@@ -70,3 +72,62 @@ The ceiling sweep still runs on its own:
 **License:** Oxford states no license for the images. The script downloads them for
 local use and this repo redistributes nothing. Cite: Nilsback, M-E. and Zisserman,
 A. "Automated flower classification over a large number of classes." ICVGIP 2008.
+
+## With a serving budget
+
+On 2026-12-22 this data ran twice at 100,000 requests an hour, once with no serving
+budget and once with a $20 one, on the final v0.7 code. gemma4:12b on Ollama ran the
+loop, on an Apple M5.
+
+```bash
+iterate run --data data.csv --target label --metric accuracy \
+  --requests-per-hour 100000 --max-iterations 3
+iterate run --data data.csv --target label --metric accuracy \
+  --requests-per-hour 100000 --serving-budget 20 --max-iterations 3
+```
+
+Both also passed `--backend ollama --model gemma4:12b`, `--plain`, a memory file of
+their own and `--until 75m`, which ends a run at the next experiment boundary after
+75 minutes. Neither reached it: start to end, the run with no budget took 36 minutes
+and the budget run 48.
+
+The budget run's last lines, trimmed:
+
+```
+best: Increase epochs for ResNet18 (trained: resnet18 at 224 px) (accuracy=0.9768, +0.4242 vs baseline)
+serving: about $12.26 a month at 100,000 requests an hour on aws t4g.small, within the $20 serving budget, prices: aws refreshed 2026-12-21 (us-east-1), gcp shipped 2026-09-25 (us-central1)
+  basis: resnet18 at 224 px
+  basis: 11.2M weights (43 MB), 1.81 billion multiply-adds an image
+  basis: one request takes about 26.3 ms, measured on an Apple M5 with two threads and taken as a 2-vCPU box
+  also: gcp e2-small $12.26
+  cloud: none saved, so AWS and GCP were compared; save yours with `iterate setup` to price only there
+int8 copy: accuracy 0.9768 on the CPU, the same as fp32's 0.9768 (recorded 0.9768; one image of 1,636 is 0.0006); 11.0 MB against 42.9 MB; runs on the CPU only; priced as fp32
+```
+
+| | no budget | `--serving-budget 20` |
+|---|---|---|
+| baseline, the plain CNN | 0.5526 | 0.5526 |
+| each experiment's accuracy | 0.9627, 0.9743, 0.9273 | 0.9627, 0.9768, 0.9273 |
+| best | resnet18 at 224 px, 0.9743 | resnet18 at 224 px, 0.9768 |
+| serves for, a month at 100,000 requests an hour | $12.26 on one aws t4g.small | $12.26 on one aws t4g.small |
+| turned away by the budget | nothing: no budget | nothing |
+| the int8 copy | 11.0 MB against 42.9 MB, 0.9743 on the CPU, the same | 11.0 MB against 42.9 MB, 0.9768 on the CPU, the same |
+| minutes, start to end | 36 | 48 |
+
+**What the pair shows.** The budget changed nothing here. Both runs tried the same
+three networks in the same order, resnet18 at 224 px twice and then the agent's own
+efficientnet_b0 at 160 px, and both ended on resnet18 at 224 px, which one small box
+serves for $12.26 a month at this rate. The 0.25 points between the two scores is one
+run against another, under the standard error of 0.4 points on this holdout. Both
+winners left a saved model (`best_model.pt`) and an int8 copy of it
+(`best_model.int8.pt`). For a run where the budget does turn a model away, see the
+[EuroSAT page](../eurosat/README.md).
+
+Both baselines scored 0.5526, not the stored 0.5544, and why is not known. They were
+scored on 1,636 holdout images, since each run left out 2 that were byte copies of
+training images.
+
+It is one run a side, on one dataset, on one Mac, so it is not a benchmark. Every
+price here is the Pricer's estimate, not a bill: AWS's own list, refreshed on
+2026-12-21, and GCP's rows shipped with the package on 2026-09-25, compared because no
+cloud was saved.
