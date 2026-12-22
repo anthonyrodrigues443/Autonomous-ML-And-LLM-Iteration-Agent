@@ -48,6 +48,9 @@ _SPEND_LIMIT_CODES = frozenset(
         "insufficient_quota",
     }
 )
+# What a harness model that takes no temperature gets on top of a reply's cap: it thinks
+# before it answers, and its thinking counts in max_tokens.
+_ROOM_TO_THINK = 4096
 # Groq's header for the requests a key has left today.
 _REQUESTS_LEFT = "x-ratelimit-remaining-requests"
 
@@ -239,7 +242,7 @@ class OpenAICompatibleClient:
             params["temperature"] = temperature
         if max_tokens is not None:
             # max_tokens on every provider: DeepSeek and Together take nothing else.
-            params["max_tokens"] = max_tokens
+            params["max_tokens"] = self._cap(max_tokens)
         if self._provider == "openai":
             # The standard tier, so a project set to Fast is never billed at its rate, and
             # nothing kept on OpenAI's side.
@@ -268,8 +271,13 @@ class OpenAICompatibleClient:
                 self._model,
             )
             del params["temperature"]
+            if max_tokens is not None:
+                params["max_tokens"] = self._cap(max_tokens)
             completion = self._create(oai_messages, params)
         return self._to_chat_response(completion, tiers=tiers)
+
+    def _cap(self, asked: int) -> int:
+        return asked if self._takes_temperature else asked + _ROOM_TO_THINK
 
     @retry(
         retry=retry_if_exception(_worth_retrying),

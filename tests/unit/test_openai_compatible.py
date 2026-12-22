@@ -440,6 +440,41 @@ def _logged(caplog: pytest.LogCaptureFixture) -> list[str]:
     return [r.getMessage() for r in caplog.records if r.name == openai_compatible.__name__]
 
 
+def _caps(sent: list[dict[str, Any]]) -> list[int | None]:
+    return [body.get("max_tokens") for body in sent]
+
+
+@_each_refusal
+def test_a_harness_model_that_takes_no_temperature_has_room_to_think(error: dict[str, Any]) -> None:
+    client = _harness()
+    sent = _wire(client, _refusing(error))
+
+    for cap in (256, 512, 1024, 4096):
+        client.chat(_ASK, temperature=0.4, max_tokens=cap)
+    client.chat(_ASK, temperature=0.4)
+
+    assert _caps(sent) == [256, 4352, 4608, 5120, 8192, None]
+
+
+def test_a_request_with_no_cap_is_sent_again_with_none() -> None:
+    client = _harness()
+    sent = _wire(client, _refusing(_ANTHROPIC_REFUSES))
+
+    client.chat(_ASK, temperature=0.4)
+
+    assert _caps(sent) == [None, None]
+
+
+def test_a_harness_model_that_takes_its_temperature_keeps_each_cap() -> None:
+    client = _harness()
+    sent = _wire(client, lambda body: _answered())
+
+    for cap in (256, 512, 1024, 4096):
+        client.chat(_ASK, temperature=0.4, max_tokens=cap)
+
+    assert _caps(sent) == [256, 512, 1024, 4096]
+
+
 @_each_refusal
 @pytest.mark.parametrize("backend", ["openai-compatible", "groq"])
 def test_a_harness_model_that_refuses_a_temperature_is_sent_none_from_then_on(
@@ -454,7 +489,8 @@ def test_a_harness_model_that_refuses_a_temperature_is_sent_none_from_then_on(
 
     assert (first.content, second.content) == ("ok", "ok")
     assert _temperatures(sent) == [0.4, None, None]
-    assert sent[1] == {k: v for k, v in sent[0].items() if k != "temperature"}
+    kept = {k: v for k, v in sent[0].items() if k != "temperature"}
+    assert sent[1] == {**kept, "max_tokens": 256 + 4096}
     assert _logged(caplog) == [
         "claude-opus-5-6 does not take a temperature, so the harness sends it none"
     ]
