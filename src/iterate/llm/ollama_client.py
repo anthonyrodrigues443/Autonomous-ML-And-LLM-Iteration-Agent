@@ -37,8 +37,8 @@ _RETRYABLE = (httpx.ConnectError, httpx.TimeoutException, httpx.RemoteProtocolEr
 _ASKS_AGAIN = 2
 
 # How Ollama's error starts when it could not read a tool call: each model's parser has
-# its own words, and what the model or the user wrote never comes first. A bare JSON
-# error is left out: Ollama sends the same one for a broken model file.
+# its own words, and what the model or the user wrote never comes first. A bare JSON error
+# and a bare EOF are left out: Ollama can send the same for a broken model file.
 _UNREADABLE = re.compile(
     r"(?:\w+: |llama-server returned )?"
     r"(?:(?:error parsing|failed to parse|invalid|incomplete|unterminated|empty) "
