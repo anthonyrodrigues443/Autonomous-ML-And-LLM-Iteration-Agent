@@ -151,11 +151,29 @@ def _engines(engine: str, supported: list[str]) -> SimpleNamespace:
         ("x86_64", "qnnpack", ["qnnpack", "x86", "fbgemm"], "qnnpack"),
     ],
 )
-def test_an_engine_is_set_only_when_torchs_is_none(
+def test_an_engine_of_none_becomes_the_platforms_and_one_already_set_is_kept(
     monkeypatch: pytest.MonkeyPatch, machine: str, engine: str, supported: list[str], expected: str
 ) -> None:
     monkeypatch.setattr(platform, "machine", lambda: machine)
     torch = _engines(engine, supported)
+    assert quant.pick_engine(torch) == expected
+    assert torch.backends.quantized.engine == expected
+
+
+@pytest.mark.parametrize(
+    ("system", "supported", "expected"),
+    [
+        ("Darwin", ["qnnpack", "onednn"], "qnnpack"),
+        ("Darwin", ["onednn"], "onednn"),
+        ("Linux", ["qnnpack", "onednn"], "onednn"),
+    ],
+)
+def test_the_onednn_that_torch_starts_a_mac_on_gives_way_to_qnnpack(
+    monkeypatch: pytest.MonkeyPatch, system: str, supported: list[str], expected: str
+) -> None:
+    monkeypatch.setattr(platform, "system", lambda: system)
+    monkeypatch.setattr(platform, "machine", lambda: "arm64")
+    torch = _engines("onednn", supported)
     assert quant.pick_engine(torch) == expected
     assert torch.backends.quantized.engine == expected
 
@@ -556,9 +574,10 @@ def test_load_refuses_the_gpu_for_an_int8_file_in_plain_words() -> None:
 
 
 @needs_torch
-def test_an_engine_of_none_becomes_the_platforms_and_one_set_by_hand_is_kept() -> None:
+def test_the_engine_torch_starts_on_becomes_the_platforms_and_one_set_by_hand_is_kept() -> None:
     found = _check("engines")
-    if found["reset"] == "none":
+    started_on = ("none", "onednn") if found["system"] == "Darwin" else ("none",)
+    if found["reset"] in started_on:
         arm = found["machine"] in ("arm64", "aarch64")
         x86 = ("x86", "fbgemm", "onednn", "qnnpack")
         order = ("qnnpack", "x86", "fbgemm", "onednn") if arm else x86
@@ -574,7 +593,8 @@ def test_an_engine_of_none_becomes_the_platforms_and_one_set_by_hand_is_kept() -
     assert len(found["names"]) == 3
     assert set(found["names"]) <= set(CLASSES)
     fresh = _check("int8_load_is_light")
-    assert fresh["after"] == (found["chosen"] if fresh["before"] == "none" else fresh["before"])
+    kept = fresh["before"] not in started_on
+    assert fresh["after"] == (fresh["before"] if kept else found["chosen"])
 
 
 @needs_torch

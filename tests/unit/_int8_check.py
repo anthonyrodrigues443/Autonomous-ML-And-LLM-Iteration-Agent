@@ -171,10 +171,11 @@ def dropped_stage_and_head() -> dict[str, Any]:
 
 
 def engines() -> dict[str, Any]:
-    """'none' becomes the platform's engine, and one set by hand is kept by `pick_engine`,
-    by a quantize and by a load. torch sets 'none' only where it lists it: a Mac starts on
-    'none' and will not go back to it, so this reads the engine first, and a torch built
-    with fbgemm starts on x86 and may never take 'none'."""
+    """The engine torch starts on becomes the platform's, and one set by hand is kept by
+    `pick_engine`, by a quantize and by a load. torch sets 'none' only where it lists it: a
+    Mac starts on 'none', or on onednn from torch 2.16, and will not go back to 'none', so
+    this reads the engine first, and a torch built with fbgemm starts on x86 and may never
+    take 'none'."""
     torch = net.torch_at_least()
     quantized = torch.backends.quantized
     start = quantized.engine
@@ -183,7 +184,8 @@ def engines() -> dict[str, Any]:
     reset = quantized.engine
     chosen = quant.pick_engine(torch)
     supported = [e for e in quantized.supported_engines if e != "none"]
-    others = [e for e in ("fbgemm", "x86", "onednn", "qnnpack") if e in supported and e != chosen]
+    not_by_hand = {chosen, "onednn"} if platform.system() == "Darwin" else {chosen}
+    others = [e for e in ("fbgemm", "x86", "onednn", "qnnpack") if e in {*supported} - not_by_hand]
     by_hand = others[0] if others else chosen
     quantized.engine = by_hand
     picked = quant.pick_engine(torch)
@@ -196,6 +198,7 @@ def engines() -> dict[str, Any]:
         after_load = quantized.engine
     return {
         "machine": platform.machine().lower(),
+        "system": platform.system(),
         "supported": supported,
         "start": start,
         "reset": reset,
