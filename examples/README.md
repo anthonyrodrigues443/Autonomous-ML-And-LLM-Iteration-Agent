@@ -14,21 +14,23 @@ Public-dataset demos that ship with `iterate`.
 | `eurosat/` | `DLModelTarget` | EuroSAT satellite land use, 10 classes (public, MIT) | **working**, the image certification dataset: no ImageNet overlap, 0.950 against a 0.986 ceiling |
 | `cyclone_wind/` | `DLModelTarget` | NASA storm wind speed from satellite frames (public, CC-BY-4.0) | **working**, the NUMBER-label image example, split by storm: 13.12 knots against an 8.87 ceiling |
 
-On 2026-12-20 three pairs each ran one command twice, with and without a serving
-budget. Each is one run a side on one dataset, so not a benchmark, and the budget run
-of each prompt pair read its twin's answers. Prices are a month to serve, the
-Pricer's estimates:
+On 2026-12-21 and 22 four of these ran on the final v0.7 code to see what a serving
+budget does. Each is one run a side on one dataset, so not a benchmark. The image runs'
+request rates and the prompt pair's $100 were picked so the budget has something to act
+on. Prices are a month to serve, the Pricer's estimates:
 
-- `flowers102/`, at 100,000 requests an hour: with `--serving-budget 20`, resnet18 at
-  224 px, accuracy 0.9731, about $12.26; with none, convnext_tiny at 160 px, 0.9762,
-  about $122.64.
-- `tweet_irony/`, four models named, at 1,000 requests an hour: with
-  `--serving-budget 100`, openai gpt-6-luna, f1 0.7879, about $49.74; with none,
-  anthropic claude-sonnet-5-5, 0.8421 with no gain, so no serving line printed; its
-  starting prompt serves for about $1,434.61.
-- `tweet_irony/`, no model named, at 1,000 requests an hour: with
-  `--serving-budget 100`, openai gpt-5.6-luna, f1 0.8000, about $95.36; with none,
-  openai gpt-6-sol, 0.8209, about $447.48.
+- `tweet_irony/`, no model named, at 1,000 requests an hour: with no budget, openai
+  gpt-6-sol, f1 0.8116, about $476.68; with `--serving-budget 100`, openai gpt-5.6-luna,
+  0.7866 on its starting prompt, about $77.86. The budget run read its twin's answers.
+- `eurosat/`, one run at 600,000 requests an hour with `--serving-budget 20`: its best
+  score, 0.9743 with efficientnet_b0 at 128 px, serves for about $37, so it could not
+  win; the winner is efficientnet_lite0 at 64 px, 0.9639, about $12.26.
+- `flowers102/`, at 100,000 requests an hour: resnet18 at 224 px both times, about
+  $12.26, accuracy 0.9743 with no budget and 0.9768 with `--serving-budget 20`. The
+  budget turned nothing away.
+- `churn_tabular/`, at 1,000 requests an hour: a boosting pipeline both times, about
+  $6.13, f1 0.6169 with no budget and 0.6140 with `--serving-budget 20`. The budget
+  turned nothing away.
 
 ### Which prompt example to run
 
@@ -72,17 +74,19 @@ sealed holdout, and `best.ipynb`.
 cd examples/flowers102
 python prepare.py                 # one-time: downloads, verifies, writes images/ and data.csv
 iterate run --data data.csv --target label --metric accuracy
+
+cd ../eurosat
+python prepare.py                 # one-time: a 95 MB zip, the same shape
 iterate run --data data.csv --target label --metric accuracy \
-  --requests-per-hour 100000 --serving-budget 20
+  --requests-per-hour 600000 --serving-budget 20
 
 cd ../cyclone_wind
 python prepare.py                 # about 250 MB: writes train.csv and holdout.csv, split by storm
 iterate run --train train.csv --holdout holdout.csv --target label --metric rmse
 ```
 
-The second Flowers102 line adds a serving budget, as the budget run of the 2026-12-20
-pair did: the winner must cost $20 a month or less to serve at 100,000 requests an
-hour. That rate was picked so the budget has something to act on.
+The EuroSAT line adds a serving budget, as its run of 2026-12-21 did: the winner must
+cost $20 a month or less to serve at 600,000 requests an hour.
 
 `--target label` is required on the CSV form. Name the metric: left to pick for
 itself the agent usually chooses `f1_macro` on the two class datasets, and the number
@@ -90,8 +94,8 @@ then does not line up with the accuracy these READMEs and the stored ceilings qu
 An image run needs torch: the harness installs it at the start of the run with your
 consent, or install it yourself with `pip install 'iterate-ai[vision]'`. It trains on
 your machine, and `--compute e2b` is refused. Expect tens of minutes: four live runs
-of 2026-09-18 to 20 took 29 to 49 minutes for 2 or 3 iterations, and the two
-Flowers102 runs of 2026-12-20 took 21 and 38, on an Apple M5 with a local gemma4:12b.
+of 2026-09-18 to 20 took 29 to 49 minutes for 2 or 3 iterations, and the four on the
+final v0.7 code took 36 to 48 for 3, on an Apple M5 with a local gemma4:12b.
 GPU compatible: Apple (MPS) and NVIDIA (CUDA).
 
 ## Bringing your own tabular problem

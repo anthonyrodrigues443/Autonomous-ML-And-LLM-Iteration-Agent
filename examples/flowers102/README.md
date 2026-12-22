@@ -73,77 +73,59 @@ A. "Automated flower classification over a large number of classes." ICVGIP 2008
 
 ## With a serving budget
 
-On 2026-12-20 this data ran twice at 100,000 requests an hour, once with a $20
-serving budget and once with none. gemma4:12b on Ollama ran the loop, on an Apple M5,
-on commit fe44953 (the same code as main ceeafaa). The rate was picked so the budget
-has something to act on.
+On 2026-12-22 this data ran twice at 100,000 requests an hour, once with no serving
+budget and once with a $20 one, on the final v0.7 code. gemma4:12b on Ollama ran the
+loop, on an Apple M5.
 
 ```bash
 iterate run --data data.csv --target label --metric accuracy \
-  --requests-per-hour 100000 --serving-budget 20 --max-iterations 3
-iterate run --data data.csv --target label --metric accuracy \
   --requests-per-hour 100000 --max-iterations 3
+iterate run --data data.csv --target label --metric accuracy \
+  --requests-per-hour 100000 --serving-budget 20 --max-iterations 3
 ```
 
 Both also passed `--backend ollama --model gemma4:12b`, `--plain`, a memory file of
 their own and `--until 75m`, which ends a run at the next experiment boundary after
-75 minutes. Neither reached it: start to end, the budget run took 21 minutes and the
-other 38.
+75 minutes. Neither reached it: start to end, the run with no budget took 36 minutes
+and the budget run 48.
 
 The budget run's last lines, trimmed:
 
 ```
-best: Increase image resolution (accuracy=0.9731, +0.4205 vs baseline)
-serving: about $12.26 a month at 100,000 requests an hour on gcp e2-small, within the $20 serving budget, prices: aws shipped 2026-09-25 (us-east-1), gcp shipped 2026-09-25 (us-central1)
+best: Increase epochs for ResNet18 (trained: resnet18 at 224 px) (accuracy=0.9768, +0.4242 vs baseline)
+serving: about $12.26 a month at 100,000 requests an hour on aws t4g.small, within the $20 serving budget, prices: aws refreshed 2026-12-21 (us-east-1), gcp shipped 2026-09-25 (us-central1)
   basis: resnet18 at 224 px
   basis: 11.2M weights (43 MB), 1.81 billion multiply-adds an image
   basis: one request takes about 26.3 ms, measured on an Apple M5 with two threads and taken as a 2-vCPU box
-  also: aws t3.small $15.18
+  also: gcp e2-small $12.26
   cloud: none saved, so AWS and GCP were compared; save yours with `iterate setup` to price only there
-over the serving budget this run, taken off the line before a brief: keep the recipe and swap the backbone to convnext_tiny ($123 against $20)
+int8 copy: accuracy 0.9768 on the CPU, the same as fp32's 0.9768 (recorded 0.9768; one image of 1,636 is 0.0006); 11.0 MB against 42.9 MB; runs on the CPU only; priced as fp32, since no int8 speed was measured on the x86 boxes the prices are for
 ```
 
-The run with no budget:
-
-```
-best: ConvNext Tiny Backbone (accuracy=0.9762, +0.4236 vs baseline)
-serving: about $122.64 a month at 100,000 requests an hour on gcp e2-small x10, prices: aws shipped 2026-09-25 (us-east-1), gcp shipped 2026-09-25 (us-central1)
-  basis: convnext_tiny at 160 px
-  basis: 27.8M weights (106 MB), 2.27 billion multiply-adds an image
-  basis: one request takes about 336.4 ms, interpolated between sizes measured on an Apple M5 with two threads and taken as a 2-vCPU box
-  also: aws t3.small $151.84
-  cloud: none saved, so AWS and GCP were compared; save yours with `iterate setup` to price only there
-```
-
-| | `--serving-budget 20` | no budget |
+| | no budget | `--serving-budget 20` |
 |---|---|---|
 | baseline, the plain CNN | 0.5526 | 0.5526 |
-| each experiment's accuracy | 0.9523, 0.9731 | 0.9627, 0.9737, 0.9762 |
-| best | resnet18 at 224 px, 0.9731 | convnext_tiny at 160 px, 0.9762 |
-| serves for, a month at 100,000 requests an hour | $12.26 on one gcp e2-small | $122.64 on ten gcp e2-small |
-| taken off the line by the budget | the swap to convnext_tiny, $123 against $20 | nothing: no budget |
-| minutes, start to end | 21 | 38 |
+| each experiment's accuracy | 0.9627, 0.9743, 0.9273 | 0.9627, 0.9768, 0.9273 |
+| best | resnet18 at 224 px, 0.9743 | resnet18 at 224 px, 0.9768 |
+| serves for, a month at 100,000 requests an hour | $12.26 on one aws t4g.small | $12.26 on one aws t4g.small |
+| turned away by the budget | nothing: no budget | nothing |
+| the int8 copy | 11.0 MB against 42.9 MB, 0.9743 on the CPU, the same | 11.0 MB against 42.9 MB, 0.9768 on the CPU, the same |
+| minutes, start to end | 36 | 48 |
 
-**What the pair shows.** The budget took the swap to convnext_tiny off the line
-before a brief, and the run ended on resnet18 at 224 px for $12.26 a month. That is a
-tenth of the $122.64 the run with no budget ended on, with convnext_tiny at 160 px in
-its third experiment. The budget run scored 0.31 points of accuracy lower, 0.9731
-against 0.9762, under the standard error of 0.4 points on this holdout. Both winners
-left a saved model (`best_model.pt`). Both baselines scored 0.5526, not the stored
-0.5544, and why is not known. They were scored on 1,636 holdout images, since each
-run left out 2 that were byte copies of training images.
+**What the pair shows.** The budget changed nothing here. Both runs tried the same
+three networks in the same order, resnet18 at 224 px twice and then the agent's own
+efficientnet_b0 at 160 px, and both ended on resnet18 at 224 px, which one small box
+serves for $12.26 a month at this rate. The 0.25 points between the two scores is one
+run against another, under the standard error of 0.4 points on this holdout. Both
+winners left a saved model (`best_model.pt`) and an int8 copy of it
+(`best_model.int8.pt`). For a run where the budget does turn a model away, see the
+[EuroSAT page](../eurosat/README.md).
 
-**What it does not show.** It is one run a side, on one dataset, on one Mac, so it
-is not a benchmark, and it cannot say how much of the 0.31 points the budget caused.
-The two sides did not get the same number of tries: the budget run made 2 experiments
-and the other 3. And the critic marked the no-budget winner a "suspicious gain": its
-holdout score, 0.9762, beat its validation score, 0.9733.
+Both baselines scored 0.5526, not the stored 0.5544, and why is not known. They were
+scored on 1,636 holdout images, since each run left out 2 that were byte copies of
+training images.
 
-**Why the budget run made 2 experiments, not 3.** In iteration 3 its Supervisor twice
-wrote a brief for the agent's own torch code that named no model. Under a budget such
-a brief has no price, so it is refused, and after two tries the iteration ended with
-no plan: `no plan after 2 attempt(s): own-model brief with no price refused`. The run
-then stopped at its 3 iterations with the best of the first two.
-
-Every price here is the Pricer's estimate, not a bill: the machine prices shipped with
-the package on 2026-09-25, with no cloud saved, so AWS and GCP were compared.
+It is one run a side, on one dataset, on one Mac, so it is not a benchmark. Every
+price here is the Pricer's estimate, not a bill: AWS's own list, fetched by the run,
+and GCP's rows shipped with the package on 2026-09-25, compared because no cloud was
+saved.

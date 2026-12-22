@@ -46,22 +46,62 @@ notebook, with the hypothesis, every staged cell and its real output, the dead
 ends labeled, and the findings.
 
 Useful flags: `--max-iterations N`, `--patience N`, `--until 30m`,
-`--notebooks best|all|none`, `--compute e2b` (isolated sandbox), `--source
-notebook.ipynb` (reconstruct a baseline from your own approach, read as text and
-never executed), `--backend groq --api-key ...` (cloud model), `--fresh` (new
-chapter), `--spec` (the v0.1 allow-list path).
+`--notebooks best|all|none`, `--compute e2b` (isolated sandbox), `--backend groq
+--api-key ...` (cloud model), `--fresh` (new chapter), `--spec` (the v0.1 allow-list
+path).
 
 ## A serving budget seldom changes the pick here
 
 `--serving-budget` holds the winner to what it costs a month to serve at
 `--requests-per-hour` (1,000 by default). A table model is priced by its estimator
-family, and on the prices shipped in the package one 2-vCPU box serves 147,540
-requests an hour for a tree ensemble, 400,000 for boosting and 620,689 for a linear
-model. So at 1,000 an hour every churn winner costs the same box, $12.26 a month on
-gcp e2-small with no cloud saved, and a churn run gives one recommendation, budget or
-not: a budget at or over that box's price keeps every winner, and one under it is
-refused before the loop starts. Seen live:
-RUNS-PENDING(the churn run at --serving-budget 20 and the refusal at --serving-budget 5, with their serving and refusal lines).
+family, and one 2-vCPU box serves 147,540 requests an hour for a tree ensemble,
+400,000 for boosting and 620,689 for a linear model. So at 1,000 an hour every churn
+winner costs the same box, and a churn run gives one recommendation, budget or not: a
+budget at or over that box's price keeps every winner, and one under it is refused
+before the loop starts. With no cloud saved the box is $12.26 a month on gcp e2-small
+at the prices shipped in the package, or $6.13 on aws t4g.micro once the run has
+fetched AWS's own list.
+
+Seen live on 2026-12-21, on the final v0.7 code: one command run twice, with
+`--metric f1 --max-iterations 2`, the second with `--serving-budget 20` added.
+gemma4:12b on Ollama ran the loop, on an Apple M5.
+
+| | no budget | `--serving-budget 20` |
+|---|---|---|
+| baseline f1 | 0.5676 | 0.5676 |
+| each experiment's f1 | 0.5620, 0.6169 | 0.6140, 0.5965 |
+| best | a boosting pipeline, 0.6169 | a boosting pipeline, 0.6140 |
+| serves for, a month | $6.13 on aws t4g.micro | $6.13 on aws t4g.micro |
+| turned away by the budget | nothing: no budget | nothing |
+| minutes, start to end | 16 | 15 |
+
+The budget turned nothing away, so the gap between the two scores is one run against
+another. It shows only on the serving line of the second run:
+
+```
+serving: about $6.13 a month at 1,000 requests an hour on aws t4g.micro, within the $20 serving budget, prices: aws refreshed 2026-12-21 (us-east-1), gcp shipped 2026-09-25 (us-central1)
+  basis: boosting pipeline (HistGradientBoostingClassifier) on 19 features
+  basis: one row predicts in about 4.5 ms, measured on the corpus on an Apple M5 with two threads and taken as a 2-vCPU box, with a 2x margin
+  also: gcp e2-small $12.26
+  cloud: none saved, so AWS and GCP were compared; save yours with `iterate setup` to price only there
+```
+
+A third run asked for less than the box costs, `--serving-budget 5`. It was refused
+before it started, with exit code 2:
+
+```
+╭─ Error ──────────────────────────────────────────────────────────────────────╮
+│ Invalid value: the baseline alone (the default boosting pipeline on 19       │
+│ features) costs about $12.26 a month at 1,000 requests an hour on gcp        │
+│ e2-small, above your --serving-budget of $5; the cheapest machine that could │
+│ hold it is gcp e2-small at $12.26 a month, so no request rate fits this      │
+│ budget. Raise the budget                                                     │
+╰──────────────────────────────────────────────────────────────────────────────╯
+```
+
+The refusal names $12.26 because it comes before a run fetches any price list: with
+none cached yet it reads the shipped rows, which hold no t4g.micro. If your budget is
+between the two, run `iterate prices refresh` first.
 
 ## What v0.2 does, and doesn't
 
@@ -84,9 +124,8 @@ rather than in the framework (which stays generic). `prepare.py`:
 ## On the baseline
 
 We never trust a reported score. The baseline is **re-measured through our own
-eval** (the factory's default `HistGradientBoosting`, or whatever you seed via
-`--source` / prior memory), so every candidate is compared apples-to-apples
-against a number we computed the same way.
+eval** (the factory's default `HistGradientBoosting`), so every candidate is
+compared apples-to-apples against a number we computed the same way.
 
 `data.csv` is the public IBM/Kaggle Telco sample; `data.clean.csv` is its prepared
 form (committed so the demo runs on clone).
