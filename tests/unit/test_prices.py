@@ -567,25 +567,25 @@ def test_every_network_fit_trains_has_one_price_whoever_writes_it(written: str, 
         fit.multiply_adds,
         None,
     )
-    # 2,000,000 an hour puts convnext_tiny on a GPU, where multiply-adds set the price.
     for rate in (1_000, 600_000, 2_000_000):
         assert serving.profile(own, rate, table).chosen == serving.profile(fit, rate, table).chosen
 
 
 def test_an_own_network_below_its_published_size_moves_by_the_measured_size_curve() -> None:
-    """The three networks measured here take 0.26 to 0.32 of their 224 px time at 64 px,
-    where pixel count says 0.08, and the curve keeps the largest, convnext_tiny's."""
+    """The three networks measured here take 0.26 to 0.29 of their 224 px time at 64 px,
+    where pixel count says 0.08, and the curve keeps the largest at each size: at 64 px
+    convnext_tiny's, at 128 px resnet50's."""
     assert serving._size_curve(prices.shipped().cpu_reference) == {
-        "64": 166.17 / 526.89,
-        "128": 264.97 / 526.89,
+        "64": 15.78 / 55.31,
+        "128": 21.66 / 49.83,
         "224": 1.0,
     }
     row = _timm_row("efficientnet_b0", 224)
     facts = serving.facts_from_model_name("efficientnet_b0", 64)
 
-    assert facts.reference_ms == pytest.approx(row.ms_batch1_cpu * 166.17 / 526.89 * _ANCHOR)
+    assert facts.reference_ms == pytest.approx(row.ms_batch1_cpu * 15.78 / 55.31 * _ANCHOR)
     by_pixels = row.ms_batch1_cpu * (64 / 224) ** 2 * _ANCHOR
-    assert facts.reference_ms / by_pixels == pytest.approx(3.86, abs=0.01)
+    assert facts.reference_ms / by_pixels == pytest.approx(3.49, abs=0.01)
     assert facts.multiply_adds == int(row.gmacs * 1e9 * (64 / 224) ** 2)
     assert facts.basis[0] == (
         "efficientnet_b0 at 64 px, sized from timm's published table (shipped 2026-09-26) "
@@ -598,7 +598,7 @@ def test_an_own_network_below_its_published_size_moves_by_the_measured_size_curv
 
 def test_the_curve_is_read_by_pixel_count_between_sizes_and_held_under_64_px() -> None:
     row = _timm_row("efficientnet_b0", 224)
-    at_64, at_128 = 166.17 / 526.89, 264.97 / 526.89
+    at_64, at_128 = 15.78 / 55.31, 21.66 / 49.83
     at_96 = at_64 + (at_128 - at_64) * (96**2 - 64**2) / (128**2 - 64**2)
     at_32 = serving.facts_from_model_name("efficientnet_b0", 32)
     at_64_px = serving.facts_from_model_name("efficientnet_b0", 64)
@@ -620,7 +620,7 @@ def test_an_own_network_published_off_224_px_moves_down_by_its_share_at_both_siz
 ) -> None:
     """resnet34's nearest row is 160 px, read between 128 and 224 px on the curve;
     efficientnet_b3's is 288 px, past the curve, where its share grows by pixel count."""
-    at_64, at_128 = 166.17 / 526.89, 264.97 / 526.89
+    at_64, at_128 = 15.78 / 55.31, 21.66 / 49.83
     share = {
         64: at_64,
         128: at_128,
@@ -724,9 +724,9 @@ def test_with_no_anchor_an_own_networks_line_names_no_timm_time_it_scaled() -> N
         ("resnet50", 64, 36.79, "about 13.2 ms, measured on"),
         ("resnet50", 128, 49.06, "about 21.7 ms, measured on"),
         ("resnet50", 224, 110.38, "about 49.8 ms, measured on"),
-        ("convnext_tiny", 64, 343.39, "about 166.2 ms, measured on"),
-        ("convnext_tiny", 128, 383.98, "about 3.8 ms, scaled by multiply-adds"),
-        ("convnext_tiny", 224, 767.96, "about 11.7 ms, scaled by multiply-adds"),
+        ("convnext_tiny", 64, 36.79, "about 15.8 ms, measured on"),
+        ("convnext_tiny", 128, 49.06, "about 23.2 ms, measured on"),
+        ("convnext_tiny", 224, 122.64, "about 55.3 ms, measured on"),
     ],
 )
 def test_the_three_networks_fit_trains_keep_their_prices_to_the_cent(
