@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, cast
 from openai import (
     APIConnectionError,
     APITimeoutError,
+    BadRequestError,
     InternalServerError,
     OpenAI,
     RateLimitError,
@@ -58,6 +59,16 @@ def _worth_retrying(exc: BaseException) -> bool:
     ):
         return False
     return isinstance(exc, _RETRYABLE)
+
+
+def _refuses_temperature(exc: BadRequestError) -> bool:
+    """Whether a 400 refuses the temperature sent: by the field it names, or by its words
+    where it names none, as Anthropic's OpenAI-compatible address does."""
+    if exc.param:
+        return exc.param == "temperature"
+    said = str(field(exc.body, "message"))
+    # vLLM's words can hold the whole request, its temperature beside its messages.
+    return "temperature" in said and "'messages'" not in said
 
 
 def keep_openais_own_at_home(client: OpenAI, base_url: str) -> OpenAI:
@@ -189,6 +200,7 @@ class OpenAICompatibleClient:
         # client passes neither.
         self._provider = provider
         self._settings = settings
+        self._takes_temperature = True
         settings_ = get_settings()
         self._model = model if model is not None else settings_.iterate_model
         url = base_url if base_url is not None else settings_.iterate_backend_url
@@ -222,7 +234,7 @@ class OpenAICompatibleClient:
         params: dict[str, Any] = {}
         if tools:
             params["tools"] = [self._to_openai_tool(t) for t in tools]
-        if temperature is not None:
+        if temperature is not None and self._takes_temperature:
             params["temperature"] = temperature
         if max_tokens is not None:
             # max_tokens on every provider: DeepSeek and Together take nothing else.
@@ -241,7 +253,22 @@ class OpenAICompatibleClient:
             completion, left = self._create_counted(oai_messages, params)
             reply = self._to_chat_response(completion, tiers=tiers)
             return reply.model_copy(update={"requests_left": left}) if left is not None else reply
-        return self._to_chat_response(self._create(oai_messages, params), tiers=tiers)
+        try:
+            completion = self._create(oai_messages, params)
+        except BadRequestError as exc:
+            # For the harness alone: a run measures the model under test at the temperature
+            # it sends, so that model's refusal is raised.
+            harness = self._provider is None and self._settings is None
+            if not (harness and "temperature" in params and _refuses_temperature(exc)):
+                raise
+            self._takes_temperature = False
+            log.warning(
+                "%s does not take a temperature, so the harness sends it none from here on",
+                self._model,
+            )
+            del params["temperature"]
+            completion = self._create(oai_messages, params)
+        return self._to_chat_response(completion, tiers=tiers)
 
     @retry(
         retry=retry_if_exception(_worth_retrying),
