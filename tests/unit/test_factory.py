@@ -361,14 +361,14 @@ def test_only_the_harness_asks_ollama_again_for_a_tool_call_it_could_not_read(
     settings: CallSettings | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Told apart whatever the settings: a notebook delivered before Day 8 gives the model
-    under test none, and the harness never has any."""
+    under test none."""
     import httpx
 
     sent = stand_in(monkeypatch, lambda payload: (500, GARBLED_ANSWER))
     asked = [Message(role="user", content="go")]
 
     with pytest.raises(httpx.HTTPStatusError):
-        build_client("ollama", model="m").chat(asked)
+        build_client("ollama", model="m", settings=settings).chat(asked)
     assert len(sent) == 3
 
     sent.clear()

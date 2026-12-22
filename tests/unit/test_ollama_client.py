@@ -163,6 +163,17 @@ def test_plain_content_no_tool_call(monkeypatch: pytest.MonkeyPatch) -> None:
 
 _ASK = [Message(role="user", content="go")]
 _GOOD = (200, json.dumps(_NATIVE_TOOL_REPLY))
+# No parser of 0.40.21 says these; one of another version could.
+_LATER = ("gemma5: unterminated tool call", "expected '}' in tool call")
+# Close to a parser's words, and not about a tool call the model wrote.
+_CLOSE = (
+    "anthropic: invalid tool schema",
+    "invalid tool calls in the request",
+    "invalid message before tool call 2",
+    "expected 'sha256:' prefix",
+    "tool 'answer' is not supported by this model",
+    "Failed to parse tool call arguments as JSON: unexpected end of input",
+)
 
 
 def _lines(caplog: pytest.LogCaptureFixture) -> list[str]:
@@ -191,7 +202,7 @@ def test_the_harness_asks_twice_more_at_most_then_raises_ollamas_error(
     sent = stand_in(monkeypatch, in_turn(*((500, body) for body in GARBLED_CELLS)))
 
     with pytest.raises(httpx.HTTPStatusError) as caught:
-        OllamaClient(model="gemma4:12b").chat(_ASK, tools=[_TOOL])
+        OllamaClient(host="http://localhost:11434", model="gemma4:12b").chat(_ASK, tools=[_TOOL])
 
     assert len(sent) == 3
     assert caught.value.response.text == GARBLED_CELLS[2]
@@ -259,18 +270,33 @@ def test_a_dropped_connection_keeps_its_three_attempts(
     assert len(sent) == len(before) + 3
 
 
-@pytest.mark.parametrize("said", UNREADABLE)
-def test_an_unreadable_tool_call_is_known_in_every_parsers_words(said: str) -> None:
+@pytest.mark.parametrize("said", [*UNREADABLE, *_LATER])
+def test_an_unreadable_tool_call_is_known_in_its_parsers_words(said: str) -> None:
     wrapped = {"message": said, "type": "api_error", "param": None, "code": None}
 
     assert unreadable_tool_call(error_of(body_of(said)))
     assert unreadable_tool_call(error_of(json.dumps({"error": wrapped})))
-    assert not unreadable_tool_call(error_of(body_of(said), status=400))
+    for status in (400, 503):
+        assert not unreadable_tool_call(error_of(body_of(said), status=status))
+
+
+def test_another_providers_500_in_the_same_words_is_not_ollamas() -> None:
+    said = "failed to parse JSON: invalid character '<' looking for beginning of value"
+    error = {"message": said, "type": "server_error", "param": None, "code": None}
+
+    assert not unreadable_tool_call(error_of(json.dumps({"error": error})))
 
 
 @pytest.mark.parametrize(
     "body",
-    [*map(body_of, OTHER_500S), "", "<html>tool call</html>", "[]", '{"error":null}', '"error"'],
+    [
+        *map(body_of, (*OTHER_500S, *_CLOSE)),
+        "",
+        "<html>tool call</html>",
+        "[]",
+        '{"error":null}',
+        '"error"',
+    ],
 )
 def test_no_other_500_reads_as_an_unreadable_tool_call(body: str) -> None:
     assert not unreadable_tool_call(error_of(body))

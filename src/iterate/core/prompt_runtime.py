@@ -64,8 +64,8 @@ _TOOL_CALL_ROOM = 32
 # Long enough for a rate limit's minute or a short outage to pass.
 _SECOND_ASK_WAIT = 30.0
 
-# What a provider says when it turns down the model's own tool call. The model answered.
-# Ollama has more ways to say it than this one: `unreadable_tool_call` knows them.
+# What Groq and what Ollama say when they turn down the model's own tool call. The model
+# answered. Ollama's other words for it are in `unreadable_tool_call`.
 _TURNED_DOWN = ("tool_use_failed", "error parsing tool call")
 # A request the provider will not take as it was sent: too long for the context, a
 # tool call the model malformed (groq's 400). Left out, a prompt that provoked it would
@@ -714,7 +714,7 @@ def _one(
                 if on_spend_limit is not None:
                     on_spend_limit(why)
                 raise ProviderSpendLimit(why) from exc
-            last_error = f"{type(exc).__name__}: {exc}"
+            last_error = _why(exc)
             replied = replied or _turned_down(exc)
             # Read off the error and the body the provider sent: a newer OpenAI library
             # leaves the field it names out of the error's words.
@@ -846,6 +846,16 @@ def _said(exc: BaseException) -> str:
     except Exception:
         body = ""
     return f"{exc} {body}"
+
+
+def _why(exc: BaseException) -> str:
+    """Why a call failed, as the user reads it. For a tool call Ollama could not read,
+    httpx's own words are those of a server that broke."""
+    from iterate.llm.ollama_client import unreadable_tool_call
+
+    if unreadable_tool_call(exc):
+        return "the model wrote a tool call Ollama could not read"
+    return f"{type(exc).__name__}: {exc}"
 
 
 def _turned_down(exc: BaseException) -> bool:

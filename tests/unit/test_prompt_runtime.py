@@ -360,6 +360,7 @@ def test_a_tool_call_ollama_could_not_read_is_scored_as_a_wrong_answer(
 
     assert answers == [UNPARSEABLE, "toxic"]
     assert (stats.no_reply, stats.unparseable) == (0, 1)
+    assert stats.errors == ["the model wrote a tool call Ollama could not read"]
     # The three tries any unusable answer gets, and the other record's one.
     assert requests == 4
     assert slept == []
@@ -375,6 +376,7 @@ def test_any_other_500_of_ollamas_leaves_the_record_unanswered(
 
     assert answers == ["toxic", "toxic", "toxic", NO_REPLY, "toxic"]
     assert (stats.no_reply, stats.unparseable) == (1, 0)
+    assert "500 Internal Server Error" in stats.errors[0]
     # Three tries in the pass, three more when it is asked again.
     assert requests == 4 + 6
 

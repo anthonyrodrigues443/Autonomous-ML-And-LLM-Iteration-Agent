@@ -33,18 +33,30 @@ log = logging.getLogger(__name__)
 # Transient connection/timeout failures worth retrying; HTTP 4xx/5xx are not.
 _RETRYABLE = (httpx.ConnectError, httpx.TimeoutException, httpx.RemoteProtocolError)
 
-# How often the harness asks again for a tool call Ollama could not read.
+# How many more times the harness asks when Ollama could not read its tool call.
 _ASKS_AGAIN = 2
 
 # How Ollama's error starts when it could not read a tool call: each model's parser has
-# its own words. What the model or the user wrote is only ever quoted after them.
+# its own words, and what the model or the user wrote never comes first. A bare JSON
+# error is left out: Ollama sends the same one for a broken model file.
 _UNREADABLE = re.compile(
     r"(?:\w+: |llama-server returned )?"
     r"(?:(?:error parsing|failed to parse|invalid|incomplete|unterminated|empty) "
     r"(?:[A-Z]\w+ )*tool (?:call|arguments)\b"
-    r"|invalid arguments in call to tool\b"
-    r"|expected '[^']+' in tool call\b"
-    r"|expected 'call:' prefix)"
+    r"|invalid arguments in call to tool "
+    r"|expected '[^']+' in tool call"
+    r"|expected 'call:' prefix"
+    r"|failed to parse (?:JSON|XML): "
+    r"|XML syntax error on line "
+    r"|expected element type <"
+    r"|mismatched arg_key and arg_value counts"
+    r"|empty (?:Glimmer )?function name"
+    r"|(?:parse Glimmer call to|Glimmer recipient|undeclared Glimmer function) "
+    r"|(?:invalid|missing) Inkling2 tool name"
+    r"|tool arguments must be a JSON object"
+    r"|tool '(?s:.*)' not found"
+    r"|llama-server chat error: (?:map\[code:500 message:)?"
+    r"The model produced output that does not match)"
 )
 
 
@@ -209,8 +221,11 @@ def unreadable_tool_call(exc: BaseException) -> bool:
         error = response.json()["error"]
     except Exception:
         return False
-    said = error.get("message") if isinstance(error, dict) else error
-    return isinstance(said, str) and _UNREADABLE.match(said) is not None
+    # Every 500 of Ollama's OpenAI-compatible API has this type. Another provider's can start
+    # with the same words.
+    if isinstance(error, dict) and error.get("type") == "api_error":
+        error = error.get("message")
+    return isinstance(error, str) and _UNREADABLE.match(error) is not None
 
 
 __all__ = ["OllamaClient", "think_for", "unreadable_tool_call"]

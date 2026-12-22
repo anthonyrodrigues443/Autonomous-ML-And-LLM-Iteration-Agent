@@ -22,7 +22,8 @@ GARBLED_CELLS = (
 )
 GARBLED_ANSWER = """{"error":"expected '{' in tool call"}"""
 
-# What the parsers of Ollama 0.40.21 say of a call they cannot read, their blanks filled.
+# What the parsers of Ollama 0.40.21, and of the llama.cpp in it, say of a call they cannot
+# read, their blanks filled. Two of them can also give a bare JSON error, which is not here.
 UNREADABLE = (
     "expected '{' in tool call",
     "expected 'call:' prefix",
@@ -43,13 +44,34 @@ UNREADABLE = (
     "empty Laguna tool call name",
     "incomplete GLM tool call: <tool_call>answer",
     "invalid Inkling2 tool call: unexpected end of JSON input",
+    "failed to parse JSON: invalid character 't' looking for beginning of value",
+    "failed to parse XML: XML syntax error on line 1: unexpected EOF",
+    "XML syntax error on line 3: element <parameter> closed by </function>",
+    "expected element type <function> but have <answer>",
+    "mismatched arg_key and arg_value counts: 2 keys, 1 values",
+    "empty function name",
+    "empty Glimmer function name",
+    "parse Glimmer call to answer: unexpected end of JSON input",
+    'undeclared Glimmer function "answers"',
+    'Glimmer recipient "answer" does not match ATEM invoke "answers"',
+    'invalid Inkling2 tool name "" for header "answer"',
+    'missing Inkling2 tool name for header "answer"',
+    "ripple: tool arguments must be a JSON object",
+    "tool 'answer\nit's toxic' not found",
+    "llama-server chat error: The model produced output that does not match the expected "
+    "peg-native format",
+    "llama-server chat error: map[code:500 message:The model produced output that does not "
+    "match the expected peg-native format type:server_error]",
 )
 
-# Its other 500s: no room for the model, one that would not load, one that crashed; a tool
-# call named in passing, in the request or the model's files; the user's record, quoted.
+# Its other 500s: no room for the model, one that would not load, one whose file is broken,
+# one that crashed; a tool call named in passing, in the request or the model's files; the
+# user's record, quoted.
 OTHER_500S = (
     "llama-server reported out-of-memory during startup: exit status 1",
     "llama-server process has terminated: exit status 2",
+    "invalid character 'm' looking for beginning of value",
+    "llama-server chat error: map[code:500 message:Compute error. type:server_error]",
     "model runner has unexpectedly stopped, this may be due to resource limitations or an "
     "internal error, check ollama server logs for details",
     'render Qwen4 tool call "run_cell" argument "code": unsupported value',
