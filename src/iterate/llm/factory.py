@@ -215,7 +215,9 @@ def not_a_harness(name: str) -> str:
     """Why a provider cannot run the loop."""
     return (
         f"{name} runs as the model under test of a prompt run (--target-backend {name}); "
-        f"as the harness that runs the loop it comes in v1.0. Harness backends: "
+        f"as the harness that runs the loop it comes in v1.0. Until then Claude runs the loop "
+        f"with --backend openai-compatible --base-url https://api.anthropic.com/v1/. "
+        f"Harness backends: "
         f"{', '.join(harness_backends())}"
     )
 

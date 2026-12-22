@@ -649,8 +649,12 @@ def test_claude_is_a_provider_for_the_model_under_test_and_not_a_harness() -> No
         "sk-ant-key",
     )
     assert factory.cache_scope("anthropic", None) == "anthropic|api.anthropic.com"
-    with pytest.raises(factory.UnknownBackendError, match=r"comes in v1\.0"):
+    with pytest.raises(factory.UnknownBackendError, match=r"comes in v1\.0") as refused:
         factory.build_client("anthropic", model="claude-haiku-4-5", api_key="k")
+    # The way in that works today, as the person would type it.
+    way = "--backend openai-compatible --base-url https://api.anthropic.com/v1/"
+    assert way in str(refused.value)
+    assert factory.alias_for_base_url(way.split()[-1]) == "anthropic"
 
 
 def test_the_harnesss_key_fields_are_read_off_the_same_rows() -> None:

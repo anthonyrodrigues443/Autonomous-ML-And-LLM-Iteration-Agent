@@ -390,18 +390,26 @@ def _harness(backend: str = "openai-compatible") -> Any:
     return build_client(backend, model="claude-opus-5-6", base_url=address, api_key="k")
 
 
-def _wire(client: Any, answer: Callable[[dict[str, Any]], httpx.Response]) -> list[dict[str, Any]]:
+def _wire(
+    client: Any,
+    answer: Callable[[dict[str, Any]], httpx.Response],
+    waits: list[float] | None = None,
+) -> list[dict[str, Any]]:
     """Sends the client's requests to ``answer`` through the openai library, which raises
-    its own errors for what comes back. Returns the list each body sent is added to."""
+    its own errors for what comes back. Returns the list each body sent is added to; the
+    seconds each request may wait for its reply go to ``waits``."""
     sent: list[dict[str, Any]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         sent.append(json.loads(request.content))
+        if waits is not None:
+            waits.append(request.extensions["timeout"]["read"])
         return answer(sent[-1])
 
     client._client = OpenAI(
         api_key="k",
         base_url="https://x.test/v1",
+        timeout=client._client.timeout,
         http_client=httpx.Client(transport=httpx.MockTransport(handler)),
         max_retries=0,
     )
@@ -454,6 +462,39 @@ def test_a_harness_model_that_takes_no_temperature_has_room_to_think(error: dict
     client.chat(_ASK, temperature=0.4)
 
     assert _caps(sent) == [256, 4352, 4608, 5120, 8192, None]
+
+
+@pytest.mark.parametrize(
+    ("limit", "expected"),
+    [(120.0, [120.0, 122.4, 144.0, 230.4]), (600.0, [600.0, 600.0, 600.0, 600.0])],
+    ids=["the default", "a longer one set by hand"],
+)
+def test_the_room_to_think_comes_with_the_time_to_use_it(
+    limit: float, expected: list[float]
+) -> None:
+    client = OpenAICompatibleClient(
+        base_url="https://x.test/v1", model="claude-opus-5-6", api_key="k", timeout=limit
+    )
+    waits: list[float] = []
+    sent = _wire(client, _refusing(_ANTHROPIC_REFUSES), waits)
+
+    for cap in (256, 1024, 4096):
+        client.chat(_ASK, temperature=0.4, max_tokens=cap)
+
+    assert _caps(sent) == [256, 4352, 5120, 8192]
+    assert waits == pytest.approx(expected)
+
+
+def test_a_model_that_takes_its_temperature_waits_no_longer_than_before() -> None:
+    client = OpenAICompatibleClient(
+        base_url="https://x.test/v1", model="gpt-4.1", api_key="k", timeout=120.0
+    )
+    waits: list[float] = []
+    _wire(client, lambda body: _answered(), waits)
+
+    client.chat(_ASK, temperature=0.4, max_tokens=8192)
+
+    assert waits == [120.0]
 
 
 def test_a_request_with_no_cap_is_sent_again_with_none() -> None:

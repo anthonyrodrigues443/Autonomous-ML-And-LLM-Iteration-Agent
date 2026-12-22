@@ -48,9 +48,12 @@ _SPEND_LIMIT_CODES = frozenset(
         "insufficient_quota",
     }
 )
-# What a harness model that takes no temperature gets on top of a reply's cap: it thinks
-# before it answers, and its thinking counts in max_tokens.
+# What a harness model that takes no temperature gets on top of a reply's cap: it may
+# think before it answers, and its thinking counts in max_tokens.
 _ROOM_TO_THINK = 4096
+# The seconds it gets for each token of that cap, where they pass the client's timeout:
+# Anthropic's own library allows an hour for 128,000 tokens out.
+_SECONDS_PER_TOKEN_OUT = 3600 / 128_000
 # Groq's header for the requests a key has left today.
 _REQUESTS_LEFT = "x-ratelimit-remaining-requests"
 
@@ -209,12 +212,9 @@ class OpenAICompatibleClient:
         self._model = model if model is not None else settings_.iterate_model
         url = base_url if base_url is not None else settings_.iterate_backend_url
         key = api_key if api_key is not None else settings_.iterate_backend_api_key
+        self._timeout = timeout if timeout is not None else settings_.iterate_backend_timeout
         self._client = keep_openais_own_at_home(
-            OpenAI(
-                base_url=url,
-                api_key=key,
-                timeout=timeout if timeout is not None else settings_.iterate_backend_timeout,
-            ),
+            OpenAI(base_url=url, api_key=key, timeout=self._timeout),
             url,
         )
 
@@ -242,7 +242,7 @@ class OpenAICompatibleClient:
             params["temperature"] = temperature
         if max_tokens is not None:
             # max_tokens on every provider: DeepSeek and Together take nothing else.
-            params["max_tokens"] = self._cap(max_tokens)
+            params |= self._capped(max_tokens)
         if self._provider == "openai":
             # The standard tier, so a project set to Fast is never billed at its rate, and
             # nothing kept on OpenAI's side.
@@ -272,12 +272,16 @@ class OpenAICompatibleClient:
             )
             del params["temperature"]
             if max_tokens is not None:
-                params["max_tokens"] = self._cap(max_tokens)
+                params |= self._capped(max_tokens)
             completion = self._create(oai_messages, params)
         return self._to_chat_response(completion, tiers=tiers)
 
-    def _cap(self, asked: int) -> int:
-        return asked if self._takes_temperature else asked + _ROOM_TO_THINK
+    def _capped(self, asked: int) -> dict[str, Any]:
+        """A reply's cap: with room to think, and time to use it, where the model needs it."""
+        if self._takes_temperature:
+            return {"max_tokens": asked}
+        cap = asked + _ROOM_TO_THINK
+        return {"max_tokens": cap, "timeout": max(self._timeout, cap * _SECONDS_PER_TOKEN_OUT)}
 
     @retry(
         retry=retry_if_exception(_worth_retrying),
