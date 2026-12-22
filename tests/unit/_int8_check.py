@@ -171,11 +171,11 @@ def dropped_stage_and_head() -> dict[str, Any]:
 
 
 def engines() -> dict[str, Any]:
-    """The engine torch starts on becomes the platform's, and one set by hand is kept by
-    `pick_engine`, by a quantize and by a load. torch sets 'none' only where it lists it: a
-    Mac starts on 'none', or on onednn from torch 2.16, and will not go back to 'none', so
-    this reads the engine first, and a torch built with fbgemm starts on x86 and may never
-    take 'none'."""
+    """The engine torch starts on becomes the platform's, and one set by hand, other than
+    onednn on a Mac, is kept by `pick_engine`, by a quantize and by a load. torch sets
+    'none' only where it lists it: a Mac starts on 'none', or on onednn from torch 2.16,
+    and will not go back to 'none', so this reads the engine first, and a torch built with
+    fbgemm starts on x86 and may never take 'none'."""
     torch = net.torch_at_least()
     quantized = torch.backends.quantized
     start = quantized.engine

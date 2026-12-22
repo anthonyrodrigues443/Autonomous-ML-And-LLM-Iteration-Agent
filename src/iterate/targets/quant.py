@@ -108,9 +108,9 @@ def eager_int8_missing(torch: Any) -> str | None:
 
 
 def pick_engine(torch: Any) -> str:
-    """The int8 engine to run on. One already set is kept, but not the one torch starts
-    on: 'none', or onednn on a Mac, becomes the platform's: qnnpack on ARM, x86 or fbgemm
-    on an x86 CPU."""
+    """The int8 engine to run on. One already set is kept, except 'none', and onednn on a
+    Mac: torch 2.16 starts there, so one set by hand looks the same. Those become the
+    platform's: qnnpack on ARM, x86 or fbgemm on an x86 CPU."""
     quantized = torch.backends.quantized
     # torch 2.16 starts a Mac on onednn, which runs int8 far slower there than qnnpack.
     started_on = ("none", "onednn") if platform.system() == "Darwin" else ("none",)

@@ -157,12 +157,13 @@
   ],
   "cpu_reference": {
     "measured_on": "an Apple M5 with two threads",
-    "note": "Measured 2026-09-25: batch 1, FP32, torch 2.14 eager. An independent measurement on an AWS c7i.xlarge (4 vCPU, PyTorch 2.8 eager, FP32) puts resnet50 at 224 px at about 44 ms (https://towardsdatascience.com/optimizing-pytorch-model-inference-on-cpu/, 2025-12-08), within 12% of the 49.8 ms here, which is why these numbers stand in for a 2-vCPU box until one is measured. convnext_tiny was timed again on 2026-12-22 on torch 2.16: torch 2.14's Mac build has no oneDNN and ran it about ten times slower than a build that has it. Its rows are its time over resnet50's on 2.16, the two timed in turns, times resnet50's rows here. Table rows are the slowest single-row predict per estimator family over laptop_price, mobile_price, heart_risk and adult_income, scikit-learn 1.8.0, two threads.",
+    "note": "Measured 2026-09-25: batch 1, FP32, torch 2.14 eager. An independent measurement on an AWS c7i.xlarge (4 vCPU, PyTorch 2.8 eager, FP32) puts resnet50 at 224 px at about 44 ms (https://towardsdatascience.com/optimizing-pytorch-model-inference-on-cpu/, 2025-12-08), within 12% of the 49.8 ms here, which is why these numbers stand in for a 2-vCPU box until one is measured. convnext_tiny was timed again on 2026-12-22 on torch 2.16: torch 2.14's Mac build has no oneDNN, which left its rows about ten times too high beside resnet50's. Its rows are its time over resnet50's on 2.16, the two timed in turns, times resnet50's rows here. Table rows are the slowest single-row predict per estimator family over laptop_price, mobile_price, heart_risk and adult_income, scikit-learn 1.8.0, two threads.",
     "backbone_ms": {
       "resnet18": {"64": 6.87, "128": 11.12, "224": 26.25},
       "resnet50": {"64": 13.15, "128": 21.66, "224": 49.83},
       "convnext_tiny": {"64": 15.78, "128": 23.18, "224": 55.31}
     },
+    "scaled_from_resnet50": ["convnext_tiny"],
     "tabular_ms": {
       "linear": 2.9,
       "tree_ensemble": 12.2,

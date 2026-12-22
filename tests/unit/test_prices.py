@@ -572,9 +572,9 @@ def test_every_network_fit_trains_has_one_price_whoever_writes_it(written: str, 
 
 
 def test_an_own_network_below_its_published_size_moves_by_the_measured_size_curve() -> None:
-    """The three networks measured here take 0.26 to 0.29 of their 224 px time at 64 px,
-    where pixel count says 0.08, and the curve keeps the largest at each size: at 64 px
-    convnext_tiny's, at 128 px resnet50's."""
+    """The three networks' rows at 64 px are 0.26 to 0.29 of their 224 px rows, where pixel
+    count says 0.08, and the curve keeps the largest at each size: at 64 px convnext_tiny's,
+    at 128 px resnet50's."""
     assert serving._size_curve(prices.shipped().cpu_reference) == {
         "64": 15.78 / 55.31,
         "128": 21.66 / 49.83,
@@ -724,9 +724,9 @@ def test_with_no_anchor_an_own_networks_line_names_no_timm_time_it_scaled() -> N
         ("resnet50", 64, 36.79, "about 13.2 ms, measured on"),
         ("resnet50", 128, 49.06, "about 21.7 ms, measured on"),
         ("resnet50", 224, 110.38, "about 49.8 ms, measured on"),
-        ("convnext_tiny", 64, 36.79, "about 15.8 ms, measured on"),
-        ("convnext_tiny", 128, 49.06, "about 23.2 ms, measured on"),
-        ("convnext_tiny", 224, 122.64, "about 55.3 ms, measured on"),
+        ("convnext_tiny", 64, 36.79, "about 15.8 ms, scaled from its share of resnet50's time"),
+        ("convnext_tiny", 128, 49.06, "about 23.2 ms, scaled from its share of resnet50's time"),
+        ("convnext_tiny", 224, 122.64, "about 55.3 ms, scaled from its share of resnet50's time"),
     ],
 )
 def test_the_three_networks_fit_trains_keep_their_prices_to_the_cent(
@@ -739,6 +739,19 @@ def test_the_three_networks_fit_trains_keep_their_prices_to_the_cent(
     assert round(profile.chosen.usd_per_month, 2) == usd
     assert profile.basis[0] == f"{backbone} at {size} px"
     assert profile.basis[-1].startswith(f"one request takes {line}")
+
+
+def test_an_image_network_cheapest_on_a_gpu_is_priced_there_by_multiply_adds() -> None:
+    facts = serving.facts_from_model_name("efficientnet_b0_gn", 224)
+    profile = serving.profile(facts, 2_000_000, prices.load())
+
+    assert profile.chosen is not None
+    assert profile.chosen.host.name == "g4dn.xlarge"
+    assert round(profile.chosen.usd_per_month, 2) == 383.98
+    assert profile.basis[-1] == (
+        "one request takes about 1.1 ms, scaled by multiply-adds from the published resnet50 "
+        "rate for this GPU"
+    )
 
 
 # ─── what review found, kept out for good ────────────────────────────────

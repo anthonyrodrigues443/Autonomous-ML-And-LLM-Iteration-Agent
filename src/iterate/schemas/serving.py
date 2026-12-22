@@ -137,6 +137,8 @@ class CpuReference(BaseModel):
     measured_on: str
     note: str | None = None
     backbone_ms: dict[str, dict[str, float]]
+    # Their rows are their share of resnet50's time, the two timed in turns, times its rows.
+    scaled_from_resnet50: list[str] = Field(default_factory=list)
     tabular_ms: dict[str, float]
     tabular_margin: float = Field(default=2.0, ge=1.0)
 

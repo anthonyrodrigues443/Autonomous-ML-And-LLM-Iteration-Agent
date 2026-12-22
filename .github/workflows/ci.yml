@@ -30,7 +30,7 @@ jobs:
         run: env -u GITHUB_ACTIONS pytest tests/unit -q
 
   # The int8 copy's torch checks on x86's own int8 engine. The job above has no torch,
-  # and a Mac's only engine is qnnpack, so nowhere else does iterate's int8 path meet x86.
+  # and a Mac has no x86 engine, so nowhere else does iterate's int8 path meet x86.
   int8-x86:
     runs-on: ubuntu-latest
     steps:
