@@ -1,7 +1,7 @@
 """LLMClient over any OpenAI-compatible endpoint.
 
-One client for Ollama (default), Groq, Together, Deepseek, OpenAI, vLLM, and
-friends — they all speak the OpenAI chat-completions wire format, so swapping
+One client for Ollama (default), Groq, Together, Deepseek, OpenAI's older models,
+vLLM, and friends. They all speak the OpenAI chat-completions wire format, so swapping
 backends is just ``base_url`` + ``model`` + ``api_key``. This class is the
 translation layer: it maps our provider-agnostic types to the OpenAI request
 shape and the response back to a normalized ``ChatResponse``.
@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from openai import (
     APIConnectionError,
+    APIStatusError,
     APITimeoutError,
     BadRequestError,
     InternalServerError,
@@ -43,7 +44,9 @@ _RETRYABLE = (APIConnectionError, APITimeoutError, RateLimitError, InternalServe
 _SPEND_LIMIT_CODES = frozenset(
     {
         "organization_spend_limit_exceeded",
+        "organization_usage_limit_exceeded",
         "project_spend_limit_exceeded",
+        "api_key_spend_limit_exceeded",
         "credit_balance_exhausted",
         "insufficient_quota",
     }
@@ -56,6 +59,11 @@ _ROOM_TO_THINK = 4096
 _SECONDS_PER_TOKEN_OUT = 3600 / 128_000
 # Groq's header for the requests a key has left today.
 _REQUESTS_LEFT = "x-ratelimit-remaining-requests"
+# Said once by each of the harness's clients that is refused it.
+TIER_REFUSED = (
+    "this OpenAI project does not allow the standard tier, so %s is asked at the project's "
+    "own, and each reply is counted at the tier it names"
+)
 
 
 def _worth_retrying(exc: BaseException) -> bool:
@@ -76,6 +84,12 @@ def _refuses_temperature(exc: BadRequestError) -> bool:
     # A 400's words can quote other text: on Groq the tool call the model wrote, on vLLM
     # the whole request, its temperature beside its messages.
     return "temperature" in said and exc.code != "tool_use_failed" and "'messages'" not in said
+
+
+def refuses_the_tier(exc: APIStatusError) -> bool:
+    """Whether a request is refused for the tier it names, which a project can allow only
+    some of."""
+    return exc.status_code == 400 and exc.param == "service_tier"
 
 
 def keep_openais_own_at_home(client: OpenAI, base_url: str) -> OpenAI:
@@ -208,6 +222,7 @@ class OpenAICompatibleClient:
         self._provider = provider
         self._settings = settings
         self._takes_temperature = True
+        self._takes_tier = True
         settings_ = get_settings()
         self._model = model if model is not None else settings_.iterate_model
         url = base_url if base_url is not None else settings_.iterate_backend_url
@@ -217,6 +232,12 @@ class OpenAICompatibleClient:
             OpenAI(base_url=url, api_key=key, timeout=self._timeout),
             url,
         )
+        # Imported here: the factory imports this module.
+        from iterate.llm.factory import alias_for_base_url
+
+        # The harness's client names no provider, so its address says it is OpenAI's.
+        harness = provider is None and settings is None
+        self._on_openai = provider == "openai" or (harness and alias_for_base_url(url) == "openai")
 
     @property
     def model(self) -> str:
@@ -243,38 +264,44 @@ class OpenAICompatibleClient:
         if max_tokens is not None:
             # max_tokens on every provider: DeepSeek and Together take nothing else.
             params |= self._capped(max_tokens)
-        if self._provider == "openai":
-            # The standard tier, so a project set to Fast is never billed at its rate, and
-            # nothing kept on OpenAI's side.
-            params["service_tier"] = "default"
+        if self._on_openai:
+            # The standard tier wherever the project allows it, so one set to Fast is not
+            # billed at its rate, and nothing kept on OpenAI's side.
+            if self._takes_tier:
+                params["service_tier"] = "default"
             params["store"] = False
         if switch := thinking_fields(self._provider, self._settings):
             params["extra_body"] = switch
-        # Only OpenAI's tier names are priced. Groq names its default on_demand, the
-        # harness's own client has no provider, and neither is counted at a tier.
-        tiers = self._provider == "openai"
+        # Only OpenAI's tier names are priced: Groq names its default on_demand.
+        tiers = self._on_openai
         if self._provider == "groq":
             completion, left = self._create_counted(oai_messages, params)
             reply = self._to_chat_response(completion, tiers=tiers)
             return reply.model_copy(update={"requests_left": left}) if left is not None else reply
-        try:
-            completion = self._create(oai_messages, params)
-        except BadRequestError as exc:
-            # For the harness alone. The model under test is measured at the temperature it
-            # is sent, so its refusal is raised.
-            harness = self._provider is None and self._settings is None
-            if not (harness and "temperature" in params and _refuses_temperature(exc)):
-                raise
-            self._takes_temperature = False
-            log.warning(
-                "%s does not take a temperature, so the harness sends it none",
-                self._model,
-            )
-            del params["temperature"]
-            if max_tokens is not None:
-                params |= self._capped(max_tokens)
-            completion = self._create(oai_messages, params)
-        return self._to_chat_response(completion, tiers=tiers)
+        # For the harness alone. The model under test is measured at the temperature and the
+        # tier it is sent, so its refusal is raised.
+        harness = self._provider is None and self._settings is None
+        while True:
+            try:
+                completion = self._create(oai_messages, params)
+            except BadRequestError as exc:
+                if harness and "temperature" in params and _refuses_temperature(exc):
+                    self._takes_temperature = False
+                    log.warning(
+                        "%s does not take a temperature, so the harness sends it none",
+                        self._model,
+                    )
+                    del params["temperature"]
+                    if max_tokens is not None:
+                        params |= self._capped(max_tokens)
+                elif harness and "service_tier" in params and refuses_the_tier(exc):
+                    self._takes_tier = False
+                    log.warning(TIER_REFUSED, self._model)
+                    del params["service_tier"]
+                else:
+                    raise
+            else:
+                return self._to_chat_response(completion, tiers=tiers)
 
     def _capped(self, asked: int) -> dict[str, Any]:
         """A reply's cap: with room to think, and time to use it, where the model needs it."""
@@ -401,9 +428,11 @@ class OpenAICompatibleClient:
 
 
 __all__ = [
+    "TIER_REFUSED",
     "OpenAICompatibleClient",
     "count",
     "field",
     "keep_openais_own_at_home",
+    "refuses_the_tier",
     "thinking_fields",
 ]

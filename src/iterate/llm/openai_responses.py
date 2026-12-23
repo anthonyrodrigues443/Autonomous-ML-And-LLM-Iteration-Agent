@@ -1,4 +1,6 @@
-"""LLMClient over OpenAI's Responses API, for OpenAI's models that think first.
+"""LLMClient over OpenAI's Responses API, for a model under test of OpenAI's that thinks
+first. The harness on one has its own client, `openai_harness`, which reads a reply and
+shapes a tool as this one does.
 
 Chat Completions takes iterate's answer tool on these models only with thinking off,
 and on five of them not at all, so every OpenAI model that reasons is called here at
@@ -104,17 +106,7 @@ class OpenAIResponsesClient:
             "service_tier": "default",
         }
         if tools:
-            params["tools"] = [
-                {
-                    "type": "function",
-                    "name": t.name,
-                    "description": t.description,
-                    "parameters": t.parameters,
-                    # Left out, Responses loosens a schema it cannot make strict, quietly.
-                    "strict": shape.strict,
-                }
-                for t in tools
-            ]
+            params["tools"] = [function_tool(t, strict=shape.strict) for t in tools]
             params["tool_choice"] = (
                 {"type": "function", "name": tools[0].name}
                 if len(tools) == 1 and shape.tool == "forced"
@@ -144,70 +136,89 @@ class OpenAIResponsesClient:
         return self._client.responses.create(**params)
 
     def _to_chat_response(self, reply: Any) -> ChatResponse:
-        status = field(reply, "status")
-        reason = field(field(reply, "incomplete_details"), "reason")
-        calls: list[ToolCall] = []
-        texts: list[str] = []
-        refusal: str | None = None
-        for item in field(reply, "output") or []:
-            kind = field(item, "type")
-            if kind == "function_call":
-                calls.append(
-                    ToolCall(
-                        id=str(field(item, "call_id") or field(item, "id") or ""),
-                        name=str(field(item, "name") or ""),
-                        arguments=_parse_arguments(field(item, "arguments")),
-                    )
+        return chat_response(reply, self._model)
+
+
+def function_tool(tool: ToolSpec, *, strict: bool) -> dict[str, Any]:
+    """One of iterate's tools as the Responses API takes it."""
+    return {
+        "type": "function",
+        "name": tool.name,
+        "description": tool.description,
+        "parameters": tool.parameters,
+        # Always sent: left out, Responses makes the schema strict by itself, and quietly
+        # leaves one it cannot loose.
+        "strict": strict,
+    }
+
+
+def chat_response(reply: Any, model: str) -> ChatResponse:
+    """A reply of the Responses API in iterate's own shape. ``model`` is the one asked,
+    for a reply that names none."""
+    status = field(reply, "status")
+    reason = field(field(reply, "incomplete_details"), "reason")
+    calls: list[ToolCall] = []
+    texts: list[str] = []
+    refusal: str | None = None
+    for item in field(reply, "output") or []:
+        kind = field(item, "type")
+        if kind == "function_call":
+            calls.append(
+                ToolCall(
+                    id=str(field(item, "call_id") or field(item, "id") or ""),
+                    name=str(field(item, "name") or ""),
+                    arguments=_parse_arguments(field(item, "arguments")),
                 )
-            elif kind == "message":
-                for part in field(item, "content") or []:
-                    part_kind = field(part, "type")
-                    if part_kind == "output_text":
-                        texts.append(str(field(part, "text") or ""))
-                    elif part_kind == "refusal":
-                        refusal = "refusal"
-            # Reasoning items, and any item a newer API adds, are not the answer.
-        cut = status == "incomplete" and reason == "max_output_tokens"
-        if status == "incomplete" and reason == "content_filter":
-            refusal = "content_filter"
-        # A reply cut at the cap may hold a call written half way, which is not the
-        # answer the model was heading to; a refusal's words may name a label.
-        if cut or refusal is not None:
-            calls, texts = [], []
-        usage = field(reply, "usage")
-        given, written = count(field(usage, "input_tokens")), count(field(usage, "output_tokens"))
-        took = field(usage, "input_tokens_details")
-        thought = count(field(field(usage, "output_tokens_details"), "reasoning_tokens"))
-        said_tier = field(reply, "service_tier")
-        tier = str(said_tier) if isinstance(said_tier, str) else None
-        warn_unknown_tier(tier)
-        finish = (
-            "length"
-            if cut
-            else refusal
-            if refusal is not None
-            else "tool_calls"
-            if calls
-            else str(reason or "stop")
-        )
-        return ChatResponse(
-            content="".join(texts) or None,
-            tool_calls=calls,
-            usage=Usage(
-                prompt_tokens=given,
-                completion_tokens=written,
-                total_tokens=given + written,
-                rate=tier_rate(tier),
-                thinking_tokens=thought,
-                cached_tokens=count(field(took, "cached_tokens")),
-                cache_write_tokens=count(field(took, "cache_write_tokens")),
-                tier=tier,
-            ),
-            model=str(field(reply, "model") or self._model),
-            finish_reason=finish,
-            refusal=refusal,
-            thought=thought > 0,
-        )
+            )
+        elif kind == "message":
+            for part in field(item, "content") or []:
+                part_kind = field(part, "type")
+                if part_kind == "output_text":
+                    texts.append(str(field(part, "text") or ""))
+                elif part_kind == "refusal":
+                    refusal = "refusal"
+        # Reasoning items, and any item a newer API adds, are not the answer.
+    cut = status == "incomplete" and reason == "max_output_tokens"
+    if status == "incomplete" and reason == "content_filter":
+        refusal = "content_filter"
+    # A reply cut at the cap may hold a call written half way, which is not the
+    # answer the model was heading to; a refusal's words may name a label.
+    if cut or refusal is not None:
+        calls, texts = [], []
+    usage = field(reply, "usage")
+    given, written = count(field(usage, "input_tokens")), count(field(usage, "output_tokens"))
+    took = field(usage, "input_tokens_details")
+    thought = count(field(field(usage, "output_tokens_details"), "reasoning_tokens"))
+    said_tier = field(reply, "service_tier")
+    tier = str(said_tier) if isinstance(said_tier, str) else None
+    warn_unknown_tier(tier)
+    finish = (
+        "length"
+        if cut
+        else refusal
+        if refusal is not None
+        else "tool_calls"
+        if calls
+        else str(reason or "stop")
+    )
+    return ChatResponse(
+        content="".join(texts) or None,
+        tool_calls=calls,
+        usage=Usage(
+            prompt_tokens=given,
+            completion_tokens=written,
+            total_tokens=given + written,
+            rate=tier_rate(tier),
+            thinking_tokens=thought,
+            cached_tokens=count(field(took, "cached_tokens")),
+            cache_write_tokens=count(field(took, "cache_write_tokens")),
+            tier=tier,
+        ),
+        model=str(field(reply, "model") or model),
+        finish_reason=finish,
+        refusal=refusal,
+        thought=thought > 0,
+    )
 
 
 def _effort(shape: CallSettings) -> str | None:
@@ -220,4 +231,4 @@ def _effort(shape: CallSettings) -> str | None:
     return None
 
 
-__all__ = ["MIN_OUTPUT_TOKENS", "OpenAIResponsesClient"]
+__all__ = ["MIN_OUTPUT_TOKENS", "OpenAIResponsesClient", "chat_response", "function_tool"]

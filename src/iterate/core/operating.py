@@ -55,6 +55,9 @@ NOT_READ = "no price was read"
 # write goes out with the next one.
 WRITE_TIMEOUT = 1.0
 READ_TIMEOUT = 2.0
+# What a token OpenAI writes to its prompt cache is billed at, against the input price and
+# in place of it: GPT-5.6 and later, for the 30 minutes it keeps one by default.
+_CACHE_WRITE_RATE = 1.25
 
 PriceState = Literal["free", "priced", "unpriced"]
 
@@ -188,11 +191,12 @@ def harness_price(
 
 @dataclass(frozen=True)
 class CallCounts:
-    """Calls and what they used. ``failed`` calls raised: seconds, no tokens.
-    ``no_usage`` calls answered with no token counts, so their tokens are unknown, not
-    zero. Thinking tokens are part of ``tokens_out`` and billed with it; cached tokens
-    are part of ``tokens_in``, billed at the full input price. ``usd`` is 0.0 with no
-    API fees and None with no price."""
+    """Calls and what they used. ``failed`` calls raised: they have seconds, and tokens
+    only where a reply was billed before the error. ``no_usage`` calls answered with no
+    token counts, so their tokens are unknown, not zero. Thinking tokens are part of
+    ``tokens_out`` and billed with it; cached tokens are part of ``tokens_in``, counted at
+    the full input price, and tokens written to a prompt cache at what the write costs.
+    ``usd`` is 0.0 with no API fees and None with no price."""
 
     calls: int = 0
     failed: int = 0
@@ -225,8 +229,8 @@ class _Sum:
     tokens_cached: int = 0
     tokens_thinking: int = 0
     seconds: float = 0.0
-    # The tokens times the rate each reply was billed at, so a price set after the
-    # calls still prices them right.
+    # The tokens times the rate each reply was billed at, cache writes at their own, so a
+    # price set after the calls still prices them right.
     rated_in: float = 0.0
     rated_out: float = 0.0
 
@@ -260,10 +264,10 @@ def _whole(value: object) -> int:
     return int(value) if isinstance(value, int | float) and value > 0 else 0
 
 
-def _tokens(usage: object) -> tuple[int, int, int, int, float] | None:
-    """A reply's tokens in, out, cached and thinking, and the rate it was billed at;
-    None when it carries no counts. Every client counts thinking inside its completion
-    tokens, so it is billed once, as output."""
+def _tokens(usage: object) -> tuple[int, int, int, int, int, float] | None:
+    """A reply's tokens in, out, read from the prompt cache, written to it and thinking,
+    and the rate it was billed at; None when it carries no counts. Every client counts
+    thinking inside its completion tokens, so it is billed once, as output."""
     if usage is None:
         return None
     tokens_in = _whole(getattr(usage, "prompt_tokens", 0))
@@ -275,6 +279,7 @@ def _tokens(usage: object) -> tuple[int, int, int, int, float] | None:
         tokens_in,
         tokens_out,
         _whole(getattr(usage, "cached_tokens", 0)),
+        min(_whole(getattr(usage, "cache_write_tokens", 0)), tokens_in),
         _whole(getattr(usage, "thinking_tokens", 0)),
         float(rate) if isinstance(rate, int | float) and rate > 0 else 1.0,
     )
@@ -559,8 +564,9 @@ class OperatingTally:
         *,
         failed: bool = False,
     ) -> None:
-        """One harness call: a reply's usage, or a call that raised."""
-        tokens = None if failed else _tokens(usage)
+        """One harness call: a reply's usage, or a call that raised, with the usage of a
+        reply billed before the error where there was one."""
+        tokens = _tokens(usage)
         with self._lock:
             key = (self._iteration, role, model)
             row = self._sums.setdefault(key, _Sum())
@@ -574,13 +580,13 @@ class OperatingTally:
                 row.failed += 1
             elif tokens is None:
                 row.no_usage += 1
-            else:
-                tokens_in, tokens_out, cached, thinking, rate = tokens
+            if tokens is not None:
+                tokens_in, tokens_out, cached, written, thinking, rate = tokens
                 row.tokens_in += tokens_in
                 row.tokens_out += tokens_out
                 row.tokens_cached += cached
                 row.tokens_thinking += thinking
-                row.rated_in += tokens_in * rate
+                row.rated_in += (tokens_in + written * (_CACHE_WRITE_RATE - 1)) * rate
                 row.rated_out += tokens_out * rate
             if self._run_id is None:
                 return
@@ -716,15 +722,17 @@ class RoleClient:
         started = time.monotonic()
         try:
             reply = self._inner.chat(messages, **given)
-        except BaseException:
-            self._count(None, time.monotonic() - started, failed=True)
+        except BaseException as exc:
+            self._count(exc, time.monotonic() - started, failed=True)
             raise
         self._count(reply, time.monotonic() - started, failed=False)
         return reply
 
-    def _count(self, reply: object, seconds: float, *, failed: bool) -> None:
+    def _count(self, came: object, seconds: float, *, failed: bool) -> None:
+        """``came`` is the reply, or the exception, which has a ``usage`` of its own where a
+        reply was billed before it."""
         try:
-            usage = getattr(reply, "usage", None) if reply is not None else None
+            usage = getattr(came, "usage", None)
             self._tally.record(self._role, str(self._inner.model), usage, seconds, failed=failed)
         except Exception:
             log.debug("a %s call could not be counted", self._role, exc_info=True)

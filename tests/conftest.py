@@ -57,6 +57,7 @@ def _no_key_is_checked_over_the_network(monkeypatch: pytest.MonkeyPatch) -> None
 
     # The Responses client is built apart from build_client, which most tests replace.
     monkeypatch.setattr("iterate.llm.openai_responses.OpenAI", offline)
+    monkeypatch.setattr("iterate.llm.openai_harness.OpenAI", offline)
     monkeypatch.setattr("iterate.llm.factory._claude_listed", lambda provider, timeout: [])
 
     def counted_nowhere(*args: object, **kwargs: object) -> int:

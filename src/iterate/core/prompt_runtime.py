@@ -81,7 +81,9 @@ _SPEND_LIMIT_CODES = frozenset(
         "enforced_spend_limit_reached",
         "blocked_api_access",
         "organization_spend_limit_exceeded",
+        "organization_usage_limit_exceeded",
         "project_spend_limit_exceeded",
+        "api_key_spend_limit_exceeded",
         "credit_balance_exhausted",
         "insufficient_quota",
     }

@@ -242,6 +242,8 @@ class Tiers:
 def model_page_for(provider: str, model: str) -> str | None:
     """A model's own docs page, where its provider keeps one apart from the price page;
     Anthropic's per-model page is its price page."""
+    from iterate.llm import factory
+
     if provider == "anthropic":
         try:
             return page_for(provider, model)
@@ -250,7 +252,7 @@ def model_page_for(provider: str, model: str) -> str | None:
     pattern = MODEL_PAGES.get(provider)
     if pattern is None or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", model):
         return None
-    return pattern.format(model=model)
+    return pattern.format(model=factory.listed_as(provider, model))
 
 
 def read_model_pages(
@@ -617,6 +619,9 @@ def _anthropic(text: str, model: str, url: str) -> tuple[float, float]:
 
 def _openai_row(text: str, heading: str, model: str) -> dict[str, str] | None:
     """The model's row of one of the price page's tier tables, by column name."""
+    from iterate.llm import factory
+
+    listed = factory.listed_as("openai", model).lower()
     for table in _tables(_section(text, heading)):
         header = [cell.lower() for cell in table[0]]
         name = _column(table[0], "Model")
@@ -625,7 +630,7 @@ def _openai_row(text: str, heading: str, model: str) -> dict[str, str] | None:
         for row in table[1:]:
             if len(row) <= name:
                 continue
-            if re.sub(r"\s*\(.*\)\s*$", "", row[name]).lower() == model.lower():
+            if re.sub(r"\s*\(.*\)\s*$", "", row[name]).lower() == listed:
                 cells = [*row, *[""] * (len(header) - len(row))][: len(header)]
                 return dict(zip(header, cells, strict=True))
     return None

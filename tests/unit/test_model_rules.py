@@ -199,6 +199,16 @@ def test_tiers_are_read_through_the_pages_a_run_shares(monkeypatch: pytest.Monke
     assert api_prices.read_tiers("groq", ["x"]) == {"x": api_prices.Tiers()}
 
 
+def test_openais_alias_has_the_prices_and_the_page_of_the_model_it_is() -> None:
+    page = _price_page()
+    assert api_prices._openai(page, "gpt-5.6", "u") == api_prices._openai(page, "gpt-5.6-sol", "u")
+    tiers = api_prices.openai_tiers(page, "gpt-5.6")
+    assert tiers == api_prices.openai_tiers(page, "gpt-5.6-sol") != api_prices.Tiers()
+    assert api_prices.model_page_for("openai", "gpt-5.6") == (
+        "https://developers.openai.com/api/docs/models/gpt-5.6-sol.md"
+    )
+
+
 # ─── Groq, Together, DeepSeek, Ollama ────────────────────────────────────────
 
 

@@ -1,8 +1,8 @@
 """LLM client factory — pick the right adapter for a named backend.
 
-The CLI's ``--backend`` flag dispatches through here. Both `OllamaClient` and
-`OpenAICompatibleClient` implement the `LLMClient` protocol, so nothing
-downstream notices which one came back.
+The CLI's ``--backend`` flag dispatches through here. `OllamaClient`,
+`OpenAICompatibleClient` and `OpenAIHarnessClient` implement the `LLMClient` protocol,
+so nothing downstream notices which one came back.
 
 Two kinds of caller. The harness, the model that runs the loop, comes through
 `build_client` and `api_key_for`. The model under test of a prompt run comes through
@@ -12,6 +12,7 @@ provider's own, looked up by the provider's name, and never the harness's.
 
 from __future__ import annotations
 
+import difflib
 import importlib.util
 import ipaddress
 import logging
@@ -161,6 +162,15 @@ def alias_for_base_url(base_url: str | None) -> str | None:
     return None
 
 
+def _harness_url(name: str, base_url: str | None) -> str:
+    """Where the harness's client calls: the address given, else the company's own, else
+    the one the settings hold for a server the user runs."""
+    from iterate.config import get_settings
+
+    address = resolve_base_url(name, base_url)
+    return address if address is not None else get_settings().iterate_backend_url
+
+
 def build_client(
     name: str = "ollama",
     *,
@@ -176,7 +186,8 @@ def build_client(
     - ``"ollama"`` (default) → `OllamaClient` (native ``/api/chat``; ``think`` is
       forwarded, default ``False``).
     - ``"openai-compatible"`` (or any of the cloud aliases) → `OpenAICompatibleClient`
-      (``think`` does not apply — the `/v1` layer can't control it).
+      (``think`` does not apply: the `/v1` layer can't control it). The harness on one
+      of OpenAI's models that think first → `OpenAIHarnessClient`.
 
     Any of `model`/`base_url`/`api_key` left ``None`` falls through to the client's
     own defaults (which read the central `Settings` / `.env`). API-key validation
@@ -199,6 +210,20 @@ def build_client(
                 "think=True only applies to the ollama backend (native /api/chat); ignored for %r",
                 name,
             )
+        if settings is None and provider is None:
+            from iterate.config import get_settings
+
+            defaults = get_settings()
+            address = _harness_url(name, base_url)
+            asked = model if model is not None else defaults.iterate_model
+            if alias_for_base_url(address) == "openai" and not _older_chat_model(asked):
+                from iterate.llm.openai_harness import OpenAIHarnessClient
+
+                return OpenAIHarnessClient(
+                    model=asked,
+                    api_key=api_key if api_key is not None else defaults.iterate_backend_api_key,
+                    base_url=address,
+                )
         return OpenAICompatibleClient(
             base_url=resolve_base_url(name, base_url),
             model=model,
@@ -209,6 +234,12 @@ def build_client(
     if name in _PROVIDERS:
         raise UnknownBackendError(not_a_harness(name))
     raise UnknownBackendError(f"unknown backend {name!r}; choose one of {_KNOWN}")
+
+
+def _older_chat_model(model: str) -> bool:
+    """One of OpenAI's chat models that take their tools and a temperature over Chat
+    Completions: gpt-4 and what came before it, a fine-tune of one too."""
+    return model.removeprefix("ft:").startswith(("gpt-4", "gpt-3.5", "chatgpt"))
 
 
 def not_a_harness(name: str) -> str:
@@ -541,19 +572,34 @@ class Listed:
 Listing = list[str] | list[Listed] | Served | None
 
 
+# Names a company answers to and leaves off its model list, with the listed model each is.
+# An alias OpenAI keeps: developers.openai.com/api/docs/models/gpt-5.6-sol.
+_UNLISTED = {("openai", "gpt-5.6"): "gpt-5.6-sol"}
+
+
+def listed_as(provider: str, model: str) -> str:
+    """The name a provider's list and docs have for a model: the one given, unless that is
+    a name the provider answers to and does not list."""
+    return _UNLISTED.get((provider, model), model)
+
+
 def check_key(
     provider: Provider,
     *,
     model: str | None = None,
     timeout: float = 5.0,
     lister: Callable[[Provider, float, str | None], Listing] | None = None,
+    harness: bool = False,
 ) -> KeyCheck:
-    """Ask the provider which models it serves this key, which costs nothing. Two
-    reasons refuse the run: a plain no to the key, and a company that does not serve
-    the model named. A provider that cannot be reached, a key that may chat and may not
-    list models, a list that cannot be read: the run goes on, and the first real call
-    says so; ``unread`` says why. Anthropic's answer carries the model's record, which a
-    Claude run cannot go on without."""
+    """Ask the provider which models it serves this key, which costs nothing. Three
+    answers refuse the run: a plain no to the key, or to a key of another region at this
+    address; a company's list with no such model; and one that says the model is already
+    shut down. A name the company answers to and does not list goes by the model it stands
+    for. A provider that cannot be reached, a key that may chat and may not list models, an
+    answer with no list in it: the run goes on, and the first real call says so; ``unread``
+    says why. Anthropic's answer carries the model's record, which a Claude run cannot go
+    on without. ``harness`` is for the model that runs the loop, whose key and address have
+    flags of their own."""
     if not provider.api_key or provider.name not in _PROVIDERS:
         return KeyCheck()
     ask = lister or _LISTERS.get(_PROVIDERS[provider.name].wire)
@@ -563,41 +609,88 @@ def check_key(
         listing = ask(provider, timeout, model)
     except Exception as exc:
         # Read off the status, not the class: each wire's library has its own classes.
-        if getattr(exc, "status_code", None) == 401:
-            return KeyCheck(
-                f"{_host(provider.base_url) or provider.name} refused the {provider.name} "
-                f"key from {provider.key_from}. Check the key, or {other_key(provider)}"
-            )
+        if getattr(exc, "status_code", None) == 401 and not _may_not_list(exc):
+            return KeyCheck(_refusal_text(provider, exc, harness=harness))
         logger.info("could not check the %s key (%s)", provider.name, type(exc).__name__)
         return KeyCheck(unread=type(exc).__name__)
-    card = listing.card if isinstance(listing, Served) else None
-    thinks = next(
-        (
-            entry.thinks
-            for entry in (listing if isinstance(listing, list) else [])
-            if isinstance(entry, Listed) and entry.id == model
-        ),
-        None,
-    )
-    served = (
-        listing.names
-        if isinstance(listing, Served)
-        else None
-        if listing is None
-        else [entry.id if isinstance(entry, Listed) else entry for entry in listing]
-    )
+    card: Mapping[str, Any] | None = None
+    if isinstance(listing, Served):
+        card = listing.card
+        rows = [Listed(name) for name in listing.names]
+    elif listing is None:
+        return KeyCheck(unread="no list came back")
+    else:
+        rows = [row if isinstance(row, Listed) else Listed(row) for row in listing]
+    if model is None:
+        return KeyCheck(card=card)
+    by_name = {row.id: row for row in rows}
+    listed = model if model in by_name else listed_as(provider.name, model)
+    found = by_name.get(listed)
     # A server the user runs, or a gateway, may list its models by other names.
-    company = alias_for_base_url(provider.base_url) == provider.name
-    if model is None or served is None or not company or model in served:
-        return KeyCheck(
-            card=card, unread=None if served is not None else "no list came back", thinks=thinks
+    if alias_for_base_url(provider.base_url) == provider.name:
+        alias = "" if listed == model else f"{model} stands for {listed}, and "
+        if found is None:
+            return KeyCheck(
+                f"{alias}{provider.name}'s model list has no {listed} for this key. "
+                + (_names_instead(model, rows) or "Check the name there")
+            )
+        if _shut_down(found):
+            return KeyCheck(
+                f"{alias}{provider.name} shut {listed} down on {found.shutdown}, as its model "
+                f"list says. {_names_instead(model, rows) or 'Name another model'}"
+            )
+    return KeyCheck(card=card, thinks=found.thinks if found is not None else None)
+
+
+def _may_not_list(exc: Exception) -> bool:
+    """OpenAI's 401 for a key without the scope its model list needs, which is a good key
+    and may still chat."""
+    # The body too: from an error sent as plain text, the newer library's message has none.
+    words = f"{exc} {getattr(exc, 'body', None)}".lower()
+    return getattr(exc, "code", None) == "missing_scope" or "insufficient permissions" in words
+
+
+def _refusal_text(provider: Provider, exc: Exception, *, harness: bool) -> str:
+    """Why a 401 ends the run, and what to pass. The provider's own sentence is shown for a
+    key of another region alone, where it names the right address: OpenAI's others repeat
+    part of the key."""
+    asked = _host(provider.base_url) or provider.name
+    key = f"the {provider.name} key" + (f" from {provider.key_from}" if provider.key_from else "")
+    said = str(field(getattr(exc, "body", None), "message") or "").rstrip(". ")
+    if getattr(exc, "code", None) == "incorrect_hostname" and said:
+        flag = "--base-url" if harness else "--target-base-url"
+        return (
+            f"{asked} is not the address for {key}. It says: {said}. Pass that address with "
+            f"{flag}, https:// before it and /v1 after it"
         )
-    shown_names = sorted(served)
-    listing_text = ", ".join(shown_names) if 0 < len(shown_names) <= 12 else ""
-    return KeyCheck(
-        f"{provider.name} does not serve {model} to this key."
-        + (f" It serves: {listing_text}" if listing_text else " Check the name in its model list")
-    )
+    another = "pass another with --api-key" if harness else other_key(provider)
+    return f"{asked} refused {key}. Check the key, or {another}"
+
+
+def _shut_down(row: Listed) -> bool:
+    """Whether the day a model shuts down on is past: on the day itself it may still answer."""
+    return row.shutdown is not None and row.shutdown < datetime.now(UTC).date()
+
+
+def _names_instead(model: str, rows: list[Listed]) -> str:
+    """The names to put in the place of one that cannot be called, each with the day it shuts
+    down where the list gives one: a short list whole, of a long one the three closest, and
+    nothing where none is close."""
+    names = {
+        row.id.lower(): f"{row.id} (shuts down {row.shutdown})" if row.shutdown else row.id
+        for row in rows
+        if not _shut_down(row)
+    }
+    if 0 < len(names) <= 12:
+        return f"It has: {', '.join(sorted(names.values()))}"
+    typed = model.lower()
+    # First a name that holds the one typed, or is held by it: letter by letter, gpt-6.3 is
+    # closer to gpt-5.5 than to gpt-6.3-astra.
+    held = [name for name in sorted(names) if typed in name or name in typed]
+    held.sort(key=lambda name: abs(len(name) - len(typed)))
+    alike = difflib.get_close_matches(typed, names)
+    closest = [names[name] for name in dict.fromkeys([*held, *alike])][:3]
+    return f"The closest it has: {', '.join(closest)}" if closest else ""
 
 
 def other_key(provider: Provider) -> str:
@@ -616,6 +709,33 @@ def refused_key(
 ) -> str | None:
     """Why the run cannot go on, by `check_key`, or None."""
     return check_key(provider, model=model, timeout=timeout, lister=lister).refused
+
+
+def harness_refusal(
+    backend: str,
+    *,
+    model: str | None,
+    base_url: str | None,
+    api_key: str | None,
+    key_from: str = "",
+    timeout: float = 5.0,
+    lister: Callable[[Provider, float, str | None], Listing] | None = None,
+) -> str | None:
+    """Why the harness cannot run the loop with this key and this model, by `check_key`,
+    or None. A company is asked at its own address and nobody else is: a server the user
+    runs or a gateway may list its models by other names, and Claude's list needs the
+    Anthropic library, which its OpenAI-compatible address does not."""
+    address = _harness_url(backend, base_url)
+    company = alias_for_base_url(address)
+    if wire_of(backend) != "openai" or company is None or wire_of(company) != "openai":
+        return None
+    return check_key(
+        Provider(name=company, base_url=address, api_key=api_key, key_from=key_from),
+        model=model,
+        timeout=timeout,
+        lister=lister,
+        harness=True,
+    ).refused
 
 
 def ollama_refusal(
@@ -740,7 +860,7 @@ def thinks_of_show(shown: Mapping[str, Any]) -> Thinks | None:
     )
 
 
-def _list_models(provider: Provider, timeout: float, model: str | None) -> list[Listed]:
+def _list_models(provider: Provider, timeout: float, model: str | None) -> list[Listed] | None:
     from openai import OpenAI
 
     client = OpenAI(
@@ -750,6 +870,9 @@ def _list_models(provider: Provider, timeout: float, model: str | None) -> list[
         max_retries=0,
     )
     listing = keep_openais_own_at_home(client, provider.base_url or "").models.list()
+    # A gateway can answer 200 with no list in it. An empty list is one, of no models.
+    if getattr(listing, "data", None) is None:
+        return None
     return [_openai_listed(entry) for entry in listing]
 
 
@@ -853,7 +976,7 @@ _LISTERS: dict[str, Callable[[Provider, float, str | None], Listing]] = {
     "anthropic": lambda provider, timeout, model: _claude_serves(provider, timeout, model),
 }
 # Every model a wire serves a key, with what its list says of each.
-_SERVED: dict[str, Callable[[Provider, float], list[Listed]]] = {
+_SERVED: dict[str, Callable[[Provider, float], list[Listed] | None]] = {
     "openai": lambda provider, timeout: _list_models(provider, timeout, None),
     "anthropic": lambda provider, timeout: _claude_listed(provider, timeout),
     "ollama": lambda provider, timeout: _ollama_listed(provider.base_url or "", timeout),
@@ -1008,7 +1131,7 @@ def model_id(provider: str, model: str, card: Mapping[str, Any] | None = None) -
         return found
     if wire_of(provider) == "ollama" and ":" not in model:
         return f"{model}:latest"
-    return model
+    return listed_as(provider, model)
 
 
 def allowed_names(names: Iterable[str]) -> tuple[str, ...]:
@@ -1038,10 +1161,12 @@ __all__ = [
     "check_key",
     "count_tokens",
     "harness_backends",
+    "harness_refusal",
     "has_no_api_fees",
     "is_self_hosted",
     "known_providers",
     "list_served",
+    "listed_as",
     "model_id",
     "not_a_harness",
     "not_callable",

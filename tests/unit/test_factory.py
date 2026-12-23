@@ -2,17 +2,27 @@
 
 from __future__ import annotations
 
+import json
+from datetime import UTC, date, datetime
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
+from openai import OpenAI
 
 from iterate.core.call_settings import CallSettings
-from iterate.llm import factory
-from iterate.llm.factory import UnknownBackendError, build_client, resolve_base_url
+from iterate.llm import factory, openai_compatible
+from iterate.llm.factory import (
+    UnknownBackendError,
+    build_client,
+    harness_refusal,
+    resolve_base_url,
+)
 from iterate.llm.ollama_client import OllamaClient
 from iterate.llm.openai_compatible import OpenAICompatibleClient
-from iterate.schemas.llm import Message
+from iterate.llm.openai_harness import OpenAIHarnessClient
+from iterate.schemas.llm import Message, ToolCall, ToolSpec
 from iterate.userconfig import SavedProvider
 from tests.unit.ollama_fixtures import GARBLED_ANSWER, stand_in
 
@@ -33,7 +43,7 @@ def test_openai_compatible_backend() -> None:
 
 
 def test_cloud_aliases_route_to_openai_compatible() -> None:
-    for alias in ("groq", "together", "deepseek", "openai", "vllm"):
+    for alias in ("groq", "together", "deepseek", "vllm"):
         assert isinstance(build_client(alias, api_key="sk-fake"), OpenAICompatibleClient)
 
 
@@ -76,6 +86,408 @@ def test_think_warns_and_is_ignored_for_openai_compatible(
         client = build_client("groq", api_key="sk-fake", think=True)
     assert isinstance(client, OpenAICompatibleClient)
     assert "only applies to the ollama backend" in caplog.text
+
+
+# ─── the harness on OpenAI, and what every other backend is sent ─────────────
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        *["gpt-4", "gpt-4-turbo", "gpt-4.1", "gpt-4.1-mini", "gpt-4o", "gpt-4o-mini-2024-07-18"],
+        *["gpt-3.5-turbo", "chatgpt-4o-latest"],
+        *["ft:gpt-4o-mini-2024-07-18:acme::a1", "ft:gpt-3.5-turbo-0125:acme::a1"],
+    ],
+)
+def test_openais_older_chat_models_run_the_loop_over_chat_completions(model: str) -> None:
+    client = build_client("openai", model=model, api_key="k")
+    assert isinstance(client, OpenAICompatibleClient)
+    assert client.model == model
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        *["gpt-6-luna", "gpt-6.2-sol", "gpt-5.5", "gpt-5-mini", "o3", "o4-mini", "chat-latest"],
+        *["ft:o4-mini-2025-04-16:acme::a1", "a-name-iterate-has-not-seen"],
+    ],
+)
+def test_every_other_model_of_openais_runs_the_loop_over_the_responses_api(model: str) -> None:
+    client = build_client("openai", model=model, api_key="k")
+    assert isinstance(client, OpenAIHarnessClient)
+    assert client.model == model
+
+
+@pytest.mark.parametrize(
+    ("name", "address"),
+    [
+        ("openai", None),
+        ("openai", "https://eu.api.openai.com/v1"),
+        ("openai-compatible", "https://api.openai.com/v1"),
+        ("vllm", "https://API.openai.com./v1"),
+        ("groq", "https://api.openai.com/v1"),
+    ],
+)
+def test_openais_own_host_is_openais_whatever_the_backend_is_called(
+    name: str, address: str | None
+) -> None:
+    thinks = build_client(name, model="gpt-6-luna", base_url=address, api_key="k")
+    older = build_client(name, model="gpt-4.1", base_url=address, api_key="k")
+    assert isinstance(thinks, OpenAIHarnessClient)
+    assert isinstance(older, OpenAICompatibleClient)
+    assert thinks._client.base_url == older._client.base_url
+    assert thinks._client.base_url == f"{address or 'https://api.openai.com/v1'}/".lower()
+
+
+def test_the_model_the_address_and_the_key_left_out_are_the_settings_own(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from iterate.config import get_settings
+
+    # Not the library's own default, where it would go with no address given to it.
+    monkeypatch.setenv("ITERATE_BACKEND_URL", "https://eu.api.openai.com/v1")
+    monkeypatch.setenv("ITERATE_BACKEND_API_KEY", "the-harness-key")
+    monkeypatch.setenv("ITERATE_MODEL", "gpt-6-luna")
+    get_settings.cache_clear()
+    try:
+        client = build_client("openai-compatible")
+    finally:
+        get_settings.cache_clear()
+    assert isinstance(client, OpenAIHarnessClient)
+    assert (client.model, client._client.api_key) == ("gpt-6-luna", "the-harness-key")
+    assert client._client.base_url == "https://eu.api.openai.com/v1/"
+
+
+@pytest.mark.parametrize("settings", [None, CallSettings(max_tokens=64)])
+def test_the_model_under_test_is_never_called_as_the_harness_is(
+    settings: CallSettings | None,
+) -> None:
+    client = factory.build_target_client(
+        "openai", model="gpt-6-luna", base_url=None, api_key="k", settings=settings
+    )
+    assert not isinstance(client, OpenAIHarnessClient)
+
+
+_TURN = [
+    Message(role="system", content="You are the coder."),
+    Message(role="user", content="The brief."),
+    Message(role="assistant", tool_calls=[ToolCall(id="c1", name="run", arguments={"n": 1})]),
+    Message(role="tool", name="run", tool_call_id="c1", content="ok"),
+]
+_RUN = ToolSpec(name="run", description="Run a cell.", parameters={"type": "object"})
+_RUN_SENT = {
+    "type": "function",
+    "function": {"name": "run", "description": "Run a cell.", "parameters": {"type": "object"}},
+}
+# What v0.7.0 sent for this turn, field by field in the order it sent them, but for the
+# model, whose place is the library's.
+_CHAT_BODY = {
+    "messages": [
+        {"role": "system", "content": "You are the coder."},
+        {"role": "user", "content": "The brief."},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "run", "arguments": '{"n": 1}'},
+                }
+            ],
+        },
+        {"role": "tool", "content": "ok", "name": "run", "tool_call_id": "c1"},
+    ],
+    "max_tokens": 4096,
+    "temperature": 0.2,
+    "tools": [_RUN_SENT],
+}
+_OLLAMA_BODY = {
+    "think": False,
+    "stream": False,
+    "messages": [
+        {"role": "system", "content": "You are the coder."},
+        {"role": "user", "content": "The brief."},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"function": {"name": "run", "arguments": {"n": 1}}}],
+        },
+        {"role": "tool", "content": "ok", "tool_name": "run"},
+    ],
+    "tools": [_RUN_SENT],
+    "options": {"num_ctx": 16384, "temperature": 0.2, "num_predict": 4096},
+}
+
+
+def _as_sent(content: bytes, model: str) -> str:
+    body = json.loads(content)
+    assert body.pop("model") == model
+    return json.dumps(body)
+
+
+@pytest.mark.parametrize(
+    ("name", "address", "url"),
+    [
+        ("groq", None, "https://api.groq.com/openai/v1/chat/completions"),
+        ("together", None, "https://api.together.xyz/v1/chat/completions"),
+        ("deepseek", None, "https://api.deepseek.com/v1/chat/completions"),
+        (
+            "openai-compatible",
+            "https://api.anthropic.com/v1/",
+            "https://api.anthropic.com/v1/chat/completions",
+        ),
+        ("openai-compatible", "https://gw.test/v1", "https://gw.test/v1/chat/completions"),
+        ("vllm", "http://gpu:8000/v1", "http://gpu:8000/v1/chat/completions"),
+        ("vllm", None, "http://localhost:11434/v1/chat/completions"),
+        ("openai", "http://localhost:8000/v1", "http://localhost:8000/v1/chat/completions"),
+    ],
+)
+@pytest.mark.parametrize("model", ["the-model", "gpt-6-luna"])
+def test_a_harness_anywhere_else_is_sent_what_it_was_before(
+    name: str, address: str | None, url: str, model: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sent: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        choice = {"index": 0, "finish_reason": "stop", "message": {"role": "assistant"}}
+        reply = {"id": "c", "object": "chat.completion", "created": 0, "model": model}
+        return httpx.Response(200, json={**reply, "choices": [choice]})
+
+    def library(**given: Any) -> OpenAI:
+        return OpenAI(**given, http_client=httpx.Client(transport=httpx.MockTransport(answer)))
+
+    monkeypatch.setattr(openai_compatible, "OpenAI", library)
+    client = build_client(name, model=model, base_url=address, api_key="k")
+    client.chat(_TURN, tools=[_RUN], temperature=0.2, max_tokens=4096)
+
+    (request,) = sent
+    assert (request.method, str(request.url)) == ("POST", url)
+    assert request.headers["authorization"] == "Bearer k"
+    assert _as_sent(request.content, model) == json.dumps(_CHAT_BODY)
+
+
+def test_ollama_is_sent_what_it_was_before(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent = stand_in(monkeypatch, lambda payload: (200, '{"message": {"content": "ok"}}'))
+    client = build_client("ollama", model="gpt-6-luna")
+    client.chat(_TURN, tools=[_RUN], temperature=0.2, max_tokens=4096)
+
+    (content,) = sent
+    assert _as_sent(content, "gpt-6-luna") == json.dumps(_OLLAMA_BODY)
+
+
+# ─── the harness's key and model, asked about before a run ───────────────────
+
+
+class _Lists:
+    """A provider's free list of models: the names it serves, or the status it answers
+    with, and who was asked."""
+
+    def __init__(self, *serves: str | factory.Listed, status: int | None = None) -> None:
+        self._serves = list(serves)
+        self._status = status
+        self.asked: list[tuple[str, str | None, str | None, float]] = []
+
+    def __call__(self, provider: factory.Provider, timeout: float, model: str | None) -> Any:
+        self.asked.append((provider.name, provider.base_url, provider.api_key, timeout))
+        if self._status is not None:
+            error = RuntimeError("no list")
+            error.status_code = self._status  # type: ignore[attr-defined]
+            raise error
+        return self._serves or None
+
+
+def _refusal(lists: _Lists, backend: str = "openai", **given: Any) -> str | None:
+    asked: dict[str, Any] = {"model": "gpt-6-luna", "base_url": None, "api_key": "sk"}
+    return harness_refusal(backend, **{**asked, **given}, lister=lists)
+
+
+def _refusal_under_test(lists: _Lists, company: str = "openai", *, model: str) -> str | None:
+    """The same question, asked of the model under test."""
+    provider = factory.Provider(company, resolve_base_url(company, None), "sk")
+    return factory.refused_key(provider, model=model, lister=lists)
+
+
+_BOTH_CHECKS = pytest.mark.parametrize("refusal", [_refusal, _refusal_under_test])
+
+
+@pytest.mark.parametrize(
+    ("key_from", "which"),
+    [
+        ("OPENAI_API_KEY", "the openai key from OPENAI_API_KEY"),
+        ("--api-key", "the openai key from --api-key"),
+        ("the saved config", "the openai key from the saved config"),
+        ("", "the openai key"),
+    ],
+)
+def test_a_refused_harness_key_says_where_it_came_from_and_how_to_pass_another(
+    key_from: str, which: str
+) -> None:
+    """Never ITERATE_TARGET_API_KEY, which holds the key of the model under test."""
+    assert _refusal(_Lists(status=401), key_from=key_from) == (
+        f"api.openai.com refused {which}. Check the key, or pass another with --api-key"
+    )
+
+
+def test_a_harness_model_not_served_is_refused_with_the_ones_that_are() -> None:
+    lists = _Lists("gpt-6.2-sol", "gpt-6-luna")
+    assert _refusal(lists) is None
+    assert _refusal(lists, model="gpt-6-lunar") == (
+        "openai's model list has no gpt-6-lunar for this key. It has: gpt-6-luna, gpt-6.2-sol"
+    )
+    assert _refusal(lists, model=None) is None
+    assert lists.asked == [("openai", "https://api.openai.com/v1", "sk", 5.0)] * 3
+
+    long = _Lists(*(f"model-{n}" for n in range(13)))
+    assert _refusal(long, timeout=2.0) == (
+        "openai's model list has no gpt-6-luna for this key. Check the name there"
+    )
+    assert long.asked == [("openai", "https://api.openai.com/v1", "sk", 2.0)]
+
+
+_LONG_LIST = (
+    *("gpt-4.1-mini", "gpt-4o", "gpt-4o-mini", "gpt-5.4", "gpt-5.4-mini", "gpt-5.5", "o3"),
+    *("gpt-5.6-luna", "gpt-5.6-sol", "gpt-6-luna", "gpt-6-sol", "gpt-6.2-sol", "gpt-6.3-astra"),
+)
+
+
+@_BOTH_CHECKS
+@pytest.mark.parametrize(
+    ("typed", "closest"),
+    [
+        ("gpt-6-lunar", "gpt-6-luna, gpt-5.6-luna, gpt-6-sol"),
+        ("GPT6-Luna", "gpt-6-luna, gpt-5.6-luna, gpt-6-sol"),
+        ("gpt-6.3", "gpt-6.3-astra, gpt-5.5, gpt-5.4"),
+        ("gpt-5", "gpt-5.4, gpt-5.5, gpt-5.6-sol"),
+        ("gpt-6-luna-2026-09-01", "gpt-6-luna, gpt-5.6-luna"),
+    ],
+)
+def test_a_long_list_gives_the_names_closest_to_the_one_typed(
+    refusal: Any, typed: str, closest: str
+) -> None:
+    assert refusal(_Lists(*_LONG_LIST), model=typed) == (
+        f"openai's model list has no {typed} for this key. The closest it has: {closest}"
+    )
+
+
+@_BOTH_CHECKS
+def test_a_name_openai_answers_to_and_does_not_list_goes_as_the_model_it_stands_for(
+    refusal: Any,
+) -> None:
+    lists = _Lists("gpt-5.6-sol", "another-model")
+    assert refusal(lists, "openai", model="gpt-5.6") is None
+    # Once OpenAI lists it, it goes by its own row.
+    assert refusal(_Lists("gpt-5.6"), "openai", model="gpt-5.6") is None
+    assert refusal(lists, "groq", model="gpt-5.6") == (
+        "groq's model list has no gpt-5.6 for this key. It has: another-model, gpt-5.6-sol"
+    )
+    assert refusal(_Lists("another-model"), "openai", model="gpt-5.6") == (
+        "gpt-5.6 stands for gpt-5.6-sol, and openai's model list has no gpt-5.6-sol for this "
+        "key. It has: another-model"
+    )
+    gone = factory.Listed("gpt-5.6-sol", shutdown=date(2026, 12, 11))
+    assert refusal(_Lists(gone, "another-model"), "openai", model="gpt-5.6") == (
+        "gpt-5.6 stands for gpt-5.6-sol, and openai shut gpt-5.6-sol down on 2026-12-11, as "
+        "its model list says. It has: another-model"
+    )
+
+
+class _OnDec12(datetime):
+    """Dec 12 in UTC, and already the 13th where the Mac is."""
+
+    @classmethod
+    def now(cls, tz: Any = None) -> datetime:
+        return datetime(2026, 12, 12 if tz is UTC else 13, tzinfo=tz)
+
+
+@_BOTH_CHECKS
+@pytest.mark.parametrize(("day", "gone"), [(11, True), (12, False), (13, False)])
+def test_a_model_is_refused_from_the_day_after_the_one_its_list_says_it_shuts_down_on(
+    monkeypatch: pytest.MonkeyPatch, refusal: Any, day: int, gone: bool
+) -> None:
+    monkeypatch.setattr(factory, "datetime", _OnDec12)
+    ends = factory.Listed("gpt-5-mini", shutdown=date(2026, 12, day))
+    said = f"openai shut gpt-5-mini down on 2026-12-{day}, as its model list says. "
+    for names, instead in (
+        ((), "Name another model"),
+        (("gpt-6-luna",), "It has: gpt-6-luna"),
+        (_LONG_LIST, "The closest it has: gpt-5.4-mini, gpt-4o-mini, gpt-4.1-mini"),
+    ):
+        lists = _Lists(ends, *names)
+        assert refusal(lists, model="gpt-5-mini") == (said + instead if gone else None)
+        # A name that is gone is never one to copy, and one that is going says when.
+        instead = str(refusal(lists, model="gpt-5-min"))
+        assert ("gpt-5-mini" in instead) is not gone
+        assert (f"gpt-5-mini (shuts down 2026-12-{day})" in instead) is not gone
+
+
+@pytest.mark.parametrize(
+    ("backend", "address", "company", "asked_at"),
+    [
+        ("groq", None, "groq", "https://api.groq.com/openai/v1"),
+        ("together", None, "together", "https://api.together.xyz/v1"),
+        ("deepseek", None, "deepseek", "https://api.deepseek.com/v1"),
+        ("vllm", "https://api.groq.com/openai/v1", "groq", "https://api.groq.com/openai/v1"),
+        ("openai", "https://eu.api.openai.com/v1", "openai", "https://eu.api.openai.com/v1"),
+    ],
+)
+def test_the_company_at_the_address_is_the_one_asked(
+    backend: str, address: str | None, company: str, asked_at: str
+) -> None:
+    lists = _Lists("another-model")
+    why = str(_refusal(lists, backend, base_url=address))
+    assert why.startswith(f"{company}'s model list has no gpt-6-luna for this key.")
+    assert lists.asked == [(company, asked_at, "sk", 5.0)]
+
+
+@pytest.mark.parametrize(
+    "lists",
+    [_Lists(status=403), _Lists(status=429), _Lists(status=500), _Lists()],
+    ids=["may not list", "busy", "broken", "no list"],
+)
+def test_a_list_that_cannot_be_read_lets_the_run_go_on(lists: _Lists) -> None:
+    assert _refusal(lists) is None
+    assert len(lists.asked) == 1
+
+
+@pytest.mark.parametrize(
+    ("backend", "address"),
+    [
+        ("ollama", None),
+        ("ollama", "https://api.openai.com/v1"),
+        ("vllm", "http://gpu:8000/v1"),
+        ("vllm", None),
+        ("openai-compatible", "https://gw.test/v1"),
+        ("openai", "http://localhost:8000/v1"),
+        ("groq", "https://gw.test/groq"),
+        ("openai-compatible", "https://api.anthropic.com/v1/"),
+        ("openai", "https://api.anthropic.com/v1"),
+        ("anthropic", None),
+    ],
+)
+def test_ollama_a_server_you_run_a_gateway_and_claudes_address_are_not_asked(
+    backend: str, address: str | None
+) -> None:
+    lists = _Lists(status=401)
+    assert _refusal(lists, backend, base_url=address) is None
+    assert lists.asked == []
+
+
+@pytest.mark.parametrize("key", [None, ""])
+def test_with_no_harness_key_nobody_is_asked(key: str | None) -> None:
+    lists = _Lists(status=401)
+    assert _refusal(lists, api_key=key) is None
+    assert lists.asked == []
+
+
+def test_with_no_lister_given_the_providers_own_list_is_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lists = _Lists("gpt-6.2-sol")
+    monkeypatch.setattr(factory, "_list_models", lists)
+    why = harness_refusal("openai", model="gpt-6-luna", base_url=None, api_key="sk")
+    assert why == "openai's model list has no gpt-6-luna for this key. It has: gpt-6.2-sol"
 
 
 # ─── the providers a prompt run may call (v0.7 Day 5) ──────────────────────
@@ -229,7 +641,7 @@ def test_a_company_that_does_not_serve_the_model_named_stops_the_run() -> None:
 
     assert factory.refused_key(found, model="openai/gpt-oss-20b", lister=lister) is None
     assert factory.refused_key(found, model="llama-3.3-70b-versatile", lister=lister) == (
-        "groq does not serve llama-3.3-70b-versatile to this key. It serves: "
+        "groq's model list has no llama-3.3-70b-versatile for this key. It has: "
         "openai/gpt-oss-120b, openai/gpt-oss-20b, qwen/qwen3.8-27b"
     )
     assert factory.refused_key(found, lister=lister) is None
@@ -254,7 +666,7 @@ def test_claudes_key_check_hands_back_the_models_record() -> None:
         found, model="claude-opus-9", lister=lambda provider, timeout, model: Served([])
     )
     assert missing.refused == (
-        "anthropic does not serve claude-opus-9 to this key. Check the name in its model list"
+        "anthropic's model list has no claude-opus-9 for this key. Check the name there"
     )
     assert missing.card is None
 
@@ -754,7 +1166,7 @@ def test_the_key_check_sends_another_company_nothing_of_openais(
     [
         (
             {"object": "list", "data": [{"id": "openai/gpt-oss-20b", "object": "model"}]},
-            "groq does not serve llama-3.3-70b-versatile to this key. It serves: "
+            "groq's model list has no llama-3.3-70b-versatile for this key. It has: "
             "openai/gpt-oss-20b",
         ),
         # Together's shape: a bare list, which the OpenAI library cannot read.

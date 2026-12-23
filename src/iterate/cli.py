@@ -129,7 +129,10 @@ def config() -> None:
     key, key_from = _harness_key(backend, url, cfg, settings) if backend != "ollama" else (None, "")
     typer.echo("harness (the model that runs the loop)")
     typer.echo(f"  backend:     {backend}")
-    typer.echo(f"  model:       {cfg.get('model') or settings.iterate_model}")
+    model = _harness_model(backend, url, cfg.get("model"), settings)
+    if model is None:
+        model = f"none ({_no_harness_model(backend, cfg, cfg, settings)})"
+    typer.echo(f"  model:       {model}")
     if url and backend != "ollama":
         typer.echo(f"  base_url:    {factory.shown(url)}")
     if backend != "ollama":
@@ -246,11 +249,7 @@ def setup() -> None:
         known=harness,
     )
     same = backend == before.get("backend")
-    model = typer.prompt(
-        "Model name (blank = backend default)",
-        default=str(before.get("model") or "") if same else "",
-        show_default=same and bool(before.get("model")),
-    )
+    model = _ask_harness_model(backend, saved=str(before.get("model") or "") if same else "")
     api_key = kept = ""
     if backend != "ollama":
         kept = str(before.get("api_key") or "") if same else ""
@@ -330,8 +329,8 @@ def setup() -> None:
         # And where the questions of 10d ended: the saved cloud and region stay.
 
     values: dict[str, object] = {"backend": backend, "compute": compute, "install": install}
-    if model.strip():
-        values["model"] = model.strip()
+    if model:
+        values["model"] = model
     if api_key:
         values["api_key"] = api_key
     if base_url:
@@ -381,7 +380,14 @@ def setup() -> None:
                 )
             )
     said.append(_gcp_line(gcp_key, gcp_said, saved_gcp))
-    for line in _cloud_lines(cloud_now):
+    lines = _cloud_lines(cloud_now)
+    if not model and backend != "ollama":
+        lines.insert(
+            0,
+            f"model: none saved, and {backend} has no default, so each run needs --model or "
+            "ITERATE_MODEL",
+        )
+    for line in lines:
         console.print(line, markup=False, highlight=False, soft_wrap=True)
     console.print("keys")
     for line in said:
@@ -568,6 +574,18 @@ def _ask_name(question: str, *, default: str, known: tuple[str, ...]) -> str:
         if answer in known:
             return answer
         console.print(f"[yellow]{escape(answer)} is not one of {', '.join(known)}[/yellow]")
+
+
+def _ask_harness_model(backend: str, *, saved: str) -> str:
+    """The model that runs the loop, "" for none. Only Ollama has a default, so on any other
+    backend a blank at a terminal is asked again. Piped in, a blank is taken as it is: the
+    next line answers the next question."""
+    question = "Model name (blank = backend default)" if backend == "ollama" else "Model name"
+    while True:
+        answer = str(typer.prompt(question, default=saved, show_default=bool(saved))).strip()
+        if answer or backend == "ollama" or not sys.stdin.isatty():
+            return answer
+        console.print(f"[yellow]{backend} has no default model. Name one it serves[/yellow]")
 
 
 def _ask_prompt_providers(
@@ -1448,7 +1466,12 @@ def run(
     backend: str | None = typer.Option(
         None, "--backend", help="ollama | openai-compatible (or aliases: groq, together, …)"
     ),
-    model: str | None = typer.Option(None, "--model", help="Override the backend's default model."),
+    model: str | None = typer.Option(
+        None,
+        "--model",
+        help="The model that runs the loop. Omitted, the one `iterate setup` saved for this "
+        "backend, else ITERATE_MODEL, else Ollama's default; no other backend has one.",
+    ),
     base_url: str | None = typer.Option(
         None, "--base-url", help="Override the harness backend's base URL."
     ),
@@ -1602,7 +1625,7 @@ def run(
     from iterate.core.summarizer import Summarizer
     from iterate.core.supervisor import Supervisor
     from iterate.core.terminator import default_terminator
-    from iterate.llm.factory import NO_KEY, build_client
+    from iterate.llm.factory import NO_KEY, build_client, harness_refusal
     from iterate.targets.model import ModelTarget
 
     # ─── One input split here, or two inputs the user split ────────────────
@@ -1687,8 +1710,9 @@ def run(
     # ─── Cloud backend? API key required wherever a client is built. ───────
     settings = get_settings()
     harness_address = _harness_address(backend, base_url, settings)
+    key_from = "--api-key"
     if backend != "ollama" and not api_key:
-        api_key, _ = _harness_key(backend, harness_address, saved_harness, settings)
+        api_key, key_from = _harness_key(backend, harness_address, saved_harness, settings)
 
     def _need_key() -> None:
         if backend != "ollama" and not api_key:
@@ -1709,6 +1733,14 @@ def run(
     metric, average = _checked_names(metric, average)
     labels_as = _checked_labels_as(labels_as, metric)
     _need_key()
+    running = _harness_model(backend, harness_address, model, settings)
+    if running is None:
+        raise typer.BadParameter(_no_harness_model(backend, cfg, saved_harness, settings))
+    # Above every install this run asks for, the link and the paid calls.
+    if refusal := harness_refusal(
+        backend, model=running, base_url=harness_address, api_key=api_key, key_from=key_from
+    ):
+        raise typer.BadParameter(refusal)
     under_test: Provider | None = None
     under_test_model = ""
     settled: UnderTest | None = None
@@ -1765,7 +1797,7 @@ def run(
 
     # ─── A folder of images is linked first and shown before anything runs ──
     # Rules alone where they can prove it; the Linker only where they could not,
-    # so a rules-only folder never builds a client and needs no key.
+    # so linking a rules-only folder calls no model.
     if folders:
         _refuse_without_torch(install)
 
@@ -2050,7 +2082,7 @@ def run(
     price, price_line = operating.harness_price(backend, client.model, harness_address)
     if price_line is not None:
         _dim(price_line)
-    # build_client hands --think to Ollama alone; any other backend's coder never thinks.
+    # build_client hands --think to Ollama alone; on any other backend the flag changes nothing.
     coder_thinks = think and backend == "ollama"
     tally.set_harness(
         operating.Harness.of(
@@ -3930,9 +3962,48 @@ def _no_harness_key(
     if own is None and factory.is_self_hosted(backend):
         text += " (OPENAI_API_KEY is not read for a server you run)"
     if cfg.get("api_key") and not saved.get("api_key"):
-        whose = cfg.get("backend") or "another backend"
-        where = f" at {factory.shown(str(cfg['base_url']))}" if cfg.get("base_url") else ""
-        text += f". The key saved is for {whose}{where}, so it is not sent here"
+        text += f". The key saved is for {_whose_harness(cfg)}, so it is not sent here"
+    return text
+
+
+def _whose_harness(cfg: dict[str, Any]) -> str:
+    """The backend the saved key and model belong to, with its address when one is saved."""
+    from iterate.llm import factory
+
+    where = f" at {factory.shown(str(cfg['base_url']))}" if cfg.get("base_url") else ""
+    return f"{cfg.get('backend') or 'another backend'}{where}"
+
+
+def _harness_model(
+    backend: str, address: str | None, named: str | None, settings: Any
+) -> str | None:
+    """The model the harness runs: the one given or saved, else ITERATE_MODEL's, else
+    Ollama's default. No other backend has a default, so there None means no one named a
+    model. No company serves Ollama's default either: ITERATE_MODEL set to it, as
+    .env.example sets it, names none at a company's address."""
+    from iterate.llm import factory
+
+    name = str(named or settings.iterate_model)
+    if named or backend == "ollama":
+        return name
+    if "iterate_model" not in settings.model_fields_set or not name.strip():
+        return None
+    ollamas_own = name == type(settings).model_fields["iterate_model"].default
+    return None if ollamas_own and factory.alias_for_base_url(address) else name
+
+
+def _no_harness_model(
+    backend: str, cfg: dict[str, Any], saved: dict[str, Any], settings: Any
+) -> str:
+    """The refusal for a harness no one named a model for, and why a model that is saved or
+    in ITERATE_MODEL was not used."""
+    text = (
+        f"backend {backend!r} has no default model: pass --model, or save one with `iterate setup`"
+    )
+    if cfg.get("model") and not saved.get("model"):
+        text += f". The model saved, {cfg['model']}, is for {_whose_harness(cfg)}"
+    if "iterate_model" in settings.model_fields_set and settings.iterate_model.strip():
+        text += f". ITERATE_MODEL names {settings.iterate_model}, an Ollama model"
     return text
 
 

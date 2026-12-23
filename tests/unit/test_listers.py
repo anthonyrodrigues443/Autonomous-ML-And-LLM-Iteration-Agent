@@ -1,13 +1,17 @@
 """Each provider's free model list read as the run reads it, through the installed
 library on whichever line it is (CI installs newer majors than the dev venv): OpenAI's
-wire with its shutdown date, Anthropic's Models API paged with every card, Ollama's tags
-with what each model can do, and Anthropic's free token count of the probe's request.
-Offline: the 2026-12-09 listings in tests/fixtures/screen, served by a mock transport."""
+wire with its shutdown date and what the start check makes of every answer, Anthropic's
+Models API paged with every card, Ollama's tags with what each model can do, and
+Anthropic's free token count of the probe's request. Offline: the 2026-12-09 listings in
+tests/fixtures/screen, served by a mock transport."""
 
 from __future__ import annotations
 
 import json
+import threading
 from datetime import UTC, date, datetime
+from http.server import BaseHTTPRequestHandler
+from socketserver import TCPServer
 from typing import Any
 
 import httpx
@@ -27,7 +31,9 @@ _OLLAMA_TAGS = factory._ollama_tags
 _COUNT_TOKENS = factory.count_tokens
 
 
-def _openai_answering(monkeypatch: pytest.MonkeyPatch, body: dict[str, Any]) -> list[str]:
+def _openai_answering(
+    monkeypatch: pytest.MonkeyPatch, body: dict[str, Any], status: int = 200
+) -> list[str]:
     """The OpenAI library, as installed, answered by a transport; keeps each URL asked."""
     import openai
 
@@ -35,7 +41,7 @@ def _openai_answering(monkeypatch: pytest.MonkeyPatch, body: dict[str, Any]) -> 
 
     def handle(request: httpx.Request) -> httpx.Response:
         asked.append(f"{request.url} {request.headers.get('authorization')}")
-        return httpx.Response(200, json=body, request=request)
+        return httpx.Response(status, json=body, request=request)
 
     real = openai.OpenAI
 
@@ -89,15 +95,171 @@ def test_a_server_you_run_with_no_key_is_listed_without_openais_key(
     assert [e.id for e in found] == ["my-llama"]
 
 
-def test_the_key_check_still_reads_names_from_a_full_listing(
-    monkeypatch: pytest.MonkeyPatch,
+# ─── the start check, on every answer OpenAI's list has been seen to give ────
+
+
+def _of_the_harness(model: str) -> str | None:
+    return factory.harness_refusal(
+        "openai", model=model, base_url=None, api_key="sk-o", key_from="the saved config"
+    )
+
+
+def _of_the_model_under_test(model: str) -> str | None:
+    return factory.refused_key(_provider("openai", "sk-o"), model=model)
+
+
+_BOTH_CHECKS = pytest.mark.parametrize("refusal", [_of_the_harness, _of_the_model_under_test])
+
+
+@_BOTH_CHECKS
+def test_the_check_reads_the_names_and_the_shutdown_dates_of_a_full_listing(
+    monkeypatch: pytest.MonkeyPatch, refusal: Any
 ) -> None:
     body = json.loads((fx.SCREEN / "openai-models.json").read_text())
     _openai_answering(monkeypatch, body)
-    assert factory.check_key(_provider("openai"), model="gpt-4o-mini").refused is None
-    refused = factory.check_key(_provider("openai"), model="gpt-9")
-    assert refused.refused is not None
-    assert refused.refused.startswith("openai does not serve gpt-9 to this key. It serves: ")
+    assert refusal("gpt-6-luna") is None
+    assert refusal("gpt-9").startswith("openai's model list has no gpt-9 for this key. It has: ")
+    gone = refusal("gpt-5-mini")
+    said = "openai shut gpt-5-mini down on 2026-12-11, as its model list says. It has: "
+    assert gone.startswith(said)
+    assert "gpt-6-luna" in gone.removeprefix(said)
+    assert "gpt-5-mini" not in gone.removeprefix(said)
+
+
+_SCOPES = (
+    "You have insufficient permissions for this operation. Missing scopes: api.model.read. "
+    "Check that you have the correct role in your organization (Reader, Writer, Owner)"
+)
+
+
+@_BOTH_CHECKS
+@pytest.mark.parametrize(
+    "error",
+    [
+        {"message": "Missing scopes: api.model.read", "param": None, "code": "missing_scope"},
+        {"message": _SCOPES, "type": "invalid_request_error", "param": None, "code": None},
+        _SCOPES,
+    ],
+    ids=["its code", "its words", "its words as plain text"],
+)
+def test_a_key_that_may_chat_and_may_not_list_is_no_refused_key(
+    monkeypatch: pytest.MonkeyPatch, refusal: Any, error: Any
+) -> None:
+    asked = _openai_answering(monkeypatch, {"error": error}, status=401)
+    assert refusal("gpt-6-luna") is None
+    assert len(asked) == 1
+
+
+@pytest.mark.parametrize(
+    ("refusal", "flag"),
+    [(_of_the_harness, "--base-url"), (_of_the_model_under_test, "--target-base-url")],
+)
+def test_a_key_of_another_region_is_refused_with_openais_words_and_the_flag(
+    monkeypatch: pytest.MonkeyPatch, refusal: Any, flag: str
+) -> None:
+    said = (
+        "Attempted to access resource with incorrect regional hostname. Please make your "
+        "request to eu.api.openai.com"
+    )
+    error = {"message": said, "type": "invalid_request_error", "param": None}
+    _openai_answering(monkeypatch, {"error": error | {"code": "incorrect_hostname"}}, status=401)
+    assert refusal("gpt-6-luna") == (
+        "api.openai.com is not the address for the openai key from the saved config. It says: "
+        f"{said}. Pass that address with {flag}, https:// before it and /v1 after it"
+    )
+
+
+@_BOTH_CHECKS
+def test_a_key_of_another_region_refused_without_a_word_is_a_refused_key(
+    monkeypatch: pytest.MonkeyPatch, refusal: Any
+) -> None:
+    _openai_answering(monkeypatch, {"error": {"code": "incorrect_hostname"}}, status=401)
+    said = "api.openai.com refused the openai key from the saved config. Check the key, or "
+    assert refusal("gpt-6-luna").startswith(said)
+
+
+@_BOTH_CHECKS
+def test_openais_words_for_a_wrong_key_are_not_shown(
+    monkeypatch: pytest.MonkeyPatch, refusal: Any
+) -> None:
+    """They repeat the start and the end of the key."""
+    said = "Incorrect API key provided: sk-abc***wxyz. You can find your API key at"
+    error = {"message": said, "type": "invalid_request_error", "code": "invalid_api_key"}
+    _openai_answering(monkeypatch, {"error": error}, status=401)
+    refused = refusal("gpt-6-luna")
+    assert refused.startswith("api.openai.com refused the openai key from the saved config. Check")
+    assert "wxyz" not in refused
+
+
+@_BOTH_CHECKS
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"object": "list"},
+        {"object": "list", "data": None},
+        {"error": {"message": "The server had an error", "type": "server_error"}},
+    ],
+    ids=["no data", "null", "an error"],
+)
+def test_a_200_with_no_list_in_it_is_a_list_that_could_not_be_read(
+    monkeypatch: pytest.MonkeyPatch, refusal: Any, body: dict[str, Any]
+) -> None:
+    _openai_answering(monkeypatch, body)
+    assert refusal("gpt-6-luna") is None
+    checked = factory.check_key(_provider("openai"), model="gpt-6-luna")
+    assert checked == factory.KeyCheck(unread="no list came back")
+
+
+@_BOTH_CHECKS
+def test_an_empty_list_is_a_key_that_is_served_no_model(
+    monkeypatch: pytest.MonkeyPatch, refusal: Any
+) -> None:
+    _openai_answering(monkeypatch, {"object": "list", "data": []})
+    assert refusal("gpt-6-luna") == (
+        "openai's model list has no gpt-6-luna for this key. Check the name there"
+    )
+
+
+@pytest.mark.parametrize(
+    ("status", "timeout", "unread"),
+    [
+        (429, 5.0, "RateLimitError"),
+        (500, 5.0, "InternalServerError"),
+        (None, 0.5, "APITimeoutError"),
+    ],
+    ids=["busy", "broken", "silent"],
+)
+def test_a_list_that_does_not_come_is_asked_for_once_and_for_no_longer_than_given(
+    monkeypatch: pytest.MonkeyPatch, status: int | None, timeout: float, unread: str
+) -> None:
+    """On a real server: the library's own retries, and the ten minutes it waits for an
+    answer, would hold up the start of a run."""
+    asked: list[str] = []
+    given_up = threading.Event()
+
+    class Server(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            asked.append(self.path)
+            if status is None:
+                given_up.wait(5)
+                return
+            self.send_response(status)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    monkeypatch.setattr(factory, "_list_models", _LIST_MODELS)
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    with TCPServer(("127.0.0.1", 0), Server) as server:
+        threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+        found = factory.Provider("openai", f"http://127.0.0.1:{server.server_address[1]}/v1", "k")
+        checked = factory.check_key(found, model="gpt-6-luna", timeout=timeout)
+        given_up.set()
+        server.shutdown()
+    assert checked == factory.KeyCheck(unread=unread)
+    assert asked == ["/v1/models"]
 
 
 def test_a_refused_key_is_raised_with_its_status(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -360,6 +522,7 @@ def test_a_server_iterate_has_no_lister_for_lists_nothing() -> None:
         ("ollama", "gemma4", None, "gemma4:latest"),
         ("ollama", "gemma4:12b", None, "gemma4:12b"),
         ("openai", "gpt-4.1-mini", None, "gpt-4.1-mini"),
+        ("openai", "gpt-5.6", None, "gpt-5.6-sol"),
     ],
 )
 def test_a_model_has_one_spelling(provider: str, model: str, card: Any, spelled: str) -> None:

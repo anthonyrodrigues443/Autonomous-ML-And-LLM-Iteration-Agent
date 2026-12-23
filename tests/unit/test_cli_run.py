@@ -2779,7 +2779,7 @@ def test_a_claude_model_the_key_is_not_served_is_refused_up_front(
     )
     text = _refused(result, tmp_path)
     assert asked == ["claude-haiku-4-5-20990101"]
-    assert "anthropic does not serve claude-haiku-4-5-20990101 to this key" in text
+    assert "anthropic's model list has no claude-haiku-4-5-20990101 for this key" in text
 
 
 def test_claude_with_install_consent_gets_its_library_before_the_run(
@@ -3113,7 +3113,7 @@ def test_a_key_saved_for_the_harness_is_not_sent_to_another_backend(
         refused = runner.invoke(app, argv)
         monkeypatch.setenv("GROQ_API_KEY", "gsk-env")
         get_settings.cache_clear()
-        ran = runner.invoke(app, argv)
+        ran = runner.invoke(app, [*argv, "--model", "llama-3.3-70b-versatile"])
     finally:
         get_settings.cache_clear()
     assert refused.exit_code != 0
@@ -3121,7 +3121,7 @@ def test_a_key_saved_for_the_harness_is_not_sent_to_another_backend(
     assert ran.exit_code == 0, ran.output
     assert captured["kernel"] is not None
     assert {kw["api_key"] for kw in seen} == {"gsk-env"}
-    assert {kw["model"] for kw in seen} == {None}
+    assert {kw["model"] for kw in seen} == {"llama-3.3-70b-versatile"}
 
 
 def test_an_e2b_run_with_no_key_keeps_the_memory_it_had(
@@ -3503,6 +3503,8 @@ def test_a_prompt_run_whose_starting_prompt_is_over_the_budget_is_refused(
                 "say whether the customer churns",
                 "--backend",
                 "openai",
+                "--model",
+                "gpt-4o",
                 "--api-key",
                 "k",
                 "--target-backend",
@@ -3570,6 +3572,8 @@ def test_the_prompt_baseline_is_priced_at_the_size_of_the_starting_prompt(
                 str(prompt),
                 "--backend",
                 "openai",
+                "--model",
+                "gpt-4o",
                 "--api-key",
                 "k",
                 "--target-backend",

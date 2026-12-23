@@ -462,14 +462,14 @@ def test_target_backend_alone_never_takes_the_harness_model_or_its_key(
             *["--backend", "groq", "--api-key", "gsk-the-harness-key"],
             *["--target-backend", "groq", "--tuning-budget", "5"],
         ],
-        env={"GROQ_API_KEY": "gsk-own", "ITERATE_MODEL": "model-from-the-environment"},
+        env={"GROQ_API_KEY": "gsk-own", "ITERATE_MODEL": "openai/gpt-oss-safeguard-20b"},
     )
     _screened(result, tmp_path)
     assert "model screen: iterate picks the model among the models groq serves at " in text
     built_with = built["models"].built
     assert built_with
     assert {key for _, _, key in built_with} == {"gsk-own"}
-    assert "model-from-the-environment" not in [m for _, m, _ in built_with]
+    assert "openai/gpt-oss-safeguard-20b" not in [m for _, m, _ in built_with]
     assert "gsk-the-harness-key" not in result.output
 
 
