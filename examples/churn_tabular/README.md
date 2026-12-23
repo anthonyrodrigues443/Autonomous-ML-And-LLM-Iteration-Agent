@@ -15,7 +15,7 @@ as a runnable notebook.
 # 1. Prepare the data (standard ML prep, see note below). One-time.
 python examples/churn_tabular/prepare.py
 
-# 2. Run the agent (needs Ollama running with gemma4:12b, or pass --backend).
+# 2. Run the agent (needs Ollama running with gemma4:12b, or pass --backend and --model).
 iterate run --data examples/churn_tabular/data.clean.csv --target Churn --metric f1 --model gemma4:12b
 
 # The full research journey, one notebook per iteration:
@@ -49,8 +49,8 @@ ends labeled, and the findings.
 
 Useful flags: `--max-iterations N`, `--patience N`, `--until 30m`,
 `--notebooks best|all|none`, `--compute e2b` (isolated sandbox), `--backend groq
---api-key ...` (cloud model), `--fresh` (new chapter), `--spec` (the v0.1 allow-list
-path).
+--model openai/gpt-oss-120b --api-key ...` (cloud model), `--fresh` (new chapter),
+`--spec` (the v0.1 allow-list path).
 
 ## A serving budget seldom changes the pick here
 

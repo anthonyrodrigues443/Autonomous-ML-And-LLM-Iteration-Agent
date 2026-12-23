@@ -819,7 +819,7 @@ def test_the_model_named_is_checked_against_what_the_key_is_served() -> None:
         is None
     )
     assert factory.refused_key(found, model="claude-haiku-4-6", lister=serves()) == (
-        "anthropic does not serve claude-haiku-4-6 to this key. Check the name in its model list"
+        "anthropic's model list has no claude-haiku-4-6 for this key. Check the name there"
     )
     # A gateway the user runs in front of Claude may name its models otherwise.
     gateway = dataclasses.replace(found, base_url="https://llm.gateway.test")

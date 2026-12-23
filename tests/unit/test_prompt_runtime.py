@@ -1695,6 +1695,16 @@ _SPEND_LIMITS = {
         429,
         {"message": "limit", "type": "requests", "code": "project_spend_limit_exceeded"},
     ),
+    "openai-the-usage-limit-it-sets": lambda: _openai_error(
+        "RateLimitError",
+        429,
+        {"message": "limit", "type": "requests", "code": "organization_usage_limit_exceeded"},
+    ),
+    "openai-the-keys-limit": lambda: _openai_error(
+        "RateLimitError",
+        429,
+        {"message": "limit", "type": "requests", "code": "api_key_spend_limit_exceeded"},
+    ),
     "openai-no-credit-left": lambda: _openai_error(
         "RateLimitError",
         429,

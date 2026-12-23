@@ -77,6 +77,7 @@ def _reply(
     tokens_out: int = 0,
     *,
     cached: int = 0,
+    cache_writes: int = 0,
     thinking: int = 0,
     rate: float = 1.0,
     calls: list[ToolCall] | None = None,
@@ -89,6 +90,7 @@ def _reply(
             completion_tokens=tokens_out,
             total_tokens=tokens_in + tokens_out,
             cached_tokens=cached,
+            cache_write_tokens=cache_writes,
             thinking_tokens=thinking,
             rate=rate,
         ),
@@ -226,6 +228,44 @@ def test_a_call_a_ctrl_c_cut_off_is_counted_failed_and_the_interrupt_goes_on(
     assert counts.seconds == pytest.approx(1.5)
 
 
+@pytest.mark.parametrize("raised", [RuntimeError, KeyboardInterrupt])
+def test_a_failed_call_is_counted_with_the_tokens_of_a_reply_billed_before_it(
+    raised: type[BaseException], tmp_path: Path
+) -> None:
+    """At $0.40 in and $1.60 out, 2.5 times over: 1,000 tokens in, 100 of them written to
+    the cache at a quarter more, and 29,000 out. The next call is counted beside it."""
+    error = raised("Server error '500'")
+    billed = _reply(1_000, 29_000, cached=300, cache_writes=100, thinking=28_000, rate=2.5)
+    error.usage = billed.usage  # type: ignore[attr-defined]
+    db = tmp_path / "memory.db"
+    tally = OperatingTally(_harness(), memory_path=db)
+    tally.at("run-1")
+    client = RoleClient(_Client(error, _reply(10, 2)), CODER, tally)
+
+    with pytest.raises(raised) as caught:
+        client.chat(_messages())
+    client.chat(_messages())
+    tally.close()
+
+    assert caught.value is error
+    usd = 2.5 * (1_025 * 0.40 + 29_000 * 1.60) / 1e6 + (10 * 0.40 + 2 * 1.60) / 1e6
+    assert _usage_rows(db) == [
+        ("run-1", 0, CODER, MODEL, 2, 1, 0, 1_010, 29_002, 300, 28_000, pytest.approx(usd))
+    ]
+
+
+@pytest.mark.parametrize("usage", [None, "a page of words", Usage()], ids=["none", "words", "zero"])
+def test_a_failed_call_that_says_no_tokens_is_failed_and_nothing_else(usage: object) -> None:
+    error = RuntimeError("Server error '500'")
+    error.usage = usage  # type: ignore[attr-defined]
+    tally = OperatingTally(_harness())
+    with pytest.raises(RuntimeError):
+        RoleClient(_Client(error), CODER, tally).chat(_messages())
+    counts = tally.totals()
+    assert (counts.calls, counts.failed, counts.no_usage) == (1, 1, 0)
+    assert (counts.tokens_in, counts.tokens_out, counts.usd) == (0, 0, 0.0)
+
+
 def test_every_call_a_role_makes_is_counted_with_its_rejected_and_retried_replies() -> None:
     """The Summarizer nudges a reply with no tool call and asks again: both replies were
     billed, so both are counted, not only the one it acted on."""
@@ -351,6 +391,46 @@ def test_cache_hits_are_billed_at_the_full_input_price_and_their_count_kept() ->
     counts = tally.totals()
     assert (counts.tokens_in, counts.tokens_cached) == (10_000, 8_000)
     assert counts.usd == pytest.approx(per_call_usd(10_000, 100, 0.40, 1.60))
+
+
+def test_a_token_written_to_the_cache_costs_a_quarter_more_and_no_count_shown_changes() -> None:
+    """OpenAI's price for one is 1.25 times the input price, in place of it. 6,000 of these
+    10,000 cost what 7,500 do."""
+    tally = OperatingTally(_harness())
+    reply = _reply(10_000, 100, cached=4_000, cache_writes=6_000)
+    RoleClient(_Client(reply), CODER, tally).chat(_messages())
+
+    counts = tally.totals()
+    assert (counts.tokens_in, counts.tokens_out, counts.tokens_cached) == (10_000, 100, 4_000)
+    assert counts.usd == pytest.approx(per_call_usd(11_500, 100, 0.40, 1.60))
+
+
+def test_a_cache_write_is_counted_at_the_rate_its_reply_was_billed_at() -> None:
+    tally = OperatingTally(_harness())
+    reply = _reply(1_000, 100, cache_writes=1_000, rate=2.5)
+    RoleClient(_Client(reply), CODER, tally).chat(_messages())
+
+    assert tally.totals().usd == pytest.approx(per_call_usd(1_250, 100, 0.40, 1.60, 2.5))
+
+
+def test_no_more_cache_writes_are_priced_than_the_tokens_sent() -> None:
+    tally = OperatingTally(_harness())
+    RoleClient(_Client(_reply(1_000, 0, cache_writes=9_000)), CODER, tally).chat(_messages())
+
+    assert tally.totals().usd == pytest.approx(per_call_usd(1_250, 0, 0.40, 1.60))
+
+
+def test_cache_writes_from_before_the_price_was_read_are_in_the_dollars_the_run_keeps(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / "memory.db"
+    tally = OperatingTally(_harness(HarnessPrice.unpriced(operating.NOT_READ)), memory_path=db)
+    RoleClient(_Client(_reply(10_000, 100, cache_writes=8_000)), CODER, tally).chat(_messages())
+    tally.set_price(PRICED)
+    tally.at("run1")
+
+    (row,) = _usage_rows(db)
+    assert row[7:] == (10_000, 100, 0, 0, pytest.approx(per_call_usd(12_000, 100, 0.40, 1.60)))
 
 
 def test_a_reply_billed_at_a_rate_is_counted_at_it() -> None:

@@ -1326,7 +1326,7 @@ wheels = [
 
 [[package]]
 name = "iterate-ai"
-version = "0.7.0"
+version = "0.7.1"
 source = { editable = "." }
 dependencies = [
     { name = "e2b-code-interpreter" },

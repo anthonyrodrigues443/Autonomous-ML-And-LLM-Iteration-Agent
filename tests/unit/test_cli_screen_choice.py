@@ -829,7 +829,7 @@ def test_every_model_left_out_by_the_screen_refuses_the_run_with_what_it_spent(
     def mute(name: str) -> _Reader:
         reader = _Reader(name)
         # The probe answers; every screen call after it is turned down as sent.
-        reader.raises = {n: RuntimeError("Error code: 400 bad request") for n in range(2, 99)}
+        reader.raises = {n: RuntimeError("Error code: 400 bad request") for n in range(2, 999)}
         return reader
 
     result, _, _ = _run(

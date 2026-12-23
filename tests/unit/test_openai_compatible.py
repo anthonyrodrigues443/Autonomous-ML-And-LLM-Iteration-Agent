@@ -311,7 +311,9 @@ def _rate_limited(type_: str, code: str | None) -> RateLimitError:
     ("type_", "code"),
     [
         ("requests", "organization_spend_limit_exceeded"),
+        ("requests", "organization_usage_limit_exceeded"),
         ("requests", "project_spend_limit_exceeded"),
+        ("requests", "api_key_spend_limit_exceeded"),
         ("requests", "credit_balance_exhausted"),
         ("insufficient_quota", "insufficient_quota"),
         ("insufficient_quota", None),
@@ -747,6 +749,161 @@ def test_transient_errors_are_tried_again_before_and_after_a_refused_temperature
 
     assert client.chat(_ASK, temperature=0.4).content == "ok"
     assert _temperatures(sent) == [0.4, 0.4, None, None, None]
+
+
+# ─── the harness on OpenAI's older chat models ─────────────────────
+
+
+@pytest.mark.parametrize("address", [None, "https://eu.api.openai.com/v1"])
+def test_openais_older_chat_models_run_the_loop_at_the_standard_tier_with_nothing_stored(
+    address: str | None,
+) -> None:
+    client = build_client("openai", model="gpt-4.1-mini", base_url=address, api_key="k")
+    sent = _wire(client, lambda body: _answered())
+    tool = ToolSpec(name="add", description="Add two ints.", parameters={"type": "object"})
+
+    client.chat(_ASK, tools=[tool], temperature=0.2, max_tokens=4096)
+    client.chat(_ASK)
+
+    bare = {"model": "gpt-4.1-mini", "messages": [{"role": "user", "content": "hi"}]}
+    openais = {"service_tier": "default", "store": False}
+    function = {"name": "add", "description": "Add two ints.", "parameters": {"type": "object"}}
+    asked = {"tools": [{"type": "function", "function": function}]}
+    assert sent == [
+        {**bare, **asked, "temperature": 0.2, "max_tokens": 4096, **openais},
+        {**bare, **openais},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("tier", "rate"), [("default", 1.0), ("priority", 2.5), ("flex", 0.5), (None, 1.0)]
+)
+def test_the_loops_calls_to_openai_are_counted_at_the_tier_the_reply_names(
+    tier: str | None, rate: float
+) -> None:
+    client = build_client("openai", model="gpt-4.1-mini", api_key="k")
+    reply = {**json.loads(_answered().content), "service_tier": tier}
+    _wire(client, lambda body: httpx.Response(200, json=reply))
+
+    usage = client.chat(_ASK).usage
+
+    assert (usage.prompt_tokens, usage.tier, usage.rate) == (120, tier, rate)
+
+
+def test_an_older_chat_model_that_refuses_its_temperature_is_still_asked_again() -> None:
+    client = build_client("openai", model="gpt-4o-search-preview", api_key="k")
+    sent = _wire(client, _refusing(_OPENAI_REFUSES))
+
+    assert client.chat(_ASK, temperature=0.4, max_tokens=256).content == "ok"
+
+    assert _temperatures(sent) == [0.4, None]
+    assert _caps(sent) == [256, 256 + 4096]
+    assert [(body["service_tier"], body["store"]) for body in sent] == [("default", False)] * 2
+
+
+_NO_STANDARD_TIER = {
+    "message": "Invalid `service_tier` argument: The requested service tier is not allowed for "
+    "this project.",
+    "type": "invalid_request_error",
+    "param": "service_tier",
+    "code": None,
+}
+
+
+def test_a_project_that_does_not_allow_the_standard_tier_is_asked_at_its_own(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client = build_client("openai", model="gpt-4.1-mini", api_key="k")
+    flex = {**json.loads(_answered().content), "service_tier": "flex"}
+    sent = _wire(
+        client,
+        lambda body: (
+            _refused(_NO_STANDARD_TIER)
+            if "service_tier" in body
+            else httpx.Response(200, json=flex)
+        ),
+    )
+
+    used = [client.chat(_ASK, temperature=0.4, max_tokens=256).usage for _ in range(2)]
+
+    first, again, later = sent
+    assert first == {**again, "service_tier": "default"}
+    assert later == again
+    assert (again["store"], again["temperature"], again["max_tokens"]) == (False, 0.4, 256)
+    assert [(usage.tier, usage.rate) for usage in used] == [("flex", 0.5)] * 2
+    assert _logged(caplog) == [
+        "this OpenAI project does not allow the standard tier, so gpt-4.1-mini is asked at the "
+        "project's own, and each reply is counted at the tier it names"
+    ]
+
+
+@pytest.mark.parametrize(
+    "order", [("service_tier", "temperature"), ("temperature", "service_tier")]
+)
+def test_a_request_refused_for_its_tier_and_its_temperature_is_sent_without_either(
+    order: tuple[str, str], caplog: pytest.LogCaptureFixture
+) -> None:
+    refusals = {"service_tier": _NO_STANDARD_TIER, "temperature": _OPENAI_REFUSES}
+    client = build_client("openai", model="gpt-4o-search-preview", api_key="k")
+    sent = _wire(
+        client,
+        lambda body: next((_refused(refusals[f]) for f in order if f in body), _answered()),
+    )
+
+    for _ in range(2):
+        assert client.chat(_ASK, temperature=0.4).content == "ok"
+
+    left = [[field for field in order if field in body] for body in sent]
+    assert left == [list(order), [order[1]], [], []]
+    assert len(_logged(caplog)) == 2
+
+
+@pytest.mark.parametrize("settings", [None, CallSettings(max_tokens=64)])
+def test_the_model_under_tests_refused_tier_is_raised(
+    settings: CallSettings | None, caplog: pytest.LogCaptureFixture
+) -> None:
+    client = OpenAICompatibleClient(model="m", provider="openai", settings=settings)
+    sent = _wire(client, lambda body: _refused(_NO_STANDARD_TIER))
+
+    for _ in range(2):
+        with pytest.raises(BadRequestError):
+            client.chat(_ASK)
+
+    assert [body["service_tier"] for body in sent] == ["default", "default"]
+    assert _logged(caplog) == []
+
+
+def test_a_tier_refused_when_none_was_sent_is_raised_at_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Another host is never sent one, and OpenAI is not once it has refused it."""
+    another, openais = _harness(), build_client("openai", model="gpt-4.1-mini", api_key="k")
+    for client, requests in ((another, 1), (openais, 2), (openais, 1)):
+        sent = _wire(client, lambda body: _refused(_NO_STANDARD_TIER))
+        with pytest.raises(BadRequestError):
+            client.chat(_ASK)
+        assert len(sent) == requests
+    assert len(_logged(caplog)) == 1
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        {"message": "Unknown parameter: 'store'.", "param": "store"},
+        {"message": "'store' is not taken beside service_tier.", "param": None},
+    ],
+    ids=["another field", "words that name it"],
+)
+def test_openais_refusal_of_anything_else_is_raised_at_once(
+    error: dict[str, Any], caplog: pytest.LogCaptureFixture
+) -> None:
+    client = build_client("openai", model="gpt-4.1-mini", api_key="k")
+    sent = _wire(client, lambda body: _refused(error))
+    for _ in range(2):
+        with pytest.raises(BadRequestError):
+            client.chat(_ASK, temperature=0.4)
+    assert [(body["service_tier"], body["temperature"]) for body in sent] == [("default", 0.4)] * 2
+    assert _logged(caplog) == []
 
 
 # ─── live smoke: real backend, skips when unavailable ──────────────

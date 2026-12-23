@@ -2,7 +2,7 @@
 # Distribution name on PyPI ("iterate" is taken). The import package + CLI
 # command are both still `iterate` (like scikit-learn → import sklearn).
 name = "iterate-ai"
-version = "0.7.0"
+version = "0.7.1"
 description = "An agent that iterates on your model, image network or LLM prompt: it writes and runs real notebook cells against your data, keeps what beats the baseline, and says what the winner costs to serve. Runs on a local Ollama model or a cloud one."
 authors = [
     { name = "Anthony Rodrigues", email = "anthonyrodrigues443@users.noreply.github.com" },
