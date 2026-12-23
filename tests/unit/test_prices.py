@@ -408,7 +408,7 @@ def test_load_reads_the_cache_for_a_cloud_that_has_one_and_the_shipped_file_othe
     table = prices.load(("aws", "gcp"))
 
     assert [h.name for h in table.hosts if h.cloud == "aws"] == ["t3.small"]
-    assert len([h for h in table.hosts if h.cloud == "gcp"]) == 4
+    assert len([h for h in table.hosts if h.cloud == "gcp"]) == 5
     assert table.sources["aws"].kind == "refreshed"
     assert table.sources["gcp"].kind == "shipped"
     assert table.provenance(("aws", "gcp")) == (
@@ -422,7 +422,7 @@ def test_with_no_cache_everything_is_shipped_and_dated() -> None:
     assert {h.cloud for h in table.hosts} == {"aws", "gcp"}
     assert (
         table.provenance()
-        == "aws shipped 2026-09-25 (us-east-1), gcp shipped 2026-09-25 (us-central1)"
+        == "aws shipped 2026-12-22 (us-east-1), gcp shipped 2026-12-22 (us-central1)"
     )
 
 
@@ -430,7 +430,7 @@ def test_the_profile_line_says_which_list_it_used() -> None:
     facts = serving.facts_from_recipe({"backbone": "resnet18", "image_size": 128})
     line = serving.profile(facts, 1000, serving.load_prices(("aws",))).render()[0]
 
-    assert line.endswith("prices: aws shipped 2026-09-25 (us-east-1)")
+    assert line.endswith("prices: aws shipped 2026-12-22 (us-east-1)")
 
 
 def test_describe_names_every_cloud_and_the_timm_table() -> None:
@@ -442,7 +442,7 @@ def test_describe_names_every_cloud_and_the_timm_table() -> None:
     assert lines[3].startswith("timm:")
     assert "api models" in lines[4]
     # Each dated by the day it was read, not by the newest row of the table.
-    assert "2026-09-25)" in lines[0]
+    assert "2026-12-22)" in lines[0]
     assert lines[3].endswith("shipped 2026-09-26")
     assert lines[4] == (
         "api models: none stored; a prompt run reads its model's price live from the "
@@ -527,9 +527,8 @@ def _timm_row(network: str, size: int) -> prices.TimmRow:
 
 
 def test_the_agents_resnet18_at_64_px_is_priced_as_the_one_fit_trains() -> None:
-    """It had two prices: 6.87 ms measured through fit(), $24.53 at 600,000 requests an
-    hour, and 2.45 ms and $12.26 when the agent wrote it, timm's 160 px time scaled by
-    pixel count."""
+    """It had two prices: 6.87 ms measured through fit(), and 2.45 ms when the agent wrote
+    it, timm's 160 px time scaled by pixel count."""
     table = prices.load()
     own = serving.facts_from_recipe({"model": "resnet18", "image_size": 64})
     fit = serving.facts_from_recipe({"backbone": "resnet18", "image_size": 64})
@@ -539,7 +538,10 @@ def test_the_agents_resnet18_at_64_px_is_priced_as_the_one_fit_trains() -> None:
     by_fit = serving.profile(fit, 600_000, table)
     assert by_agent.chosen is not None
     assert by_agent.chosen == by_fit.chosen
-    assert (by_agent.chosen.instances, round(by_agent.chosen.usd_per_month, 2)) == (2, 24.53)
+    assert (by_agent.chosen.label, round(by_agent.chosen.usd_per_month, 2)) == (
+        "gcp e2-small x5",
+        61.15,
+    )
     assert by_agent.basis[0] == (
         "the agent's own network: resnet18 at 64 px, priced as fit()'s resnet18 is"
     )
@@ -593,7 +595,10 @@ def test_an_own_network_below_its_published_size_moves_by_the_measured_size_curv
     )
     profile = serving.profile(facts, 600_000, prices.load())
     assert profile.chosen is not None
-    assert (profile.chosen.instances, round(profile.chosen.usd_per_month, 2)) == (2, 24.53)
+    assert (profile.chosen.label, round(profile.chosen.usd_per_month, 2)) == (
+        "gcp e2-highcpu-2 x2",
+        72.23,
+    )
 
 
 def test_the_curve_is_read_by_pixel_count_between_sizes_and_held_under_64_px() -> None:
@@ -642,24 +647,24 @@ def test_an_own_network_published_off_224_px_moves_down_by_its_share_at_both_siz
 @pytest.mark.parametrize(
     ("network", "size", "published", "usd", "moved"),
     [
-        ("efficientnet_b0", 224, 224, 73.58, ""),
-        ("mobilenetv2_100", 224, 224, 36.79, ""),
-        ("vit_base_patch16_224", 224, 224, 220.75, ""),
+        ("efficientnet_b0", 224, 224, 216.68, ""),
+        ("mobilenetv2_100", 224, 224, 108.34, ""),
+        ("vit_base_patch16_224", 224, 224, 650.04, ""),
         (
             "efficientnet_b0",
             288,
             256,
-            85.85,
+            252.79,
             " at 256 px, its time scaled to 288 px by pixel count",
         ),
         (
             "efficientnet_b3",
             256,
             288,
-            110.38,
+            325.02,
             " at 288 px, its time scaled to 256 px by pixel count",
         ),
-        ("resnet34", 176, 160, 73.58, " at 160 px, its time scaled to 176 px by pixel count"),
+        ("resnet34", 176, 160, 216.68, " at 160 px, its time scaled to 176 px by pixel count"),
     ],
 )
 def test_an_own_network_at_its_published_size_above_224_px_or_scaled_up_keeps_its_price(
@@ -718,18 +723,18 @@ def test_with_no_anchor_an_own_networks_line_names_no_timm_time_it_scaled() -> N
 @pytest.mark.parametrize(
     ("backbone", "size", "usd", "line"),
     [
-        ("resnet18", 64, 24.53, "about 6.9 ms, measured on"),
-        ("resnet18", 128, 24.53, "about 11.1 ms, measured on"),
-        ("resnet18", 224, 61.32, "about 26.3 ms, measured on"),
-        ("resnet50", 64, 36.79, "about 13.2 ms, measured on"),
-        ("resnet50", 128, 49.06, "about 21.7 ms, measured on"),
-        ("resnet50", 224, 110.38, "about 49.8 ms, measured on"),
-        ("convnext_tiny", 64, 36.79, "about 15.8 ms, scaled from its share of resnet50's time"),
-        ("convnext_tiny", 128, 49.06, "about 23.2 ms, scaled from its share of resnet50's time"),
-        ("convnext_tiny", 224, 122.64, "about 55.3 ms, scaled from its share of resnet50's time"),
+        ("resnet18", 64, 61.15, "about 6.9 ms, measured on"),
+        ("resnet18", 128, 72.23, "about 11.1 ms, measured on"),
+        ("resnet18", 224, 180.57, "about 26.3 ms, measured on"),
+        ("resnet50", 64, 108.34, "about 13.2 ms, measured on"),
+        ("resnet50", 128, 144.45, "about 21.7 ms, measured on"),
+        ("resnet50", 224, 325.02, "about 49.8 ms, measured on"),
+        ("convnext_tiny", 64, 108.34, "about 15.8 ms, scaled from its share of resnet50's time"),
+        ("convnext_tiny", 128, 144.45, "about 23.2 ms, scaled from its share of resnet50's time"),
+        ("convnext_tiny", 224, 361.13, "about 55.3 ms, scaled from its share of resnet50's time"),
     ],
 )
-def test_the_three_networks_fit_trains_keep_their_prices_to_the_cent(
+def test_the_three_networks_fit_trains_are_priced_to_the_cent(
     backbone: str, size: int, usd: float, line: str
 ) -> None:
     facts = serving.facts_from_recipe({"backbone": backbone, "image_size": size})
@@ -738,7 +743,7 @@ def test_the_three_networks_fit_trains_keep_their_prices_to_the_cent(
     assert profile.chosen is not None
     assert round(profile.chosen.usd_per_month, 2) == usd
     assert profile.basis[0] == f"{backbone} at {size} px"
-    assert profile.basis[-1].startswith(f"one request takes {line}")
+    assert profile.basis[2].startswith(f"one request takes {line}")
 
 
 @pytest.mark.parametrize("backbone", ["resnet18", "resnet50", "convnext_tiny"])

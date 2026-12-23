@@ -1,6 +1,6 @@
 # Examples
 
-Public-dataset demos that ship with `iterate`.
+Public-dataset demos. They are in this repo, not in the package `pip` installs, so clone it to run one.
 
 | Example | Target family | Dataset | Status |
 |---|---|---|---|
@@ -14,19 +14,21 @@ Public-dataset demos that ship with `iterate`.
 | `eurosat/` | `DLModelTarget` | EuroSAT satellite land use, 10 classes (public, MIT) | **working**, the image certification dataset: no ImageNet overlap, 0.950 against a 0.986 ceiling |
 | `cyclone_wind/` | `DLModelTarget` | NASA storm wind speed from satellite frames (public, CC-BY-4.0) | **working**, the NUMBER-label image example, split by storm: 13.12 knots against an 8.87 ceiling |
 
-On 2026-12-21 and 22 four of these ran on the final v0.7 code to see what a serving
-budget does. Each is one run a side on one dataset, so not a benchmark. The image runs'
-request rates and the prompt pair's $100 were picked so the budget has something to act
-on. Prices are a month to serve, the Pricer's estimates:
+Four of these have run to see what a serving budget does: the two image runs with a
+budget on 2026-12-23, on v0.7.1's price code, and the rest on 2026-12-21 and 22, on
+v0.7.0's. Each is one run a side on one dataset, so not a benchmark. The image runs'
+request rates and $40, and the prompt pair's $100, were picked so the budget has
+something to act on. Prices are a month to serve, v0.7.1's estimates:
 
 - `tweet_irony/`, no model named, at 1,000 requests an hour: with no budget, openai
   gpt-6-sol, f1 0.8116, about $476.68; with `--serving-budget 100`, openai gpt-5.6-luna,
   0.7866 on its starting prompt, about $77.86. The budget run read its twin's answers.
-- `eurosat/`, one run at 600,000 requests an hour with `--serving-budget 20`: its best
-  score, 0.9743 with efficientnet_b0 at 128 px, serves for about $37, so it could not
-  win; the winner is efficientnet_lite0 at 64 px, 0.9639, about $12.26.
+  That f1 is about the label `not ironic`; on `ironic` the two scored 0.7451 and 0.7884.
+- `eurosat/`, one run at 600,000 requests an hour with `--serving-budget 40`: ten
+  networks were over the budget or had no price, resnet18 at about $61 among them; the
+  winner is efficientnet_lite0 at 64 px, 0.9656, about $36.11.
 - `flowers102/`, at 100,000 requests an hour: resnet18 at 224 px both times, about
-  $12.26, accuracy 0.9743 with no budget and 0.9768 with `--serving-budget 20`. The
+  $36.11, accuracy 0.9743 with no budget and 0.9768 with `--serving-budget 40`. The
   budget turned nothing away.
 - `churn_tabular/`, at 1,000 requests an hour: a boosting pipeline both times, about
   $6.13, f1 0.6169 with no budget and 0.6140 with `--serving-budget 20`. The budget
@@ -81,7 +83,7 @@ cd ../eurosat
 # one-time: a 95 MB zip, the same shape
 python prepare.py
 iterate run --data data.csv --target label --metric accuracy \
-  --requests-per-hour 600000 --serving-budget 20
+  --requests-per-hour 600000 --serving-budget 40
 
 cd ../cyclone_wind
 # about 250 MB: writes train.csv and holdout.csv, split by storm
@@ -89,8 +91,8 @@ python prepare.py
 iterate run --train train.csv --holdout holdout.csv --target label --metric rmse
 ```
 
-The EuroSAT line adds a serving budget, as its run of 2026-12-21 did: the winner must
-cost $20 a month or less to serve at 600,000 requests an hour.
+The EuroSAT line adds a serving budget, as its run of 2026-12-23 did: the winner must
+cost $40 a month or less to serve at 600,000 requests an hour.
 
 `--target label` is required on the CSV form. Name the metric: left to pick for
 itself the agent usually chooses `f1_macro` on the two class datasets, and the number

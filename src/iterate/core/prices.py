@@ -11,8 +11,10 @@ own naming convention. GCP's Cloud Billing catalog needs a free API key and give
 per vCPU, per GB of memory and per GPU, so each machine is built from a shapes table
 shipped with the package. With no key the shipped GCP rows stand. At the start of a run
 GCP's catalog and AWS's file are fetched in one child process at the lowest priority, so
-AWS's reduce, which parses the whole file, yields to the run's own work. timm's published
-benchmark table gives every network's size at batch 1 and is fetched by the command only.
+AWS's reduce, which parses the whole file, yields to the run's own work. The cheapest boxes
+pay for a share of their CPU, which no list says; a table shipped with the package does.
+timm's published benchmark table gives every network's size at batch 1 and is fetched by the
+command only.
 Nothing here asks a model anything; every row keeps its source and the day it was read,
 and `load` says per cloud whether the Pricer is reading a refreshed list or the shipped
 one.
@@ -21,6 +23,7 @@ one.
 from __future__ import annotations
 
 import csv
+import functools
 import json
 import os
 import re
@@ -119,6 +122,9 @@ _GB = re.compile(r"([\d.]+)\s*Gi?B", re.IGNORECASE)
 GCP_SKUS_URL = "https://cloudbilling.googleapis.com/v1/services/6F81-5844-456A/skus"
 GCP_SHAPES_FILE = "gcp_shapes.csv"
 GCP_GPU_REGIONS_FILE = "gcp_gpu_regions.csv"
+BURST_SHARES_FILE = "burst_shares.csv"
+# How AWS and Azure name the boxes they sell by the share of their CPU.
+_BURST_NAMES = {"aws": re.compile(r"t\d"), "azure": re.compile(r"B\d")}
 GCP_KEY_ENV = "GCP_PRICING_API_KEY"
 GCP_KEY_HEADER = "x-goog-api-key"
 GCP_PAGE_SIZE = 5000
@@ -204,6 +210,16 @@ class GcpShape:
     gpu: str | None = None
     gpus: int = 0
     vram_gb: float | None = None
+
+
+@dataclass(frozen=True)
+class BurstShare:
+    """What a box that pays for part of its CPU gets: ``share`` of all its vCPUs together,
+    and what the cloud bills a vCPU-hour past it, None where it slows the box down to the
+    share instead."""
+
+    share: float
+    usd_per_vcpu_hour: float | None = None
 
 
 @dataclass(frozen=True)
@@ -719,10 +735,15 @@ def gcp_cached() -> str | None:
     )
 
 
+def _shipped_rows(file: str) -> csv.DictReader[str]:
+    """The rows of a table shipped beside the price file, whose # lines say where it was
+    read."""
+    text = resources.files("iterate.core").joinpath(file).read_text(encoding="utf-8")
+    return csv.DictReader(line for line in text.splitlines() if line and not line.startswith("#"))
+
+
 def gcp_shapes() -> list[GcpShape]:
     """The machines a GCP refresh prices, from the table shipped beside the price file."""
-    text = resources.files("iterate.core").joinpath(GCP_SHAPES_FILE).read_text(encoding="utf-8")
-    lines = [line for line in text.splitlines() if line and not line.startswith("#")]
     return [
         GcpShape(
             name=r["name"],
@@ -734,18 +755,14 @@ def gcp_shapes() -> list[GcpShape]:
             gpus=int(r["gpus"] or 0),
             vram_gb=float(r["vram_gb"]) if r["vram_gb"] else None,
         )
-        for r in csv.DictReader(lines)
+        for r in _shipped_rows(GCP_SHAPES_FILE)
     ]
 
 
 def gcp_gpu_regions() -> dict[str, frozenset[str]]:
     """The regions Google offers each GPU of the shapes table in, from the table shipped
     beside it, read from Google's GPU regions page."""
-    text = (
-        resources.files("iterate.core").joinpath(GCP_GPU_REGIONS_FILE).read_text(encoding="utf-8")
-    )
-    lines = [line for line in text.splitlines() if line and not line.startswith("#")]
-    return {r["gpu"]: frozenset(r["regions"].split()) for r in csv.DictReader(lines)}
+    return {r["gpu"]: frozenset(r["regions"].split()) for r in _shipped_rows(GCP_GPU_REGIONS_FILE)}
 
 
 def reduce_gcp(
@@ -1040,6 +1057,35 @@ def _refresh_in_child(jobs: Sequence[str]) -> None:
             continue
 
 
+# ─── the boxes that pay for a share of their CPU ─────────────────────────
+
+
+@functools.cache
+def burst_shares() -> Mapping[tuple[str, str], BurstShare]:
+    """Each of them by cloud and name, from the table shipped beside the price file. Read
+    when a price is worked out and never kept in a cached list, so a list an older version
+    saved is priced by it too."""
+    return {
+        (r["cloud"], r["name"]): BurstShare(
+            share=float(r["share"]),
+            usd_per_vcpu_hour=float(r["usd_per_vcpu_hour"]) if r["usd_per_vcpu_hour"] else None,
+        )
+        for r in _shipped_rows(BURST_SHARES_FILE)
+    }
+
+
+def share_known(host: Host) -> bool:
+    """False for an AWS T or an Azure B box the table does not list: it pays for a share
+    of its CPU that was never read, so pricing it as a whole box would be too low."""
+    named = _BURST_NAMES.get(host.cloud)
+    return (
+        host.kind != "cpu"
+        or named is None
+        or named.match(host.name) is None
+        or (host.cloud, host.name) in burst_shares()
+    )
+
+
 # ─── timm: every network's size at batch 1 ───────────────────────────────
 
 
@@ -1245,6 +1291,7 @@ __all__ = [
     "REGION",
     "TIMM_CSV_URL",
     "AzureSpec",
+    "BurstShare",
     "Cached",
     "GcpKeyRefusedError",
     "GcpShape",
@@ -1252,6 +1299,7 @@ __all__ = [
     "KeyCheck",
     "TimmRow",
     "azure_specs",
+    "burst_shares",
     "cache_path",
     "check_gcp_key",
     "describe",
@@ -1277,6 +1325,7 @@ __all__ = [
     "region_for",
     "reread",
     "saved_cloud",
+    "share_known",
     "shipped",
     "timm_sizes",
     "write_cache",

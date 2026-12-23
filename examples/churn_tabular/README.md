@@ -56,13 +56,14 @@ path).
 
 `--serving-budget` holds the winner to what it costs a month to serve at
 `--requests-per-hour` (1,000 by default). A table model is priced by its estimator
-family, and one 2-vCPU box serves 147,540 requests an hour for a tree ensemble,
-400,000 for boosting and 620,689 for a linear model. So at 1,000 an hour every churn
-winner costs the same box, and a churn run gives one recommendation, budget or not: a
-budget at or over that box's price keeps every winner, and one under it is refused
-before the loop starts. With no cloud saved the box is $12.26 a month on gcp e2-small
-at the prices shipped in the package, or $6.13 on aws t4g.micro once the run has
-fetched AWS's own list.
+family, on the cheapest box that serves it. With no cloud saved that box is $12.23 a
+month on gcp e2-small at the prices shipped in the package, or $6.13 on aws t4g.micro
+once the run has fetched AWS's own list. Both pay for only a share of their CPU. One
+e2-small serves 36,885 requests an hour for a tree ensemble, 100,000 for boosting and
+155,172 for a linear model. One t4g.micro serves about 14,800, 40,000 and 62,100 before
+AWS bills more. So at 1,000 an hour every churn winner costs the same box, and a churn
+run gives one recommendation, budget or not: a budget at or over that box's price keeps
+every winner, and one under it is refused before the loop starts.
 
 Seen live on 2026-12-21, on the final v0.7 code: one command run twice, with
 `--metric f1 --max-iterations 2`, the second with `--serving-budget 20` added.
@@ -88,20 +89,20 @@ serving: about $6.13 a month at 1,000 requests an hour on aws t4g.micro, within 
   cloud: none saved, so AWS and GCP were compared; save yours with `iterate setup` to price only there
 ```
 
-A third run asked for less than the box costs, `--serving-budget 5`. It was refused
-before it started, with exit code 2:
+A third run asked for less than the box costs, `--serving-budget 5`. It is refused
+before it starts, with exit code 2 (this is v0.7.1's message, 2026-12-23):
 
 ```
 ╭─ Error ──────────────────────────────────────────────────────────────────────╮
 │ Invalid value: the baseline alone (the default boosting pipeline on 19       │
-│ features) costs about $12.26 a month at 1,000 requests an hour on gcp        │
+│ features) costs about $12.23 a month at 1,000 requests an hour on gcp        │
 │ e2-small, above your --serving-budget of $5; the cheapest machine that could │
-│ hold it is gcp e2-small at $12.26 a month, so no request rate fits this      │
+│ hold it is gcp e2-small at $12.23 a month, so no request rate fits this      │
 │ budget. Raise the budget                                                     │
 ╰──────────────────────────────────────────────────────────────────────────────╯
 ```
 
-The refusal names $12.26 because it comes before a run fetches any price list: with
+The refusal names $12.23 because it comes before a run fetches any price list: with
 none cached yet it reads the shipped rows, which hold no t4g.micro. If your budget is
 between the two, run `iterate prices refresh` first.
 

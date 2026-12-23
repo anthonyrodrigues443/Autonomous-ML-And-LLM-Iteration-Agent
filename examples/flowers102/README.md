@@ -66,7 +66,7 @@ upper bound. An earlier run on main 6485be3 reached 0.9670 in 29 min.
 GPU compatible: it trains on an Apple GPU (MPS) or an NVIDIA GPU (CUDA), and falls back
 to CPU.
 
-The ceiling sweep still runs on its own:
+The ceiling sweep still runs on its own, from the repo root:
 `python -m evals.run ceilings --datasets flowers102`.
 
 **License:** Oxford states no license for the images. The script downloads them for
@@ -75,53 +75,61 @@ A. "Automated flower classification over a large number of classes." ICVGIP 2008
 
 ## With a serving budget
 
-On 2026-12-22 this data ran twice at 100,000 requests an hour, once with no serving
-budget and once with a $20 one, on the final v0.7 code. gemma4:12b on Ollama ran the
-loop, on an Apple M5.
+Two runs of this data at 100,000 requests an hour are side by side here: on 2026-12-22 with
+no serving budget, on v0.7.0's code, and on 2026-12-23 with a $40 one, on v0.7.1's price code. gemma4:12b on
+Ollama ran the loop, on an Apple M5. Both runs are priced here by v0.7.1: v0.7.0 put the
+first one's winner at $12.26 a month, about three times too low.
 
 ```bash
 iterate run --data data.csv --target label --metric accuracy \
   --requests-per-hour 100000 --max-iterations 3
 iterate run --data data.csv --target label --metric accuracy \
-  --requests-per-hour 100000 --serving-budget 20 --max-iterations 3
+  --requests-per-hour 100000 --serving-budget 40 --max-iterations 3
 ```
 
 Both also passed `--backend ollama --model gemma4:12b`, `--plain`, a memory file of
 their own and `--until 75m`, which ends a run at the next experiment boundary after
 75 minutes. Neither reached it: start to end, the run with no budget took 36 minutes
-and the budget run 48.
+and the budget run 64, on a Mac that was busy with other work.
 
 The budget run's last lines, trimmed:
 
 ```
-best: Increase epochs for ResNet18 (trained: resnet18 at 224 px) (accuracy=0.9768, +0.4242 vs baseline)
-serving: about $12.26 a month at 100,000 requests an hour on aws t4g.small, within the $20 serving budget, prices: aws refreshed 2026-12-21 (us-east-1), gcp shipped 2026-09-25 (us-central1)
+best: Increase epochs for rising training accuracy (trained: resnet18 at 224 px) (accuracy=0.9768, +0.4242 vs baseline)
+serving: about $36.11 a month at 100,000 requests an hour on gcp e2-highcpu-2, within the $40 serving budget, prices: aws refreshed 2026-12-23 (us-east-1), gcp shipped 2026-12-22 (us-central1)
   basis: resnet18 at 224 px
   basis: 11.2M weights (43 MB), 1.81 billion multiply-adds an image
   basis: one request takes about 26.3 ms, measured on an Apple M5 with two threads and taken as a 2-vCPU box
-  also: gcp e2-small $12.26
+  also: aws t4g.small $43.17
   cloud: none saved, so AWS and GCP were compared; save yours with `iterate setup` to price only there
 int8 copy: accuracy 0.9768 on the CPU, the same as fp32's 0.9768 (recorded 0.9768; one image of 1,636 is 0.0006); 11.0 MB against 42.9 MB; runs on the CPU only; priced as fp32
 ```
 
-| | no budget | `--serving-budget 20` |
+| | no budget | `--serving-budget 40` |
 |---|---|---|
 | baseline, the plain CNN | 0.5526 | 0.5526 |
-| each experiment's accuracy | 0.9627, 0.9743, 0.9273 | 0.9627, 0.9768, 0.9273 |
+| each experiment's accuracy | 0.9627, 0.9743, 0.9273 | 0.9627, 0.9768, 0.0336 |
 | best | resnet18 at 224 px, 0.9743 | resnet18 at 224 px, 0.9768 |
-| serves for, a month at 100,000 requests an hour | $12.26 on one aws t4g.small | $12.26 on one aws t4g.small |
+| serves for, a month at 100,000 requests an hour | $36.11 on one gcp e2-highcpu-2 | $36.11 on one gcp e2-highcpu-2 |
 | turned away by the budget | nothing: no budget | nothing |
 | the int8 copy | 11.0 MB against 42.9 MB, 0.9743 on the CPU, the same | 11.0 MB against 42.9 MB, 0.9768 on the CPU, the same |
-| minutes, start to end | 36 | 48 |
+| minutes, start to end | 36 | 64 |
 
-**What the pair shows.** The budget changed nothing here. Both runs tried the same
-three networks in the same order, resnet18 at 224 px twice and then the agent's own
-efficientnet_b0 at 160 px, and both ended on resnet18 at 224 px, which one small box
-serves for $12.26 a month at this rate. The 0.25 points between the two scores is one
-run against another, under the standard error of 0.4 points on this holdout. Both
-winners left a saved model (`best_model.pt`) and an int8 copy of it
-(`best_model.int8.pt`). For a run where the budget does turn a model away, see the
-[EuroSAT page](../eurosat/README.md).
+**What the pair shows.** The budget changed nothing here. Both runs made the same
+three tries in the same order, resnet18 at 224 px twice and then the agent's own
+efficientnet_b0 at 160 px, and both ended on resnet18 at 224 px, which one box serves for
+$36.11 a month at this rate. The 0.25 points between the two scores is one run against
+another, under the standard error of 0.4 points on this holdout. Both winners left a saved
+model (`best_model.pt`) and an int8 copy of it (`best_model.int8.pt`). For a run where the
+budget does turn models away, see the [EuroSAT page](../eurosat/README.md).
+
+The budget run's third try scored 0.0336 because the agent's own code trained on scrambled
+labels: it gave a session helper the labels where the helper takes row numbers, and nothing
+said so. LIMITATIONS.md has a row on it.
+
+A first budget run, on v0.7.0 on 2026-12-22 with `--serving-budget 20`, ended on the same
+network at the same 0.9768. v0.7.0 put it at about $12.26 a month. At v0.7.1's $36.11 it is
+over its $20.
 
 Both baselines scored 0.5526, not the stored 0.5544, and why is not known. They were
 scored on 1,636 holdout images, since each run left out 2 that were byte copies of
@@ -129,5 +137,5 @@ training images.
 
 It is one run a side, on one dataset, on one Mac, so it is not a benchmark. Every
 price here is the Pricer's estimate, not a bill: AWS's own list, refreshed on
-2026-12-21, and GCP's rows shipped with the package on 2026-09-25, compared because no
+2026-12-23, and GCP's rows shipped with the package on 2026-12-22, compared because no
 cloud was saved.

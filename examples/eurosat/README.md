@@ -75,89 +75,93 @@ On the final v0.7 code, 2026-12-22 (gemma4:12b, Apple M5 with MPS, 3 iterations,
 the baseline scored 0.9498, not the stored 0.9496, and iteration 1 reached 0.9861 with
 convnext_tiny fine-tuned at 128 px, which ties the ceiling. Iteration 2 trained the same
 network again and tied it, and iteration 3, the agent's own efficientnet_b0 at 64 px,
-scored 0.9470. At the default 1,000 requests an hour the winner serves for about $12.26 a
-month on one aws t4g.small.
+scored 0.9470. At the default 1,000 requests an hour the winner serves for about $12.23 a
+month on one gcp e2-small, at v0.7.1's prices.
 
 GPU compatible: it trains on an Apple GPU (MPS) or an NVIDIA GPU (CUDA), and falls back
 to CPU.
 
-The ceiling sweep still runs on its own:
+The ceiling sweep still runs on its own, from the repo root:
 `python -m evals.run ceilings --datasets eurosat`.
 
 ## With a serving budget
 
-On 2026-12-21 this data ran once with a $20 serving budget, at 600,000 requests an
-hour, on the final v0.7 code: 3 iterations, 42 minutes, gemma4:12b on Ollama, an Apple
-M5. The rate was picked so the budget has something to act on.
+On 2026-12-23 this data ran with a $40 serving budget, at 600,000 requests an hour, on
+v0.7.1's price code: 3 iterations allowed, gemma4:12b on Ollama, an Apple M5. The rate and
+the budget were picked so the budget has something to act on. A second run that day was
+lost when Ollama was quit, and is not counted.
 
 ```bash
 iterate run --data data.csv --target label --metric accuracy \
-  --requests-per-hour 600000 --serving-budget 20 --max-iterations 3
+  --requests-per-hour 600000 --serving-budget 40 --max-iterations 3
 ```
 
 It also passed `--backend ollama --model gemma4:12b`, `--plain` and a memory file of its
 own.
 
-At that rate the Pricer puts even resnet18 through `fit()` at $25 a month, so the budget
+At that rate the Pricer puts even resnet18 through `fit()` at $61 a month, so the budget
 emptied the supervisor's line before the first brief. The run went back to the
-Researcher, whose next model did not fit either, and then once more:
+Researcher, which came back with three networks. One of them fits:
 
 ```
-supervisor: the serving budget left nothing on the line (1 over it, 0 ruled out earlier)
-agent loop: iteration 1: the serving budget emptied the line; asking the Researcher for models not among resnet18
-agent loop: researched 10 papers -> 3 suggestions, new models: efficientnet_b0
 supervisor: the serving budget left nothing on the line (2 over it, 1 ruled out earlier)
-agent loop: iteration 1: the serving budget emptied the line; asking the Researcher for models not among efficientnet_b0, resnet18
-researcher: no paper named a network a library loads; from the catalog: fine-tune convnext_atto, pretrained, all layers; fine-tune efficientnet_lite0, pretrained, all layers; fine-tune mobilenetv3_small_075, pretrained, all layers
+agent loop: iteration 1: the serving budget emptied the line; asking the Researcher for models not among huggingface/meta-dino-v2-large, resnet18
+researcher: no paper named a network a library loads; from the catalog: fine-tune convnextv2_atto, pretrained, all layers; fine-tune efficientnet_lite0, pretrained, all layers; fine-tune vit_tiny_patch16_224, pretrained, all layers
 ```
 
 | try | network | accuracy | what it costs to serve |
 |---|---|---|---|
 | baseline | the plain CNN at 64 px | 0.9498 | within the budget |
-| 1 | efficientnet_lite0 at 64 px | 0.9574 | within the budget |
-| 2 | efficientnet_b0 at 128 px | 0.9743 | about $37 a month, so it cannot win |
-| 3 | efficientnet_lite0 at 64 px, the winner | 0.9639 | about $12.26 a month |
+| 1 | efficientnet_lite0 at 64 px, the winner | 0.9656 | about $36.11 a month |
 
-The second try is the run's best score, and the budget turned it away as soon as it had
-trained:
-
-```
-agent loop: iteration 2 costs about $37 a month to serve on aws t4g.small, over the $20 a month serving budget; it cannot be the winner
-```
-
-The run's last lines, trimmed:
+Then the run stopped, 17 minutes in and two iterations early. The Researcher was asked
+twice more and named six networks, and all six cost more than $40 a month. The run's last
+lines, trimmed:
 
 ```
-best: Increase Epochs for EfficientNet Lite0 (trained: efficientnet_lite0 at 64 px) (accuracy=0.9639, +0.0141 vs baseline)
-serving: about $12.26 a month at 600,000 requests an hour on aws t4g.small, within the $20 serving budget, prices: aws refreshed 2026-12-21 (us-east-1), gcp shipped 2026-09-25 (us-central1)
+stopped: over_budget
+nothing the run could try next fits the serving budget, $40 a month at 600,000 requests an hour. To open it, raise --serving-budget, lower --requests-per-hour, or run it on a terminal and type "budget $N" when it asks.
+best: EfficientNet Lite0 Start (trained: efficientnet_lite0 at 64 px) (accuracy=0.9656, +0.0157 vs baseline)
+serving: about $36.11 a month at 600,000 requests an hour on gcp e2-highcpu-2, within the $40 serving budget, prices: aws refreshed 2026-12-23 (us-east-1), gcp shipped 2026-12-22 (us-central1)
   basis: the agent's own network: efficientnet_lite0 at 64 px, sized from timm's published table (shipped 2026-09-26) at 224 px, its time scaled to 64 px by the size curve of the networks measured here
   basis: 4.7M weights (18 MB), 0.03 billion multiply-adds an image
-  basis: one request takes about 5.8 ms, scaled from timm's compiled CPU table relative to resnet50 measured on an Apple M5 with two threads and taken as a 2-vCPU box; a plain deployment can be slower
-  also: gcp e2-small $12.26
-over the serving budget this run, taken off the line before a brief: fine-tune resnet18 through fit(), all layers, 3 epochs, at the session image size ($25 against $20), write torch code for efficientnet_b0 with pretrained weights, all layers, at 64 px ($25 against $20), write torch code for convnext_atto with pretrained weights, all layers, at 64 px ($25 against $20), keep the best and train at 128 px ($25 against $20)
-over the serving budget this run, trained, over the budget, never the winner: Increase Epochs for EfficientNet Lite0 ($37 against $20)
+  basis: one request takes about 5.3 ms, scaled from timm's compiled CPU table relative to resnet50 measured on an Apple M5 with two threads and taken as a 2-vCPU box; a plain deployment can be slower
+  also: aws c6g.medium x2 $49.64
+over the serving budget this run, taken off the line before a brief: fine-tune resnet18 through fit(), all layers, 3 epochs, at the session image size ($61 against $40), write torch code for huggingface/meta-dino-v2-large with pretrained weights, all layers, at 64 px (not priced, under $40), write torch code for convnextv2_atto with pretrained weights, all layers, at 64 px ($72 against $40), write torch code for vit_tiny_patch16_224 with pretrained weights, all layers, at 224 px ($144 against $40), write torch code for deit_tiny_distilled_patch16_224 with pretrained weights, all layers, at 224 px ($144 against $40), write torch code for mobilevit_xxs with pretrained weights, all layers, at 64 px ($61 against $40), and 4 more
 ```
 
-All three tries were the agent's own torch code, so no network was saved; `best.ipynb`
-holds the code that built the winner. Try 2 kept its brief's name, `Increase Epochs for
-EfficientNet Lite0`, and trained efficientnet_b0: the `trained:` note says what ran.
+The winner is the agent's own torch code, so no network was saved; `best.ipynb` holds the
+code that built it. Its own notes ask for more epochs, and the run did not try them. The
+Mac was busy with other work and an epoch took 46 seconds, so the next step, 12 epochs, no
+longer fitted the nine minutes one training may take, and nothing else on the run's line
+fitted the $40. LIMITATIONS.md has a row on it.
 
-**What it does not show.** It is one run with no twin at this rate, so it is not a
-benchmark and cannot say what the budget cost in score. What it does say is that the run
-passed over its own best score, 1.04 points of accuracy above the winner, because of the
-price. The 0.9861 above ran at 1,000 requests an hour, so the two are not a pair. Every
-price here is the Pricer's estimate, not a bill.
+**An earlier run, priced again.** On 2026-12-21 the same data ran at the same rate on
+v0.7.0's code, with a $20 budget and three tries. v0.7.0 counted the cheapest cloud boxes
+as able to run flat out all month, so its prices at this rate were about three times too
+low:
 
-**The times behind these prices are rough.** At this rate one box has 6.0 ms for a request.
-The Pricer takes 6.87 ms for resnet18 at 64 px, so it asks for two boxes: a box 15% faster
-than the one it stands for would have kept resnet18. The winner's 5.8 ms above is what the
-run printed on 2026-12-21. The next day convnext_tiny's time was corrected, and that lowered
-the Pricer's time for the agent's own networks at small sizes, so v0.7.0 reads the winner at
-5.3 ms. The winner's own time, measured that day against resnet50, comes to 5.7. Every price
-on this page stays the same. convnext_atto was turned away at $25 and would fit by its own
-time. But the one cloud box checked was timed at 224 px, not at 64. Set against resnet50's
-224 px time, the winner comes to 7 to 8 ms: two boxes, about $25, over the $20 budget.
-LIMITATIONS.md has the numbers.
+| try | network | accuracy | a month, v0.7.0 | a month, v0.7.1 |
+|---|---|---|---|---|
+| 1 | efficientnet_lite0 at 64 px | 0.9574 | $12.26 | $36.11 |
+| 2 | efficientnet_b0 at 128 px | 0.9743 | $37 | $108.34 |
+| 3 | efficientnet_lite0 at 64 px, its winner | 0.9639 | $12.26 | $36.11 |
+
+At the corrected prices none of its three tries fits its $20. Under $40 its winner would have
+been the same one: the second try is its best score, and it costs more than that too.
+
+**What they do not show.** Each is one run with no twin at this rate, so it is not a
+benchmark and cannot say what the budget cost in score. The 0.9861 above ran at 1,000
+requests an hour, so it is not a pair with either. Every price here is the Pricer's
+estimate, not a bill.
+
+**The times behind these prices are rough.** At this rate one box has 6.0 ms for a
+request. The Pricer takes 6.87 ms for resnet18 at 64 px, so one box is not enough: a box
+15% faster than the one it stands for would have kept resnet18. It takes 5.3 ms for the
+winner, and the winner's own time, measured on 2026-12-22 against resnet50, comes to 5.7.
+One $36.11 box serves both. But the one cloud box checked was timed at 224 px, not at 64.
+Set against resnet50's 224 px time, the winner comes to 7 to 8 ms, which costs $61 to $72
+a month, over the $40 budget. LIMITATIONS.md has the numbers.
 
 **License:** MIT, per the Zenodo record. Cite: Helber, Bischke, Dengel, Borth. "EuroSAT: A Novel Dataset and
 Deep Learning Benchmark for Land Use and Land Cover Classification." IEEE JSTARS

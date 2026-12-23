@@ -39,7 +39,7 @@ REFUSED = {
     },
     403: {"error": {"code": 403, "message": f"Cloud Billing API is disabled. {KEY}"}},
 }
-SHIPPED = "gcp: skipped, so GCP machine prices are the shipped rows of 2026-09-25"
+SHIPPED = "gcp: skipped, so GCP machine prices are the shipped rows of 2026-12-22"
 runner = CliRunner()
 
 
@@ -201,7 +201,7 @@ def test_a_refusal_then_a_blank_skips_with_nothing_saved(monkeypatch: pytest.Mon
     assert len(seen) == 1
     assert _summary(result.output) == [
         "gcp: not saved, since Google refused it, so GCP machine prices are the shipped rows "
-        "of 2026-09-25"
+        "of 2026-12-22"
     ]
 
 
@@ -283,7 +283,7 @@ def test_with_a_gcp_cache_and_no_key_setup_and_config_say_the_cache_stands(
 ) -> None:
     _a_cache_in("us-central1")
     _google(monkeypatch)
-    cached = f"the cache of {prices.today()} in us-central1, else the shipped rows of 2026-09-25"
+    cached = f"the cache of {prices.today()} in us-central1, else the shipped rows of 2026-12-22"
 
     result = runner.invoke(app, ["setup"], input=f"{BEFORE_GCP}\n")
     shown = runner.invoke(app, ["config"])
@@ -305,7 +305,7 @@ def test_config_names_every_region_a_gcp_cache_holds() -> None:
     assert (
         f"gcp key: none, so GCP prices are the caches of {prices.today()} in "
         f"europe-west4 and {prices.today()} in us-central1, else the shipped rows of "
-        "2026-09-25"
+        "2026-12-22"
     ) in _said(shown)
 
 
@@ -634,7 +634,7 @@ def test_a_first_prices_refresh_with_no_terminal_adds_no_line_and_saves_nothing(
 
     expected = (
         f"timm: fetching timm's published table ({prices.TIMM_CSV_URL})\n"
-        "gcp: shipped rows stand (4 machines, 2026-09-25), since no key is set; to read GCP "
+        "gcp: shipped rows stand (5 machines, 2026-12-22), since no key is set; to read GCP "
         "live, save a free Google key with `iterate setup` or set GCP_PRICING_API_KEY\n"
     )
     assert piped.exit_code == 0, piped.output
@@ -704,7 +704,7 @@ def test_with_a_saved_gcp_key_no_line_names_setup(monkeypatch: pytest.MonkeyPatc
 
     assert _setup_lines(shown.output) == []
     assert _setup_lines(refreshed.output) == []
-    assert "gcp us-central1: 4 machines, refreshed" in shown_cached.output
+    assert "gcp us-central1: 5 machines, refreshed" in shown_cached.output
     assert _setup_lines(shown_cached.output) == []
 
 
@@ -726,7 +726,7 @@ def test_a_gcp_cache_with_no_key_is_said_to_stand_and_names_setup(
     ) in shown.output
     assert len(_setup_lines(shown.output)) == 1
     assert (
-        f"gcp us-central1: the cache of {cached.date} stands (4 machines), since no key is "
+        f"gcp us-central1: the cache of {cached.date} stands (5 machines), since no key is "
         "set; to read GCP live, save a free Google key with `iterate setup` or set "
         "GCP_PRICING_API_KEY"
     ) in refreshed.output

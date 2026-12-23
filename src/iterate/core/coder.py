@@ -577,8 +577,8 @@ class CodingAgent:
         inputs = codegen.build_inputs(dataset)
         if self._extra_inputs:
             inputs.update(self._extra_inputs)
-        self._kernel.start(inputs)
         try:
+            self._kernel.start(inputs)
             pre = self._session_preamble()
             pre_result = self._kernel.run_cell(pre, timeout=self._cell_timeout)
             cells.append(_cell(pre, pre_result, "preamble"))
