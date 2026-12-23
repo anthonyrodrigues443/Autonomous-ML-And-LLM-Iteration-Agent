@@ -1,7 +1,7 @@
 """The Pricer: facts in, a serving profile out, every number with its basis.
 
-Runs on a fake snapshot so the arithmetic is checked to the cent, without torch and
-without the shipped prices, which have their own test.
+Runs on a fake snapshot so the arithmetic is checked to the cent, without torch and, but
+for one test, without the shipped prices, which have their own.
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ import pytest
 from pydantic import ValidationError
 
 from iterate.core import serving, tuning
+from iterate.core.prices import shipped
 from iterate.schemas.serving import (
     CpuReference,
     Host,
@@ -604,13 +605,23 @@ def test_dropped_stages_narrow_the_head_and_are_said_out_loud() -> None:
     assert "served network is smaller than this" in cut.basis[-1]
 
 
-def test_a_stack_with_nothing_to_compute_prices_one_box_instead_of_dividing_by_zero() -> None:
+@pytest.mark.parametrize(
+    ("table", "box"),
+    [
+        pytest.param(_prices(), "gcp small", id="all-of-its-cpu"),
+        pytest.param(shipped(), "gcp e2-small", id="a-share-of-its-cpu"),
+    ],
+)
+def test_a_stack_with_nothing_to_compute_prices_one_box_instead_of_dividing_by_zero(
+    table: Prices, box: str
+) -> None:
     facts = serving.facts_from_recipe(
         {"backbone": "layers_net", "image_size": 64, "layers": [("pool",)]}
     )
-    profile = serving.profile(facts, 1000, _prices())
+    profile = serving.profile(facts, 1000, table)
 
     assert profile.chosen is not None
+    assert profile.chosen.label == box
     assert profile.chosen.capacity_per_hour is None
 
 

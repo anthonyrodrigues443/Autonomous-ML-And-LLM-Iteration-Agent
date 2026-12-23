@@ -1,5 +1,5 @@
 {
-  "snapshot_date": "2026-09-30",
+  "snapshot_date": "2026-12-23",
   "hosts": [
     {
       "cloud": "gcp",
@@ -7,10 +7,10 @@
       "kind": "cpu",
       "vcpu": 2,
       "memory_gb": 2,
-      "usd_per_hour": 0.0168,
-      "source": "https://gcloud-compute.com/e2-small.html",
-      "read_on": "2026-09-25",
-      "note": "us-central1, on-demand; secondary mirror stamped 2026-09-21, because cloud.google.com's pricing page is script-rendered"
+      "usd_per_hour": 0.016753,
+      "source": "https://cloudbilling.googleapis.com/v1/services/6F81-5844-456A/skus",
+      "read_on": "2026-12-22",
+      "note": "us-central1, on-demand, from Google's Cloud Billing catalog; a shared core: 2 vCPUs shown, 0.5 billed"
     },
     {
       "cloud": "aws",
@@ -19,9 +19,20 @@
       "vcpu": 2,
       "memory_gb": 2,
       "usd_per_hour": 0.0208,
-      "source": "https://instances.vantage.sh/aws/ec2/t3.small",
-      "read_on": "2026-09-25",
-      "note": "us-east-1, on-demand Linux; secondary mirror (Vantage), because aws.amazon.com's on-demand table is script-rendered"
+      "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonEC2/current/us-east-1/index.csv",
+      "read_on": "2026-12-22",
+      "note": "US East (N. Virginia), on-demand Linux, from AWS's own price list"
+    },
+    {
+      "cloud": "aws",
+      "name": "c6g.medium",
+      "kind": "cpu",
+      "vcpu": 1,
+      "memory_gb": 2,
+      "usd_per_hour": 0.034,
+      "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonEC2/current/us-east-1/index.csv",
+      "read_on": "2026-12-22",
+      "note": "US East (N. Virginia), on-demand Linux, from AWS's own price list"
     },
     {
       "cloud": "azure",
@@ -30,9 +41,31 @@
       "vcpu": 2,
       "memory_gb": 4,
       "usd_per_hour": 0.0416,
-      "source": "https://prices.azure.com/api/retail/prices?$filter=armRegionName eq 'eastus' and armSkuName eq 'Standard_B2s' and priceType eq 'Consumption'",
-      "read_on": "2026-09-25",
-      "note": "eastus, consumption; Azure's retail prices API needs no key"
+      "source": "https://prices.azure.com/api/retail/prices",
+      "read_on": "2026-12-23",
+      "note": "eastus, pay as you go Linux, from Azure's retail price API; specs read from the SKU name"
+    },
+    {
+      "cloud": "gcp",
+      "name": "e2-highcpu-2",
+      "kind": "cpu",
+      "vcpu": 2,
+      "memory_gb": 2,
+      "usd_per_hour": 0.04947,
+      "source": "https://cloudbilling.googleapis.com/v1/services/6F81-5844-456A/skus",
+      "read_on": "2026-12-22",
+      "note": "us-central1, on-demand, from Google's Cloud Billing catalog"
+    },
+    {
+      "cloud": "azure",
+      "name": "D2pls_v6",
+      "kind": "cpu",
+      "vcpu": 2,
+      "memory_gb": 4,
+      "usd_per_hour": 0.062,
+      "source": "https://prices.azure.com/api/retail/prices",
+      "read_on": "2026-12-23",
+      "note": "eastus, pay as you go Linux, from Azure's retail price API; specs read from the SKU name"
     },
     {
       "cloud": "aws",
@@ -41,9 +74,9 @@
       "vcpu": 2,
       "memory_gb": 4,
       "usd_per_hour": 0.085,
-      "source": "https://instances.vantage.sh/aws/ec2/c6i.large",
-      "read_on": "2026-09-25",
-      "note": "us-east-1, on-demand Linux; secondary mirror (Vantage)"
+      "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonEC2/current/us-east-1/index.csv",
+      "read_on": "2026-12-22",
+      "note": "US East (N. Virginia), on-demand Linux, from AWS's own price list"
     },
     {
       "cloud": "azure",
@@ -52,9 +85,9 @@
       "vcpu": 2,
       "memory_gb": 8,
       "usd_per_hour": 0.096,
-      "source": "https://prices.azure.com/api/retail/prices?$filter=armRegionName eq 'eastus' and armSkuName eq 'Standard_D2s_v5' and priceType eq 'Consumption'",
-      "read_on": "2026-09-25",
-      "note": "eastus, consumption"
+      "source": "https://prices.azure.com/api/retail/prices",
+      "read_on": "2026-12-23",
+      "note": "eastus, pay as you go Linux, from Azure's retail price API; specs read from the SKU name"
     },
     {
       "cloud": "gcp",
@@ -62,10 +95,10 @@
       "kind": "cpu",
       "vcpu": 2,
       "memory_gb": 8,
-      "usd_per_hour": 0.0971,
-      "source": "https://gcloud-compute.com/n2-standard-2.html",
-      "read_on": "2026-09-25",
-      "note": "us-central1, on-demand; secondary mirror stamped 2026-09-21"
+      "usd_per_hour": 0.097118,
+      "source": "https://cloudbilling.googleapis.com/v1/services/6F81-5844-456A/skus",
+      "read_on": "2026-12-22",
+      "note": "us-central1, on-demand, from Google's Cloud Billing catalog; an always-on box gets up to 20% off by sustained use, not applied, so the wall never under-prices"
     },
     {
       "cloud": "aws",
@@ -76,9 +109,9 @@
       "vram_gb": 16,
       "usd_per_hour": 0.526,
       "resnet50_224_ms": 10.7,
-      "source": "https://instances.vantage.sh/aws/ec2/g4dn.xlarge",
-      "read_on": "2026-09-25",
-      "note": "one T4; the rate is NVIDIA's own ResNet-50 v1.5 PyTorch README, batch 1, FP32, 10.7 ms average latency (https://github.com/NVIDIA/DeepLearningExamples/blob/master/PyTorch/Classification/ConvNets/resnet50v1.5/README.md)"
+      "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonEC2/current/us-east-1/index.csv",
+      "read_on": "2026-12-22",
+      "note": "US East (N. Virginia), on-demand Linux, from AWS's own price list; one T4; the rate is NVIDIA's own ResNet-50 v1.5 PyTorch README, batch 1, FP32, 10.7 ms average latency (https://github.com/NVIDIA/DeepLearningExamples/blob/master/PyTorch/Classification/ConvNets/resnet50v1.5/README.md)"
     },
     {
       "cloud": "azure",
@@ -89,9 +122,9 @@
       "vram_gb": 16,
       "usd_per_hour": 0.526,
       "resnet50_224_ms": 10.7,
-      "source": "https://prices.azure.com/api/retail/prices?$filter=armRegionName eq 'eastus' and armSkuName eq 'Standard_NC4as_T4_v3' and priceType eq 'Consumption'",
-      "read_on": "2026-09-25",
-      "note": "one T4; the same NVIDIA batch-1 PyTorch rate as g4dn.xlarge"
+      "source": "https://prices.azure.com/api/retail/prices",
+      "read_on": "2026-12-23",
+      "note": "eastus, pay as you go Linux, from Azure's retail price API; specs read from the SKU name; one T4; the same NVIDIA batch-1 PyTorch rate as g4dn.xlarge"
     },
     {
       "cloud": "gcp",
@@ -100,11 +133,11 @@
       "vcpu": 4,
       "memory_gb": 15,
       "vram_gb": 16,
-      "usd_per_hour": 0.54,
+      "usd_per_hour": 0.539999,
       "resnet50_224_ms": 10.7,
-      "source": "https://gcloud-compute.com/n1-standard-4.html and https://gpucost.org/gpu/t4",
-      "read_on": "2026-09-25",
-      "note": "the VM at 0.19 plus the T4 at 0.35; the weakest row in this table, two secondary sources agree on the GPU price and neither is region-stamped"
+      "source": "https://cloudbilling.googleapis.com/v1/services/6F81-5844-456A/skus",
+      "read_on": "2026-12-22",
+      "note": "us-central1, on-demand, from Google's Cloud Billing catalog; an always-on box gets up to 30% off by sustained use, not applied, so the wall never under-prices; one T4; the same NVIDIA batch-1 PyTorch rate as g4dn.xlarge"
     },
     {
       "cloud": "gcp",
@@ -113,10 +146,10 @@
       "vcpu": 4,
       "memory_gb": 16,
       "vram_gb": 24,
-      "usd_per_hour": 0.7068,
-      "source": "https://gcloud-compute.com/g2-standard-4.html",
-      "read_on": "2026-09-25",
-      "note": "one L4; no rate: the published batch-1 number (MLPerf v3.1, 0.35 ms) is INT8 TensorRT, not the plain torch deployment this table prices"
+      "usd_per_hour": 0.706832,
+      "source": "https://cloudbilling.googleapis.com/v1/services/6F81-5844-456A/skus",
+      "read_on": "2026-12-22",
+      "note": "us-central1, on-demand, from Google's Cloud Billing catalog; one L4; no rate: the published batch-1 number (MLPerf v3.1, 0.35 ms) is INT8 TensorRT, not the plain torch deployment this table prices"
     },
     {
       "cloud": "aws",
@@ -125,10 +158,10 @@
       "vcpu": 4,
       "memory_gb": 16,
       "vram_gb": 24,
-      "usd_per_hour": 0.805,
-      "source": "https://instances.vantage.sh/aws/ec2/g6.xlarge",
-      "read_on": "2026-09-25",
-      "note": "one L4; no rate, as for g2-standard-4"
+      "usd_per_hour": 0.8048,
+      "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonEC2/current/us-east-1/index.csv",
+      "read_on": "2026-12-22",
+      "note": "US East (N. Virginia), on-demand Linux, from AWS's own price list; one L4; no rate, as for g2-standard-4"
     },
     {
       "cloud": "aws",
@@ -138,21 +171,21 @@
       "memory_gb": 16,
       "vram_gb": 24,
       "usd_per_hour": 1.006,
-      "source": "https://instances.vantage.sh/aws/ec2/g5.xlarge",
-      "read_on": "2026-09-25",
-      "note": "one A10G; no rate: the published A10 batch-1 number (MLPerf v1.1, 0.47 ms) is INT8 TensorRT"
+      "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonEC2/current/us-east-1/index.csv",
+      "read_on": "2026-12-22",
+      "note": "US East (N. Virginia), on-demand Linux, from AWS's own price list; one A10G; no rate: the published A10 batch-1 number (MLPerf v1.1, 0.47 ms) is INT8 TensorRT"
     },
     {
       "cloud": "azure",
       "name": "NV36ads_A10_v5",
       "kind": "gpu",
       "vcpu": 36,
-      "memory_gb": 440,
+      "memory_gb": 439.9,
       "vram_gb": 24,
       "usd_per_hour": 3.2,
-      "source": "https://prices.azure.com/api/retail/prices?$filter=armRegionName eq 'eastus' and armSkuName eq 'Standard_NV36ads_A10_v5' and priceType eq 'Consumption'",
-      "read_on": "2026-09-25",
-      "note": "one whole A10; the smallest whole-GPU A10 SKU on Azure; no rate, as for g5.xlarge"
+      "source": "https://prices.azure.com/api/retail/prices",
+      "read_on": "2026-12-23",
+      "note": "eastus, pay as you go Linux, from Azure's retail price API; specs read from the SKU name; one whole A10; the smallest whole-GPU A10 SKU on Azure; no rate, as for g5.xlarge"
     }
   ],
   "cpu_reference": {

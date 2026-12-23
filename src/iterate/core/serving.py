@@ -37,6 +37,7 @@ from iterate.targets import layers
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
+    from iterate.core.prices import BurstShare
     from iterate.schemas.experiment import Experiment
 
 log = logging.getLogger(__name__)
@@ -596,7 +597,7 @@ class Wall:
         if result.chosen is None:
             return Priced(None, True, unpriced_because=result.unpriced_because)
         usd = result.chosen.usd_per_month
-        return Priced(usd, limit is None or usd <= limit, host=result.chosen.host.label)
+        return Priced(usd, limit is None or usd <= limit, host=result.chosen.label)
 
     def price_recipe(self, recipe: Mapping[str, Any] | None) -> Priced:
         """The network an entry or a brief would train. None means no network is named
@@ -723,7 +724,11 @@ def profile(
             by_cloud=by_cloud,
             usd_per_1k_requests=per_1k,
             prices_as_of=prices.provenance(sorted({h.cloud for h in _machines_for(facts, prices)})),
-            basis=[*facts.basis, *_capacity_basis(chosen, facts, prices.cpu_reference)],
+            basis=[
+                *facts.basis,
+                *_capacity_basis(chosen, facts, prices.cpu_reference),
+                *_share_basis(chosen, facts, requests_per_hour, prices.cpu_reference),
+            ],
         ),
         budget,
     )
@@ -813,6 +818,8 @@ def _unpriced(
 
 
 def _machines_for(facts: ServingFacts, prices: Prices) -> list[Host]:
+    from iterate.core.prices import share_known
+
     kinds: tuple[Kind, ...]
     if facts.family == "tabular":
         kinds = ("cpu",)
@@ -820,7 +827,7 @@ def _machines_for(facts: ServingFacts, prices: Prices) -> list[Host]:
         kinds = ("cpu", "gpu")
     else:
         kinds = ("gpu",)
-    return [host for kind in kinds for host in prices.machines(kind)]
+    return [host for kind in kinds for host in prices.machines(kind) if share_known(host)]
 
 
 def _memory_gb(facts: ServingFacts) -> float:
@@ -844,23 +851,68 @@ def _workers(host: Host) -> float:
     return (host.vcpu or THREADS_PER_REQUEST) / THREADS_PER_REQUEST
 
 
+def _burst(host: Host) -> BurstShare | None:
+    """What a box that pays for a share of its CPU gets, None for one that pays for all of
+    it."""
+    from iterate.core.prices import burst_shares
+
+    return burst_shares().get((host.cloud, host.name))
+
+
+def _flat_out(host: Host, seconds: float) -> float:
+    """Requests an hour with the whole box busy. The CPU rate was measured on two threads;
+    a bigger box runs one worker per two vCPUs and a one-vCPU box half of one."""
+    return 3600 / seconds * (_workers(host) if host.kind == "cpu" else 1.0)
+
+
+def _boxes(rate: int, per_hour: float) -> int:
+    """How many boxes the rate needs when each serves this many whole requests an hour."""
+    return max(1, math.ceil(rate / max(1, int(per_hour))))
+
+
 def _cost_on(host: Host, facts: ServingFacts, rate: int, ref: CpuReference) -> HostCost | None:
     assert host.usd_per_hour is not None
     seconds = _seconds_per_request(host, facts, ref)
     # No rate, or a zero from a stack with nothing to compute: one box, capacity unsaid.
     if not seconds:
         return HostCost(host=host, usd_per_month=host.usd_per_hour * HOURS_PER_MONTH)
-    # The CPU rate was measured on two threads; a bigger box runs one worker per two vCPUs
-    # and a one-vCPU box half of one.
-    workers = _workers(host) if host.kind == "cpu" else 1.0
-    capacity = max(1, int(3600 / seconds * workers))
-    instances = max(1, math.ceil(rate / capacity))
+    per_hour = full = _flat_out(host, seconds)
+    burst = _burst(host)
+    if burst is not None and burst.usd_per_vcpu_hour is None:
+        per_hour = full * burst.share
+    instances, extra = _boxes(rate, per_hour), 0.0
+    if burst is not None and burst.usd_per_vcpu_hour is not None:
+        instances, extra = _billed_past_share(host, burst, rate, full)
     return HostCost(
         host=host,
         instances=instances,
-        capacity_per_hour=capacity,
-        usd_per_month=instances * host.usd_per_hour * HOURS_PER_MONTH,
+        capacity_per_hour=max(1, int(per_hour)),
+        usd_per_month=instances * host.usd_per_hour * HOURS_PER_MONTH + extra,
+        extra_usd_per_month=extra or None,
     )
+
+
+def _billed_past_share(host: Host, burst: BurstShare, rate: int, full: float) -> tuple[int, float]:
+    """How many boxes cost least when the cloud bills the CPU time past their shares, and
+    what it bills a month. A box can cost less than the share it brings, so one more than
+    the rate needs can be cheaper."""
+    vcpus = _workers(host) * THREADS_PER_REQUEST
+    busy = vcpus * rate / full
+
+    def extra(boxes: int) -> float:
+        past = max(0.0, busy - boxes * vcpus * burst.share)
+        month = past * (burst.usd_per_vcpu_hour or 0.0) * HOURS_PER_MONTH
+        # Under half a cent prints as $0.00.
+        return month if month >= 0.005 else 0.0
+
+    def bill(boxes: int) -> float:
+        return round(boxes * (host.usd_per_hour or 0.0) * HOURS_PER_MONTH + extra(boxes), 2)
+
+    # The bill moves in one straight line until the shares cover the busy time and only
+    # rises after, so the least is at the fewest boxes or on either side of that point.
+    fewest, covered = _boxes(rate, full), math.ceil(rate / (full * burst.share))
+    boxes = min(fewest, max(fewest, covered - 1), max(fewest, covered), key=bill)
+    return boxes, extra(boxes)
 
 
 def _seconds_per_request(host: Host, facts: ServingFacts, ref: CpuReference) -> float | None:
@@ -919,14 +971,15 @@ def _interpolate(table: Mapping[str, float], macs_224: int, size: int) -> float:
 
 
 def _capacity_basis(chosen: HostCost, facts: ServingFacts, ref: CpuReference) -> list[str]:
-    if chosen.capacity_per_hour is None:
+    seconds = _seconds_per_request(chosen.host, facts, ref)
+    if not seconds:
         if facts.family == "prompt":
             return [
                 "one GPU box whose memory fits the weights; requests an hour not estimated, "
                 "because tokens a second on that GPU was not measured"
             ]
         return ["capacity on this machine not estimated: no benchmark rate for it"]
-    ms = 3600 / chosen.capacity_per_hour * 1000
+    ms = 3600 / max(1, int(_flat_out(chosen.host, seconds))) * 1000
     if chosen.host.kind == "gpu":
         return [
             f"one request takes about {ms:.1f} ms, scaled by multiply-adds from the "
@@ -962,6 +1015,35 @@ def _capacity_basis(chosen: HostCost, facts: ServingFacts, ref: CpuReference) ->
     else:
         how = "measured"
     return [f"one request takes about {per_request:.1f} ms, {how} on {ref.measured_on} and {box}"]
+
+
+def _share_basis(chosen: HostCost, facts: ServingFacts, rate: int, ref: CpuReference) -> list[str]:
+    """One line when the box pays for a share of its CPU and that moved its price, else
+    nothing."""
+    burst = _burst(chosen.host)
+    seconds = _seconds_per_request(chosen.host, facts, ref)
+    if burst is None or not seconds:
+        return []
+    fewest = _boxes(rate, _flat_out(chosen.host, seconds))
+    extra = chosen.extra_usd_per_month
+    if chosen.instances == fewest and extra is None:
+        return []
+    box, share = chosen.host.label, f"{burst.share * 100:g}%"
+    if burst.usd_per_vcpu_hour is None:
+        return [
+            f"{box} is slowed to {share} of its CPU once it is busy all day, so one box "
+            f"serves about {chosen.capacity_per_hour:,} requests an hour"
+        ]
+    line = (
+        f"{box} pays for {share} of its CPU, and {chosen.host.cloud.upper()} bills the busy "
+        f"time past that at ${burst.usd_per_vcpu_hour:g} a vCPU-hour"
+    )
+    if extra is not None:
+        line += f": ${extra:,.2f} of this price"
+    if chosen.instances > fewest:
+        charge = "that charge" if extra is None else "a bigger charge"
+        line += f"; {chosen.instances} boxes cost less than {fewest} with {charge}"
+    return [line]
 
 
 __all__ = [

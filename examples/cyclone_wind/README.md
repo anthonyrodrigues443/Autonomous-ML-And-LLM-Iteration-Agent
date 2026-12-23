@@ -86,15 +86,15 @@ and the metric step picked rmse by itself; naming it makes the run repeatable. T
 needs torch, which the harness installs at the start with your consent, or
 `pip install 'iterate-ai[vision]'`.
 
-Live on gemma4:12b, Apple M5 with MPS (main 6485be3, before the keep-best guard,
-machine under memory pressure): the baseline scored 13.12 knots, as stored, iteration 1 9.16 and
+Live on gemma4:12b, Apple M5 with MPS (on a build from before v0.6's release,
+with the machine short of memory): the baseline scored 13.12 knots, as stored, iteration 1 9.16 and
 iteration 2 9.20. Against the 8.87 ceiling that is about 93% of the headroom, in 2
 iterations and 48.5 min. The time budget cut two fits to 9 and 8 of their 10 epochs.
 
 GPU compatible: it trains on an Apple GPU (MPS) or an NVIDIA GPU (CUDA), and falls back
 to CPU.
 
-The ceiling sweep still runs on its own:
+The ceiling sweep still runs on its own, from the repo root:
 `python -m evals.run ceilings --datasets cyclone_wind`.
 
 **License:** CC-BY-4.0. Cite: M. Maskey, R. Ramachandran, I. Gurung, B. Freitag,

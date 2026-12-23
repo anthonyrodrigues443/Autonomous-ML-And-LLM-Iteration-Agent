@@ -585,6 +585,49 @@ The discovery agent is what makes the demo wow. It does:
 
 ## Done
 
+### 2026-12-23 | v0.7.1, PR 1 | The price of a box that pays for part of its CPU, a quiet screen, Python 3.15
+
+**Task:** the first of the two PRs of a bug-fix release, on Tony's words of today, "ok get 0.7.1 shipped", to this list: image prices right at high traffic, a fresh install that prints no log lines over the screen and works on Python 3.15, and the README lines that were not true. The second PR lets OpenAI's newer models run the loop. Two small fixes were added and named to him: a stuck notebook runner recovers, and `--source` says plainly where it works.
+
+**The price bug.** The cheapest cloud boxes pay for a share of their CPU: 20% on an AWS t4g.small, 25% on a Google e2-small. Past it Google and Azure slow the box down, and AWS runs it on and bills the extra time. v0.7.0 counted each as able to run flat out all month. README said so as a limit and did not say how much it moved a price. Reading the clouds' own pages for the v0.8 scope showed it: about three times, at the rates the image runs were given.
+
+| priced | v0.7.0 | v0.7.1 |
+|---|---|---|
+| EuroSAT's winner of 2026-12-21, efficientnet_lite0 at 64 px, 600,000 requests an hour | $12.26, aws t4g.small | $36.11, gcp e2-highcpu-2 |
+| the try that run turned away, efficientnet_b0 at 128 px | $36.79 | $108.34, three of them |
+| Flowers102's winner, resnet18 at 224 px, 100,000 an hour | $12.26, aws t4g.small | $36.11, gcp e2-highcpu-2 |
+| churn's winner at the default 1,000 an hour | $6.13, aws t4g.micro | the same |
+| every price per token | | the same |
+
+The launch posts of Dec 23 carried the first two rows' old prices. The correction went out under both the same afternoon.
+
+**What shipped:**
+- `core/burst_shares.csv`, 49 AWS, Google and Azure boxes with the share each pays for and what AWS bills past it, read from the clouds' pages on Dec 23. It is looked up when a price is worked out and never saved in a price list, so a list v0.7.0 cached is priced right at once. A slowed box serves its share, so it needs more copies. A billed box gets the charge added, at the number of boxes that costs least. A line under the price says so when the share moved it. An AWS T or Azure B box the table does not list is left out.
+- The shipped price rows went from 13 to 16, all read again. Each cloud now ships a small box that pays for all of its CPU, where the next step up from a shared box was one at $62 to $71 a month.
+- Every line that names a priced machine says how many it needs.
+- The OpenAI library 3.x moved to an HTTP library with a new name, whose log printed one line per web call over the screen. It is quieted, and so is the OpenAI library's own line for a call it asks again in under 5 seconds. That line stays after a timeout and before a longer wait, where it is the only sign of why the run stands still.
+- The notebook runner's own output no longer reaches the terminal. When it cannot start, its last line is in the error. Every start takes new ports and gets one more try, where the old ports still being held used to cost the whole try, as in the demo take of Dec 22. A free look at the data whose runner does not start costs that look. It used to end the whole run, which is the one line this PR changes in `core/coder.py`.
+- Two ways a start could hang for good are closed, both in v0.7.0. Where another program answered on a port the runner had picked, Jupyter's own 60 second limit never came, since the send before it waited for ever. An early test run of this release stood still on it for 13 minutes. And a Ctrl-C while a runner's channels open left the exit waiting, for a socket half made or for Jupyter's heartbeat thread, which nothing here reads and which is no longer started. Of 3,483 real Ctrl-C's spread over a start and a restart, on two versions of ipykernel, none hangs now. Seven left the runner's process alive, and that ends by itself, at the latest when iterate does. v0.7.0 left the runner and two folders behind at every one of the 275 moments tried on it.
+- Two ways out of the macOS sandbox through a restart are closed. Both are in v0.7.0 and both need a cell written to do it. A cell could rewrite the file its runner's rules were read from, and the next runner came up without them. And a process a cell left running could put a link where the next connection file goes, so the harness, which has no sandbox, emptied the file it pointed at: 5 of 12 tries on v0.7.0's code. The rules are handed over as text now, the runner's output goes to a file with no name, and the connection file is in a folder a cell can read and not write.
+- `--source` and `--baseline` are refused without `--spec`, where they did nothing but put the run memory away. It is the first thing `iterate run` checks, before the first-run setup and before a saved package is installed.
+- Python 3.15 takes scikit-learn 1.9.1, the first one built for it. Every other Python keeps the version the stored scores were measured on. The plan said 1.10; the review found that 1.9.1 has the builds too, and 1.10 no longer takes two arguments of LogisticRegression that a model's code may pass.
+- README: the tweet_irony f1 is about the label `not ironic`, and on `ironic` it fell. The prices, the pages and `evals/CLAIMS.md` follow the new numbers.
+
+**Learning from an earlier run, live for the first time.** Churn split into an earlier file (5,869 rows) and the whole one (7,043), one run on each with one memory, 2 iterations, gemma4:12b. The second Supervisor was shown the first run's line in both of its briefs and never asked to read it. Asked each brief 12 more times, it asked 0 times in 24. So the offer works and the free local model does not take it: v0.8's to look at, since this release changes nothing a model is told.
+
+**The image runs again, at the new prices.** On this PR's code, gemma4:12b, an Apple M5 that was running this release's reviews at the same time. The $20 of Dec 21 and 22 buys neither network at these rates any more, so both got $40.
+
+| run | baseline | best | serves for | what the budget did |
+|---|---|---|---|---|
+| EuroSAT, 600,000 requests an hour (run 0de22258, 17 min) | 0.9498 | 0.9656, efficientnet_lite0 at 64 px, the agent's own code | $36.11, one gcp e2-highcpu-2 | took ten networks off the line, and none of the ten trained; the run ended `over_budget` after 1 of 3 iterations |
+| Flowers102, 100,000 an hour (run 868c5295, 64 min) | 0.5526 | 0.9768, resnet18 at 224 px | $36.11, the same box | nothing was over it |
+
+Neither is a clean time: the first ran at a load average of 40 to 80, where an epoch took long enough to close the longer training entry on its line. A second EuroSAT run on a quieter Mac was lost when Ollama was quit five minutes in. Three things they showed are in LIMITATIONS, all older than this release: a run under a budget stops when nothing new fits, even where the network that fits could still be tuned; the same `over_budget` is printed when the model server goes away while the Researcher is asked; and `as_labels()` takes labels where it wants row numbers and says nothing, which cost Flowers102 its third try (0.0336).
+
+**What review found, and what it moved.** Four reviewers, and a second agent on each that ran every finding again: 21 findings, 19 held. The runner's first version had the worst of them: its output went to a file a process could swap for a link, a Ctrl-C in the first milliseconds of a start was swallowed two times of three, and a silent death was blamed on a warning every start prints. The other two are as old as v0.7.0 and were outside the brief; one of them is a single line, so it is in (the free look). The runner was attacked again after the fixes, on both versions of ipykernel: in 92 tries no file outside changed and no runner came up without its rules, where this PR's first version changed the file in 18 of 20 and lost its rules in 9 of 10. A read of every page against the code then moved 51 passages in ten files.
+
+**Tests.** 69 new and 20 changed. This PR alone: 6,237 pass and 82 skip in GitHub's own run (Linux, Python 3.12, no torch). The three full runs are in the second PR's entry, on the two PRs together. Every new test was seen to fail on the break it is for.
+
 ### 2026-12-22 | Sprint 5 release | v0.7.0 released
 
 **Task:** release mechanics per the standing checklist. One PR carries the Day 12 words and the version bump, on Tony's order of today: "first we need to publish right? v0.7".

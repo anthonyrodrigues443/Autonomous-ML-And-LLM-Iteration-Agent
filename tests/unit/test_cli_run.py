@@ -6,7 +6,10 @@ path (the live integration test for the loop comes at Day 6).
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
+import logging
 import re
 from typing import TYPE_CHECKING, Any
 
@@ -15,6 +18,7 @@ import pytest
 from typer.testing import CliRunner
 
 if TYPE_CHECKING:
+    from collections.abc import Generator
     from pathlib import Path
 
 from iterate import cli as cli_module
@@ -203,6 +207,141 @@ def test_baseline_divergence_safe_against_zero_reported() -> None:
     _check_baseline_divergence(reported=0, measured=0.5)  # must not divide by zero
 
 
+_WEB_LIBRARIES = ("httpx", "httpcore", "httpx2", "httpcore2", "e2b")
+_OPENAI_CLIENT = "openai._base_client"
+
+
+@contextlib.contextmanager
+def _logging_of_a_run(handler: logging.Handler | None) -> Generator[None, None, None]:
+    """The logging a run sets up in a process that has none yet, put back after. A plain
+    run logs to the console, a full-screen one to the handler of its log pane."""
+    loggers = [logging.getLogger(name) for name in (None, *_WEB_LIBRARIES, _OPENAI_CLIENT)]
+    before = [(each, each.handlers[:], each.filters[:], each.level) for each in loggers]
+    try:
+        loggers[0].handlers.clear()
+        for library in loggers[1:]:
+            library.setLevel(logging.NOTSET)
+        cli_module._configure_logging(handler)
+        yield
+    finally:
+        for each, handlers, filters, level in before:
+            each.handlers[:] = handlers
+            each.filters[:] = filters
+            each.setLevel(level)
+
+
+@pytest.mark.parametrize("full_screen", [False, True])
+def test_a_web_librarys_request_line_never_reaches_the_screen(
+    full_screen: bool, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pane = io.StringIO()
+    with _logging_of_a_run(logging.StreamHandler(pane) if full_screen else None):
+        for name in _WEB_LIBRARIES:
+            logging.getLogger(name).info(
+                "HTTP Request: POST https://api.example.com/v1 from %s", name
+            )
+        logging.getLogger("iterate.core.agent_loop").info("a line of the run")
+    shown = pane.getvalue() if full_screen else capsys.readouterr().out
+    assert "a line of the run" in shown
+    assert "HTTP Request" not in shown
+
+
+@pytest.mark.parametrize(("retry_after", "lines"), [("0.4", 0), ("4.9", 0), ("5", 2), ("20", 2)])
+def test_a_refused_call_is_on_the_screen_only_when_the_provider_makes_the_run_wait(
+    retry_after: str, lines: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The openai library, as installed, against a provider that turns every call away: it
+    asks twice more, and logs a line before each wait."""
+    import time
+
+    import httpx
+    from openai import OpenAI, RateLimitError
+
+    def busy(request: httpx.Request) -> httpx.Response:
+        body = {"error": {"message": "slow down"}}
+        return httpx.Response(429, json=body, headers={"retry-after": retry_after})
+
+    client = OpenAI(
+        api_key="k",
+        base_url="https://x.test/v1",
+        http_client=httpx.Client(transport=httpx.MockTransport(busy)),
+    )
+    waited: list[float] = []
+    monkeypatch.setattr(time, "sleep", waited.append)
+    pane = io.StringIO()
+    with _logging_of_a_run(logging.StreamHandler(pane)), pytest.raises(RateLimitError):
+        client.models.list()
+    assert waited == [float(retry_after)] * 2
+    assert pane.getvalue().count("Retrying request") == lines
+
+
+def test_a_call_that_timed_out_is_on_the_screen_however_short_the_pause_after_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The library's own web client, httpx in 2.x and httpx2 in 3.x, against an address
+    that takes a call and never answers it."""
+    import socket
+    import time
+
+    from openai import APITimeoutError, OpenAI
+
+    monkeypatch.setenv("NO_PROXY", "*")
+    waited: list[float] = []
+    monkeypatch.setattr(time, "sleep", waited.append)
+    pane = io.StringIO()
+    with socket.create_server(("127.0.0.1", 0)) as silent:
+        url = f"http://127.0.0.1:{silent.getsockname()[1]}/v1"
+        client = OpenAI(api_key="k", base_url=url, timeout=0.05)
+        with _logging_of_a_run(logging.StreamHandler(pane)), pytest.raises(APITimeoutError):
+            client.models.list()
+    assert len(waited) == 2
+    assert max(waited) < 5
+    assert pane.getvalue().count("Retrying request") == 2
+
+
+@pytest.mark.parametrize("full_screen", [False, True])
+@pytest.mark.parametrize(
+    ("short", "long"),
+    [
+        pytest.param(
+            ("Retrying request to %s in %f seconds", "/chat/completions", 4.999),
+            ("Retrying request to %s in %f seconds", "/chat/completions", 5.0),
+            id="openai-2",
+        ),
+        pytest.param(
+            ("Retrying request in %f seconds (retry %i of %s)", 4.999, 6, 8),
+            ("Retrying request in %f seconds (retry %i of %s)", 5.0, 1, 2),
+            id="openai-3",
+        ),
+    ],
+)
+def test_the_openai_library_loses_its_lines_about_short_waits_and_no_other(
+    short: tuple[Any, ...],
+    long: tuple[Any, ...],
+    full_screen: bool,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    others: list[tuple[Any, ...]] = [
+        ("Retrying request, attempt %i", 2),
+        ("Retrying due to status code %i", 3),
+        ("the reply stopped after %f seconds", 1.5),
+    ]
+    pane = io.StringIO()
+    handler = logging.StreamHandler(pane) if full_screen else None
+    library = logging.getLogger(_OPENAI_CLIENT)
+    with _logging_of_a_run(handler):
+        once = library.filters[:]
+        cli_module._configure_logging(handler)
+        assert library.filters == once
+        for line, *args in (short, long, *others):
+            library.info(line, *args)
+    shown = pane.getvalue() if full_screen else capsys.readouterr().out
+    said = " ".join(shown.split())
+    assert short[0] % short[1:] not in said
+    for line, *args in (long, *others):
+        assert line % tuple(args) in said
+
+
 # ─── CLI flag validation ────────────────────────────────────────────────
 
 
@@ -219,10 +358,122 @@ def test_run_rejects_baseline_without_source(tmp_path: Path) -> None:
 
     result = runner.invoke(
         app,
-        ["run", "--data", str(data), "--target", "churn", "--metric", "f1", "--baseline", "0.7"],
+        [
+            *["run", "--data", str(data), "--target", "churn", "--metric", "f1", "--spec"],
+            *["--baseline", "0.7"],
+        ],
     )
     assert result.exit_code != 0
     assert "--baseline requires --source" in (result.stderr or result.stdout)
+
+
+@pytest.mark.parametrize(
+    "task", [None, "say whether the comment is toxic"], ids=["table", "prompt"]
+)
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--source", __file__],
+        ["--baseline", "0.7"],
+        ["--baseline", "0"],
+        ["--source", __file__, "--baseline", "0.7"],
+    ],
+    ids=["source", "baseline", "baseline-zero", "both"],
+)
+def test_source_and_baseline_are_refused_on_a_run_that_writes_its_own_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flags: list[str], task: str | None
+) -> None:
+    result, _ = _prompt_run(tmp_path, monkeypatch, flags, task=task)
+    assert (
+        "--source and --baseline work only with --spec (one table, passed with --data): a "
+        "normal run writes its own code from the data and does not read a --source file. Drop "
+        "them, or add --spec. --fresh starts a new run memory"
+    ) in _refused(result, tmp_path)
+
+
+def test_source_and_baseline_are_refused_before_a_saved_install_is_carried_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ran = _saved(monkeypatch)
+    result, _ = _prompt_run(tmp_path, monkeypatch, ["--baseline", "0.7", "--install"], task=None)
+    assert "--source and --baseline work only with --spec" in _refused(result, tmp_path)
+    assert ran == []
+
+
+def test_source_and_baseline_are_refused_before_the_first_run_setup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On a split, since the runs above are given one table. Nothing is saved and someone at
+    a terminal has an answer to every question, so the setup would run to its end and save
+    a config."""
+    import sys
+
+    from iterate import userconfig
+
+    def at_a_terminal() -> bool:
+        # The runner's own stdout, which is gone when the command ends.
+        sys.stdout.isatty = lambda: True  # type: ignore[method-assign]
+        return True
+
+    monkeypatch.setattr(cli_module, "_stdin_owns_tty", at_a_terminal)
+    train, holdout = _two_csvs(tmp_path)
+    split = ["--train", str(train), "--holdout", str(holdout), "--target", "y"]
+    result = runner.invoke(
+        app, ["run", *split, "--source", __file__], input="ollama\n\nlocal\nn\nany\n\n\n"
+    )
+    assert result.exit_code == 2, result.output
+    assert "--source and --baseline work only with --spec" in _plain(result.output)
+    assert "No saved config found" not in result.output
+    assert not userconfig.exists()
+
+
+def test_the_spec_path_still_reads_the_source_and_checks_the_baseline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import iterate.core.reconstructor as reconstructor_module
+
+    data = tmp_path / "d.csv"
+    _write_tiny_csv(data)
+    (tmp_path / "notes.md").write_text("we used a forest", encoding="utf-8")
+    memory_db = tmp_path / "memory.db"
+    memory_db.write_bytes(_THE_RUN_BEFORE)
+    read: list[str] = []
+
+    class _Reconstructor:
+        def __init__(self, client: Any) -> None: ...
+
+        def reconstruct(self, *, source_text: str, **_: Any) -> Candidate:
+            read.append(source_text)
+            return Candidate(
+                description="the forest of the notes",
+                changes={"model": "sklearn.ensemble.RandomForestClassifier"},
+                rationale="r",
+            )
+
+    monkeypatch.setattr(reconstructor_module, "Reconstructor", _Reconstructor)
+    captured = _stub_run_orchestrator(monkeypatch)
+    result = runner.invoke(
+        app,
+        [
+            *["run", "--data", str(data), "--target", "churn", "--metric", "f1", "--spec"],
+            *["--source", str(tmp_path / "notes.md"), "--baseline", "0.5"],
+            *["--memory", str(memory_db)],
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert read == ["we used a forest"]
+    assert captured["baseline_model"] == "sklearn.ensemble.RandomForestClassifier"
+    said = _plain(result.output)
+    assert "baseline from source (notes.md): the forest of the notes" in said
+    assert "your reported baseline 0.5000 differs from our re-measurement 0.7000" in said
+    (archived,) = tmp_path.glob("memory.*.bak.db")
+    assert archived.read_bytes() == _THE_RUN_BEFORE
+
+
+def test_the_help_says_source_and_baseline_need_spec() -> None:
+    text = _plain(runner.invoke(app, ["run", "--help"]).output)
+    assert "Your reported baseline score (sanity check). Needs --spec and --source." in text
+    assert "Needs --spec: a normal run does not read it." in text
 
 
 def test_run_rejects_unknown_metric(tmp_path: Path) -> None:

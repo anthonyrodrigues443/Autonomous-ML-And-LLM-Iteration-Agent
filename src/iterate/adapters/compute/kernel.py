@@ -15,12 +15,14 @@ import os
 import queue
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import dataclass, field
+import traceback
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from typing import IO, TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from iterate.adapters.compute import confine
 
@@ -33,6 +35,12 @@ _EPERM_PATH = re.compile(r"\[Errno 1\] Operation not permitted: '([^']+)'")
 # that arrives before the stopped cell goes idle, and the aborted cell comes back as a
 # success with no output, so the next cell silently does not run.
 INTERRUPT_SETTLE_SECONDS = 10.0
+# How long a started kernel is given to answer.
+START_SECONDS = 60.0
+# How long a message to it may wait to be handed over. A live kernel takes one at once.
+SEND_SECONDS = 5.0
+# ipykernel 7.4 writes this in the middle of every start, so it is never why one failed.
+_UNENCRYPTED = "Kernel is running over TCP without encryption"
 
 # Cells get none of the harness's own keys. A prompt kernel gets only its target's key.
 KERNEL_SECRETS = frozenset(
@@ -167,6 +175,15 @@ def _strip_ansi(text: str) -> str:
     return _ANSI.sub("", text)
 
 
+def _last_line(file: IO[bytes]) -> str:
+    """The last line of an open file that says anything of a failed start, or an empty
+    string. The process shares the file's position, so it is read without moving it."""
+    said = os.pread(file.fileno(), os.fstat(file.fileno()).st_size, 0)
+    lines = _strip_ansi(said.decode("utf-8", errors="replace")).splitlines()
+    told = (line.strip() for line in reversed(lines) if _UNENCRYPTED not in line)
+    return next((line for line in told if line), "")
+
+
 @dataclass(frozen=True)
 class Blocked:
     """A path a confined cell was refused outside its folder. ``program`` is set when
@@ -269,10 +286,13 @@ class LocalKernel:
         self._env = dict(env or {})
         self._confined: bool | None = None
         self._programs: frozenset[str] = frozenset()
+        self._process_env: dict[str, str] = {}
+        self._profile: str | None = None
         self._km: Any = None
         self._kc: Any = None
         self._tmp: tempfile.TemporaryDirectory[str] | None = None
         self._scratch: tempfile.TemporaryDirectory[str] | None = None
+        self._starts: tempfile.TemporaryDirectory[str] | None = None
         self._workdir: Path | None = None
 
     @property
@@ -286,8 +306,6 @@ class LocalKernel:
         self._confined = value
 
     def start(self, inputs: dict[str, bytes]) -> None:
-        from jupyter_client.manager import KernelManager
-
         self._tmp = tempfile.TemporaryDirectory(prefix="iterate-kernel-")
         self._workdir = Path(self._tmp.name)
         for name, content in inputs.items():
@@ -295,6 +313,9 @@ class LocalKernel:
         # torch_shm_manager binds a unix socket under TMPDIR, capped at 104 bytes.
         self._scratch = tempfile.TemporaryDirectory(prefix="itk-", dir="/tmp")
         scratch = Path(os.path.realpath(self._scratch.name))
+        # A confined cell can read in here and not write: the harness has no sandbox, and
+        # would write the next connection file through a link left in its place.
+        self._starts = tempfile.TemporaryDirectory(prefix="iterate-start-")
         env = {k: v for k, v in os.environ.items() if k != "OLDPWD" and not is_secret(k)}
         env |= self._env
         env |= {
@@ -311,24 +332,95 @@ class LocalKernel:
             # The sandbox lets a cell create inside the folder, never its parent.
             weights.mkdir(parents=True, exist_ok=True)
             env |= confine.weights_env(weights)
+        self._process_env = env
+        # Made once, before any cell runs: a cell can put a link where its folder was, and
+        # a profile made at a restart would open what the link points at.
+        self._profile = None
+        if self.confined:
+            self._programs = confine.installer_paths()
+            reads = (*self._confinement.reads, Path(self._starts.name))
+            self._profile = confine.profile(
+                self._workdir, scratch, replace(self._confinement, reads=reads)
+            )
+        try:
+            self._boot_or_retry()
+        except BaseException:
+            self.close()
+            raise
+
+    def _boot_or_retry(self) -> None:
+        try:
+            self._boot()
+        except RuntimeError:
+            # Another process can take a port between its pick and the kernel's bind.
+            self._boot()
+
+    def _boot(self) -> None:
+        """Start one kernel process and wait until it answers, or raise with its last line.
+
+        Every start has ports and a folder of its own: a killed kernel can still hold its
+        ports, and with no sandbox a cell can write over the file its kernel was started
+        from. That connection file is alone in there: the sandbox's rules are handed over
+        as text and the process's stderr goes to a file with no name, so no cell can change
+        the rules or put a link where the harness writes. Nothing goes to the terminal, and
+        what a cell prints comes back over the session."""
+        import zmq
+        from jupyter_client.manager import KernelManager
+
+        assert self._starts is not None
+        folder = Path(tempfile.mkdtemp(prefix="kernel-", dir=self._starts.name))
         # Pin the kernel to THIS interpreter. The registered "python3" kernelspec
         # can be a different environment, and `install()` pip-installs into
         # sys.executable.
-        km = KernelManager(kernel_name="python3")
-        km.connection_file = str(scratch / "kernel.json")
         argv = [sys.executable, "-m", "ipykernel_launcher", "-f", "{connection_file}"]
-        if self.confined:
-            self._programs = confine.installer_paths()
-            sandbox = scratch / "kernel.sb"
-            sandbox.write_text(confine.profile(self._workdir, scratch, self._confinement))
-            argv = [confine.SANDBOX_EXEC, "-f", str(sandbox), *argv]
-        if km.kernel_spec is not None:  # no python3 kernelspec at all: fall back to default
-            km.kernel_spec.argv = argv
-        km.start_kernel(cwd=str(self._workdir), env=env)
-        kc = km.client()
-        kc.start_channels()
-        kc.wait_for_ready(timeout=60)
-        self._km, self._kc = km, kc
+        if self._profile is not None:
+            # jupyter fills in any {word} of the command, and a path can hold one.
+            rules = self._profile.replace("{", "\\x7b")
+            argv = [confine.SANDBOX_EXEC, "-p", rules, *argv]
+        self._km = KernelManager(kernel_name="python3")
+        self._km.connection_file = str(folder / "kernel.json")
+        if self._km.kernel_spec is not None:  # no python3 kernelspec at all: fall back to default
+            self._km.kernel_spec.argv = argv
+        with tempfile.TemporaryFile() as stderr:
+            try:
+                self._km.start_kernel(
+                    cwd=str(self._workdir),
+                    env=self._process_env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=stderr,
+                )
+                self._kc = self._km.client()
+                # Nothing reads the heartbeat, and a stop that comes as its thread starts
+                # waits for that thread for ever.
+                self._kc.start_channels(hb=False)
+                # Where another program answers on a kernel's port, zmq gives the channel up
+                # and a send on it waits for ever, past the limit of the wait below.
+                for channel in (self._kc.shell_channel, self._kc.control_channel):
+                    channel.socket.setsockopt(zmq.SNDTIMEO, int(SEND_SECONDS * 1000))
+                self._kc.wait_for_ready(timeout=START_SECONDS)
+            except Exception as exc:
+                # Read before the stop, which can make a process that hangs say more.
+                last = self._hidden(CellResult("", _last_line(stderr))).stderr
+                with contextlib.suppress(Exception):
+                    self._stop()
+                why = f"the kernel did not start: {exc}"
+                raise RuntimeError(f"{why}. Its last line: {last}" if last else why) from exc
+
+    def _stop(self) -> None:
+        """End the kernel process and close the channels to it."""
+        km, kc = self._km, self._kc
+        self._km = self._kc = None
+        # A Ctrl-C can land while a socket is being made. Only the traceback holds that one
+        # then, and closing the others waits for it for ever.
+        stopped_by = sys.exc_info()[1]
+        if stopped_by is not None:
+            traceback.clear_frames(stopped_by.__traceback__)
+        try:
+            if kc is not None:
+                kc.stop_channels()
+        finally:
+            if km is not None:
+                km.shutdown_kernel(now=True)
 
     def run_cell(self, code: str, *, timeout: float) -> CellResult:
         if self._kc is None or self._km is None:
@@ -466,9 +558,8 @@ class LocalKernel:
     def restart(self) -> None:
         if self._km is None or self._kc is None:
             raise RuntimeError("kernel not started")
-        # restart_kernel reuses the launch argv and env, so the sandbox stays on.
-        self._km.restart_kernel(now=True)
-        self._kc.wait_for_ready(timeout=60)
+        self._stop()
+        self._boot_or_retry()
 
     def blocked(self, error: str | None) -> Blocked | None:
         if not self.confined or not error or self._workdir is None:
@@ -513,14 +604,14 @@ class LocalKernel:
         """No-op: a local kernel subprocess survives idle time indefinitely."""
 
     def close(self) -> None:
-        if self._kc is not None:
-            self._kc.stop_channels()
-        if self._km is not None:
-            self._km.shutdown_kernel(now=True)
-        for folder in (self._tmp, self._scratch):
+        # Ending a kernel whose start was stopped half way raises, and a caller closes in a
+        # `finally`: that error would take the place of the Ctrl-C.
+        with contextlib.suppress(Exception):
+            self._stop()
+        for folder in (self._tmp, self._scratch, self._starts):
             if folder is not None:
                 folder.cleanup()
-        self._km = self._kc = self._tmp = self._scratch = self._workdir = None
+        self._tmp = self._scratch = self._starts = self._workdir = None
 
 
 class E2BKernel:

@@ -115,22 +115,21 @@ def _near(expected: float) -> Any:
     return pytest.approx(expected, abs=1e-6)
 
 
-def _cents(value: float | None) -> float:
-    assert value is not None
-    return round(value, 4)
-
-
 # ─── the reduction, on the recorded replies ──────────────────────────────
 
 
-def test_the_four_shipped_rows_rebuild_to_the_cent_in_us_central1() -> None:
+def test_the_five_shipped_rows_are_what_a_refresh_builds_in_us_central1() -> None:
     built = _built()
     shipped = [h for h in prices.shipped().hosts if h.cloud == "gcp"]
 
-    assert len(shipped) == 4
+    assert len(shipped) == 5
     for row in shipped:
         live = built[row.name]
-        assert _cents(live.usd_per_hour) == row.usd_per_hour, row.name
+        assert live.usd_per_hour == row.usd_per_hour, row.name
+        assert live.source == row.source
+        assert live.note is not None
+        assert row.note is not None
+        assert row.note.startswith(live.note), row.name
         assert (live.kind, live.vcpu, live.memory_gb, live.vram_gb) == (
             row.kind,
             row.vcpu,
@@ -935,7 +934,7 @@ def test_with_no_key_refresh_reads_nothing_and_says_how_to_make_gcp_live(
     prices.refresh("gcp", "europe-west4", log=logged.append)
 
     assert logged[-1] == (
-        "gcp: shipped rows stand (4 machines, 2026-09-25), since no key is set; to read GCP "
+        "gcp: shipped rows stand (5 machines, 2026-12-22), since no key is set; to read GCP "
         "live, save a free Google key with `iterate setup` or set GCP_PRICING_API_KEY "
         "(--region europe-west4 does not apply; the shipped rows are us-central1)"
     )
@@ -959,13 +958,13 @@ def test_with_no_key_only_the_cache_of_the_region_asked_is_said_to_stand(
 
     elsewhere, here = [line for line in logged if line.startswith("gcp")]
     assert elsewhere.startswith(
-        "gcp: shipped rows stand (4 machines, 2026-09-25), since no key is set"
+        "gcp: shipped rows stand (5 machines, 2026-12-22), since no key is set"
     )
     assert elsewhere.endswith(
         "(--region europe-west4 does not apply; the shipped rows are us-central1)"
     )
     assert here.startswith(
-        f"gcp us-central1: the cache of {prices.today()} stands (4 machines), since no key is set"
+        f"gcp us-central1: the cache of {prices.today()} stands (5 machines), since no key is set"
     )
     assert prices.load(("gcp",), "europe-west4").sources["gcp"].kind == "shipped"
 
@@ -992,12 +991,12 @@ def test_prices_show_with_no_key_names_iterate_setup_and_with_one_names_the_refr
     keyed = runner.invoke(app, ["prices", "show"]).output
 
     assert (
-        "gcp us-central1: shipped rows (4 machines, 2026-09-25); to read GCP live, save a "
+        "gcp us-central1: shipped rows (5 machines, 2026-12-22); to read GCP live, save a "
         "free Google key with `iterate setup` or set GCP_PRICING_API_KEY, then run "
         "`iterate prices refresh --cloud gcp`"
     ) in none
     assert (
-        "gcp us-central1: shipped rows (4 machines, 2026-09-25); a key is set "
+        "gcp us-central1: shipped rows (5 machines, 2026-12-22); a key is set "
         "(GCP_PRICING_API_KEY), so run `iterate prices refresh --cloud gcp`"
     ) in keyed
 

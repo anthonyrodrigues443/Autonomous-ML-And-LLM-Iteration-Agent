@@ -96,6 +96,13 @@ iterate seals 240 of the 1,200 rows with a fixed seed. Each row is one run. Aske
 setting's score moved by up to 0.045 f1 on 100 training records, in a free replay of
 recorded runs, so a small gap between two rows can be noise.
 
+**Unless a line says otherwise, every f1 on this page is about the label `not ironic`.**
+With two labels iterate scores
+the one that sorts last, and does not say so in a run's output. The TweetEval benchmark
+scores `ironic`, and there the tuned prompts mostly do worse: re-scored from the stored
+answers on 2026-12-23, recall on `ironic` fell in 21 of the 22 v0.7 runs on record that
+had a winner (10 of them are on this page), and in 18 of the 22 f1 on `ironic` fell too.
+
 **Free, on gemma4:12b.** No API fees, and gemma4:12b was the model under test each
 time.
 
@@ -307,6 +314,7 @@ models it left out are in its `left out by the screen` lines.
 | left out by the serving budget | nothing: it has no budget | before any probe, three Claude Fable models, five Claude Opus models, gpt-5.5, gpt-5.6-sol and three astra models, each over $100 even at its fewest tokens; at the screen, gpt-5.4 ($527.21), gpt-5.6-terra ($421.76), gpt-5.2 ($415.03), gpt-6-sol ($395.48), gpt-5.1 ($339.38), gpt-6.1-terra ($197.74) and gpt-5.4-mini ($158.16); in the settings search, gpt-5.6-luna at effort xhigh ($101.88) and gpt-5.4-nano at effort high ($101.12) |
 | the starting prompt on the holdout | f1 0.7984 | f1 0.7866 |
 | the one tuned prompt on the holdout | f1 0.8116 | f1 0.7740, so the starting prompt stays |
+| the best prompt's f1 on the label `ironic` | 0.7451, down from the start's 0.7845 | 0.7884, the starting prompt |
 | serves for, a month at 1,000 requests an hour | $476.68, the tuned prompt | $77.86, the starting prompt |
 | tuning spend | $2.21 of $3 | $0.308 of $3, on run U1's answers |
 
@@ -317,8 +325,9 @@ its starting prompt's, from the training records the settings search asked.
 
 **What the pair shows, and what it does not.** The serving budget changed the model the
 run picked: gpt-6-sol became gpt-5.6-luna, which scored lower on the holdout and costs
-less a month to serve. Tuning helped in one run and not in the other: 0.0132 f1 up on
-gpt-6-sol, and 0.0126 down on gpt-5.6-luna, where the starting prompt stayed. The pair
+less a month to serve. On `not ironic`, tuning helped in one run and not in the other:
+0.0132 f1 up on gpt-6-sol, where `ironic` fell by 0.0394, and 0.0126 down on gpt-5.6-luna,
+where the starting prompt stayed. The pair
 is one run a side, on 1,200 tweets judged on 240, on one night, so it is not a
 benchmark, and it cannot split that score gap between the budget and chance. Run U2
 read U1's answers, so the screen scores they share are the same answers asked once, not

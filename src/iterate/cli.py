@@ -2,10 +2,10 @@
 
 `iterate version` / `iterate config` / `iterate setup` / `iterate run`. The `run`
 command wires the agent end-to-end: load data → build target → build LLM client →
-reconstruct baseline from `--source` if given → loop via the Orchestrator → render
-a summary. By default the agent WRITES model code (`--code`) and runs it locally
-(`--compute local`); `iterate setup` saves a user's preferred defaults so they
-don't repeat flags.
+reconstruct baseline from `--source` if given (`--spec` only) → loop via the
+Orchestrator → render a summary. By default the agent WRITES model code (`--code`)
+and runs it locally (`--compute local`); `iterate setup` saves a user's preferred
+defaults so they don't repeat flags.
 """
 
 from __future__ import annotations
@@ -1433,12 +1433,15 @@ def run(
         "A proven leak stops that experiment banking as the run's best.",
     ),
     baseline: float | None = typer.Option(
-        None, "--baseline", help="Your reported baseline score (sanity check; requires --source)."
+        None,
+        "--baseline",
+        help="Your reported baseline score (sanity check). Needs --spec and --source.",
     ),
     source: Path | None = typer.Option(
         None,
         "--source",
-        help="md / txt / .py / .ipynb describing the user's approach (read as TEXT, never executed).",
+        help="md / txt / .py / .ipynb describing the user's approach (read as TEXT, never "
+        "executed). Needs --spec: a normal run does not read it.",
         exists=True,
         dir_okay=False,
     ),
@@ -1570,6 +1573,13 @@ def run(
     ),
 ) -> None:
     """Run the agent on a table, an LLM prompt or a folder of images."""
+    # Needs only the flags, so it comes before a saved install or the setup can run.
+    if code and (source is not None or baseline is not None):
+        raise typer.BadParameter(
+            "--source and --baseline work only with --spec (one table, passed with --data): a "
+            "normal run writes its own code from the data and does not read a --source file. "
+            "Drop them, or add --spec. --fresh starts a new run memory"
+        )
     # An install saved by the last run may move numpy, pandas or scikit-learn, which
     # this process must not have loaded yet.
     _install_saved_packages(install=install, compute=compute)
@@ -8960,6 +8970,21 @@ def _stdin_owns_tty() -> bool:
         return False
 
 
+def _not_a_short_retry(record: logging.LogRecord) -> bool:
+    """False for the openai library's line about a call it asks again in under five
+    seconds. The line stays after a timeout and before a longer wait: it is the only sign
+    on screen that the provider keeps the run waiting."""
+    if not str(record.msg).startswith("Retrying request"):
+        return True
+    # Logged inside the library's except block, so the failed call's error is at hand. Read
+    # by name: a timeout is httpx's in 2.x and httpx2's in 3.x.
+    if "Timeout" in type(sys.exc_info()[1]).__name__:
+        return True
+    # The seconds are the one float: 2.x logs the address before them, 3.x two counts after.
+    seconds = [arg for arg in record.args or () if isinstance(arg, float)]
+    return not seconds or seconds[0] >= 5
+
+
 def _configure_logging(handler: logging.Handler | None = None) -> None:
     """Stream orchestrator INFO logs to the console via rich, once — or into
     ``handler`` (the TUI's log pane) when one is given."""
@@ -8979,8 +9004,10 @@ def _configure_logging(handler: logging.Handler | None = None) -> None:
         )
     # Third-party HTTP chatter (one line per LLM call, plus e2b keepalive/execute
     # pairs around every cell) drowns the run's own progress; keep it debug-only.
-    for name in ("httpx", "httpcore", "e2b"):
+    # Newer openai and anthropic libraries log under the two names that end in 2.
+    for name in ("httpx", "httpcore", "httpx2", "httpcore2", "e2b"):
         logging.getLogger(name).setLevel(logging.WARNING)
+    logging.getLogger("openai._base_client").addFilter(_not_a_short_retry)
 
 
 def _read_source(path: Path) -> str:

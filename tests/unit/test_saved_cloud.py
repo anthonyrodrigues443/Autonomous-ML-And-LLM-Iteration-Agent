@@ -942,7 +942,7 @@ def test_a_refresh_names_a_region_from_the_flag_apart_from_the_saved_cloud(
 
 
 GCP_SHIPPED = (
-    "gcp: shipped rows stand (4 machines, 2026-09-25), since no key is set; to read GCP "
+    "gcp: shipped rows stand (5 machines, 2026-12-22), since no key is set; to read GCP "
     "live, save a free Google key with `iterate setup` or set GCP_PRICING_API_KEY"
 )
 

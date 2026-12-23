@@ -160,6 +160,9 @@ def test_every_form_reaches_the_loop_on_the_vision_target(
         (["--compute", "e2b"], "Pass --compute local"),
         (["--task", "say what it shows"], "Drop --task"),
         (["--spec"], "Drop --spec"),
+        (["--source", __file__], "--source and --baseline work only with --spec"),
+        (["--baseline", "0.7"], "--source and --baseline work only with --spec"),
+        (["--source", __file__, "--baseline", "0.7"], "Drop them, or add --spec"),
     ],
 )
 def test_a_flag_an_image_run_cannot_take_is_refused_before_anything_is_written(

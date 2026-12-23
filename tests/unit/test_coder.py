@@ -19,10 +19,15 @@ from iterate.adapters.compute.deps import Plan, Route
 from iterate.adapters.compute.kernel import Blocked, CellResult, LocalKernel
 from iterate.adapters.data.tabular import load_csv
 from iterate.core import codegen
+from iterate.core.agent_loop import run_supervised
 from iterate.core.coder import CodingAgent
+from iterate.core.memory import InMemoryMemory
 from iterate.core.prompt_runtime import TUNING_RUN_ENV
+from iterate.core.supervisor import SupervisorDecision
+from iterate.core.terminator import MaxIterations
 from iterate.prompts import PROMPTS
 from iterate.schemas.llm import ChatResponse, Message, ToolCall
+from iterate.targets.model import ModelTarget
 from tests.unit.prompt_fixtures import (
     InProcessKernel,
     TargetUnderTest,
@@ -1094,6 +1099,47 @@ def test_a_broken_inspection_costs_the_run_nothing(tmp_path: Path) -> None:
     agent = CodingAgent(_FakeLLM([]), _DeadKernel([]), metric="f1")  # type: ignore[arg-type]
 
     assert agent.inspect(dataset=ds) == ""
+
+
+def test_an_inspection_whose_kernel_does_not_start_costs_the_look_and_not_the_run(
+    tmp_path: Path,
+) -> None:
+    """The real loop: an experiment, the look its supervisor asked for, an experiment."""
+
+    class _Stillborn(_FakeKernel):
+        def start(self, inputs: dict[str, bytes]) -> None:
+            raise RuntimeError("the kernel did not start")
+
+    class _Curious:
+        def decide(self, **kwargs: object) -> SupervisorDecision:
+            return SupervisorDecision(False, "a", "try a", want_inspect=True)
+
+    ds = _dataset(tmp_path)
+    kernels = iter(
+        [
+            _FakeKernel([], predictions=b"0\n" * ds.n_test),
+            _Stillborn([]),
+            _FakeKernel([], predictions=b"1\n" * ds.n_test),
+        ]
+    )
+
+    def make_coder() -> CodingAgent:
+        fake = _FakeLLM([_run("print(1)"), _finish(), _finish()])
+        return CodingAgent(fake, next(kernels), metric="f1", max_cells=4)  # type: ignore[arg-type]
+
+    run = run_supervised(
+        target=ModelTarget(ds, metric="f1"),
+        dataset=ds,
+        supervisor=_Curious(),  # type: ignore[arg-type]
+        make_coder=make_coder,
+        terminator=MaxIterations(2),
+        memory=InMemoryMemory(),
+        data_summary="d",
+    )
+
+    assert run.stopped_because == "max_iterations"
+    assert [experiment.result.succeeded for experiment in run.history] == [True, True]
+    assert next(kernels, None) is None
 
 
 # ─── a confined cell refused something (Sprint 4 Day 5) ───────────────────────

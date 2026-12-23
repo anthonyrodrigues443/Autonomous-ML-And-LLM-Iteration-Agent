@@ -1,0 +1,57 @@
+# The boxes that pay for a share of their CPU, and what running past it does, as the clouds' own pages give it, read 2026-12-23:
+#   https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/burstable-credits-baseline-concepts.html (every T box, and which ones AWS bills by default)
+#   https://aws.amazon.com/ec2/pricing/on-demand/ (what AWS bills on Linux, the same in every region)
+#   https://cloud.google.com/compute/docs/general-purpose-machines (the shared-core E2 boxes)
+#   https://learn.microsoft.com/en-us/azure/virtual-machines/sizes/general-purpose/bv1-series (the first B series)
+# share is of the whole box, all its vCPUs together.
+# usd_per_vcpu_hour is what the cloud bills for CPU time past the share. Blank: the box is slowed to its share instead.
+cloud,name,share,usd_per_vcpu_hour
+aws,t9g.nano,0.05,0.05
+aws,t9g.micro,0.10,0.05
+aws,t9g.small,0.20,0.05
+aws,t9g.medium,0.20,0.05
+aws,t8i.nano,0.05,0.06
+aws,t8i.micro,0.10,0.06
+aws,t8i.small,0.20,0.06
+aws,t8i.medium,0.20,0.06
+aws,t4g.nano,0.05,0.04
+aws,t4g.micro,0.10,0.04
+aws,t4g.small,0.20,0.04
+aws,t4g.medium,0.20,0.04
+aws,t4g.large,0.30,0.04
+aws,t4g.xlarge,0.40,0.04
+aws,t4g.2xlarge,0.40,0.04
+aws,t3a.nano,0.05,0.05
+aws,t3a.micro,0.10,0.05
+aws,t3a.small,0.20,0.05
+aws,t3a.medium,0.20,0.05
+aws,t3a.large,0.30,0.05
+aws,t3a.xlarge,0.40,0.05
+aws,t3a.2xlarge,0.40,0.05
+aws,t3.nano,0.05,0.05
+aws,t3.micro,0.10,0.05
+aws,t3.small,0.20,0.05
+aws,t3.medium,0.20,0.05
+aws,t3.large,0.30,0.05
+aws,t3.xlarge,0.40,0.05
+aws,t3.2xlarge,0.40,0.05
+aws,t2.nano,0.05,
+aws,t2.micro,0.10,
+aws,t2.small,0.20,
+aws,t2.medium,0.20,
+aws,t2.large,0.30,
+aws,t2.xlarge,0.225,
+aws,t2.2xlarge,0.17,
+gcp,e2-micro,0.125,
+gcp,e2-small,0.25,
+gcp,e2-medium,0.50,
+azure,B1ls,0.05,
+azure,B1s,0.10,
+azure,B1ms,0.20,
+azure,B2s,0.20,
+azure,B2ms,0.30,
+azure,B4ms,0.225,
+azure,B8ms,0.17,
+azure,B12ms,0.17,
+azure,B16ms,0.17,
+azure,B20ms,0.17,

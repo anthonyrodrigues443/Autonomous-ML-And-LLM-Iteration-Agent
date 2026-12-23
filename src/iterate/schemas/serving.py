@@ -219,6 +219,13 @@ class HostCost(BaseModel):
     instances: int = Field(default=1, ge=1)
     capacity_per_hour: int | None = Field(default=None, ge=1)
     usd_per_month: float = Field(ge=0.0)
+    # Of `usd_per_month`, what the cloud bills for CPU past the box's share.
+    extra_usd_per_month: float | None = Field(default=None, ge=0.0)
+
+    @property
+    def label(self) -> str:
+        """The machine, with how many of it when one is not enough."""
+        return self.host.label + (f" x{self.instances}" if self.instances > 1 else "")
 
 
 class ServingProfile(BaseModel):
@@ -259,18 +266,17 @@ class ServingProfile(BaseModel):
         if self.chosen is None:
             return [f"serving: not priced: {self.unpriced_because}"]
         chosen = self.chosen
-        where = chosen.host.label + (f" x{chosen.instances}" if chosen.instances > 1 else "")
         if chosen.capacity_per_hour is None and chosen.host.kind != "api":
             # One box, and whether it keeps up with the rate is not claimed.
             lines = [
-                f"serving: about ${chosen.usd_per_month:,.2f} a month for one {where} "
+                f"serving: about ${chosen.usd_per_month:,.2f} a month for one {chosen.label} "
                 f"(whether it serves {self.requests_per_hour:,} requests an hour is not "
                 f"estimated), prices: {self.prices_as_of}"
             ]
         else:
             lines = [
                 f"serving: about ${chosen.usd_per_month:,.2f} a month at "
-                f"{self.requests_per_hour:,} requests an hour on {where}, "
+                f"{self.requests_per_hour:,} requests an hour on {chosen.label}, "
                 f"{self.budget_clause()}prices: {self.prices_as_of}"
             ]
         lines.extend(f"  basis: {line}" for line in self.basis)
@@ -278,7 +284,7 @@ class ServingProfile(BaseModel):
         if others:
             lines.append(
                 "  also: "
-                + ", ".join(f"{cost.host.label} ${cost.usd_per_month:,.2f}" for cost in others)
+                + ", ".join(f"{cost.label} ${cost.usd_per_month:,.2f}" for cost in others)
             )
         return lines
 

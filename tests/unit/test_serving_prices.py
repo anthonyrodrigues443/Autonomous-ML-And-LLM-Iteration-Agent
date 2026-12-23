@@ -37,6 +37,30 @@ def test_each_cloud_has_a_cpu_box_and_a_gpu_box() -> None:
         assert any(h.cloud == cloud for h in table.machines("gpu")), cloud
 
 
+def test_each_cloud_ships_a_box_with_all_of_its_cpu() -> None:
+    """With no list fetched, a busy service still has a box that can run flat out."""
+    whole: dict[str, tuple[str, float]] = {}
+    for host in sorted(prices.shipped().machines("cpu"), key=lambda h: h.usd_per_hour or 0.0):
+        if (host.cloud, host.name) not in prices.burst_shares():
+            whole.setdefault(host.cloud, (host.name, round((host.usd_per_hour or 0.0) * 730, 2)))
+
+    assert whole == {
+        "aws": ("c6g.medium", 24.82),
+        "gcp": ("e2-highcpu-2", 36.11),
+        "azure": ("D2pls_v6", 45.26),
+    }
+
+
+def test_every_shipped_row_was_read_from_the_clouds_own_list() -> None:
+    own = {
+        "aws": prices.AWS_CSV_URL.format(region="us-east-1"),
+        "gcp": prices.GCP_SKUS_URL,
+        "azure": prices.AZURE_API_URL,
+    }
+
+    assert all(host.source == own[host.cloud] for host in prices.shipped().hosts)
+
+
 def test_a_gpu_rate_is_only_claimed_where_a_plain_torch_number_was_published() -> None:
     table = prices.shipped()
     rated = {h.name for h in table.machines("gpu") if h.resnet50_224_ms is not None}
@@ -81,10 +105,10 @@ def test_a_shipped_price_is_dated_by_the_day_its_own_rows_were_read() -> None:
     as new as that."""
     table = prices.shipped()
 
-    assert table.read_on("aws") == "2026-09-25"
+    assert table.read_on("aws") == "2026-12-22"
     assert (
         table.provenance()
-        == "aws shipped 2026-09-25, azure shipped 2026-09-25, gcp shipped 2026-09-25"
+        == "aws shipped 2026-12-22, azure shipped 2026-12-23, gcp shipped 2026-12-22"
     )
 
 
