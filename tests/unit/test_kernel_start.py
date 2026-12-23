@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 import pytest
 import zmq
 from jupyter_client.blocking import BlockingKernelClient
+from jupyter_client.channels import HBChannel
 from jupyter_client.connect import LocalPortCache
 from jupyter_client.provisioning import local_provisioner
 
@@ -357,6 +358,27 @@ def test_a_start_stopped_by_hand_as_a_socket_is_made_still_ends(
         add(self, socket)
 
     monkeypatch.setattr(zmq.Context, "_add_socket", stopped)
+    assert isinstance(_ends(lambda: LocalKernel().start({})), KeyboardInterrupt)
+    assert _running(launches) == [False]
+    assert launches[0].left() == []
+
+
+def test_a_start_stopped_by_hand_as_the_channels_open_still_ends(
+    launches: list[_Launch], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """jupyter's heartbeat thread goes on for ever if it is told to stop before it runs."""
+    beat, open_channels = HBChannel._create_socket, BlockingKernelClient.start_channels
+
+    def late(self: HBChannel) -> None:
+        time.sleep(0.5)
+        beat(self)
+
+    def stopped(self: BlockingKernelClient, **which: bool) -> None:
+        open_channels(self, **which)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(HBChannel, "_create_socket", late)
+    monkeypatch.setattr(BlockingKernelClient, "start_channels", stopped)
     assert isinstance(_ends(lambda: LocalKernel().start({})), KeyboardInterrupt)
     assert _running(launches) == [False]
     assert launches[0].left() == []

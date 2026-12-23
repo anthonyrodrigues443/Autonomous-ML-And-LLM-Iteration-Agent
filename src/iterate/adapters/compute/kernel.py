@@ -390,7 +390,9 @@ class LocalKernel:
                     stderr=stderr,
                 )
                 self._kc = self._km.client()
-                self._kc.start_channels()
+                # Nothing reads the heartbeat, and a stop that comes as its thread starts
+                # waits for that thread for ever.
+                self._kc.start_channels(hb=False)
                 # Where another program answers on a kernel's port, zmq gives the channel up
                 # and a send on it waits for ever, past the limit of the wait below.
                 for channel in (self._kc.shell_channel, self._kc.control_channel):
