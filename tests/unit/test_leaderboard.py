@@ -765,19 +765,32 @@ def test_two_labels_never_read_the_same_on_the_screen(
     }
 
 
+@pytest.mark.parametrize(
+    ("unlisted", "label", "in_the_head", "in_the_table"),
+    [
+        ("Shoes", "Shoes ", "'Shoes·'", "'Shoes·'"),
+        # A name cut short still ends in the space.
+        ("customer service", "customer service ", "'cus…service·'", "'customer·service·'"),
+        # One that only starts the same is no twin, so the first words stay.
+        ("customer very unhappy", "customer very happy", "customer very…", "customer very happy"),
+    ],
+    ids=["short", "cut in the head", "the same start"],
+)
 def test_a_label_whose_twin_is_not_listed_is_still_told_from_it(
+    unlisted: str,
+    label: str,
+    in_the_head: str,
+    in_the_table: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Only the ten weakest of thirteen are listed: 'Shoes ' is one of them and 'Shoes' is
     not. And a main score about 'Shoes ' has no column about 'Shoes' beside it."""
-    truth = [*(f"kind {i:02}" for i in range(11)), "Shoes", "Shoes "] * 4
-    said = [v if v == "Shoes" or i % 3 else "kind 00" for i, v in enumerate(truth)]
-    for metric, head in (("f1_macro", None), ("f1 of Shoes ", "'Shoes·'")):
+    truth = [*(f"kind {i:02}" for i in range(11)), unlisted, label] * 4
+    said = [v if v == unlisted or i % 3 else "kind 00" for i, v in enumerate(truth)]
+    for metric, head in (("f1_macro", None), (f"f1 of {label}", in_the_head)):
         result = _run(*(_scored(_dataset(truth), said, metric) for _ in range(2)))
         screen = _screen(monkeypatch, result, _board(result, _dataset(truth), metric))
-        rows = _by_label(screen)
-        assert "'Shoes·'" in rows
-        assert not {"Shoes", "'Shoes'"} & set(rows)
+        assert [name for name in _by_label(screen) if "kind" not in name] == [in_the_table]
         assert head is None or any(head in name for name in _scores(screen)["base"])
 
 

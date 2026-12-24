@@ -39,6 +39,15 @@ _HEADER = (
 
 _ABOVE = ("version", "kind", "score")
 
+# Every key a version can have: how the file is known again when a run is given it back.
+VERSION_KEYS = frozenset(
+    {
+        *("version", "kind", "score", "metrics", "by_label_shows", "by_label", "changed"),
+        *("system", "user_template", "pair", "records", "serving", "rejected", "over_budget"),
+        *("duplicate_of", "best"),
+    }
+)
+
 
 class _Line(dict[str, Any]):
     """A mapping that dumps on one line, so a version's scores stay short."""
@@ -329,4 +338,4 @@ def write(run_dir: Path, **kwargs: Any) -> Path:
     return path
 
 
-__all__ = ["PROMPTS_YAML", "build", "write"]
+__all__ = ["PROMPTS_YAML", "VERSION_KEYS", "build", "write"]

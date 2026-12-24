@@ -423,6 +423,29 @@ def test_numbered_class_folders_with_a_number_metric_are_read_as_numbers_before_
     result = runner.invoke(app, argv)
     assert result.exit_code == 0, result.output
     assert calls[0]["dataset"].task == "regression"
+    assert (
+        "--metric rmse reads the labels as regression, where the link read them as classification"
+    ) in _plain(result.output)
+
+
+def test_an_average_over_the_labels_is_not_about_the_one_training_lacks(
+    tmp_path: Path, calls: list[dict[str, Any]]
+) -> None:
+    fit = tmp_path / "fit"
+    for k, name in enumerate(CLASSES[:2]):
+        for i in range(5):
+            png(fit / name / f"{name}_{i}.png", i, klass=k)
+    held = _held_folder(tmp_path / "held", CLASSES[1:])
+    flags = ["--train", str(fit), "--holdout", str(held), "--metric", "f1", "--yes"]
+
+    one = runner.invoke(app, ["run", *flags])
+    assert one.exit_code == 2, one.output
+    assert f"no training rows hold '{CLASSES[2]}'" in _plain(one.output)
+    assert calls == []
+
+    every = runner.invoke(app, ["run", *flags, "--average", "macro"])
+    assert every.exit_code == 0, every.output
+    assert calls[0]["target"]._metric == "f1_macro"
 
 
 def test_a_holdout_class_training_lacks_is_logged_once(
@@ -845,6 +868,32 @@ def test_a_fit_winner_whose_file_never_arrived_says_so(
         "no network was saved: the winning try left no network file; "
         f"{tmp_path / 'dot' / 'runs' / 'r1' / 'best.json'} holds the code that built it"
     ) in " ".join(_plain(result.output).split())
+
+
+@pytest.mark.parametrize(
+    ("recipe", "why"),
+    [
+        (
+            {"model": "timm-vit", "epochs": 4, "val": 0.9},
+            "the winner is the agent's own network, which this version does not save",
+        ),
+        (None, "the winning try left no network file"),
+    ],
+    ids=["its own network", "no file"],
+)
+def test_no_file_holds_the_code_of_a_network_when_best_json_is_not_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recipe: dict[str, Any] | None, why: str
+) -> None:
+    (tmp_path / "taken").write_text("a file")
+    output = ("--output", str(tmp_path / "taken" / "model.pt"))
+    result, _ = _run_with_a_winner(
+        tmp_path, monkeypatch, network=None, recipe=recipe, extra=output
+    )
+    assert result.exit_code == 1, result.output
+    said = " ".join(_plain(result.output).split())
+    assert "best.json was not written: [Errno" in said
+    assert f"no network was saved: {why}" in said
+    assert "holds the code" not in said
 
 
 def test_a_network_the_winners_recipe_json_vouches_for_is_delivered(

@@ -273,14 +273,17 @@ def _cut(text: str, most: int) -> str:
 def _apart(labels: Iterable[str], most: int, every: Iterable[str]) -> dict[str, str]:
     """Each label in this many columns, as a name no other label here can be read as, nor
     one of ``every``, the labels a table has no room for, that differs only in its spaces."""
-    whole = {label: " ".join(label.split()) for label in labels}
-    same = {
-        text for text, n in Counter(" ".join(v.split()) for v in {*whole, *every}).items() if n > 1
-    }
+    listed = list(labels)
+    whole = {label: " ".join(label.split()) for label in {*listed, *every}}
+    same = {text for text, n in Counter(whole.values()).items() if n > 1}
     # Labels that differ only in their spaces, or hold nothing else: 'yes' and 'yes·'.
-    whole = {k: repr(k).replace(" ", "·") if v in {"", *same} else v for k, v in whole.items()}
+    whole = {
+        k: repr(k).replace(" ", "·") if v in {"", *same} else v
+        for k, v in whole.items()
+        if k in listed or v in same
+    }
     texts = set(whole.values())
-    return {label: _name(text, texts - {text}, most) for label, text in whole.items()}
+    return {label: _name(whole[label], texts - {whole[label]}, most) for label in listed}
 
 
 def _name(text: str, others: set[str], most: int) -> str:

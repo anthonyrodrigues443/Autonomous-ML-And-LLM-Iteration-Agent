@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import re
+import textwrap
 from typing import TYPE_CHECKING
 
 import pytest
@@ -11,6 +13,7 @@ import typer
 from iterate.adapters.data.tabular import load_csv
 from iterate.cli import _build_prompt_target, _read_starting_prompt
 from iterate.schemas.llm import ChatResponse, ToolCall
+from tests.unit import test_leaderboard as scored
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -208,14 +211,34 @@ def test_a_cut_down_prompts_yaml_starts_from_the_version_marked_best(
     assert line == f"starting from {said}the version kept.yaml marks best"
 
 
-def test_a_best_version_with_no_system_text_starts_from_its_template(tmp_path: Path) -> None:
-    """A session may submit such a prompt, so the file is the run's own, unedited."""
+def test_a_line_you_added_to_a_version_does_not_hide_it(tmp_path: Path) -> None:
+    mine = "- {version: v1, best: true, system: Judge it., note: the one I like}"
     path = tmp_path / "prompts.yaml"
-    path.write_text("versions:\n- {version: v1, best: true, system: '', user_template: 'Is {x}?'}")
+    path.write_text(f"model_under_test: m\nversions:\n{mine}", encoding="utf-8")
+    assert _read_starting_prompt(path).system == "Judge it."
+
+    path.write_text(mine.replace("system:", "user_template: '{input}', system:"), encoding="utf-8")
+    assert _read_starting_prompt(path).system == "Judge it."
+
+
+@pytest.mark.parametrize(
+    ("version", "held"),
+    [
+        # A session may submit such a prompt, so this is the run's own, unedited.
+        ("{version: v1, best: true, system: '', user_template: 'Is {x}?'}", ("", "Is {x}?")),
+        ("{best: true, system: Judge it.}", ("Judge it.", "{input}")),
+    ],
+    ids=["no system text", "only its system text"],
+)
+def test_a_best_version_with_one_of_its_two_texts_starts_from_it(
+    tmp_path: Path, version: str, held: tuple[str, str]
+) -> None:
+    path = tmp_path / "prompts.yaml"
+    path.write_text(f"versions:\n- {version}", encoding="utf-8")
 
     prompt = _read_starting_prompt(path)
 
-    assert (prompt.system, prompt.user_template) == ("", "Is {x}?")
+    assert (prompt.system, prompt.user_template) == held
 
 
 @pytest.mark.parametrize(
@@ -238,11 +261,18 @@ def test_a_best_version_with_no_system_text_starts_from_its_template(tmp_path: P
             "{} marks no version best; write `best: true` in the one to start from, in place of any `best: false`",
         ),
         (
+            "versions:\n- {version: v1, score: 0.61, user_template: 'Is {x}?'}",
+            "{} marks no version best; write `best: true` in the one to start from, in place of any `best: false`",
+        ),
+        (
             "versions:\n- {version: v1, best: true}",
             "the version {} marks best holds no prompt; pass one prompt instead",
         ),
     ],
-    ids=["no versions", "none marked", "one copied out", "one without its name", "no prompt in it"],
+    ids=[
+        *["no versions", "none marked", "one copied out", "one without its name"],
+        *["one without its system text", "no prompt in it"],
+    ],
 )
 def test_a_prompts_yaml_with_nothing_to_start_from_is_never_sent_as_text(
     tmp_path: Path, text: str, why: str
@@ -263,10 +293,17 @@ def test_a_prompts_yaml_with_nothing_to_start_from_is_never_sent_as_text(
         "versions: tweets from 2020 on\nanswer: ironic or not ironic",
         "- question: Which is a mammal?\n  options: A crow, B bat\n  best: B",
         "- system: billing\n  version: 2024.1\n  rule: a refund takes five days",
+        "- system: Windows\n  version: v7\n  answer: not supported",
+        "- reply: Sure, I can help.\n  best: yes\n- reply: No.\n  best: no",
+        "- system: payments\n  score: 0.93\n  message: card declined\n  label: real",
+        "rule: Say which release a bug is from.\nversions:\n- 1.0 is from 2020\n- 2.0 is newer",
+        "rule: Say which release a bug is from.\nversions:\n- name: v1\n  year: 2020",
     ],
     ids=[
         *["a list of lines", "a list of messages", "a line named versions"],
-        *["worked examples", "rules about a system"],
+        *["worked examples", "rules about a system", "a system with a version"],
+        *["examples marked best", "examples with a score", "a list of versions"],
+        *["versions with a name"],
     ],
 )
 def test_a_prompt_that_only_looks_like_yaml_is_read_as_text(tmp_path: Path, text: str) -> None:
@@ -276,24 +313,41 @@ def test_a_prompt_that_only_looks_like_yaml_is_read_as_text(tmp_path: Path, text
 
 
 _COPIED = "version: v1\n  score: 0.6545\n  changed: Say it.\n  system: |-\n    Judge it.\n"
+_NUMBERS = "metrics: {rmse: 9.6412, mae: 4.0678, mse: 92.9522, r2: 0.8864}"
 
 
 @pytest.mark.parametrize("name", ["mine.txt", "mine.md", "mine"])
 @pytest.mark.parametrize(
-    "text",
+    ("text", "line"),
     [
-        f"- {_COPIED}",
+        (f"- {_COPIED}", 2),
         # Copied from after the dash, which no longer reads as yaml.
-        _COPIED,
-        _COPIED.replace("\n  ", "\n"),
-        f"- {_COPIED}".replace("version: v1\n  ", ""),
-        f"best_score_on_full_holdout: 0.7\nversions:\n- {_COPIED}  best: true\n",
-        f"Mine:\n```yaml\n- {_COPIED}```\n",
+        (_COPIED, 2),
+        (_COPIED.replace("\n  ", "\n"), 2),
+        (f"- {_COPIED}".replace("version: v1\n  ", ""), 1),
+        (f"best_score_on_full_holdout: 0.7\nversions:\n- {_COPIED}  best: true\n", 4),
+        (f"Mine:\n```yaml\n- {_COPIED}```\n", 4),
+        (f"- {_COPIED}".replace("0.6545", "9.64117377017273"), 2),
+        (f"- {_COPIED}".replace("0.6545", "-0.25"), 2),
+        (f"- {_COPIED}".replace("0.6545", "1.0e-05"), 2),
+        (f"- {_COPIED}".replace("score: 0.6545", _NUMBERS), 2),
+        (
+            f"- {_COPIED}".replace(
+                "score: 0.6545", "by_label:\n    ham: {records: 40, precision: 0.9}"
+            ),
+            2,
+        ),
+        ("score: 0.6545\nuser_template: |\n  Judge {input}.\n", 1),
+        (textwrap.indent(f"- {_COPIED}", "> "), 2),
     ],
-    ids=["whole", "without its dash", "moved left", "without its name", "all of it", "in a fence"],
+    ids=[
+        *["whole", "without its dash", "moved left", "without its name", "all of it"],
+        *["in a fence", "over one", "under zero", "tiny", "only its metrics"],
+        *["only its labels", "only its template", "as a quote"],
+    ],
 )
 def test_a_version_copied_into_a_text_file_never_shows_the_model_its_score(
-    tmp_path: Path, name: str, text: str
+    tmp_path: Path, name: str, text: str, line: int
 ) -> None:
     path = tmp_path / name
     path.write_text(text, encoding="utf-8")
@@ -301,9 +355,60 @@ def test_a_version_copied_into_a_text_file_never_shows_the_model_its_score(
     with pytest.raises(typer.BadParameter) as refused:
         _read_starting_prompt(path)
     assert str(refused.value.message) == (
-        f"{path} holds an earlier run's scores, and the model must not read them; pass that "
-        "run's prompts.yaml, or the prompt's own text without the lines around it"
+        f"{path} holds an earlier run's scores (line {line}), and the model must not read them; "
+        "pass that run's prompts.yaml, or the prompt's own text without the lines around it. If "
+        f"line {line} is part of your prompt, put the prompt in a .yaml file, indented under "
+        "`system: |`"
     )
+
+
+@pytest.mark.parametrize(
+    ("labels", "metric"),
+    [
+        ([f"Clothing, Shoes & Jewelry > {who}" for who in ("Men", "Women")] * 10, "f1 of {}"),
+        ([f"intent {i}" for i in range(13)], "f1_macro"),
+    ],
+    ids=["long names", "too many to list"],
+)
+def test_no_line_of_a_copied_versions_scores_gets_through_alone(
+    tmp_path: Path, labels: list[str], metric: str
+) -> None:
+    """The refusal names one line, so that line alone may be what somebody deletes."""
+    truth = labels * 2
+    dataset, metric = scored._dataset(truth), metric.format(truth[0])
+    tries = [
+        scored._scored(dataset, scored._noisy(truth, seed), metric, prompt=True)
+        for seed in range(3)
+    ]
+    result = scored._run(*tries, best=2)
+    result.history[1].candidate.changes["switch"] = {"outcome": "switched"}
+    board = scored._board(result, dataset, metric, prompt=True)
+    written = scored._prompts_yaml(result, board)
+    copied = written[written.index("- version: v2") :].splitlines()
+    scores = [i for i, line in enumerate(copied) if re.search(r"by_label:|\d\.\d", line)]
+    assert len(scores) > 6
+    path = tmp_path / "mine.txt"
+
+    for kept in scores:
+        for whole in (True, False):
+            text = [line for i, line in enumerate(copied) if i == kept or i not in scores]
+            # Without the mark its text begins with, only the name right above it is left.
+            text = text if whole else [line for line in text if not re.search(r": \|", line)]
+            path.write_text("\n".join(text), encoding="utf-8")
+            with pytest.raises(typer.BadParameter, match="holds an earlier run's scores"):
+                _read_starting_prompt(path)
+
+
+def test_a_prompt_refused_for_a_score_of_its_own_runs_from_a_yaml_file(tmp_path: Path) -> None:
+    """The way out the refusal names."""
+    text = "Alerts look like this:\nversion: v2\nscore: 0.93\nSay ham or spam."
+    (tmp_path / "mine.txt").write_text(text, encoding="utf-8")
+    with pytest.raises(typer.BadParameter, match="line 3 is part of your prompt"):
+        _read_starting_prompt(tmp_path / "mine.txt")
+
+    path = tmp_path / "mine.yaml"
+    path.write_text("system: |\n" + textwrap.indent(text, "  "), encoding="utf-8")
+    assert _read_starting_prompt(path).system == text
 
 
 @pytest.mark.parametrize(
@@ -313,11 +418,15 @@ def test_a_version_copied_into_a_text_file_never_shows_the_model_its_score(
         "Give each essay a score: 0.5 is a pass.\nsystem: the grading system",
         "version: v2\nAnswer like this:\nscore: 1 to 5",
         "Say how sure you are, like this:\nscore: 0.8",
+        "An alert looks like this:\nsystem: payments\nscore: 0.93\n\nSay ham or spam.",
+        "version: v3\nYou rate how rude a note is.\nAnswer like this:\nscore: 0.93",
+        "system: You rate a note.\nuser: win a prize\nassistant:\nscore: 0.95\nuser: {input}",
         "Say {yes or: no",
         "Due 2024-13-45",
     ],
     ids=[
         *["a system line", "a score in a line", "a version line", "a score line"],
+        *["a record with both", "a chat with both", "a version and a score apart"],
         *["no yaml", "no date"],
     ],
 )

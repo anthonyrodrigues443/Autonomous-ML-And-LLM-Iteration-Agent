@@ -4048,22 +4048,47 @@ def _read_starting_prompt(path: Path, *, say: bool = True) -> Any:
             )
     if not raw.strip():
         raise typer.BadParameter(f"{path} is empty")
-    if _SCORE_LINE.search(raw) and _VERSION_LINE.search(raw):
+    if (scored := _SCORE_LINE.search(raw)) and _VERSION_LINE.search(raw):
+        line = raw.count("\n", 0, scored.start()) + 1
         raise typer.BadParameter(
-            f"{path} holds an earlier run's scores, and the model must not read them; pass that "
-            "run's prompts.yaml, or the prompt's own text without the lines around it"
+            f"{path} holds an earlier run's scores (line {line}), and the model must not read "
+            "them; pass that run's prompts.yaml, or the prompt's own text without the lines "
+            f"around it. If line {line} is part of your prompt, put the prompt in a .yaml file, "
+            "indented under `system: |`"
         )
     return Prompt(system=raw.strip(), user_template="{input}")
 
 
-# What a version copied out of a prompts.yaml by hand still has, in any kind of file.
-_SCORE_LINE = re.compile(r"^[ \t]*(?:- )?score: [01]\.\d+[ \t]*$", re.MULTILINE)
-_VERSION_LINE = re.compile(r"^[ \t]*(?:- )?(?:version: v\d+[ \t]*$|system:)", re.MULTILINE)
+# What a version copied out of a prompts.yaml by hand still has, in any kind of file: a
+# line with its scores, and its name right above one or the mark its text begins with. An
+# ordinary prompt can show `score: 0.93`, and `version: v2` or `system:` elsewhere.
+_NUMBER = r"-?\d+\.\d+(?:e[-+]\d+)?"
+_SCORES = (
+    rf"(?:score: {_NUMBER}|metrics: \{{.+|by_label:|.+: \{{records: \d+, .+"
+    # What `metrics:` and a label's row hold past their first line.
+    rf'|[^"{{}}\n]+: {_NUMBER}(?:, too_few: true)?[,}}])[ \t]*$'
+)
+_SCORE_LINE = re.compile(rf"^[ \t>]*(?:- )?{_SCORES}", re.MULTILINE)
+_VERSION_LINE = re.compile(
+    r"^[ \t>]*(?:- )?(?:(?:system|user_template): \|[-+\d]*[ \t]*$"
+    r"|version: v\d+[ \t]*\n(?:[ \t>]*(?:kind|by_label_shows): .*\n)*"
+    rf"[ \t>]*{_SCORES})",
+    re.MULTILINE,
+)
 
 
 def _from_a_run(version: dict[str, Any]) -> bool:
-    named = re.fullmatch(r"v\d+", str(version.get("version"))) is not None
-    return named or isinstance(version.get("score"), float)
+    """A version a run wrote, whole or cut down by hand. An example in a prompt of the
+    user's own has a key no run writes."""
+    from iterate.deliver.prompt_record import VERSION_KEYS
+
+    if "user_template" in version:
+        return True
+    return version.keys() <= VERSION_KEYS and (
+        isinstance(version.get("best"), bool)
+        or isinstance(version.get("score"), float)
+        or re.fullmatch(r"v\d+", str(version.get("version"))) is not None
+    )
 
 
 def _earlier_versions(payload: Any) -> list[dict[str, Any]] | None:
@@ -4073,16 +4098,10 @@ def _earlier_versions(payload: Any) -> list[dict[str, Any]] | None:
     if isinstance(payload, dict):
         if payload.get("system"):
             return None
-        versions = payload.get("versions")
-        ours = "model_under_test" in payload or isinstance(versions, list)
+        ours, versions = "model_under_test" in payload, payload.get("versions")
     # One version left without its dash reads as a mapping.
     listed = versions if isinstance(versions, list) else [versions]
-    found = [
-        v
-        for v in listed
-        if isinstance(v, dict)
-        and (isinstance(v.get("best"), bool) or ("system" in v and _from_a_run(v)))
-    ]
+    found = [v for v in listed if isinstance(v, dict) and (ours or _from_a_run(v))]
     return found if found or ours else None
 
 
@@ -11338,6 +11357,7 @@ def _save_best_model(
     recipe: dict[str, Any] = {}
     submitted: dict[str, Any] = {}
     removed: list[str] = []
+    load_hint = code_hint = ""
     if network is not None:
         from iterate.core import vision_levers as vl
         from iterate.deliver import int8 as int8_module
@@ -11364,27 +11384,24 @@ def _save_best_model(
         )
         if "the network was" in lost:
             _dim(f"it is still at {network}")
-            load_hint = ""
         elif artifact is not None:
             load_hint = (
                 f"load it: from iterate.vision import load; "
                 f"load({str(path)!r}).predict([...image paths...])"
             )
-        elif isinstance(spec.get("recipe"), dict) and spec["recipe"].get("model"):
-            load_hint = (
-                "no network was saved: the winner is the agent's own network, which this "
-                f"version does not save; {holds_code} holds the code that built it"
-            )
         else:
-            load_hint = (
-                "no network was saved: the winning try left no network file; "
-                f"{holds_code} holds the code that built it"
+            own = isinstance(spec.get("recipe"), dict) and spec["recipe"].get("model")
+            load_hint = "no network was saved: " + (
+                "the winner is the agent's own network, which this version does not save"
+                if own
+                else "the winning try left no network file"
             )
+            code_hint = f"; {holds_code} holds the code that built it"
     elif spec.get("code"):
         # Code winner: the runnable artifact is best.ipynb (written by _write_notebooks);
         # a code-gen winner returns predictions, not a pickle — by design.
         artifact = None
-        load_hint = f"the winning approach is in {holds_code}{' (runnable)' if notebook else ''}"
+        code_hint = f"the winning approach is in {holds_code}{' (runnable)' if notebook else ''}"
     else:
         artifact = _written(lost, "the model was", target.save_model, spec, path)
         load_hint = f"load it: joblib.load({str(path)!r}).predict(X)" if artifact else ""
@@ -11404,11 +11421,13 @@ def _save_best_model(
         "serving": serving.model_dump() if serving is not None else None,
     }
     _written(lost, "best.json was", _write_atomic, sidecar, json.dumps(payload, indent=2))
+    if not notebook and "best.json was" in lost:
+        code_hint = ""
     if artifact is not None:
         console.print(f"\n[bold]saved best model[/bold] → {artifact}\n[dim]{load_hint}[/dim]")
-    elif load_hint and (notebook or "best.json was" not in lost):
+    elif hint := load_hint + code_hint:
         console.print()
-        _dim(load_hint)
+        _dim(hint)
     if network is None or artifact is None:
         return None
 

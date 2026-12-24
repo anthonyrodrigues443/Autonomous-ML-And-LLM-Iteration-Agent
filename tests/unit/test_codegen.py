@@ -167,8 +167,11 @@ def test_a_prompts_kernel_pass_is_scored_as_the_host_scores_it(tmp_path: Path) -
     assert "every record came back unusable" in str(scored(["__unparseable__"] * ds.n_test).error)
 
 
-def test_a_prompts_micro_average_leaves_an_unusable_reply_out(tmp_path: Path) -> None:
-    """As its baseline and its session have it."""
+@pytest.mark.parametrize("line", [None, b"0.2,0.3,0.5\n"], ids=["answers", "a-third-label"])
+def test_a_prompts_micro_average_leaves_an_unusable_reply_out(
+    tmp_path: Path, line: bytes | None
+) -> None:
+    """As its baseline and its session have it, beside probabilities nothing can read too."""
     ds = load_csv(_classification_csv(tmp_path), target="churn")
     preds = ["__unparseable__", *(str(t) for t in ds.test_target[1:])]
     result = codegen.score_predictions(
@@ -176,6 +179,7 @@ def test_a_prompts_micro_average_leaves_an_unusable_reply_out(tmp_path: Path) ->
         "\n".join(preds).encode(),
         metric="precision_micro",
         experiment_id="e",
+        probabilities_csv=line and line * ds.n_test,
         open_vocabulary=True,
     )
     assert result.metrics is not None
@@ -452,11 +456,17 @@ def test_a_broken_probabilities_file_never_sinks_a_label_metric_run(
     ds = load_csv(_classification_csv(tmp_path), target="churn")
     preds = ("\n".join(["1", "0"] * (ds.n_test // 2)) + "\n").encode()
     result = codegen.score_predictions(
-        ds, preds, metric="f1", experiment_id="e", probabilities_csv=line * ds.n_test
+        ds,
+        preds,
+        metric="f1",
+        experiment_id="e",
+        probabilities_csv=line * ds.n_test,
+        also=("balanced_accuracy",),
     )
     assert result.metrics is not None
     assert result.metrics.primary == "f1"
     assert "roc_auc" not in result.metrics.values
+    assert "balanced_accuracy" in result.metrics.values
 
 
 @pytest.mark.parametrize(

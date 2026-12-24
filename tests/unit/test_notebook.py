@@ -457,10 +457,12 @@ def test_the_last_lines_name_a_file_that_is_there(
         assert line in capsys.readouterr().out.splitlines()
     (tmp_path / "taken").write_text("a file")
     lost = tmp_path / "taken" / "best_model.joblib"
-    _save_best_model(None, result, "f1", lost, notebook=False)  # type: ignore[arg-type]
-    said = capsys.readouterr().out
-    assert "best.json was not written" in said
-    assert "the winning approach" not in said
+    for notebook in (True, False):
+        _save_best_model(None, result, "f1", lost, notebook=notebook)  # type: ignore[arg-type]
+        said = capsys.readouterr().out
+        assert "best.json was not written" in said
+        assert ("the winning approach is in best.ipynb (runnable)" in said) is notebook
+        assert ("the winning approach" in said) is notebook
 
 
 def test_write_notebooks_all_emits_one_per_experiment(tmp_path: Path) -> None:

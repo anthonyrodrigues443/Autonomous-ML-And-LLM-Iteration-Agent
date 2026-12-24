@@ -254,7 +254,10 @@ def check_label(
     if table and truth.nunique() == 1 and (picked is None or picked in _texts(truth)):
         (only,) = _texts(truth)
         held = "of one label" if is_free_text(dataset) else repr(only)
-        so = "so a model that always says so would win; the holdout needs rows of another label too"
+        so = (
+            "so no score can tell a good model from one that always says it; the holdout needs "
+            "rows of another label too"
+        )
         if only not in seen:
             so = "which no training row has, so it cannot be learned"
         raise ValueError(f"every holdout row is {held}, {so}")
@@ -300,8 +303,8 @@ def whose_number(metric: str, dataset: TabularDataset, *, picked: bool, rows: in
     if len(sizes) == 1 and {*sizes} <= seen:
         said = as_typed(next(iter(sizes)))
         return (
-            f"{metric}: every holdout row{loops} has {dataset.target} = {said}, so always saying "
-            "it would win"
+            f"{metric}: every holdout row{loops} has {dataset.target} = {said}, so it cannot tell "
+            f"a good try from one that always says {said}"
         )
     if label is not None:
         line = (

@@ -13,7 +13,7 @@ from iterate.core.critic import REJECTED
 from iterate.core.prompting import Prompt
 from iterate.deliver import prompt_record
 from iterate.schemas.experiment import Candidate, Experiment, ExperimentResult, Metrics
-from tests.unit.test_leaderboard import _board, _dataset, _run, _scored
+from tests.unit.test_leaderboard import _board, _dataset, _noisy, _run, _scored
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -599,6 +599,29 @@ recall of not ironic: 0.9664,
     assert [("by_label" in v, v["best"]) for v in versions] == [
         *((True, False), (False, False), (True, True))
     ]
+
+
+def test_a_version_has_no_key_the_reader_does_not_know() -> None:
+    """A run given the file back tells it from a prompt of the user's own by these keys."""
+    truth = [f"intent {i}" for i in range(13)] * 2
+    dataset, metric = _dataset(truth), "f1_macro"
+    tries = (_scored(dataset, _noisy(truth, seed), metric, prompt=True) for seed in range(4))
+    result = _run(*tries, best=1, over_budget=(2,))
+    first, _, last = result.history
+    first.candidate.changes["pair"] = {"name": "gemma4:12b"}
+    last.candidate.changes |= {REJECTED: "a leak", "duplicate_submission": True}
+
+    document = _build(
+        result.history,
+        loop_best=result.best,
+        leaders=_board(result, dataset, metric, prompt=True),
+        baseline_records=26,
+        baseline_serving={"monthly_usd": 4.2},
+        baseline_pair="gemma4:12b",
+    )
+
+    keys = {key for version in document["versions"] for key in version}
+    assert keys == prompt_record.VERSION_KEYS
 
 
 def test_a_version_after_a_failed_try_holds_the_scores_of_its_own_try() -> None:

@@ -420,8 +420,8 @@ def test_a_table_whose_holdout_holds_one_label_is_refused(
     refused = start(train, ["a"] * 6, *flags)
     assert refused.exit_code == 2, refused.output
     assert (
-        "--metric: every holdout row is 'a', so a model that always says so would win; the "
-        "holdout needs rows of another label too" in _said(refused.output)
+        "--metric: every holdout row is 'a', so no score can tell a good model from one that "
+        "always says it; the holdout needs rows of another label too" in _said(refused.output)
     )
     assert start(train, ["a"] * 6, "--task", "read it").exit_code == _STARTED
 
@@ -667,8 +667,8 @@ _PROMPT = ["--task", "read it"]
             "verdict",
             [*_PROMPT, "--loop-holdout", "20"],
             [
-                "f1 of toxic: every holdout row the loop scores has verdict = 'toxic', so always "
-                "saying it would win"
+                "f1 of toxic: every holdout row the loop scores has verdict = 'toxic', so it "
+                "cannot tell a good try from one that always says 'toxic'"
             ],
         ),
         (
@@ -687,13 +687,18 @@ _PROMPT = ["--task", "read it"]
                 ["ham"] * 9,
                 "verdict",
                 [*_PROMPT, *flags],
-                [f"{name}: every holdout row has verdict = 'ham', so always saying it would win"],
+                [
+                    f"{name}: every holdout row has verdict = 'ham', so it cannot tell a good try "
+                    "from one that always says 'ham'"
+                ],
             )
             for name, flags in (
                 ("f1 of ham", []),
                 ("f1 of ham", ["--metric", "f1 of ham"]),
                 ("accuracy", ["--metric", "accuracy"]),
                 ("f1_macro", ["--average", "macro"]),
+                # Every answer scores 0 on it here, the right one too.
+                ("matthews_corrcoef", ["--metric", "matthews_corrcoef"]),
             )
         ),
         (
@@ -701,7 +706,10 @@ _PROMPT = ["--task", "read it"]
             [1] * 9,
             "churn",
             _PROMPT,
-            ["f1_macro: every holdout row has churn = 1, so always saying it would win"],
+            [
+                "f1_macro: every holdout row has churn = 1, so it cannot tell a good try from one "
+                "that always says 1"
+            ],
         ),
         (["a", "b"] * 20, ["d"] * 9, "verdict", [*_PROMPT, "--metric", "accuracy"], []),
         (
@@ -710,8 +718,8 @@ _PROMPT = ["--task", "read it"]
             "verdict",
             [*_PROMPT, "--loop-holdout", "20", "--metric", "accuracy"],
             [
-                "accuracy: every holdout row the loop scores has verdict = 'toxic', so always "
-                "saying it would win"
+                "accuracy: every holdout row the loop scores has verdict = 'toxic', so it cannot "
+                "tell a good try from one that always says 'toxic'"
             ],
         ),
         (
@@ -739,6 +747,7 @@ _PROMPT = ["--task", "read it"]
         "one-label-in-the-holdout-picked",
         "one-label-in-the-holdout-accuracy",
         "one-label-in-the-holdout-macro",
+        "one-label-in-the-holdout-that-scores-all-zero",
         "one-of-three-in-the-holdout",
         "one-label-in-the-holdout-no-training-row-has",
         "one-label-in-the-loops-rows",
