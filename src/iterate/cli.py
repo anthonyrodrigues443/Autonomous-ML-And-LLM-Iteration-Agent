@@ -4041,7 +4041,7 @@ def _read_starting_prompt(path: Path, *, say: bool = True) -> Any:
                     f"the version {path} marks best holds no prompt; pass one prompt instead. {own}"
                 )
             # Up to v0.7.1 a prompts.yaml given back was read as text, all of it one prompt.
-            if _line_of_a_record(f"{system}\n{template}"):
+            if _record_in(f"{system}\n{template}"):
                 raise typer.BadParameter(
                     f"the version {path} marks best has an earlier run's record in its own text, "
                     "and the model must not read its scores; pass the prompts.yaml that text came "
@@ -4060,25 +4060,30 @@ def _read_starting_prompt(path: Path, *, say: bool = True) -> Any:
             )
     if not raw.strip():
         raise typer.BadParameter(f"{path} is empty")
-    if line := _line_of_a_record(raw):
+    if held := _record_in(raw):
         raise typer.BadParameter(
-            f"{path} holds an earlier run's record (line {line}), and the model must not read its "
-            "scores; pass that run's prompts.yaml, under a name that ends in .yaml, or the "
-            f"prompt's own text without the lines around it. {own}"
+            f"{path} holds {held}, and the model must not read that run's scores; pass the run's "
+            "prompts.yaml itself, under a name that ends in .yaml, or only the prompt's own text. "
+            f"{own}"
         )
     return Prompt(system=raw.strip(), user_template="{input}")
 
 
+# At the top of every prompts.yaml. No other file has the first of these and one of the others.
+_MODEL_LINE = re.compile(r"^[ \t>]*+model_under_test:", re.MULTILINE)
+_TOP_LINE = re.compile(
+    r"^[ \t>]*+(?:versions:|direction: (?:maximize|minimize))[ \t]*$", re.MULTILINE
+)
 # What a version copied out of a prompts.yaml by hand still has, in any kind of file: a
 # line with its scores, and its name right above one or the mark its text begins with. An
 # ordinary prompt can show `score: 0.93`, and `version: v2` or `system:` elsewhere.
 _NUMBER = r"-?\d+\.\d+(?:e[-+]\d+)?"
-# Lines no one else writes, which need no mark beside them: a run's best score, a label's
-# scores, whole or cut at the width, and the two at the top of the file, over the settings
-# and the switches, which hold scores too.
+# Lines no one else writes, which need no mark beside them: the best try's scores, those of
+# the settings and the switches, and a label's, whole or cut at the width.
 _OURS = (
-    rf"(?:best_score_on_full_holdout: {_NUMBER}|.*: \{{records: \d+,(?: said: \d+,.*)?"
-    r"|direction: (?:maximize|minimize)[ \t]*\n[ \t>]*+model_under_test:.*)"
+    rf"(?:\w*full_holdout\w*:.*|score_(?:first_chunk|both_chunks|head_to_head): {_NUMBER}"
+    rf"|(?:holdout|chunk):[ \t]*\n[ \t>]*+- {_NUMBER}"
+    r"|.*: \{records: \d+,(?: said: \d+,.*)?)"
 )
 _SCORES = (
     rf"(?:{_OURS}|score: {_NUMBER}|metrics: \{{.+|by_label:"
@@ -4088,7 +4093,8 @@ _SCORES = (
 )
 _SCORE_LINE = re.compile(rf"^[ \t>]*+(?:- )?{_SCORES}", re.MULTILINE)
 _VERSION_LINE = re.compile(
-    rf"^[ \t>]*+(?:- )?(?:user_template:|{_OURS}[ \t]*$|system: \|[-+\d]*[ \t]*$"
+    rf"^[ \t>]*+(?:- )?(?:(?:model_under_test|user_template):|{_OURS}[ \t]*$"
+    r"|system: \|[-+\d]*[ \t]*$"
     # A text a block cannot hold is written in quotes: one with a space at a line's end.
     r"|system: \"(?:.*\\|.* \"$)"
     r"|version: v\d+[ \t]*\n(?:[ \t>]*+(?:kind|by_label_shows): .*\n)*"
@@ -4097,13 +4103,17 @@ _VERSION_LINE = re.compile(
 )
 
 
-def _line_of_a_record(text: str) -> int | None:
-    """The first line of an earlier run's record in a text, if it holds one with its scores."""
+def _record_in(text: str) -> str | None:
+    """What a text holds of an earlier run's prompts.yaml, in the words of a refusal. The top
+    is refused as a whole: a line named there is one somebody deletes, and leaves the scores."""
     text = text.replace("\xa0", " ")  # What a mail or a web page makes of a space.
+    if _MODEL_LINE.search(text) and _TOP_LINE.search(text):
+        return "the top of an earlier run's prompts.yaml"
     scored = _SCORE_LINE.search(text)
     if scored is None or _VERSION_LINE.search(text) is None:
         return None
-    return text.count("\n", 0, scored.start()) + 1
+    line = text.count("\n", 0, scored.start()) + 1
+    return f"an earlier run's scores (line {line})"
 
 
 def _from_a_run(version: dict[str, Any]) -> bool:

@@ -7,7 +7,7 @@ import json
 import re
 import textwrap
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 import typer
@@ -101,7 +101,7 @@ def test_malformed_yaml_is_rejected_with_the_filename(tmp_path: Path, text: str)
     assert said.endswith(f"\n{_OWN.strip()}")
 
 
-def _prompts_yaml(folder: Path, baseline: float | None, *scores: float) -> Path:
+def _prompts_yaml(folder: Path, baseline: float | None, *scores: float, **more: Any) -> Path:
     """What a run left behind: its baseline's prompt, then one for each score."""
     from iterate.core import codegen
     from iterate.core.prompting import Prompt
@@ -138,6 +138,7 @@ def _prompts_yaml(folder: Path, baseline: float | None, *scores: float) -> Path:
         baseline_prompt=Prompt("Prompt 0.", "{input}"),
         baseline_score=baseline,
         history=history,
+        **more,
     )
 
 
@@ -192,11 +193,11 @@ _NONE_MARKED = (
     "{} marks no version best; write `best: true` in the one to start from, in place of any "
     f"`best: false`.{_OWN}"
 )
-_HOLDS_A_RECORD = (
-    "{} holds an earlier run's record (line {}), and the model must not read its scores; pass that "
-    "run's prompts.yaml, under a name that ends in .yaml, or the prompt's own text without the "
-    f"lines around it.{_OWN}"
+_HOLDS = (
+    "{} holds {}, and the model must not read that run's scores; pass the run's prompts.yaml "
+    f"itself, under a name that ends in .yaml, or only the prompt's own text.{_OWN}"
 )
+_TOP = "the top of an earlier run's prompts.yaml"
 _BEST = "version: v2\n  best: true\n  system: Judge it.\n  user_template: 'Comment: {text}'\n"
 
 
@@ -375,7 +376,14 @@ _NUMBERS = "metrics: {rmse: 9.6412, mae: 4.0678, mse: 92.9522, r2: 0.8864}"
         ("score: 0.6545 \nsystem: | \n  Judge it.\n", 1),
         (f"- {_COPIED}".replace("  ", "\xa0 "), 2),
         ("version: v12 \nscore: 0.6545\nJudge it.", 2),
-        ("model_under_test: m\nbest_score_on_full_holdout: 0.7079 \n\nJudge it.", 2),
+        ("model_under_test: m\nscore: 0.7079\n\nJudge it.", 2),
+        ("best_score_on_full_holdout: 0.7079 \n\nJudge it.", 1),
+        ("full_holdout:\n  metrics: {rmse: 9.64}\n\nJudge it.", 1),
+        ("ranked:\n- model: m\n  score_first_chunk: 0.7629\n\nJudge it.", 3),
+        ("tried:\n- score_both_chunks: 0.77\n  model: m\n\nJudge it.", 2),
+        ("tried:\n- score_head_to_head: 0.77\n  model: m\n\nJudge it.", 2),
+        ("tried:\n- iteration: 1\n  holdout:\n  - 0.8070175438596491\n  - 0.75\nJudge it.", 3),
+        ("tried:\n- chunk: \n  - 0.75\n  - 0.7\n\nJudge it.", 2),
     ],
     ids=[
         *["whole", "without its dash", "moved left", "without its name", "all of it"],
@@ -384,7 +392,9 @@ _NUMBERS = "metrics: {rmse: 9.6412, mae: 4.0678, mse: 92.9522, r2: 0.8864}"
         *["a row under its label", "only its template", "a template in quotes"],
         *["as a quote", "half as a quote"],
         *["empty lines at the end", "a space at the start", "tabs", "spaces at the ends"],
-        *["out of a mail", "the twelfth", "only the best score"],
+        *["out of a mail", "the twelfth", "a model and a score", "only the best score"],
+        *["all the best scores", "the screen", "the settings", "two settings"],
+        *["a switch", "a switch on its chunk"],
     ],
 )
 def test_a_version_copied_into_a_text_file_never_shows_the_model_its_score(
@@ -395,37 +405,56 @@ def test_a_version_copied_into_a_text_file_never_shows_the_model_its_score(
 
     with pytest.raises(typer.BadParameter) as refused:
         _read_starting_prompt(path)
-    assert str(refused.value.message) == _HOLDS_A_RECORD.format(path, line)
+    held = f"an earlier run's scores (line {line})"
+    assert str(refused.value.message) == _HOLDS.format(path, held)
 
 
 @pytest.mark.parametrize("name", ["mine.txt", "mine.yaml"])
 def test_the_top_of_a_prompts_yaml_never_reaches_the_model(tmp_path: Path, name: str) -> None:
-    """It holds scores of its own, those of the settings and the switches among them."""
+    """It holds scores of its own, and a line named in it is one somebody deletes."""
     whole = _prompts_yaml(tmp_path, 0.5, 0.6).read_text(encoding="utf-8")
-    top = whole[: whole.index("versions:")] + "switches:\n- holdout:\n  - 0.7659574468085106\n"
+    top = whole[whole.index("task:") : whole.index("versions:")]
+    from_the_model = top[top.index("model_under_test:") :]
     path = tmp_path / name
     for text in (
+        whole.replace("# ", ""),
         f"My notes.\n```yaml\n{whole}```\n",
-        f"{top}  system: |-\n    Judge it.\n",
+        f"{top}switches:\n- why: it won\n  system: |-\n    Judge it.\n",
         f"{top}\nJudge it.".replace("maximize\n", "minimize \n"),
+        f"{top}\nJudge it.".replace("\n", "\n\n").replace(": ", ":\xa0"),
+        f"{from_the_model}versions: \n\nJudge it.",
         textwrap.indent(f"{top}\nJudge it.", "> "),
         # Every line with a number in it deleted.
-        "Judge it.\n\n" + re.sub(r"(?m)^.*\d\.\d.*\n", "", whole).replace("versions:", ""),
+        "Judge it.\n\n" + re.sub(r"(?m)^.*\d\.\d.*\n", "", whole),
     ):
         path.write_text(text, encoding="utf-8")
-        line = text.count("\n", 0, text.index("direction: ")) + 1
         with pytest.raises(typer.BadParameter) as refused:
             _read_starting_prompt(path)
         said = str(refused.value.message)
         broken = name == "mine.yaml" and "is not valid yaml" in said
-        assert broken or said == _HOLDS_A_RECORD.format(path, line)
+        assert broken or said == _HOLDS.format(path, _TOP)
+
+
+def test_the_scores_of_a_switch_never_reach_the_model(tmp_path: Path) -> None:
+    """The part a run writes about its switches, pasted over a prompt without the file's top."""
+    from iterate.core.switch import Pair, Row
+
+    pairs = [Pair(name, "openai", name, name, None) for name in ("small", "large")]
+    path = tmp_path / "mine.txt"
+    for scores in ({"holdout": (0.8070175438596491, 0.75)}, {"chunk": (0.5, 0.25)}):
+        row = Row(1, "no_gain", *pairs, prompt_from=0, **scores).as_dict()
+        written = _prompts_yaml(tmp_path, 0.5, switches={"tried": [row]}).read_text("utf-8")
+        part = written[written.index("switches:") : written.index("versions:")]
+        path.write_text(f"{part}\nJudge it.", encoding="utf-8")
+        with pytest.raises(typer.BadParameter, match="holds an earlier run's scores"):
+            _read_starting_prompt(path)
 
 
 def test_a_prompts_yaml_by_another_name_needs_only_its_own(tmp_path: Path) -> None:
     path = _prompts_yaml(tmp_path, 0.5, 0.6).rename(tmp_path / "prompts.txt")
     with pytest.raises(typer.BadParameter) as refused:
         _read_starting_prompt(path)
-    assert str(refused.value.message) == _HOLDS_A_RECORD.format(path, 9)
+    assert str(refused.value.message) == _HOLDS.format(path, _TOP)
     assert _read_starting_prompt(path.rename(tmp_path / "mine.yaml")).system == "Prompt 1."
 
 
@@ -500,7 +529,7 @@ def test_no_line_of_a_copied_versions_scores_gets_through_alone(
             # Without the mark its text begins with, only the name right above it is left.
             text = text if whole else [line for line in text if not re.search(r": \|", line)]
             path.write_text("\n".join(text), encoding="utf-8")
-            with pytest.raises(typer.BadParameter, match="holds an earlier run's record"):
+            with pytest.raises(typer.BadParameter, match="holds an earlier run's scores"):
                 _read_starting_prompt(path)
 
 
@@ -588,9 +617,10 @@ def test_a_prompt_refused_for_a_score_of_its_own_runs_from_a_yaml_file(tmp_path:
         "version: 2024.1\nscore: 0.93\nThe rules stand under system: |\nsystem: | is a pipe\n"
         "Put its name after model_under_test: and stop.\n"
         'system: "Say "ham" or "spam"."',
-        "A log looks like this:\nmodel_under_test: gpt-4o\nscore: 0.93\nversions:\n- 1.0\n"
-        "direction: maximize\nSay pass or fail.",
-        "direction: minimize or maximize\nmodel_under_test: gpt-4o\nscore: 0.93\nSay pass or fail.",
+        "A log looks like this:\nmodel_under_test: gpt-4o\nversions: 2\n"
+        "direction: minimize or maximize\nSay pass or fail.",
+        "versions:\n- 1.0 is from 2020\ndirection: maximize\nscore: 0.93\nSay which it is.",
+        "Say which list is longer.\nham: {records: 12, kept: 9}\nscore: 0.93",
         "Say {yes or: no",
         "Due 2024-13-45",
     ],
@@ -598,7 +628,7 @@ def test_a_prompt_refused_for_a_score_of_its_own_runs_from_a_yaml_file(tmp_path:
         *["a system line", "a score in a line", "a version line", "a score line"],
         *["a record with both", "a version and a score apart"],
         *["a chat with both", "a chat in quotes", "all but a score", "all but a version"],
-        *["a log of a model", "a form for a model", "no yaml", "no date"],
+        *["a log of a model", "a list of releases", "a list like a label's", "no yaml", "no date"],
     ],
 )
 def test_a_prompt_in_a_text_file_is_sent_as_it_is(tmp_path: Path, text: str) -> None:
