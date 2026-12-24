@@ -177,18 +177,20 @@ def test_a_prompts_yaml_with_no_best_version_is_refused_unless_it_holds_a_prompt
 
     with pytest.raises(typer.BadParameter) as refused:
         _read_starting_prompt(path)
-    assert str(refused.value.message) == (
-        f"{path} marks no version best; write `best: true` in the one to start from, in place of "
-        "any `best: false`. If the file is a prompt of your own, indent it under `system: |`"
-    )
+    assert str(refused.value.message) == _NONE_MARKED.format(path)
 
     path.write_text("system: You are a moderator.\n" + path.read_text(encoding="utf-8"))
     assert _read_starting_prompt(path).system == "You are a moderator."
 
 
+_OWN = " If the file is a prompt of your own, put it in a .yaml file, indented under `system: |`"
 _NONE_MARKED = (
     "{} marks no version best; write `best: true` in the one to start from, in place of any "
-    "`best: false`. If the file is a prompt of your own, indent it under `system: |`"
+    f"`best: false`.{_OWN}"
+)
+_HOLDS_SCORES = (
+    "{} holds an earlier run's scores (line {}), and the model must not read them; pass that run's "
+    f"prompts.yaml, or the prompt's own text without the lines around it.{_OWN}"
 )
 _BEST = "version: v2\n  best: true\n  system: Judge it.\n  user_template: 'Comment: {text}'\n"
 
@@ -250,10 +252,7 @@ def test_a_best_version_with_one_of_its_two_texts_starts_from_it(
 @pytest.mark.parametrize(
     ("text", "why"),
     [
-        (
-            "model_under_test: m\nbest_score_on_full_holdout: 0.81\n",
-            "{} marks no version best; pass one prompt instead",
-        ),
+        ("model_under_test: m\nversions:\n", _NONE_MARKED),
         (
             "versions:\n- version: v1\n  system: Judge it.\n",
             _NONE_MARKED,
@@ -271,13 +270,18 @@ def test_a_best_version_with_one_of_its_two_texts_starts_from_it(
             _NONE_MARKED,
         ),
         (
-            "versions:\n- {version: v1, best: true}",
-            "the version {} marks best holds no prompt; pass one prompt instead",
+            f"versions:\n- {_BEST}- version: v1\n  best: true\n  system: Another.\n"
+            "- version: v0\n  best: false\n  system: The first.\n",
+            "{} marks 2 versions best; leave `best: true` only in the one to start from." + _OWN,
+        ),
+        (
+            "model_under_test: m\nversions:\n- {version: v1, best: true}",
+            "the version {} marks best holds no prompt; pass one prompt instead." + _OWN,
         ),
     ],
     ids=[
         *["no versions", "none marked", "one copied out", "one without its name"],
-        *["one without its system text", "no prompt in it"],
+        *["one without its system text", "two marked", "no prompt in it"],
     ],
 )
 def test_a_prompts_yaml_with_nothing_to_start_from_is_never_sent_as_text(
@@ -307,13 +311,15 @@ def test_a_prompts_yaml_with_nothing_to_start_from_is_never_sent_as_text(
         "- {system: cards, best: retry}\n- {system: login, score: 5}\n"
         "- {system: billing, version: 2024.1}\n- {system: search, version: v2 beta}",
         "- {pair: a dog / a cat, score: 4.8}\n- {kind: praise, score: 0.9}\n"
-        "- {version: v1, changed: the login page}\n- {kind: praise, best: true}",
+        "- {version: v1, changed: the login page}\n- {version: v2, kind: praise, best: true}",
+        "model_under_test: gpt-4o\nrule: Say pass or fail.",
     ],
     ids=[
         *["a list of lines", "a list of messages", "a line named versions"],
         *["worked examples", "rules about a system", "a system with a version"],
         *["examples marked best", "examples with a score", "a list of versions"],
         *["versions with a name", "a run's words with other values", "a run's words, no prompt"],
+        *["a rule about a model"],
     ],
 )
 def test_a_prompt_that_only_looks_like_yaml_is_read_as_text(tmp_path: Path, text: str) -> None:
@@ -362,7 +368,9 @@ _NUMBERS = "metrics: {rmse: 9.6412, mae: 4.0678, mse: 92.9522, r2: 0.8864}"
         ("score: 0.6545\nsystem: |2-\n   Judge it.\n", 1),
         ("\tscore: 0.6545\n\tsystem: |\n\t\tJudge it.\n", 1),
         ("score: 0.6545 \nsystem: | \n  Judge it.\n", 1),
+        (f"- {_COPIED}".replace("  ", "\xa0 "), 2),
         ("version: v12 \nscore: 0.6545\nJudge it.", 2),
+        ("model_under_test: m\nbest_score_on_full_holdout: 0.7079\n\nJudge it.", 2),
     ],
     ids=[
         *["whole", "without its dash", "moved left", "without its name", "all of it"],
@@ -371,7 +379,7 @@ _NUMBERS = "metrics: {rmse: 9.6412, mae: 4.0678, mse: 92.9522, r2: 0.8864}"
         *["a row under its label", "only its template", "a template in quotes"],
         *["as a quote", "half as a quote"],
         *["empty lines at the end", "a space at the start", "tabs", "spaces at the ends"],
-        *["the twelfth"],
+        *["out of a mail", "the twelfth", "the first lines of a file"],
     ],
 )
 def test_a_version_copied_into_a_text_file_never_shows_the_model_its_score(
@@ -382,43 +390,47 @@ def test_a_version_copied_into_a_text_file_never_shows_the_model_its_score(
 
     with pytest.raises(typer.BadParameter) as refused:
         _read_starting_prompt(path)
-    assert str(refused.value.message) == (
-        f"{path} holds an earlier run's scores (line {line}), and the model must not read them; "
-        "pass that run's prompts.yaml, or the prompt's own text without the lines around it. If "
-        f"line {line} is part of your prompt, put the prompt in a .yaml file, indented under "
-        "`system: |`"
-    )
+    assert str(refused.value.message) == _HOLDS_SCORES.format(path, line)
 
 
 def test_a_whole_prompts_yaml_by_another_name_is_sent_back_to_its_own(tmp_path: Path) -> None:
     """Whatever was deleted from it: the lines of one score, or of every score."""
     whole = _prompts_yaml(tmp_path, 0.5, 0.6).read_text(encoding="utf-8")
     path = tmp_path / "prompts.txt"
-    for text in (whole, re.sub(r"(?m)^.*\d\.\d.*\n", "", whole)):
+    pasted = f"My notes.\n```yaml\n{whole}```\n"
+    for text in (whole, re.sub(r"(?m)^.*\d\.\d.*\n", "", whole), pasted):
         path.write_text(text, encoding="utf-8")
         with pytest.raises(typer.BadParameter) as refused:
             _read_starting_prompt(path)
         assert str(refused.value.message) == (
-            f"{path} is an earlier run's prompts.yaml, and the model must not read its scores; give "
-            "it a name that ends in .yaml, and the run starts from the version it marks best"
+            f"{path} holds a whole prompts.yaml of an earlier run, and the model must not read its "
+            "scores; pass that run's own prompts.yaml, or give this file a name that ends in "
+            f".yaml if nothing else is in it.{_OWN}"
         )
+
+    path.write_text(whole, encoding="utf-8")
+    assert _read_starting_prompt(path.rename(tmp_path / "mine.yaml")).system == "Prompt 1."
 
 
 def test_a_best_version_whose_text_is_an_older_prompts_yaml_is_refused(tmp_path: Path) -> None:
     """v0.7.1 sent a prompts.yaml given back whole, as the text of v0."""
     older = _prompts_yaml(tmp_path, 0.5, 0.6).read_text(encoding="utf-8")
     path = tmp_path / "newer.yaml"
-    versions = f"versions:\n- version: v0\n  best: true\n  system: |\n{textwrap.indent(older, '    ')}"
-    path.write_text(versions, encoding="utf-8")
+    for key in ("system", "user_template"):
+        version = f"- version: v0\n  best: true\n  {key}: |\n{textwrap.indent(older, '    ')}"
+        path.write_text(version, encoding="utf-8")
+        with pytest.raises(typer.BadParameter) as refused:
+            _read_starting_prompt(path)
+        assert str(refused.value.message) == (
+            f"the version {path} marks best has an earlier run's scores in its own text, and the "
+            "model must not read them; pass the prompts.yaml that text came from, or move "
+            "`best: true` to a version without them. If the text is right as it is, put it in a "
+            ".yaml file of its own, indented under `system: |`"
+        )
 
-    with pytest.raises(typer.BadParameter) as refused:
-        _read_starting_prompt(path)
-    assert str(refused.value.message) == (
-        f"the version {path} marks best has an earlier run's scores in its own text, and the model "
-        "must not read them; mark another version best, or pass the prompts.yaml that text came "
-        "from. If the text is right as it is, put it in a .yaml file of its own, indented under "
-        "`system: |`"
-    )
+    moved = f"{version.replace('  best: true', '  best: false')}\n- {_BEST}"
+    path.write_text(moved, encoding="utf-8")
+    assert _read_starting_prompt(path).system == "Judge it."
 
     path.write_text(f"system: |\n{textwrap.indent(older, '  ')}", encoding="utf-8")
     assert _read_starting_prompt(path).system.strip() == older.strip()
@@ -532,7 +544,7 @@ def test_a_prompt_refused_for_a_score_of_its_own_runs_from_a_yaml_file(tmp_path:
     """The way out the refusal names."""
     text = "Alerts look like this:\nversion: v2\nscore: 0.93\nSay ham or spam."
     (tmp_path / "mine.txt").write_text(text, encoding="utf-8")
-    with pytest.raises(typer.BadParameter, match="line 3 is part of your prompt"):
+    with pytest.raises(typer.BadParameter, match=re.escape(_OWN)):
         _read_starting_prompt(tmp_path / "mine.txt")
 
     path = tmp_path / "mine.yaml"
@@ -558,6 +570,9 @@ def test_a_prompt_refused_for_a_score_of_its_own_runs_from_a_yaml_file(tmp_path:
         "version: 2024.1\nscore: 0.93\nThe rules stand under system: |\nsystem: | is a pipe\n"
         "Put its name after model_under_test: and stop.\n"
         'system: "Say "ham" or "spam"."',
+        "A log looks like this:\nmodel_under_test: gpt-4o\nverdict: pass\nSay pass or fail.\n"
+        "versions of a log differ, and each lists its versions: one a line.",
+        "versions:\n- 1.0 is from 2020\nmodel under test: any\nSay which release a bug is from.",
         "Say {yes or: no",
         "Due 2024-13-45",
     ],
@@ -565,7 +580,7 @@ def test_a_prompt_refused_for_a_score_of_its_own_runs_from_a_yaml_file(tmp_path:
         *["a system line", "a score in a line", "a version line", "a score line"],
         *["a record with both", "a version and a score apart"],
         *["a chat with both", "a chat in quotes", "all but a score", "all but a version"],
-        *["no yaml", "no date"],
+        *["a log of a model", "a list of releases", "no yaml", "no date"],
     ],
 )
 def test_a_prompt_in_a_text_file_is_sent_as_it_is(tmp_path: Path, text: str) -> None:
@@ -577,11 +592,12 @@ def test_a_prompt_in_a_text_file_is_sent_as_it_is(tmp_path: Path, text: str) -> 
 def test_a_long_line_does_not_hold_the_start_up(tmp_path: Path) -> None:
     """Half a minute when the time grows with the square of a line's length."""
     text = "Say which of the two kinds of note this is. " * 20_000 + "\n" + " " * 100_000 + "x"
+    text += "\nAnswer like this:\nscore: 0.93"
     path = tmp_path / "mine.txt"
     path.write_text(text, encoding="utf-8")
-    began = time.perf_counter()
+    began = time.process_time()
     assert _read_starting_prompt(path).system == text
-    assert time.perf_counter() - began < 5
+    assert time.process_time() - began < 1
 
 
 def test_a_probability_metric_is_refused_before_the_run_starts(eval_csv: Path) -> None:

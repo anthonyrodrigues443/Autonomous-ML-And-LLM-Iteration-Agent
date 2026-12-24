@@ -4017,6 +4017,7 @@ def _read_starting_prompt(path: Path, *, say: bool = True) -> Any:
 
     from iterate.core.prompting import Prompt
 
+    own = "If the file is a prompt of your own, put it in a .yaml file, indented under `system: |`"
     raw = path.read_text(encoding="utf-8-sig")
     if path.suffix.lower() in (".yaml", ".yml"):
         try:
@@ -4024,27 +4025,28 @@ def _read_starting_prompt(path: Path, *, say: bool = True) -> Any:
         except yaml.YAMLError as exc:
             raise typer.BadParameter(f"{path} is not valid yaml: {exc}") from exc
         if (versions := _earlier_versions(payload)) is not None:
-            best = next((v for v in versions if v.get("best")), None)
-            if best is None:
+            marked = [version for version in versions if version.get("best")]
+            if len(marked) != 1:
                 do = (
-                    "write `best: true` in the one to start from, in place of any `best: false`. "
-                    "If the file is a prompt of your own, indent it under `system: |`"
-                    if versions
-                    else "pass one prompt instead"
+                    f"{len(marked)} versions best; leave `best: true` only in the one to start from"
+                    if marked
+                    else "no version best; write `best: true` in the one to start from, in place "
+                    "of any `best: false`"
                 )
-                raise typer.BadParameter(f"{path} marks no version best; {do}")
+                raise typer.BadParameter(f"{path} marks {do}. {own}")
+            best = marked[0]
             system, template = best.get("system") or "", best.get("user_template") or ""
             if not (system or template):
                 raise typer.BadParameter(
-                    f"the version {path} marks best holds no prompt; pass one prompt instead"
+                    f"the version {path} marks best holds no prompt; pass one prompt instead. {own}"
                 )
             # Up to v0.7.1 a prompts.yaml given back was read as text, all of it one prompt.
             if _line_with_a_score(f"{system}\n{template}"):
                 raise typer.BadParameter(
                     f"the version {path} marks best has an earlier run's scores in its own text, "
-                    "and the model must not read them; mark another version best, or pass the "
-                    "prompts.yaml that text came from. If the text is right as it is, put it in a "
-                    ".yaml file of its own, indented under `system: |`"
+                    "and the model must not read them; pass the prompts.yaml that text came from, "
+                    "or move `best: true` to a version without them. If the text is right as it "
+                    "is, put it in a .yaml file of its own, indented under `system: |`"
                 )
             if say:
                 name = f"{best['version']}, " if best.get("version") else ""
@@ -4057,21 +4059,23 @@ def _read_starting_prompt(path: Path, *, say: bool = True) -> Any:
             )
     if not raw.strip():
         raise typer.BadParameter(f"{path} is empty")
-    if re.search(r"^model_under_test: ", raw, re.MULTILINE):
+    if all(re.search(rf"^{key}:", raw, re.MULTILINE) for key in _WHOLE):
         raise typer.BadParameter(
-            f"{path} is an earlier run's prompts.yaml, and the model must not read its scores; "
-            "give it a name that ends in .yaml, and the run starts from the version it marks best"
+            f"{path} holds a whole prompts.yaml of an earlier run, and the model must not read "
+            "its scores; pass that run's own prompts.yaml, or give this file a name that ends in "
+            f".yaml if nothing else is in it. {own}"
         )
     if line := _line_with_a_score(raw):
         raise typer.BadParameter(
             f"{path} holds an earlier run's scores (line {line}), and the model must not read "
             "them; pass that run's prompts.yaml, or the prompt's own text without the lines "
-            f"around it. If line {line} is part of your prompt, put the prompt in a .yaml file, "
-            "indented under `system: |`"
+            f"around it. {own}"
         )
     return Prompt(system=raw.strip(), user_template="{input}")
 
 
+# The lines a whole prompts.yaml has at its left edge, and no other file has both of.
+_WHOLE = ("model_under_test", "versions")
 # What a version copied out of a prompts.yaml by hand still has, in any kind of file: a
 # line with its scores, and its name right above one or the mark its text begins with. An
 # ordinary prompt can show `score: 0.93`, and `version: v2` or `system:` elsewhere.
@@ -4087,7 +4091,8 @@ _SCORES = (
 )
 _SCORE_LINE = re.compile(rf"^[ \t>]*+(?:- )?{_SCORES}", re.MULTILINE)
 _VERSION_LINE = re.compile(
-    rf"^[ \t>]*+(?:- )?(?:user_template:|{_ROW}[ \t]*$|system: \|[-+\d]*[ \t]*$"
+    rf"^[ \t>]*+(?:- )?(?:(?:model_under_test|user_template):|{_ROW}[ \t]*$"
+    r"|system: \|[-+\d]*[ \t]*$"
     # A text a block cannot hold is written in quotes: one with a space at a line's end.
     r"|system: \"(?:.*\\|.* \"$)"
     r"|version: v\d+[ \t]*\n(?:[ \t>]*+(?:kind|by_label_shows): .*\n)*"
@@ -4098,6 +4103,7 @@ _VERSION_LINE = re.compile(
 
 def _line_with_a_score(text: str) -> int | None:
     """The first line that holds a score of an earlier run, in a text copied from its record."""
+    text = text.replace("\xa0", " ")  # What a mail or a web page makes of a space.
     scored = _SCORE_LINE.search(text)
     if scored is None or _VERSION_LINE.search(text) is None:
         return None
@@ -4106,15 +4112,14 @@ def _line_with_a_score(text: str) -> int | None:
 
 def _from_a_run(version: dict[str, Any]) -> bool:
     """A version a run wrote, whole or cut down by hand. An example in a prompt of the
-    user's own has a key no run writes, or says less: `pair` and `score` are everyday words."""
+    user's own has a key no run writes, or no prompt in it."""
     from iterate.deliver.prompt_record import VERSION_KEYS
 
     if "user_template" in version:
         return True
     named = re.fullmatch(r"v\d+", str(version.get("version"))) is not None
     judged = isinstance(version.get("best"), bool) or isinstance(version.get("score"), float)
-    enough = (named or judged) if "system" in version else (named and judged)
-    return enough and version.keys() <= VERSION_KEYS
+    return "system" in version and (named or judged) and version.keys() <= VERSION_KEYS
 
 
 def _earlier_versions(payload: Any) -> list[dict[str, Any]] | None:
@@ -4124,7 +4129,7 @@ def _earlier_versions(payload: Any) -> list[dict[str, Any]] | None:
     if isinstance(payload, dict):
         if payload.get("system"):
             return None
-        ours, versions = "model_under_test" in payload, payload.get("versions")
+        ours, versions = payload.keys() >= set(_WHOLE), payload.get("versions")
     # One version left without its dash reads as a mapping.
     listed = versions if isinstance(versions, list) else [versions]
     found = [v for v in listed if isinstance(v, dict) and (ours or _from_a_run(v))]
