@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import functools
 import math
+import shlex
 import warnings
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -18,12 +19,16 @@ import numpy as np
 import pandas as pd
 
 from iterate.core.scoring import (
+    AVERAGES,
     CLASSIFICATION_METRICS,
+    ONE_LABEL,
     PROBA_METRICS,
     REGISTRY,
     REGRESSION_METRICS,
     Inputs,
+    full_name,
     resolve_average,
+    split_name,
     task_for_metric,
 )
 
@@ -94,6 +99,8 @@ def validate(metric: str, dataset: TabularDataset) -> str | None:
     actual = target_task(dataset)
     if wanted != actual:
         return f"{metric!r} is a {wanted} metric but the target looks like {actual}"
+    if metric in PROBA_METRICS and (why := _sides_differ(dataset)):
+        return f"{metric!r} {why}"
     return None
 
 
@@ -142,6 +149,183 @@ def _classes(target: Any) -> set[Any]:
     return set(target.dropna())
 
 
+def _texts(target: pd.Series) -> set[str]:
+    return {str(v) for v in target.unique().tolist()}
+
+
+def is_free_text(dataset: TabularDataset) -> bool:
+    """Whether almost every row has an answer of its own. A label is then a holdout answer,
+    word for word, so no message, name or file may hold one."""
+    from iterate.targets.prompt import target_kind
+
+    return target_kind(dataset) == "free_text"
+
+
+def _to_pick(dataset: TabularDataset) -> list[str]:
+    """The labels a message may offer, in the order they sort: both sides hold them, so
+    they can be learned and scored."""
+    if is_free_text(dataset):
+        return []
+    return sorted(_texts(dataset.train_target) & _texts(dataset.test_target))
+
+
+def _sides_differ(dataset: TabularDataset) -> str:
+    """Why no score can be read from probabilities here, or "" where one can."""
+    apart = sorted(_texts(dataset.train_target) ^ _texts(dataset.test_target))
+    if not apart:
+        return ""
+    which = "" if is_free_text(dataset) else f", and only one of them has {apart[0]!r}"
+    return (
+        "reads a probability for each label, so the training rows and the holdout have to hold "
+        f"the same ones{which}"
+    )
+
+
+def _to_type(metric: str) -> str:
+    """The flag that picks this score, as a shell reads it back: between double quotes it
+    changes a "$5" and stops at a quote."""
+    return (
+        f"--metric {shlex.quote(metric)}" if set(metric) & set('"$`\\!') else f'--metric "{metric}"'
+    )
+
+
+def check_average(average: str | None, dataset: TabularDataset) -> None:
+    """A ValueError where --average binary meets more than two labels."""
+    here = dataset.test_target.nunique()
+    if average != "binary" or dataset.task != "classification" or here <= 2:
+        return
+    both = _to_pick(dataset)
+    one = f", or score one label, as in {_to_type(f'f1 of {both[-1]}')}" if both else ""
+    raise ValueError(f"binary needs two labels and the holdout holds {here}; leave it out{one}")
+
+
+def with_label(metric: str, dataset: TabularDataset) -> str:
+    """The metric with its label written as the column has it, or a ValueError that lists
+    the labels. A number matches by value and true/false in any capitals; any other label
+    must be typed as the file has it, spaces at either end aside."""
+    name, typed = split_name(metric)
+    if typed is None:
+        return metric
+    rows = pd.concat([dataset.train_target, dataset.test_target])
+
+    def same(label: Any) -> bool:
+        if str(label).strip() == typed.strip():
+            return True
+        if isinstance(label, bool | np.bool_):
+            return str(label).lower() == typed.strip().lower()
+        try:
+            return isinstance(label, int | float | np.number) and float(typed) == label
+        except ValueError:
+            return False
+
+    counts = rows.value_counts().sort_index()
+    label = min(filter(same, counts.index), key=lambda v: str(v) != typed, default=None)
+    if label is None:
+        known = [f"{v} ({n:,})" for v, n in counts.items()]
+        more = f" and {len(known) - 10} more" if len(known) > 10 else ""
+        raise ValueError(
+            f"no row of {rows.name!r} is labelled {typed!r}; its labels are "
+            f"{', '.join(known[:10])}{more}"
+        )
+    return f"{name} of {label}"
+
+
+def check_label(
+    metric: str | None,
+    dataset: TabularDataset,
+    *,
+    average: str | None = None,
+    rows: int = 0,
+    table: bool = False,
+    prompt: bool = False,
+) -> None:
+    """A ValueError where the label the main score is about, typed or the one taken when
+    none is, cannot be learned or scored. ``rows``: how many holdout rows the loop scores,
+    0 for all of them. ``table``: a model fitted on columns, which can answer a label the
+    holdout has no row of. ``prompt``: a run that compares labels as text, where 5 sorts
+    after 10."""
+    if dataset.task != "classification":
+        return
+    metric = metric or default_setup(dataset).metric
+    name, picked = split_name(metric)
+    both = _to_pick(dataset)
+    truth = dataset.test_target.astype(str) if prompt else dataset.test_target
+    seen = _texts(dataset.train_target)
+    if table and truth.nunique() == 1 and (picked is None or picked in _texts(truth)):
+        (only,) = _texts(truth)
+        held = "of one label" if is_free_text(dataset) else repr(only)
+        so = (
+            "so no score can tell a good model from one that always says it; the holdout needs "
+            "rows of another label too"
+        )
+        if only not in seen:
+            so = "which no training row has, so it cannot be learned"
+        raise ValueError(f"every holdout row is {held}, {so}")
+    if table and picked is None and truth.nunique() <= 2 < len(seen):
+        one = f", or score one label, as in {_to_type(f'f1 of {both[-1]}')}" if both else ""
+        raise ValueError(
+            f"the holdout holds {len(seen & _texts(truth))} of the {len(seen)} training labels, "
+            f"so it would be scored as two; add holdout rows of the missing ones{one}"
+        )
+    if table and name in PROBA_METRICS and (why := _sides_differ(dataset)):
+        raise ValueError(f"{name} {why}")
+    label = split_name(full_name(metric, truth, average, free_text=is_free_text(dataset)))[1]
+    if label is None:
+        return
+    whose = pick = ""
+    if picked is None:
+        whose = f", the label {name} scores when none is picked"
+        pick = f". Pick one: {_to_type(f'{name} of {both[0]}')}" if both else ""
+    if label not in seen:
+        raise ValueError(f"no training rows hold {label!r}{whose}, so it cannot be learned{pick}")
+    if label not in _texts(truth):
+        raise ValueError(f"the holdout holds no {label!r}, so it cannot be scored")
+    if label not in _texts(truth.head(rows or dataset.n_test)):
+        raise ValueError(
+            f"none of the {rows:,} holdout rows the loop scores is {label!r}{whose}; raise "
+            "--loop-holdout or leave it out"
+        )
+
+
+def whose_number(metric: str, dataset: TabularDataset, *, picked: bool, rows: int = 0) -> str:
+    """One line on whose number the main score is, or "" where it is about no label.
+    A label it names as another choice is one both sides hold."""
+    name, label = split_name(metric)
+    seen = _texts(dataset.train_target)
+    labels = dataset.test_target.head(rows or dataset.n_test)
+    sizes = {str(v): n for v, n in labels.value_counts().items()}
+    others = [v for v in sizes if v != label and v in seen]
+    loops = " the loop scores" if len(labels) < dataset.n_test else ""
+
+    def as_typed(value: str) -> str:
+        return value if pd.api.types.is_numeric_dtype(labels) else repr(value)
+
+    if len(sizes) == 1 and {*sizes} <= seen:
+        said = as_typed(next(iter(sizes)))
+        return (
+            f"{metric}: every holdout row{loops} has {dataset.target} = {said}, so it cannot tell "
+            f"a good try from one that always says {said}"
+        )
+    if label is not None:
+        line = (
+            f"{metric}: {sizes.get(label, 0):,} of the {len(labels):,} holdout rows{loops} have "
+            f"{dataset.target} = {as_typed(label)}"
+        )
+        if picked:
+            return f"{line}, from --metric"
+        say = f". For the other label: {_to_type(f'{name} of {others[0]}')}" if others else ""
+        return f"{line}, the label that sorts last{say}"
+    base, _, how = metric.rpartition("_")
+    if base in ONE_LABEL and how in AVERAGES:
+        n = labels.nunique()
+        about = f"{n} label{'s' * (n != 1)}"
+        if n < dataset.test_target.nunique():
+            about += f" of the {len(labels):,} holdout rows the loop scores"
+        say = f". For one label: {_to_type(f'{base} of {others[-1]}')}" if others else ""
+        return f"{metric}: the {how} average over the {about}{say}"
+    return ""
+
+
 def _lowest_label(dataset: TabularDataset) -> float | None:
     """The smallest label on either side, or None when the labels are not numbers."""
     both = pd.concat([dataset.train_target, dataset.test_target])
@@ -163,7 +347,7 @@ def offered_for_images(dataset: TabularDataset) -> list[str]:
     if len(train) <= 2:
         # On two classes a top-3 score is 1.000 for a perfect model and for an always-wrong one.
         names.discard("top_k_accuracy")
-    if not train <= holdout:
+    if train != holdout:
         names -= PROBA_METRICS
     return sorted(names)
 
@@ -186,19 +370,27 @@ def refuse_labels(
             "metric would score it as two classes; add holdout images of the missing classes"
         )
     try:
-        resolve_average(average, binary=len(train) <= 2)
+        check_average(average, dataset)
     except ValueError as exc:
-        return str(exc)
-    if metric is not None and metric not in _scores_classes(len(train) <= 2):
+        return f"--average: {exc}"
+    if metric is None:
+        return None
+    # By the name it will be scored under: past two classes jaccard is jaccard_macro.
+    name = split_name(full_name(metric, dataset.test_target, average))[0]
+    if split_name(metric)[1] is None and name not in _scores_classes(len(train) <= 2):
         return (
             f"--metric {metric} cannot score a {len(train)}-class label; choose one of "
             + ", ".join(offered_for_images(dataset))
         )
-    if metric in PROBA_METRICS and not train <= holdout:
+    if name in PROBA_METRICS and train != holdout:
+        apart = (
+            f"the holdout has no image of {len(train - holdout)} training class(es)"
+            if train - holdout
+            else f"no training image is of {len(holdout - train)} holdout class(es)"
+        )
         return (
-            f"--metric {metric} needs a probability for every class, and the holdout has no "
-            f"image of {len(train - holdout)} training class(es); choose a metric that reads "
-            "labels, such as accuracy"
+            f"--metric {metric} needs a probability for every class, and {apart}; choose a "
+            "metric that reads labels, such as accuracy"
         )
     return None
 
@@ -257,10 +449,15 @@ def _valid_model(proposed: str, fallback: str) -> str:
 
 __all__ = [
     "RunSetup",
+    "check_average",
+    "check_label",
     "default_setup",
+    "is_free_text",
     "offered_for_images",
     "refuse_labels",
     "resolve",
     "target_task",
     "validate",
+    "whose_number",
+    "with_label",
 ]

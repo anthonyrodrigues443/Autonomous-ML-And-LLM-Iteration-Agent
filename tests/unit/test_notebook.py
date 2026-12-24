@@ -78,6 +78,23 @@ def test_leaderboard_cell_lists_every_attempt_and_failures() -> None:
     assert "KeyError" in text  # the failure + its reason are shown
 
 
+def test_a_label_never_breaks_the_table_of_what_was_tried() -> None:
+    nb = build_notebook(
+        _experiment(code=_FN, score=0.82),
+        data_path="d.csv",
+        target="y",
+        metric="f1 of a|b\nc",
+        baseline_score=0.70,
+        is_best=True,
+        leaderboard=[_experiment(code=_FN, score=0.82)],
+    )
+    text = _sources(nb)
+    table = text[text.index("What was tried") :]
+    head = next(line for line in table.splitlines() if line.startswith("|"))
+    assert "f1 of a\\|b c" in head
+    assert head.replace("\\|", "").count("|") == "| base | baseline | 0.7000 | — |".count("|")
+
+
 def test_spec_notebook_rebuilds_through_model_target() -> None:
     nb = build_notebook(
         _experiment(model="xgboost.XGBClassifier"), data_path="d.csv", target="y", metric="f1"
@@ -423,6 +440,29 @@ def test_save_best_model_code_winner_creates_run_dir(tmp_path: Path) -> None:
     saved = json.loads(best_json.read_text())
     assert saved["code"] == _FN
     assert saved["score"] == 0.82
+
+
+def test_the_last_lines_name_a_file_that_is_there(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from iterate.cli import _save_best_model
+
+    monkeypatch.setenv("COLUMNS", "1000")
+    result = _run_result([_experiment(code=_FN, score=0.82)])
+    for notebook, line in (
+        (True, "the winning approach is in best.ipynb (runnable)"),
+        (False, f"the winning approach is in {tmp_path / 'best.json'}"),
+    ):
+        _save_best_model(None, result, "f1", tmp_path / "best_model.joblib", notebook=notebook)  # type: ignore[arg-type]
+        assert line in capsys.readouterr().out.splitlines()
+    (tmp_path / "taken").write_text("a file")
+    lost = tmp_path / "taken" / "best_model.joblib"
+    for notebook in (True, False):
+        _save_best_model(None, result, "f1", lost, notebook=notebook)  # type: ignore[arg-type]
+        said = capsys.readouterr().out
+        assert "best.json was not written" in said
+        assert ("the winning approach is in best.ipynb (runnable)" in said) is notebook
+        assert ("the winning approach" in said) is notebook
 
 
 def test_write_notebooks_all_emits_one_per_experiment(tmp_path: Path) -> None:

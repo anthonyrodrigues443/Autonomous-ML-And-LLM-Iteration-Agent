@@ -356,9 +356,9 @@ def test_a_pinned_deepseek_run_reads_its_levels_from_the_key_checks_list(
 def test_the_pinned_gpt_4x_golden_text_holds_with_its_page_read(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """origin/main's text for gpt-4.1-mini under a budget too small, now with its model
-    page and the price page served as saved: the page says it does not think, so it is
-    asked as on main, and nothing it prints changes."""
+    """The kept text for gpt-4.1-mini under a budget too small, with its model page and
+    the price page served as saved: the page says it does not think, so it is asked as
+    it is without one, and nothing it prints changes."""
     import re
 
     from iterate.adapters.compute import confine

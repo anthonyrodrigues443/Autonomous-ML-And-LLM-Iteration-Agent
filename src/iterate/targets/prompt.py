@@ -33,7 +33,7 @@ from iterate.core.prompt_runtime import (
     make_ask,
 )
 from iterate.core.prompting import Prompt, baseline_prompt
-from iterate.core.scoring import score, task_for_metric
+from iterate.core.scoring import named, pass_average, score, task_for_metric
 from iterate.core.spend import SpendLedger
 from iterate.schemas.experiment import ExperimentResult, Metrics
 
@@ -50,14 +50,8 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-# Above this many distinct answers the target is treated as free text rather than a
-# closed label set, so the answer tool stops constraining and parsing takes over.
-# The enum the answer tool can carry before a prompt is mostly a list of options.
+# The most labels the answer tool lists: past it a prompt is mostly a list of options.
 _MAX_LABELS = 50
-# Above this share of rows carrying their own distinct answer, the column is one-off
-# text rather than a set of categories — 48 unique summaries in 60 rows is not a
-# 48-class problem, and a count alone cannot tell the two apart.
-_MOSTLY_UNIQUE = 0.5
 _OUTPUT_TAIL_CHARS = 2000
 
 
@@ -68,17 +62,13 @@ class UnscorableTargetError(Exception):
 def target_kind(dataset: TabularDataset) -> str:
     """`closed_set`, `numeric`, or `free_text`: what the answer column IS.
 
-    Not "classification or regression", which the metric settles. Free text needs
-    both signals, more distinct answers than the enum can carry AND nearly every
-    row carrying its own, because a count alone cannot separate 48 intents from
-    48 one-off sentences.
+    Not "classification or regression", which the metric settles. Free text is a
+    column where nearly every row carries an answer of its own: a count alone cannot
+    separate 48 intents from 48 one-off sentences.
     """
-    from iterate.adapters.data.tabular import looks_like_classification
+    from iterate.adapters.data.tabular import looks_like_classification, mostly_unique
 
     target = dataset.train_target.dropna()
-    distinct = int(target.nunique())
-    rows = max(1, len(target))
-
     classes = (
         looks_like_classification(target)
         if dataset.labels_as is None
@@ -86,11 +76,8 @@ def target_kind(dataset: TabularDataset) -> str:
     )
     if pd.api.types.is_numeric_dtype(target) and not classes:
         return "numeric"
-    # The RATIO decides this, not the count. Conflating the two refused full
-    # CLINC150 — 150 intents across 2400 rows, ratio 0.06 — as free text, which is
-    # plainly wrong: it is a closed set, just a big one. Whether those answers FIT
-    # in an enum is a separate question, answered by `label_set`.
-    if distinct / rows <= _MOSTLY_UNIQUE:
+    # Whether those answers FIT in an enum is a separate question, answered by `label_set`.
+    if not mostly_unique(target):
         return "closed_set"
     return "numeric" if pd.api.types.is_numeric_dtype(target) else "free_text"
 
@@ -238,6 +225,7 @@ class PromptTarget:
         self._task = task
         self._task_kind = task_for_metric(metric)
         self._labels = label_set(dataset) if self._task_kind == "classification" else None
+        self._free_text = target_kind(dataset) == "free_text"
         # Bounds come from the TRAINING answers, so the tool cannot express a rating
         # outside the range the data actually uses — the numeric counterpart of the
         # label enum. Holdout values are never consulted; a range widened by the
@@ -447,19 +435,20 @@ class PromptTarget:
             run_result.outputs.get(codegen.PREDICTIONS_CSV),
             metric=self._metric,
             experiment_id=experiment_id,
+            average=self._average,
             open_vocabulary=True,
         )
+        if unreported := codegen.unreported_no_reply(
+            run_result.outputs.get(codegen.PROMPT_JSON),
+            run_result.outputs.get(codegen.PREDICTIONS_CSV),
+            expected=self._dataset.n_test,
+        ):
+            result = codegen.rejected(result, unreported)
         artifacts = dict(result.artifacts)
         if (submitted := run_result.outputs.get(codegen.PROMPT_JSON)) is not None:
             artifacts[codegen.PROMPT_JSON] = submitted.decode(errors="replace")
         if (board := run_result.outputs.get(codegen.BOARD_JSONL)) is not None:
             artifacts[codegen.BOARD_JSONL] = board.decode(errors="replace")
-        if unreported := codegen.unreported_no_reply(
-            submitted,
-            run_result.outputs.get(codegen.PREDICTIONS_CSV),
-            expected=self._dataset.n_test,
-        ):
-            result = result.model_copy(update={"error": unreported, "metrics": None})
         return result.model_copy(update={"logs": stdout_tail, "artifacts": artifacts})
 
     # ─── session wiring ────────────────────────────────────────────────────
@@ -666,19 +655,19 @@ class PromptTarget:
                 numeric,
                 include=(self._metric,),
             )
-        return score(
+        average = pass_average(self._average, self._metric, self._dataset.test_target)
+        values = score(
             "classification",
             truth.astype(str),
             picked,
-            average=self._average,
+            average=average,
             include=(self._metric,),
-            # A model that will not answer usably yields a sentinel, which is a
-            # value the target column never contains. It has to count as wrong
-            # rather than register as a new class — untagged, ONE such answer in
-            # 300 turns a binary target multiclass and the metric refuses to
-            # score at all. Measured on the first live run.
+            # A model that will not answer usably yields a sentinel, which is a value
+            # the target column never contains. Untagged it would be a class of its own
+            # and pull an average down twice for one bad answer.
             open_vocabulary=True,
         )
+        return named(values, self._metric, truth.astype(str), average, free_text=self._free_text)
 
 
 # The answer to every holdout record, in order, kept on a prompt experiment so two

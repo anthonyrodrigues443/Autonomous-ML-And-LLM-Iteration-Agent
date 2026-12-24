@@ -37,7 +37,7 @@ import typer
 from rich.console import Console
 from rich.logging import RichHandler
 from rich.markup import escape
-from rich.table import Table
+from rich.text import Text
 
 from iterate import __version__, userconfig
 from iterate.config import get_settings
@@ -80,6 +80,7 @@ if TYPE_CHECKING:
     from iterate.core.tuning import AnswerSize, TuningEstimate
     from iterate.deliver.int8 import Outcome as Int8Outcome
     from iterate.deliver.int8 import Step as Int8Step
+    from iterate.deliver.leaderboard import Board as Leaderboard
     from iterate.llm.factory import KeyCheck, Provider, UnderTest
     from iterate.schemas.experiment import Candidate, Experiment, ExperimentResult
     from iterate.schemas.link import LinkPlan
@@ -97,7 +98,8 @@ app = typer.Typer(
     no_args_is_help=True,
 )
 
-console = Console()
+# A label may be ':joy:', and a command the run prints has to work when pasted.
+console = Console(emoji=False)
 
 
 @app.callback()
@@ -1320,7 +1322,8 @@ def run(
         "--metric",
         help="Primary metric: f1 | accuracy | roc_auc | average_precision | rmse | r2 | … "
         "Omit it and the agent picks one from your data profile and the literature, "
-        "then states why. An explicit choice always wins.",
+        "then states why. An explicit choice always wins. f1, precision, recall, jaccard and "
+        'average_precision can name the label they score: --metric "f1 of ironic".',
     ),
     labels_as: str | None = typer.Option(
         None,
@@ -1341,7 +1344,8 @@ def run(
     prompt_file: Path | None = typer.Option(
         None,
         "--prompt-file",
-        help="Your current production prompt (txt/md, or yaml with system + user_template). "
+        help="Your current production prompt (txt/md, or yaml with system + user_template), "
+        "or an earlier run's prompts.yaml, read as the version it marks best. "
         "Becomes the baseline the agent has to beat. Omit it and a minimal prompt is "
         "built from --task.",
         exists=True,
@@ -1435,7 +1439,7 @@ def run(
     average: str | None = typer.Option(
         None,
         "--average",
-        help="Averaging for f1/precision/recall: binary | micro | macro | weighted. "
+        help="Averaging for f1, precision, recall and jaccard: binary | micro | macro | weighted. "
         "Default adapts to the target (binary on two classes, macro otherwise).",
     ),
     research: bool = typer.Option(
@@ -1847,6 +1851,8 @@ def run(
     # ─── Load data ─────────────────────────────────────────────────────────
     # An explicit metric or --labels-as names the task; only without either does the
     # loader guess.
+    from pandas.api.types import is_numeric_dtype
+
     from iterate.adapters.data.tabular import LabelsAsError, describe_target
     from iterate.core.scoring import task_for_metric as _task_for_metric
 
@@ -1878,6 +1884,36 @@ def run(
         raise _refused(exc) from exc
     from iterate.core import setup as run_setup_mod
 
+    if named_task == "regression" and not is_numeric_dtype(dataset.train_target):
+        raise typer.BadParameter(
+            f"--metric: {metric} scores numbers, and {target!r} has "
+            f"{describe_target(dataset.train_target)}"
+        )
+    free_text = run_setup_mod.is_free_text(dataset)
+    picked = metric is not None and " of " in metric
+    try:
+        run_setup_mod.check_average(average, dataset)
+    except ValueError as exc:
+        raise typer.BadParameter(f"--average: {exc}") from None
+    scored_in_loop = loop_holdout if task is not None else 0
+    try:
+        if picked and free_text:
+            raise ValueError(
+                f"almost every row of {target!r} has an answer of its own, so there is no "
+                "label to pick"
+            )
+        if metric is not None:
+            metric = run_setup_mod.with_label(metric, dataset)
+        run_setup_mod.check_label(
+            metric,
+            dataset,
+            average=average,
+            rows=scored_in_loop,
+            table=task is None and found is None,
+            prompt=task is not None,
+        )
+    except ValueError as exc:
+        raise typer.BadParameter(f"--metric: {exc}") from None
     if found is not None:
         # A CSV of image paths only reads as images once it is loaded, so its
         # refusals and its install land here instead of above the link.
@@ -1900,17 +1936,15 @@ def run(
         _dim(line)
     elif named_task is None:
         how = describe_target(dataset.train_target)
-        console.print(
-            f"[dim]labels read as {'classes' if dataset.task == 'classification' else 'numbers'} "
-            f"({how})[/dim]"
+        _dim(
+            f"labels read as {'classes' if dataset.task == 'classification' else 'numbers'} ({how})"
             if found is not None
-            else f"[dim]target {target!r} read as {dataset.task} ({how}); pass --metric to "
-            "override[/dim]"
+            else f"target {target!r} read as {dataset.task} ({how}); pass --metric to override"
         )
     elif linked_task is not None and named_task != linked_task:
-        console.print(
-            f"[dim]--metric {metric} reads the labels as {named_task}, where the link read "
-            f"them as {linked_task}[/dim]"
+        _dim(
+            f"--metric {metric} reads the labels as {named_task}, where the link read them as "
+            f"{linked_task}"
         )
     prepared = (
         _prepare_image_run(dataset, metric=metric, average=average) if found is not None else None
@@ -2104,7 +2138,14 @@ def run(
             enabled=research and metric is None,
             family="tabular",
             prompt=True,
+            average=average,
         )
+        if not free_text and (
+            said := run_setup_mod.whose_number(
+                run_setup.metric, dataset, picked=picked, rows=scored_in_loop
+            )
+        ):
+            console.print(said, style="dim", markup=False, highlight=False, soft_wrap=True)
         _refuse_prompt_answers(dataset, metric=run_setup.metric, allow_free_text=allow_free_text)
 
     # ─── The probe: the one call made before the archive ───────────────────
@@ -2310,7 +2351,12 @@ def run(
             enabled=research and metric is None,
             family="vision" if prepared is not None else "tabular",
             prompt=False,
+            average=average,
         )
+        if not free_text and (
+            said := run_setup_mod.whose_number(run_setup.metric, dataset, picked=picked)
+        ):
+            console.print(said, style="dim", markup=False, highlight=False, soft_wrap=True)
     metric = run_setup.metric
     direction = metric_direction(metric)
     is_prompt_run = task is not None
@@ -2366,7 +2412,7 @@ def run(
     # hands the coder, which for a prompt run is the smaller-holdout one it scored on.
     session_inputs: dict[str, bytes] | None = None
     if line := run_setup.render():
-        console.print(f"[dim]{line}[/dim]")
+        _dim(line)
         # An image run's first model is fixed: the plain CNN baseline, never a proposal.
         if run_setup.starting_model and prepared is None:
             console.print(f"[dim]starting model: {run_setup.starting_model}[/dim]")
@@ -2393,9 +2439,9 @@ def run(
     )
 
     mode = "cell-by-cell" if code else "spec"
-    console.print(
-        f"\n[dim]Running on {model_target.name}; target={target!r}, metric={metric}, "
-        f"mode={mode}, compute={compute}[/dim]\n"
+    _dim(
+        f"\nRunning on {model_target.name}; target={target!r}, metric={metric}, "
+        f"mode={mode}, compute={compute}\n"
     )
     if prepared is not None:
         from iterate.targets.dl import BASELINE, BASELINE_SIZE
@@ -2438,7 +2484,7 @@ def run(
             operating.RoleClient(client, operating.SUPERVISOR, tally),
             metric=metric,
             family=supervisor_family,
-            multiclass=n_classes > 2,
+            multiclass=n_classes > 2 and " of " not in metric,
             task=dataset.task,
             image_size=prepared.image_size if prepared is not None else None,
             image_width=prepared.profile.widths[1] if prepared is not None else None,
@@ -2547,6 +2593,13 @@ def run(
                             _render_summary(
                                 cast("RunResult", result),
                                 metric,
+                                leaders=_leaderboard(
+                                    cast("RunResult", result),
+                                    dataset,
+                                    metric,
+                                    Path(settings.iterate_runs_dir) / (tally.run_id or "run"),
+                                    prompt=is_prompt_run,
+                                ),
                                 wall=wall,
                                 tuning=_tuning_spend(
                                     ledger,
@@ -2560,6 +2613,12 @@ def run(
                                 switches=switcher,
                                 operating=tally,
                             )
+                            won = cast("RunResult", result).best is not None
+                            if won or is_prompt_run:
+                                left = "prompts.yaml" if is_prompt_run else "best.json"
+                                kept = "best.ipynb" if notebooks != "none" else resolved_memory_path
+                                where = f"; the winner is in {kept}" if won else ""
+                                _dim(f"stopped before {left} was written{where}")
                     if ledger is not None:
                         with contextlib.suppress(Exception):
                             ledger.close()
@@ -2863,8 +2922,8 @@ def run(
             )
             baseline_model = _candidate_model(baseline_candidate)
             console.print(
-                f"[bold]baseline from source[/bold] ({source.name}): "
-                f"{baseline_candidate.description}"
+                f"[bold]baseline from source[/bold] ({escape(source.name)}): "
+                f"{escape(baseline_candidate.description)}"
             )
         elif (
             not fresh
@@ -2872,12 +2931,14 @@ def run(
         ):
             assert prior.result is not None
             assert prior.result.metrics is not None
+            from iterate.core.scoring import equals
+
             baseline_candidate = prior.candidate
             baseline_model = _candidate_model(prior.candidate)
             console.print(
-                f"[bold]baseline from memory[/bold]: {prior.candidate.description} "
-                f"({prior.result.metrics.primary}={prior.result.metrics.primary_value:.4f} on "
-                "that run's data); re-measuring on this run's data"
+                f"[bold]baseline from memory[/bold]: {escape(prior.candidate.description)} "
+                f"({escape(equals(prior.result.metrics.primary, prior.result.metrics.primary_value))} "
+                "on that run's data); re-measuring on this run's data"
             )
         else:
             baseline_candidate = None
@@ -2906,9 +2967,11 @@ def run(
 
     # ─── The deliverable the user actually leaves with ─────────────────────
     run_dir = Path(settings.iterate_runs_dir) / (result.run_id or "run")
+    leaders = _leaderboard(result, dataset, metric, run_dir, prompt=is_prompt_run)
+    lost: list[str] = []
     # A run that got an id but no finished experiment still leaves the checks behind.
     if prepared is not None and result.run_id:
-        _copy_report(dataset, run_dir)
+        _written(lost, "monitor.json was", _copy_report, dataset, run_dir)
     # What the winner costs to serve, priced once and shown in three places: the
     # summary line, best.json, prompts.yaml.
     serving_profile = _serving_profile(
@@ -2940,6 +3003,7 @@ def run(
                 result,
                 full_dataset,
                 _target_at(model_target, switcher, switch_hooks),
+                scores=lambda final: _whole_holdout_scores(final, full_dataset, leaders, run_dir),
                 console=console,
                 ledger=ledger,
                 tuning=_plan_at(tuning_plan, switcher, switch_hooks),
@@ -2952,7 +3016,10 @@ def run(
             switched=_switched_away(switcher),
         )
         ended_at = switcher.at if switcher is not None else None
-        record = prompt_record.write(
+        record = _written(
+            lost,
+            "prompts.yaml was",
+            prompt_record.write,
             run_dir,
             task=str(task),
             metric=metric,
@@ -2962,6 +3029,7 @@ def run(
             ),
             baseline_prompt=model_target.baseline_prompt,
             final_score=final_score,
+            leaders=leaders,
             baseline_score=(
                 result.baseline.metrics.primary_value
                 if result.baseline.metrics is not None
@@ -2998,7 +3066,8 @@ def run(
             ),
         )
         ledger.close()
-        console.print(f"[dim]prompts written to {record}[/dim]")
+        if record is not None:
+            console.print(f"[dim]prompts written to {record}[/dim]")
     elif result.best is not None and result.best.result is not None:
         if prepared is not None:
             from iterate.deliver import int8 as int8_module
@@ -3009,6 +3078,7 @@ def run(
                 result,
                 metric,
                 output or kept,
+                leaders=leaders,
                 network=kept,
                 serving=serving_profile,
                 int8=int8_module.Step(
@@ -3019,16 +3089,30 @@ def run(
                     on=int8_copy and not hard_quit,
                     on_stop=int8_on_stop,
                 ),
+                lost=lost,
+                notebook=notebooks != "none",
             )
         else:
             out_path = output or (run_dir / "best_model.joblib")
-            _save_best_model(model_target, result, metric, out_path, serving=serving_profile)
+            _save_best_model(
+                model_target,
+                result,
+                metric,
+                out_path,
+                leaders=leaders,
+                serving=serving_profile,
+                lost=lost,
+                notebook=notebooks != "none",
+            )
     elif prepared is not None and result.baseline.metrics is not None:
         console.print("\n[dim]no network was saved: no try beat the baseline[/dim]")
 
     # ─── Notebook deliverable (full record is already in Memory) ───────────
     if notebooks != "none":
-        _write_notebooks(
+        _written(
+            lost,
+            "the notebooks were",
+            _write_notebooks,
             result,
             mode=notebooks,
             run_dir=run_dir,
@@ -3048,6 +3132,7 @@ def run(
     _render_summary(
         result,
         metric,
+        leaders=leaders,
         serving=serving_profile,
         wall=wall,
         tuning=tuning_spend,
@@ -3058,6 +3143,21 @@ def run(
         operating=tally,
         int8=int8_outcome,
     )
+    if lost:
+        raise typer.Exit(1)
+
+
+def _written(
+    lost: list[str], what: str, write: Callable[..., Any], *args: Any, **kwargs: Any
+) -> Any:
+    """What ``write`` returns, or None where the file cannot be written: a line says so, the
+    finished run goes on to its table, and ``lost`` makes it end with exit code 1."""
+    try:
+        return write(*args, **kwargs)
+    except (OSError, ValueError) as exc:
+        _dim(f"{what} not written: {exc}")
+        lost.append(what)
+        return None
 
 
 prices_app = typer.Typer(
@@ -3581,10 +3681,17 @@ def _cost_columns(rows: list[list[str]], aligns: str) -> list[str]:
 def _checked_names(metric: str | None, average: str | None) -> tuple[str | None, str | None]:
     """--metric and --average are names, not data, so they are checked before a run
     hashes a folder, installs torch or archives memory."""
-    from iterate.core.scoring import AVERAGES, CLASSIFICATION_METRICS, REGRESSION_METRICS
+    from iterate.core.scoring import (
+        AVERAGES,
+        CLASSIFICATION_METRICS,
+        ONE_LABEL,
+        REGRESSION_METRICS,
+    )
 
+    label = None
     if metric is not None:
-        metric = metric.lower()
+        metric, *rest = re.split(" of(?: |$)", metric, maxsplit=1, flags=re.IGNORECASE)
+        metric, label = metric.strip().lower(), rest[0] if rest else None
         if metric not in CLASSIFICATION_METRICS and metric not in REGRESSION_METRICS:
             raise typer.BadParameter(
                 f"unknown metric {metric!r}; expected one of "
@@ -3596,6 +3703,24 @@ def _checked_names(metric: str | None, average: str | None) -> tuple[str | None,
             raise typer.BadParameter(
                 f"unknown average {average!r}; expected one of {list(AVERAGES)}"
             )
+    if label is not None:
+        if metric not in ONE_LABEL:
+            raise typer.BadParameter(
+                f"{metric} is not about one label, so there is none to pick; "
+                f"{', '.join(ONE_LABEL[:-1])} and {ONE_LABEL[-1]} take one, as in "
+                '--metric "f1 of ironic"'
+            )
+        if not label.strip():
+            raise typer.BadParameter(
+                f'no label after "of"; name the one to score, as in --metric "{metric} of ironic"'
+            )
+        if average not in (None, "binary"):
+            raise typer.BadParameter(
+                f"--average {average} scores every label and '{metric} of {label}' scores "
+                "one; drop one of the two"
+            )
+        # Naming a label already says binary.
+        metric, average = f"{metric} of {label}", None
     return metric, average
 
 
@@ -3700,6 +3825,10 @@ def _prepare_image_run(dataset: Any, *, metric: str | None, average: str | None)
         raise typer.BadParameter(str(exc)) from None
     if refusal := run_setup_mod.refuse_labels(prepared.dataset, metric=metric, average=average):
         raise typer.BadParameter(refusal)
+    try:
+        run_setup_mod.check_label(metric, prepared.dataset, average=average)
+    except ValueError as exc:
+        raise typer.BadParameter(f"--metric: {exc}") from None
     # Builds the target once with the metric the run would take, so a label a model
     # cannot learn from is a message here instead of a failure after the baseline.
     _image_target(
@@ -3756,6 +3885,7 @@ def _rescore_winner_on_full_holdout(
     full_dataset: Any,
     loop_target: Any,
     *,
+    scores: Callable[[ExperimentResult], dict[str, Any]] | None = None,
     console: Any,
     ledger: SpendLedger | None = None,
     tuning: _TuningPlan | None = None,
@@ -3805,6 +3935,9 @@ def _rescore_winner_on_full_holdout(
     )
     try:
         final = full_target.baseline()
+    except KeyboardInterrupt:
+        _dim("final re-score stopped by Ctrl-C; keeping the loop score")
+        return None
     except Exception as exc:
         console.print(
             f"[dim]final re-score failed ({type(exc).__name__}); keeping the loop score[/dim]"
@@ -3816,7 +3949,11 @@ def _rescore_winner_on_full_holdout(
             "keeping the loop score[/dim]"
         )
         return None
-    return {"score": final.metrics.primary_value, "n": final.metrics.n_samples}
+    return {
+        "score": final.metrics.primary_value,
+        "n": final.metrics.n_samples,
+        **({"scores": scores(final)} if scores is not None else {}),
+    }
 
 
 def _rescore_skipped(
@@ -3867,24 +4004,55 @@ def _rescore_skipped(
     )
 
 
-def _read_starting_prompt(path: Path) -> Any:
+def _read_starting_prompt(path: Path, *, say: bool = True) -> Any:
     """The user's production prompt, from yaml (system + user_template) or plain text.
 
     Plain text becomes the system message with a bare `{input}` template, which is
-    what someone pasting the prompt they already run actually means. A yaml file with
-    no `system` key is treated as text too, rather than silently producing an empty
-    prompt that would score like a broken run.
+    what someone pasting the prompt they already run actually means. An earlier run's
+    `prompts.yaml` gives the prompt it marked best. Any other yaml file with no `system`
+    key is treated as text too, rather than silently producing an empty prompt that
+    would score like a broken run.
     """
     import yaml
 
     from iterate.core.prompting import Prompt
 
-    raw = path.read_text(encoding="utf-8")
+    own = "If the file is a prompt of your own, put it in a .yaml file, indented under `system: |`"
+    raw = path.read_text(encoding="utf-8-sig")
     if path.suffix.lower() in (".yaml", ".yml"):
         try:
             payload = yaml.safe_load(raw)
-        except yaml.YAMLError as exc:
-            raise typer.BadParameter(f"{path} is not valid yaml: {exc}") from exc
+        except (yaml.YAMLError, ValueError) as exc:  # A date there is not, such as 2024-13-45.
+            raise typer.BadParameter(f"{path} is not valid yaml: {exc}\n{own}") from exc
+        if (versions := _earlier_versions(payload)) is not None:
+            marked = [version for version in versions if version.get("best")]
+            if len(marked) != 1:
+                do = (
+                    f"{len(marked)} versions best; leave `best: true` only in the one to start from"
+                    if marked
+                    else "no version best; write `best: true` in the one to start from, in place "
+                    "of any `best: false`"
+                )
+                raise typer.BadParameter(f"{path} marks {do}. {own}")
+            best = marked[0]
+            system, template = best.get("system") or "", best.get("user_template") or ""
+            if not (system or template):
+                raise typer.BadParameter(
+                    f"the version {path} marks best holds no prompt; pass one prompt instead. {own}"
+                )
+            # Up to v0.7.1 a prompts.yaml given back was read as text, all of it one prompt.
+            if _record_in(f"{system}\n{template}"):
+                raise typer.BadParameter(
+                    f"the version {path} marks best has an earlier run's record in its own text, "
+                    "and the model must not read its scores; pass the prompts.yaml that text came "
+                    "from, or move `best: true` to a version without one, in place of its `best: "
+                    "false`. If the text is right as it is, put it in a .yaml file of its own, "
+                    "indented under `system: |`"
+                )
+            if say:
+                name = f"{best['version']}, " if best.get("version") else ""
+                _dim(f"starting from {name}the version {path.name} marks best")
+            return Prompt(system=str(system), user_template=str(template or "{input}"))
         if isinstance(payload, dict) and payload.get("system"):
             return Prompt(
                 system=str(payload["system"]),
@@ -3892,7 +4060,86 @@ def _read_starting_prompt(path: Path) -> Any:
             )
     if not raw.strip():
         raise typer.BadParameter(f"{path} is empty")
+    if held := _record_in(raw):
+        raise typer.BadParameter(
+            f"{path} holds {held}, and the model must not read that run's scores; pass the run's "
+            "prompts.yaml itself, under a name that ends in .yaml, or only the prompt's own text. "
+            f"{own}"
+        )
     return Prompt(system=raw.strip(), user_template="{input}")
+
+
+# At the top of every prompts.yaml. No other file has the first of these and one of the others.
+_MODEL_LINE = re.compile(r"^[ \t>]*+model_under_test:", re.MULTILINE)
+_TOP_LINE = re.compile(
+    r"^[ \t>]*+(?:versions:|direction: (?:maximize|minimize))[ \t]*$", re.MULTILINE
+)
+# What a version copied out of a prompts.yaml by hand still has, in any kind of file: a
+# line with its scores, and its name right above one or the mark its text begins with. An
+# ordinary prompt can show `score: 0.93`, and `version: v2` or `system:` elsewhere.
+_NUMBER = r"-?\d+\.\d+(?:e[-+]\d+)?"
+# Lines no one else writes, which need no mark beside them: the best try's scores, those of
+# the settings and the switches, and a label's, whole or cut at the width.
+_OURS = (
+    rf"(?:\w*full_holdout\w*:.*|score_(?:first_chunk|both_chunks|head_to_head): {_NUMBER}"
+    rf"|(?:holdout|chunk):[ \t]*\n[ \t>]*+- {_NUMBER}"
+    r"|.*: \{records: \d+,(?: said: \d+,.*)?)"
+)
+_SCORES = (
+    rf"(?:{_OURS}|score: {_NUMBER}|metrics: \{{.+|by_label:"
+    # What `metrics:` and a label's row hold past their first line. A line of JSON has a quote
+    # or a brace, and so can a label: `f1 of 5" pipe`.
+    rf'|"?(?:[^"{{}}\n]+|(?>[^"{{}}\n]+? of ).+): {_NUMBER}(?:, too_few: true)?[,}}])[ \t]*$'
+)
+_SCORE_LINE = re.compile(rf"^[ \t>]*+(?:- )?{_SCORES}", re.MULTILINE)
+_VERSION_LINE = re.compile(
+    rf"^[ \t>]*+(?:- )?(?:(?:model_under_test|user_template):|{_OURS}[ \t]*$"
+    r"|system: \|[-+\d]*[ \t]*$"
+    # A text a block cannot hold is written in quotes: one with a space at a line's end.
+    r"|system: \"(?:.*\\|.* \"$)"
+    r"|version: v\d+[ \t]*\n(?:[ \t>]*+(?:kind|by_label_shows): .*\n)*"
+    rf"[ \t>]*+{_SCORES})",
+    re.MULTILINE,
+)
+
+
+def _record_in(text: str) -> str | None:
+    """What a text holds of an earlier run's prompts.yaml, in the words of a refusal. The top
+    is refused as a whole: a line named there is one somebody deletes, and leaves the scores."""
+    text = text.replace("\xa0", " ")  # What a mail or a web page makes of a space.
+    if _MODEL_LINE.search(text) and _TOP_LINE.search(text):
+        return "the top of an earlier run's prompts.yaml"
+    scored = _SCORE_LINE.search(text)
+    if scored is None or _VERSION_LINE.search(text) is None:
+        return None
+    line = text.count("\n", 0, scored.start()) + 1
+    return f"an earlier run's scores (line {line})"
+
+
+def _from_a_run(version: dict[str, Any]) -> bool:
+    """A version a run wrote, whole or cut down by hand. An example in a prompt of the
+    user's own has a key no run writes, or no prompt in it."""
+    from iterate.deliver.prompt_record import VERSION_KEYS
+
+    if "user_template" in version:
+        return True
+    named = re.fullmatch(r"v\d+", str(version.get("version"))) is not None
+    judged = isinstance(version.get("best"), bool) or isinstance(version.get("score"), float)
+    return "system" in version and (named or judged) and version.keys() <= VERSION_KEYS
+
+
+def _earlier_versions(payload: Any) -> list[dict[str, Any]] | None:
+    """The versions in an earlier run's prompts.yaml, whole or cut down by hand, or None for
+    any other file. As text it would put that run's holdout scores in front of the model."""
+    ours, versions = False, payload
+    if isinstance(payload, dict):
+        if payload.get("system"):
+            return None
+        ours, versions = payload.keys() >= {"model_under_test", "versions"}, payload.get("versions")
+    # One version left without its dash reads as a mapping.
+    listed = versions if isinstance(versions, list) else [versions]
+    found = [v for v in listed if isinstance(v, dict) and (ours or _from_a_run(v))]
+    return found if found or ours else None
 
 
 def _check_harness(backend: str, *, saved: bool = False) -> None:
@@ -9267,7 +9514,10 @@ def _prompt_chars(task: str | None, prompt_file: Path | None) -> int:
     chars = len(task)
     if prompt_file is not None:
         with contextlib.suppress(OSError):
-            chars += len(prompt_file.read_text(encoding="utf-8"))
+            size = len(prompt_file.read_text(encoding="utf-8"))
+            prompt = _read_starting_prompt(prompt_file, say=False)
+            # An earlier run's prompts.yaml holds every version, and only its best is asked.
+            chars += min(size, len(prompt.system) + len(prompt.user_template))
     return chars
 
 
@@ -9683,7 +9933,7 @@ def _asking_for(
             f"{MIN_OUTPUT_TOKENS} tokens or more"
         )
     prompt = (
-        _read_starting_prompt(prompt_file)
+        _read_starting_prompt(prompt_file, say=False)
         if prompt_file is not None
         else baseline_prompt(task, labels)
     )
@@ -10961,7 +11211,7 @@ def _trained(exp: Experiment) -> str:
     if not (name := vl.model_name(recipe)):
         return ""
     size = recipe.get("image_size")
-    return escape(f" (trained: {name} at {size} px)" if size else f" (trained: {name})")
+    return f" (trained: {name} at {size} px)" if size else f" (trained: {name})"
 
 
 def _resolve_setup(
@@ -10973,15 +11223,28 @@ def _resolve_setup(
     enabled: bool,
     family: str = "tabular",
     prompt: bool = False,
+    average: str | None = None,
 ) -> Any:
     """Decide the run's metric + starting model. Never raises: every failure path
     lands on the deterministic default, so the dial can only upgrade a working run.
     A prompt run is offered label metrics only, since it answers with no probabilities."""
     from iterate.core import setup as run_setup_mod
-    from iterate.core.scoring import CLASSIFICATION_METRICS, PROBA_METRICS, REGRESSION_METRICS
+    from iterate.core.scoring import (
+        CLASSIFICATION_METRICS,
+        PROBA_METRICS,
+        REGRESSION_METRICS,
+        full_name,
+    )
+
+    truth = dataset.test_target.astype(str) if prompt else dataset.test_target
+    free_text = run_setup_mod.is_free_text(dataset)
+
+    def named(resolved: Any) -> Any:
+        name = full_name(resolved.metric, truth, average, free_text=free_text)
+        return dataclasses.replace(resolved, metric=name)
 
     if explicit or not enabled:
-        return run_setup_mod.resolve(dataset, explicit=explicit)
+        return named(run_setup_mod.resolve(dataset, explicit=explicit))
 
     from iterate.core.researcher import Researcher
 
@@ -11012,7 +11275,7 @@ def _resolve_setup(
     )
     if proposed is not None and not resolved.chosen_by_agent and resolved.why:
         logging.getLogger(__name__).info("setup: %s", resolved.why)
-    return resolved
+    return named(resolved)
 
 
 def _default_baseline_model(metric: str) -> str:
@@ -11092,9 +11355,12 @@ def _save_best_model(
     metric: str,
     path: Path,
     *,
+    leaders: Leaderboard | None = None,
     network: Path | None = None,
     serving: ServingProfile | None = None,
     int8: Int8Step | None = None,
+    lost: list[str] | None = None,
+    notebook: bool = True,
 ) -> Int8Outcome | None:
     """Persist the winning approach + a sidecar best.json.
 
@@ -11108,20 +11374,27 @@ def _save_best_model(
     score. `int8` is the image run's int8 step, run
     once the network is delivered and best.json written, which the step then writes
     again with its block. A kill signal the step held back is sent again after that.
+    A file that cannot be written is named in ``lost``, and the others still are.
+    ``notebook`` is whether the run writes best.ipynb, which best.json stands in for.
     Returns the step's outcome for the summary, or None when the step never ran.
     """
+    from iterate.core.prices import _write_atomic
+
     best = result.best
     assert best is not None
     best_result = best.result
     assert best_result is not None
     spec = best.candidate.changes
     score = best_result.metrics.primary_value if best_result.metrics else None
-    path.parent.mkdir(parents=True, exist_ok=True)  # the run dir (the code path skips save_model)
+    lost = [] if lost is None else lost
+    sidecar = path.with_name("best.json")
+    holds_code = "best.ipynb" if notebook else str(sidecar)
 
     model, params = spec.get("model"), spec.get("params", {})
     recipe: dict[str, Any] = {}
     submitted: dict[str, Any] = {}
     removed: list[str] = []
+    load_hint = code_hint = ""
     if network is not None:
         from iterate.core import vision_levers as vl
         from iterate.deliver import int8 as int8_module
@@ -11135,7 +11408,10 @@ def _save_best_model(
         ) - {"backbone"}
         model = vl.model_name(submitted) or None
         params = {k: v for k, v in submitted.items() if k in settings}
-        artifact = saved_model.deliver(
+        artifact = _written(
+            lost,
+            "the network was",
+            saved_model.deliver,
             network,
             path,
             sha256=_recorded_network(best_result),
@@ -11143,32 +11419,30 @@ def _save_best_model(
                 int8_module.clear_stale(int8_module.copy_path(path), writing=path)
             ),
         )
-        if artifact is not None:
+        if "the network was" in lost:
+            _dim(f"it is still at {network}")
+        elif artifact is not None:
             load_hint = (
                 f"load it: from iterate.vision import load; "
                 f"load({str(path)!r}).predict([...image paths...])"
             )
-        elif isinstance(spec.get("recipe"), dict) and spec["recipe"].get("model"):
-            load_hint = (
-                "no network was saved: the winner is the agent's own network, which this "
-                "version does not save; best.ipynb holds the code that built it"
-            )
         else:
-            load_hint = (
-                "no network was saved: the winning try left no network file; "
-                "best.ipynb holds the code that built it"
+            own = isinstance(spec.get("recipe"), dict) and spec["recipe"].get("model")
+            load_hint = "no network was saved: " + (
+                "the winner is the agent's own network, which this version does not save"
+                if own
+                else "the winning try left no network file"
             )
+            code_hint = f"; {holds_code} holds the code that built it"
     elif spec.get("code"):
         # Code winner: the runnable artifact is best.ipynb (written by _write_notebooks);
         # a code-gen winner returns predictions, not a pickle — by design.
         artifact = None
-        load_hint = "the winning approach is in best.ipynb (runnable)"
+        code_hint = f"the winning approach is in {holds_code}{' (runnable)' if notebook else ''}"
     else:
-        target.save_model(spec, path)
-        artifact = path
-        load_hint = f"load it: joblib.load({str(path)!r}).predict(X)"
+        artifact = _written(lost, "the model was", target.save_model, spec, path)
+        load_hint = f"load it: joblib.load({str(path)!r}).predict(X)" if artifact else ""
 
-    sidecar = path.with_name("best.json")
     payload = {
         "run_id": result.run_id,
         "model": model,
@@ -11179,17 +11453,20 @@ def _save_best_model(
         "rationale": best.candidate.rationale,
         "metric": metric,
         "score": score,
+        **(leaders.saved() if leaders is not None else {}),
         "artifact_path": str(artifact) if artifact else None,
         "serving": serving.model_dump() if serving is not None else None,
     }
-    sidecar.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    _written(lost, "best.json was", _write_atomic, sidecar, json.dumps(payload, indent=2))
+    if not notebook and "best.json was" in lost:
+        code_hint = ""
     if artifact is not None:
         console.print(f"\n[bold]saved best model[/bold] → {artifact}\n[dim]{load_hint}[/dim]")
-    else:
-        console.print(f"\n[dim]{load_hint}[/dim]")
+    elif hint := load_hint + code_hint:
+        console.print()
+        _dim(hint)
     if network is None or artifact is None:
         return None
-    from iterate.core.prices import _write_atomic
 
     if int8 is None:
         outcome = int8_module.off(tuple(removed))
@@ -11202,8 +11479,12 @@ def _save_best_model(
             recorded=score,
             say=lambda line: console.print(line, style="dim", markup=False, highlight=False),
             removed=tuple(removed),
-            record=lambda block: _write_atomic(
-                sidecar, json.dumps({**payload, "int8": block}, indent=2)
+            record=lambda block: _written(
+                lost,
+                "best.json was",
+                _write_atomic,
+                sidecar,
+                json.dumps({**payload, "int8": block}, indent=2),
             ),
         )
     if outcome.killed_by is not None:
@@ -11521,10 +11802,81 @@ def _write_notebooks(
         console.print(f"[bold]best notebook[/bold] → {run_dir / 'best.ipynb'}")
 
 
+def _tried(exp: Experiment, best: Experiment | None) -> tuple[str, str]:
+    """A try's title and its mark, as the summary words them."""
+    from iterate.core.supervisor import prompt_floor
+    from iterate.deliver import leaderboard
+
+    title = _candidate_model(exp.candidate) + _trained(exp)
+    if best is not None and exp.id == best.id:
+        return title, leaderboard.BEST
+    marks = []
+    if over := exp.candidate.changes.get("over_budget"):
+        marks.append(f"over the serving budget: ${float(over):,.0f} a month")
+    if isinstance(switch := exp.candidate.changes.get("switch"), dict):
+        marks.append(str(switch.get("outcome") or "stayed"))
+    if prompt_floor(exp):
+        marks.append("fallback: no prompt was submitted")
+    return title, ", ".join(marks)
+
+
+def _board_of(result: RunResult, dataset: Any, metric: str, *, prompt: bool) -> Leaderboard:
+    """The run's board. Where the labels' scores cannot be worked out it holds the stored
+    scores alone: a finished run is never lost to its own table."""
+    from iterate.deliver import leaderboard
+
+    tried = [_tried(exp, result.best) for exp in result.history]
+    try:
+        return leaderboard.build(result, dataset, metric, prompt=prompt, tried=tried)
+    except Exception as exc:
+        logging.getLogger(__name__).debug("leaderboard: no label scores", exc_info=True)
+        board = leaderboard.build(result, None, metric, tried=tried)
+        board.no_labels = f"the scores of the labels could not be worked out: {exc}"
+        return board
+
+
+def _write_leaderboard(board: Leaderboard, run_dir: Path) -> None:
+    from iterate.deliver import leaderboard
+
+    try:
+        run_dir.mkdir(parents=True, exist_ok=True)
+        board.files = leaderboard.write(board, run_dir)
+    except (OSError, ValueError) as exc:
+        _dim(f"the leaderboard files were not written: {exc}")
+
+
+def _leaderboard(
+    result: RunResult, dataset: Any, metric: str, run_dir: Path, *, prompt: bool
+) -> Leaderboard:
+    """Every score of every try, worked out from the kept answers and written beside the
+    run's other files."""
+    board = _board_of(result, dataset, metric, prompt=prompt)
+    if result.run_id:
+        _write_leaderboard(board, run_dir)
+    return board
+
+
+def _whole_holdout_scores(
+    final: ExperimentResult, dataset: Any, leaders: Leaderboard, run_dir: Path
+) -> dict[str, Any]:
+    """The winner's scores on the whole holdout, as prompts.yaml holds them, and as the row
+    ``final`` of the csv files."""
+    from iterate.core.orchestrator import RunResult
+
+    alone = RunResult(baseline=final, history=[], best=None, stopped_because="", run_id="")
+    board = _board_of(alone, dataset, leaders.metric, prompt=True)
+    leaders.final = dataclasses.replace(
+        board.rows[0], iter="final", tried="the best prompt on the whole holdout"
+    )
+    _write_leaderboard(leaders, run_dir)
+    return board.saved_row(leaders.final)
+
+
 def _render_summary(
     result: RunResult,
     metric: str,
     *,
+    leaders: Leaderboard | None = None,
     serving: ServingProfile | None = None,
     wall: Wall | None = None,
     tuning: _TuningSpend | None = None,
@@ -11544,46 +11896,23 @@ def _render_summary(
     baseline_score = (
         result.baseline.metrics.primary_value if result.baseline.metrics is not None else None
     )
-    best_id = result.best.id if result.best is not None else None
+    from iterate.core.scoring import equals
+    from iterate.deliver import leaderboard
 
-    table = Table(title="Run summary", show_lines=False)
-    table.add_column("iter", justify="right")
-    table.add_column("model")
-    table.add_column(metric, justify="right")
-    table.add_column("Δ vs baseline", justify="right")
-
-    if baseline_score is not None:
-        table.add_row("base", "baseline", f"{baseline_score:.4f}", "—")
-
-    for exp in result.history:
-        model_name = _candidate_model(exp.candidate) + _trained(exp)
-        if exp.id == best_id:
-            model_name += "  [bold green]← best[/bold green]"
-        else:
-            if over := exp.candidate.changes.get("over_budget"):
-                model_name += f"  [dim]over the serving budget: ${float(over):,.0f} a month[/dim]"
-            if isinstance(switch := exp.candidate.changes.get("switch"), dict):
-                model_name += f"  [dim]{switch.get('outcome') or 'stayed'}[/dim]"
-        if exp.result is None or exp.result.metrics is None:
-            err = exp.result.error if exp.result else "no result"
-            table.add_row(str(exp.iteration), model_name, "[red]FAILED[/red]", str(err)[:40])
-            continue
-        score = exp.result.metrics.primary_value
-        delta = (score - baseline_score) if baseline_score is not None else 0.0
-        arrow = "↑" if delta > 0 else ("↓" if delta < 0 else "—")
-        shown_score = f"{score:.4f}"
-        if (paired := exp.candidate.changes.get(COMPARED_ON_COMMON)) is not None:
-            shown_score += f" ({paired[0]:.4f} vs {paired[1]:.4f} on common records)"
-        table.add_row(str(exp.iteration), model_name, shown_score, f"{arrow} {delta:+.4f}")
-
+    if leaders is None:
+        leaders = _board_of(result, None, metric, prompt=False)
     console.print()
-    console.print(table)
+    for part in leaderboard.render(leaders, console.width):
+        console.print(part, soft_wrap=isinstance(part, Text) and part.no_wrap)
     if any(COMPARED_ON_COMMON in exp.candidate.changes for exp in result.history):
         console.print(
             "[dim]a pass the provider left records out of is scored on the records it got; "
             "the loop weighed it against the best so far on the records both got answers "
-            "for, shown in brackets[/dim]"
+            "for[/dim]"
         )
+        for exp in result.history:
+            if (paired := exp.candidate.changes.get(COMPARED_ON_COMMON)) is not None:
+                _dim(f"{exp.iteration}: {paired[0]:.4f} against {paired[1]:.4f} on those records")
     console.print(f"\n[bold]stopped:[/bold] {result.stopped_because}")
     if result.stopped_because == "over_budget":
         console.print(_over_budget_stop(wall), markup=False, highlight=False)
@@ -11609,10 +11938,15 @@ def _render_summary(
             else 0.0
         )
         console.print(
-            f"[bold]best:[/bold] {result.best.candidate.description}{_trained(result.best)} "
-            f"({metric}={result.best.result.metrics.primary_value:.4f}, "
+            f"[bold]best:[/bold] {escape(result.best.candidate.description + _trained(result.best))} "
+            f"({escape(equals(metric, result.best.result.metrics.primary_value))}, "
             f"{improvement:+.4f} vs baseline)"
         )
+        if (whole := leaders.final) is not None and metric in whole.values:
+            console.print(
+                f"on the whole holdout, {whole.records:,} records answered: "
+                f"{escape(equals(metric, whole.values[metric]))}, the number to quote"
+            )
         if serving is not None:
             for line in serving.render():
                 console.print(line, markup=False, highlight=False)

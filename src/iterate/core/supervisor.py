@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any
 
 from iterate.core import codegen, ledger
 from iterate.core import vision_levers as vl
-from iterate.core.scoring import direction, metric_guidance, threshold_free
+from iterate.core.scoring import direction, equals, metric_guidance, threshold_free
 from iterate.prompts import PROMPTS
 from iterate.schemas.llm import Message, ToolSpec
 from iterate.schemas.serving import money
@@ -875,13 +875,13 @@ def _vision_so_far(metric: str, baseline_score: float, carried: Experiment | Non
     describing code."""
     if carried is None or carried.result is None or carried.result.metrics is None:
         return (
-            f"so far: baseline {metric}={baseline_score:.4f}, a small CNN trained from zero, "
+            f"so far: baseline {equals(metric, baseline_score)}, a small CNN trained from zero, "
             "is the bar to beat; no carried best yet."
         )
     recipe = vl.describe(vl.recipe_of(carried))
     note = f" (recipe: {recipe})" if recipe else ""
     return (
-        f"so far: best {metric}={carried.result.metrics.primary_value:.4f} via "
+        f"so far: best {equals(metric, carried.result.metrics.primary_value)} via "
         f"'{_word_cut(carried.candidate.description.strip(), 60)}'{note}."
     )
 
@@ -1032,7 +1032,7 @@ def _so_far(metric: str, baseline_score: float, carried: Experiment | None) -> s
     purpose: an earlier, denser status line regressed the weak local model."""
     if carried is None or carried.result is None or carried.result.metrics is None:
         return (
-            f"so far: baseline {metric}={baseline_score:.4f} is the bar to beat; "
+            f"so far: baseline {equals(metric, baseline_score)} is the bar to beat; "
             "no carried best yet."
         )
     code = carried.candidate.changes.get("code")
@@ -1055,7 +1055,7 @@ def _so_far(metric: str, baseline_score: float, carried: Experiment | None) -> s
             parts.append(f"already grid-searched: {grid}")
     note = f" ({'; '.join(parts)})" if parts else ""
     return (
-        f"so far: best {metric}={carried.result.metrics.primary_value:.4f} via "
+        f"so far: best {equals(metric, carried.result.metrics.primary_value)} via "
         f"'{_word_cut(carried.candidate.description.strip(), 60)}'{note}."
     )
 
@@ -1827,7 +1827,8 @@ def _prompt_dead_lever_reason(
         return "failed" if score is None else f"{score:.4f}"
 
     return (
-        f"'{lever}' lost twice running this run: {metric} {shown(sessions[-2])} then "
+        f"'{lever}' lost twice running this run: {metric}{' = ' if ' ' in metric else ' '}"
+        f"{shown(sessions[-2])} then "
         f"{shown(sessions[-1])}, and the best is {best:.4f}"
     )
 
@@ -1877,6 +1878,13 @@ def _was_floor_banked(exp: Experiment) -> bool:
     )
 
 
+def prompt_floor(exp: Experiment) -> bool:
+    """A prompt session's fallback submission: the baseline's own answers, or the most
+    common one for every row. Its score is no new prompt's, so it is never the best."""
+    submitted = exp.result is not None and codegen.PROMPT_JSON in exp.result.artifacts
+    return submitted and _was_floor_banked(exp)
+
+
 def _switch_line(switch: dict[str, Any], metric: str) -> str:
     """A switch the loop tried, in one line: the prompt, the pair it was asked at, both
     scores on each pass it made, and whether the run went on there."""
@@ -1889,7 +1897,7 @@ def _switch_line(switch: dict[str, Any], metric: str) -> str:
     line = f"- switch: {whence} asked at {to.get('name', '?')}"
     if (holdout := switch.get("holdout")) is not None:
         line += (
-            f": {metric} {holdout[0]:.4f} on the holdout against {holdout[1]:.4f} at "
+            f": {equals(metric, holdout[0], ' ')} on the holdout against {holdout[1]:.4f} at "
             f"{came.get('name', '?')}"
         )
     if (chunk := switch.get("chunk")) is not None:
@@ -1920,7 +1928,7 @@ def _format_history(history: list[Experiment], metric: str, family: str = "tabul
                 used = f" [used: {', '.join(comps)}]"
         result = exp.result
         if result is not None and result.succeeded and result.metrics is not None:
-            outcome = f"{metric}={result.metrics.primary_value:.4f}"
+            outcome = equals(metric, result.metrics.primary_value)
             if reason := exp.candidate.changes.get("critic_rejected"):
                 # NOT optional context. Without this the supervisor reads a leaked
                 # 0.81 as the run's high-water mark and pushes that direction, so
@@ -2099,14 +2107,16 @@ def best_of_run(
 ) -> Experiment | None:
     """The best of ONE run, on that run's own metric and data, replayed in order as its
     loop chose it: a switch the run took, or a scored try it could keep (never one the
-    Critic rejected or the serving budget stamped) that beat the best so far, else
-    ``baseline``, on the records both got answers for where the loop stamped that
-    pairing. None when nothing did."""
+    Critic rejected or the serving budget stamped, nor a prompt fallback) that beat the
+    best so far, else ``baseline``, on the records both got answers for where the loop
+    stamped that pairing. None when nothing did."""
     best: Experiment | None = None
     for exp in experiments:
         changes = exp.candidate.changes
         new = _holdout_score(exp)
         if new is None or changes.get("critic_rejected") or "over_budget" in changes:
+            continue
+        if prompt_floor(exp):
             continue
         if isinstance(switch := changes.get("switch"), dict):
             if switch.get("outcome") == "switched":
@@ -2183,7 +2193,7 @@ def _earlier_record(run: EarlierRun, family: str) -> str:
     lines = [
         f"run {run.run_id[:8]}, {run.started_at:%Y-%m-%d}: {_earlier_data(run.record)}; its "
         "scores were measured on that run's data and are not comparable with this run's.",
-        f"its baseline: {metric}={base.primary_value:.4f}" if base else "its baseline: no score",
+        f"its baseline: {equals(metric, base.primary_value)}" if base else "its baseline: no score",
         _earlier_winner(run, metric, family),
     ]
     tried = _format_history(list(run.experiments[-_HISTORY_LIMIT:]), metric, family)
@@ -2216,18 +2226,21 @@ def _earlier_won(run: EarlierRun) -> Experiment | None:
     return best_of_run(run.experiments, run.baseline)
 
 
+def _earlier_score(won: Experiment, metric: str) -> str:
+    score = _holdout_score(won)
+    return f"{metric}, no score" if score is None else equals(metric, score, " ")
+
+
 def _earlier_outcome(run: EarlierRun, metric: str) -> str:
     won = _earlier_won(run)
     if won is not None:
         return (
-            f"best {metric} {_holdout_score(won):.4f} on that run's data, by "
+            f"best {_earlier_score(won, metric)} on that run's data, by "
             f"'{_word_cut(won.candidate.description.strip(), 60)}'"
         )
     if run.baseline.metrics is not None:
-        return (
-            f"nothing beat its baseline, {metric} {run.baseline.metrics.primary_value:.4f} on "
-            "that run's data"
-        )
+        base = equals(metric, run.baseline.metrics.primary_value, " ")
+        return f"nothing beat its baseline, {base} on that run's data"
     return "nothing scored"
 
 
@@ -2236,8 +2249,8 @@ def _earlier_winner(run: EarlierRun, metric: str, family: str) -> str:
     if won is None:
         return "what won: nothing beat its baseline"
     return (
-        f"what won: '{won.candidate.description.strip()}', {metric} "
-        f"{_holdout_score(won):.4f}{_winning_recipe(won, family)}"
+        f"what won: '{won.candidate.description.strip()}', "
+        f"{_earlier_score(won, metric)}{_winning_recipe(won, family)}"
     )
 
 

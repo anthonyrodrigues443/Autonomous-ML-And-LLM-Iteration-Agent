@@ -23,25 +23,47 @@ iterate run --data examples/churn_tabular/data.clean.csv --target Churn --metric
             --model gemma4:12b --notebooks all
 ```
 
-What a run prints, trimmed: two iterations (`--max-iterations 2`) on 2026-12-21, on the
-final v0.7 code, with a local gemma4:12b on an Apple M5. The baseline scored f1 0.5676.
-Exact levers and scores vary run to run; the loop and its guards are what is
-deterministic.
+What a run prints, trimmed: two iterations (`--max-iterations 2`) on 2026-12-24, on the
+v0.8 code, with a local gemma4:12b on an Apple M5. Exact levers and scores vary run to
+run; the loop and its guards are what is deterministic.
 
 ```
-agent loop: iteration 1 'Baseline HistGradientBoosting' -> f1=0.5620
+f1 of 1: 374 of the 1,409 holdout rows have Churn = 1, the label that sorts last. For the other label: --metric "f1 of 0"
 ...
-agent loop: iteration 2 'Balanced Weights for Imbalance' -> f1=0.6169
+agent loop: iteration 1 'Baseline Model' -> f1 of 1 = 0.5565
 ...
-│    1 │ Baseline HistGradientBoosting          │ 0.5620 │     ↓ -0.0056 │
-│    2 │ Balanced Weights for Imbalance  ← best │ 0.6169 │     ↑ +0.0493 │
+agent loop: iteration 2 'Class Weight Balancing' -> f1 of 1 = 0.6131
+...
+Run summary, 1,409 holdout rows. main: f1 of 1 (Churn = 1), higher is better
+
+                                        main           measured
+                                          f1                 f1  precision  recall
+iter  what was tried                    of 1  vs base      of 0       of 1    of 1  accuracy
+────────────────────────────────────────────────────────────────────────────────────────────
+base  baseline                        0.5676             0.8643     0.6388  0.5107    0.7935
+   1  Baseline Model                  0.5565  -0.0111    0.8611     0.6275  0.5000    0.7885
+   2  Class Weight Balancing  ← best  0.6131  +0.0455    0.8232     0.5314  0.7246    0.7573
+
+      precision  recall
+iter       of 0    of 0
+───────────────────────
+base     0.8351  0.8957
+   1     0.8317  0.8928
+   2     0.8854  0.7691
+
+only the baseline has roc_auc, average_precision of 1, log_loss, brier: no try wrote probabilities
 ...
 stopped: max_iterations
-operating: no API fees on ollama gemma4:12b, 40 harness calls, 234k tokens in and 5.4k out, 15 min in calls; by role and experiment: iterate cost 1f68d382
-best: Balanced Weights for Imbalance (f1=0.6169, +0.0493 vs baseline)
-serving: about $6.13 a month at 1,000 requests an hour on aws t4g.micro, prices: aws refreshed 2026-12-21 (us-east-1), gcp shipped 2026-09-25 (us-central1)
+operating: no API fees on ollama gemma4:12b, 39 harness calls, 234k tokens in and 6k out, 13 min in calls; by role and experiment: iterate cost 31ecbf18
+best: Class Weight Balancing (f1 of 1 = 0.6131, +0.0455 vs baseline)
+serving: about $6.13 a month at 1,000 requests an hour on aws t4g.micro, prices: aws refreshed 2026-12-24 (us-east-1), gcp shipped 2026-12-22 (us-central1)
   basis: boosting pipeline (HistGradientBoostingClassifier) on 19 features
 ```
+
+The f1 is about `Churn = 1`, the customers who leave. The winner finds more of them
+(recall 271 of 374, up from 191) and is right less often when it says one will leave
+(271 of 510, down from 191 of 299); its accuracy fell. Every number is in
+`leaderboard.csv` and `leaderboard_by_label.csv` in the run's folder.
 
 Then open `.iterate/runs/<run_id>/best.ipynb`: the winning session as a runnable
 notebook, with the hypothesis, every staged cell and its real output, the dead

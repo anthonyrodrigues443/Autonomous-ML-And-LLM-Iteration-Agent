@@ -57,7 +57,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from evals.replay_screen import Data, Model, _lookup, _prompts_yaml, _read_only, models_of
+from evals.replay_screen import (
+    Data,
+    Model,
+    _lookup,
+    _prompts_yaml,
+    _read_only,
+    in_full,
+    models_of,
+)
 from iterate.core import screen, slices
 from iterate.core.prompt_runtime import (
     NO_REPLY,
@@ -68,7 +76,7 @@ from iterate.core.prompt_runtime import (
     scorer_for,
 )
 from iterate.core.prompting import Prompt, render
-from iterate.core.scoring import direction
+from iterate.core.scoring import direction, split_name
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
@@ -363,11 +371,17 @@ class Judge:
     def __init__(self, sample: Sample) -> None:
         data = sample.data
         self.sample = sample
+        self.metric = in_full(data.metric, data.labels)
         self.score: Score = scorer_for(data.metric, data.task_kind, median=data.median)
         self.sign = 1.0 if direction(data.metric) == "maximize" else -1.0
 
+    def scores(self, draw: Draw) -> dict[str, float]:
+        """What the draw's run stored, under the names a run stores today."""
+        labels = self.sample.data.labels
+        return {in_full(name, labels): value for name, value in draw.values.items()}
+
     def held(self, draw: Draw) -> float:
-        return self.sign * draw.values.get(self.sample.data.metric, math.nan)
+        return self.sign * self.scores(draw).get(self.metric, math.nan)
 
     def rows(self, bar: str) -> tuple[int, int] | None:
         data = self.sample.data
@@ -384,20 +398,22 @@ class Judge:
         precision, recall and accuracy fix, on a two-label task: all a pooled score
         needs of records whose labels are sealed. None where they cannot be rebuilt."""
         data = self.sample.data
-        values = draw.values
         if data.task_kind != "classification" or not data.labels or len(data.labels) != 2:
             return None
-        if not {"accuracy", "precision", "recall", data.metric} <= set(values):
+        picked = split_name(self.metric)[1]
+        no, yes = sorted(map(str, data.labels), key=lambda label: (label == picked, label))
+        values = self.scores(draw)
+        precision, recall = values.get(f"precision of {yes}"), values.get(f"recall of {yes}")
+        if precision is None or recall is None or not {"accuracy", self.metric} <= set(values):
             return None
-        no, yes = sorted(str(label) for label in data.labels)
         answered = [a for a in draw.holdout if a != NO_REPLY]
         said_yes = sum(a == yes for a in answered)
         said_no = sum(a == no for a in answered)
-        if values["recall"] <= 0:
+        if recall <= 0:
             return None
-        hit = round(values["precision"] * said_yes)
+        hit = round(precision * said_yes)
         rejected = round(values["accuracy"] * len(answered)) - hit
-        yes_total = round(hit / values["recall"])
+        yes_total = round(hit / recall)
         missed = said_no - rejected
         lost_yes = yes_total - hit - missed
         lost_no = len(answered) - said_yes - said_no - lost_yes

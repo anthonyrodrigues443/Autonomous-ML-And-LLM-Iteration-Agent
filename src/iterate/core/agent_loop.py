@@ -28,6 +28,7 @@ from iterate.core.critic import stamp as stamp_verdict
 from iterate.core.critic import was_rejected
 from iterate.core.orchestrator import RunResult
 from iterate.core.researcher import credited
+from iterate.core.scoring import equals
 from iterate.core.supervisor import (
     COMPARED_ON_COMMON,
     SupervisorError,
@@ -35,6 +36,7 @@ from iterate.core.supervisor import (
     earlier_runs_index,
     earlier_runs_read,
     lever_markers_for_brief,
+    prompt_floor,
     render_live_cells,
     run_ledger,
 )
@@ -646,8 +648,8 @@ def _settle(
     ``cost_usd`` set to what the harness's calls in this iteration cost, recorded in
     memory (under ``filed_as`` where the run asked another pair's model), weighed against
     the best, said, and handed to the hook. ``won`` is a switch's own verdict; None weighs
-    a session: it beats the best, the Critic did not reject it and the wall did not stamp
-    it. Returns the best and the outcome."""
+    a session: it beats the best, the Critic did not reject it, the wall did not stamp it
+    and it is no prompt fallback. Returns the best and the outcome."""
     if operating is not None and experiment.result is not None:
         experiment.result = experiment.result.model_copy(
             update={"cost_usd": operating.usd(iteration)}
@@ -663,11 +665,10 @@ def _settle(
     assert result is not None
     if result.succeeded and result.metrics is not None:
         log.info(
-            "agent loop: iteration %d %r -> %s=%.4f",
+            "agent loop: iteration %d %r -> %s",
             iteration,
             title,
-            result.metrics.primary,
-            result.metrics.primary_value,
+            equals(result.metrics.primary, result.metrics.primary_value),
         )
     else:
         log.info("agent loop: iteration %d %r -> failed (%s)", iteration, title, result.error)
@@ -677,6 +678,7 @@ def _settle(
             and _improves(result, best, baseline, baseline.metrics.direction, paired)
             and not was_rejected(experiment)
             and "over_budget" not in experiment.candidate.changes
+            and not prompt_floor(experiment)
         )
     outcome: AttemptOutcome = "improved" if won else "no_improvement"
     if won:
@@ -686,6 +688,7 @@ def _settle(
             "score",
             iteration=iteration,
             score=(result.metrics.primary_value if result.metrics is not None else None),
+            metric=(result.metrics.primary if result.metrics is not None else None),
             error=result.error,
             is_best=(best is experiment),
         )

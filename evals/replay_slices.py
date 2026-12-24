@@ -638,8 +638,11 @@ def scorer(metric: str, kind: str, median: float | None = None) -> Score:
     sums, because the bootstrap calls this two thousand times per close call. Any
     other metric goes through iterate's scorer.
     """
-    if kind == "classification" and metric in ("f1", "f1_macro"):
-        return lambda truth, answers: _f1(truth, answers, macro=metric == "f1_macro")
+    from iterate.core.scoring import split_name
+
+    name, label = split_name(metric)
+    if kind == "classification" and name in ("f1", "f1_macro"):
+        return lambda truth, answers: _f1(truth, answers, macro=name == "f1_macro", label=label)
     if kind == "classification" and metric == "accuracy":
         return _accuracy
     if kind == "regression" and metric == "pearson":
@@ -681,10 +684,12 @@ def _numbers(answers: Sequence[Any], median: float | None) -> list[float]:
     return [float(median or 0.0) if a == UNPARSEABLE else float(a) for a in answers]
 
 
-def _f1(truth: Sequence[Any], answers: Sequence[Any], *, macro: bool) -> float:
+def _f1(
+    truth: Sequence[Any], answers: Sequence[Any], *, macro: bool, label: str | None = None
+) -> float:
     classes = sorted(set(truth))
-    if not macro and len(classes) <= 2:
-        positive = classes[-1]
+    if label is not None or (not macro and len(classes) <= 2):
+        positive = classes[-1] if label is None else label
         tp = pred = true = 0
         for t, a in zip(truth, answers, strict=True):
             true += t == positive

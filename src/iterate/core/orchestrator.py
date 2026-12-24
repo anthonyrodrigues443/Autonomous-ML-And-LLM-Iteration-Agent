@@ -20,6 +20,7 @@ from time import perf_counter
 from typing import TYPE_CHECKING
 
 from iterate.core.proposer import ProposerError
+from iterate.core.scoring import equals
 from iterate.core.terminator import AttemptOutcome, LoopState
 from iterate.schemas.experiment import Experiment
 
@@ -188,11 +189,10 @@ class Orchestrator:
                 label = candidate.changes.get("model") or candidate.description
                 if result.succeeded and result.metrics is not None:
                     log.info(
-                        "orchestrator: iteration %d %s -> %s=%.4f",
+                        "orchestrator: iteration %d %s -> %s",
                         iteration,
                         label,
-                        metric,
-                        result.metrics.primary_value,
+                        equals(metric, result.metrics.primary_value),
                     )
                 else:
                     log.info(

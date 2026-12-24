@@ -366,7 +366,7 @@ def test_a_correction_goes_back_to_the_linker_and_a_yes_ends_it(
 def test_a_correction_to_labels_the_metric_cannot_score_is_said_and_a_yes_to_it_refused(
     tmp_path: Path, fake_linker: type[_FakeLinker], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The plan on offer at the pause is two classes, which jaccard scores; the correction
+    """The plan on offer at the pause is two classes, which brier scores; the correction
     makes it three. The refusal is said under the block that shows them, and the pause
     asks again with no yes on offer. A yes to that plan is refused and the refusal said
     again, and a no stops the run before torch or a file is touched."""
@@ -374,7 +374,7 @@ def test_a_correction_to_labels_the_metric_cannot_score_is_said_and_a_yes_to_it_
     root = _ambiguous(tmp_path / "birds")
     fake_linker.script = ["species_code", "region"]
     asked = _answers(monkeypatch, ["the label is region", "yes", "no"])
-    argv = ["run", "--data", str(root), "--metric", "jaccard", "--install"]
+    argv = ["run", "--data", str(root), "--metric", "brier", "--install"]
     result = runner.invoke(app, argv)
     assert result.exit_code == 1, result.output
     assert asked == [
@@ -383,7 +383,7 @@ def test_a_correction_to_labels_the_metric_cannot_score_is_said_and_a_yes_to_it_
         "no to stop, or say what to change",
     ]
     text = _plain(result.output)
-    refusal = "--metric jaccard cannot score a 3-class label"
+    refusal = "--metric brier cannot score a 3-class label"
     assert text.index("target 'region'") < text.index(refusal)
     assert text.count(refusal) == 2
     assert len(fake_linker.calls) == 2
@@ -403,14 +403,14 @@ def test_a_linker_plan_the_metric_cannot_score_can_be_corrected_at_the_pause(
     loop_calls: list[dict[str, Any]],
     answers: list[str],
 ) -> None:
-    """The Linker's first pick is three regions, which jaccard cannot score. The refusal
+    """The Linker's first pick is three regions, which brier cannot score. The refusal
     is said under the block, the pause offers no yes until the labels can be scored, and
     the person names the two-class column there, at once or after a yes it refused."""
     events = watch_install_and_link(monkeypatch)
     root = _ambiguous(tmp_path / "birds")
     fake_linker.script = ["region", "species_code"]
     asked = _answers(monkeypatch, answers)
-    argv = ["run", "--data", str(root), "--metric", "jaccard", "--install"]
+    argv = ["run", "--data", str(root), "--metric", "brier", "--install"]
     result = runner.invoke(app, argv)
     assert result.exit_code == 0, result.output
     assert asked == ["no to stop, or say what to change"] * (len(answers) - 1) + [
@@ -418,7 +418,7 @@ def test_a_linker_plan_the_metric_cannot_score_can_be_corrected_at_the_pause(
     ]
     assert len(fake_linker.calls) == 2
     text = _plain(result.output)
-    said = text.index("--metric jaccard cannot score a 3-class label")
+    said = text.index("--metric brier cannot score a 3-class label")
     assert text.index("target 'region'") < said < text.index("target 'species_code'")
     assert events == ["install True", "link"]
     ws = next(p for p in _data_dir(tmp_path).iterdir() if p.name != "plans")
@@ -439,11 +439,11 @@ def test_a_linker_plan_the_metric_cannot_score_is_refused_at_once_where_no_one_a
     asked = _answers(monkeypatch, []) if terminal else []
     root = _ambiguous(tmp_path / "birds")
     fake_linker.script = ["region"]
-    argv = ["run", "--data", str(root), "--metric", "jaccard", "--install"]
+    argv = ["run", "--data", str(root), "--metric", "brier", "--install"]
     result = runner.invoke(app, [*argv, "--yes"] if terminal else argv)
     assert result.exit_code == 2, result.output
     text = _plain(result.output)
-    assert "--metric jaccard cannot score a 3-class label" in text
+    assert "--metric brier cannot score a 3-class label" in text
     assert "re-run with --yes" not in text
     assert asked == []
     assert len(fake_linker.calls) == 1
@@ -790,7 +790,7 @@ def test_a_class_folder_train_and_an_agent_holdout_are_remembered_together(
     tmp_path: Path, fake_linker: type[_FakeLinker]
 ) -> None:
     a = tmp_path / "train"
-    for c in ("cat", "dog"):
+    for c in ("x", "y"):
         for i in range(6):
             _png(a / c / f"{c}_{i}.png", i)
     b = _ambiguous(tmp_path / "test", n=12)

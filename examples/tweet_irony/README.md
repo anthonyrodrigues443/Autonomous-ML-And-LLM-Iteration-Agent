@@ -98,7 +98,9 @@ recorded runs, so a small gap between two rows can be noise.
 
 **Unless a line says otherwise, every f1 on this page is about the label `not ironic`.**
 With two labels iterate scores
-the one that sorts last, and does not say so in a run's output. The TweetEval benchmark
+the one that sorts last, and these runs did not say so. Since v0.8 a run does, in the
+score's name and in the table at the end, which has both labels, and
+`--metric "f1 of ironic"` scores the other one. The TweetEval benchmark
 scores `ironic`, and there the tuned prompts mostly do worse: re-scored from the stored
 answers on 2026-12-23, recall on `ironic` fell in 21 of the 22 v0.7 runs on record that
 had a winner (10 of them are on this page), and in 18 of the 22 f1 on `ironic` fell too.

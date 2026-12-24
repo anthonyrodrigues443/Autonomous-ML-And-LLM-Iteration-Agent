@@ -11,7 +11,8 @@ from __future__ import annotations
 
 import inspect
 import math
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
@@ -37,10 +38,12 @@ if TYPE_CHECKING:
 
 Direction = Literal["maximize", "minimize"]
 
-# Averaging applies to f1 / precision / recall only, which is exactly the
-# limitation LIMITATIONS.md tracks. ROC-AUC keeps macro averaging on multiclass:
-# sklearn's supported set for `multi_class="ovr"` is narrower and varies by
-# version, and this package's floor is scikit-learn>=1.5.
+# The scores that can be about one label. Its name says which: "f1 of ironic".
+ONE_LABEL = ("f1", "precision", "recall", "jaccard", "average_precision")
+
+# Averaging applies to f1 / precision / recall / jaccard only. ROC-AUC keeps macro
+# averaging on multiclass: sklearn's supported set for `multi_class="ovr"` is narrower
+# and varies by version, and this package's floor is scikit-learn>=1.5.
 AVERAGES = ("binary", "micro", "macro", "weighted")
 
 
@@ -53,11 +56,10 @@ class Inputs:
     y_proba: Any
     classes: Any
     average: str
-    # True when a prediction may be a value the target column never contains — the
-    # prompt path, where a model that refuses to answer usably yields a sentinel.
-    # Default False keeps every existing caller byte-identical: an sklearn estimator
-    # can only predict classes it was fitted on.
+    # A prompt run, where a reply that names no label is left out of a micro average.
     open_vocabulary: bool = False
+    # The one label a named score is about, against all the rest.
+    label: Any = None
 
     @property
     def binary(self) -> bool:
@@ -74,22 +76,27 @@ class Inputs:
 
     @property
     def label_kwargs(self) -> dict[str, Any]:
+        if self.label is not None:
+            return {"average": None, "labels": [self.label], "zero_division": 0}
         if self.average == "binary":
-            if self.open_vocabulary:
-                # sklearn decides binary-vs-multiclass from y_true UNION y_pred, so
-                # ONE unusable answer makes average="binary" raise — measured live:
-                # 2 unparseable rows out of 300 killed a whole run at scoring time.
-                # Scoring the positive class directly is the identical number on
-                # clean predictions and cannot be derailed by what the model emitted.
-                return {"average": None, "labels": [self.positive], "zero_division": 0}
-            return {"average": "binary", "pos_label": self.positive, "zero_division": 0}
+            # sklearn decides binary-vs-multiclass from y_true UNION y_pred, so ONE
+            # answer outside the two labels makes average="binary" raise: an unusable
+            # reply (measured live: 2 unparseable rows out of 300 killed a whole run at
+            # scoring time), or a training label the holdout has no row of. Scoring the
+            # positive class directly is the identical number on clean predictions.
+            return {"average": None, "labels": [self.positive], "zero_division": 0}
         kwargs: dict[str, Any] = {"average": self.average, "zero_division": 0}
-        if self.open_vocabulary:
-            # Averaging over the TRUE classes only. Without this the sentinel
+        if self.over_the_truth(self.average):
+            # Averaging over the TRUE classes only. Without this such an answer
             # becomes a class of its own with an f1 of zero and drags the macro
             # average down, which would penalise the run twice for one bad answer.
             kwargs["labels"] = list(self.classes)
         return kwargs
+
+    def over_the_truth(self, average: str | None) -> bool:
+        """Whether an average names the truth's labels. A micro average counts answers and not
+        labels, so there an answer with a label the truth lacks would drop out, not be wrong."""
+        return average != "micro" or self.open_vocabulary
 
     def positive_column(self) -> Any:
         """Binary probabilities as a 1-D positive-class column."""
@@ -141,6 +148,11 @@ def _roc_auc(i: Inputs) -> float:
 
 
 def _average_precision(i: Inputs) -> float:
+    if i.label is not None:
+        one = np.asarray(i.y_proba, dtype=float)
+        if one.ndim != 1:
+            one = i.class_matrix()[:, list(i.classes).index(i.label)]
+        return float(average_precision_score(np.asarray(i.y_true) == i.label, one))
     if i.binary:
         return float(average_precision_score(i.y_true, i.positive_column(), pos_label=i.positive))
     # Binarized explicitly rather than handed a multiclass y_true: sklearn only
@@ -193,7 +205,8 @@ def _correlation(name: str) -> Callable[[Inputs], float]:
 
         y_true = np.asarray(i.y_true, dtype=float)
         y_pred = np.asarray(i.y_pred, dtype=float)
-        if y_pred.std() == 0 or y_true.std() == 0:
+        # Not std(), which is often about 1e-15 on a repeated decimal.
+        if np.ptp(y_pred) == 0 or np.ptp(y_true) == 0:
             return 0.0
         func = {"pearson": stats.pearsonr, "spearman": stats.spearmanr, "kendall": stats.kendalltau}[
             name
@@ -257,16 +270,20 @@ def _sklearn_compute(
     # is what catches those; inspecting kwargs alone would miss every one of them.
     accepts_pos_label = "pos_label" in inspect.signature(func).parameters
     accepts_labels = "labels" in inspect.signature(func).parameters
+    # Left out, scikit-learn scores the same 0 and prints a warning with a file path.
+    quiet = {"zero_division": 0} if "zero_division" in inspect.signature(func).parameters else {}
 
     def compute(i: Inputs) -> float:
-        call = dict(kwargs)
+        if i.label is not None:
+            return _scalar(func(i.y_true, i.y_pred, **i.label_kwargs))
+        call = {**quiet, **kwargs}
         binary_average = call.get("average", "binary") in (None, "binary")
         if accepts_pos_label and i.binary and binary_average:
             call["pos_label"] = i.positive
-        if i.open_vocabulary and accepts_labels and not needs_proba:
+        if accepts_labels and not needs_proba and i.over_the_truth(call.get("average")):
             # A prediction outside the target's vocabulary must count as wrong, not
             # redefine the problem. Naming the labels keeps a binary target binary
-            # and keeps the sentinel out of a macro average. Metrics that take no
+            # and keeps such an answer out of a macro average. Metrics that take no
             # `labels` (accuracy) already treat it as a plain mismatch.
             if i.binary and binary_average:
                 call.pop("pos_label", None)
@@ -339,6 +356,9 @@ def _derive_from_sklearn() -> dict[str, MetricSpec]:
     return out
 
 
+# What a picture run on a number also stores, for its baseline and for every try.
+PICTURE_NUMBER_EXTRAS = ("pearson", "spearman")
+
 # Curated entries win over the derived ones. Rank and linear agreement come from
 # scipy, selectable as primary but kept OUT of PANEL: adding to the panel would
 # change the recorded metric set of every regression run ever made.
@@ -372,16 +392,78 @@ LABEL_METRICS = frozenset(
 PANEL_METRICS = frozenset(PANEL)
 
 
+def split_name(metric: str) -> tuple[str, str | None]:
+    """("f1", "ironic") of "f1 of ironic"; None on a score that names no label."""
+    name, of, label = metric.partition(" of ")
+    return (name, label) if of and name in ONE_LABEL else (metric, None)
+
+
+def full_name(
+    metric: str, y_true: Any, average: str | None = None, *, free_text: bool = False
+) -> str:
+    """What a score is called once the labels are known: "f1 of ironic" on two labels,
+    "f1_macro" for an average, the name it has where it is about no label. On free text a
+    label is a holdout answer, so no name holds one."""
+    if metric not in ONE_LABEL:
+        return metric
+    return _full_name(metric, np.unique(np.asarray(y_true)), average, free_text)
+
+
+def _full_name(metric: str, classes: np.ndarray, average: str | None, free_text: bool) -> str:
+    two = len(classes) <= 2
+    how = (
+        "binary" if two and metric == "average_precision" else resolve_average(average, binary=two)
+    )
+    if how == "binary":
+        return metric if free_text else f"{metric} of {classes[-1]}"
+    return f"{metric}_{how}" if f"{metric}_{how}" in REGISTRY else metric
+
+
+def named(
+    values: dict[str, float],
+    metric: str,
+    y_true: Any,
+    average: str | None = None,
+    *,
+    free_text: bool = False,
+) -> dict[str, float]:
+    """The values as a run stores them, each under its full name. A caller that asked for
+    a bare "f1" gets bare names back."""
+    if values.keys().isdisjoint(ONE_LABEL):
+        return values
+    classes = np.unique(np.asarray(y_true))
+    full = {k: _full_name(k, classes, average, free_text) for k in ONE_LABEL}
+    # average_precision keeps its short name past two labels, so there it is the full one.
+    if full.get(metric, metric) != metric:
+        return values
+    return {full.get(k, k): v for k, v in values.items()}
+
+
+def pass_average(average: str | None, metric: str, holdout: Any) -> str | None:
+    """The averaging for one prompt pass over this holdout. The provider can leave out
+    every record of a label, and three labels with two left are still averaged, as the
+    run's other passes are."""
+    if average is None and split_name(metric)[1] is None and holdout.nunique() > 2:
+        return "macro"
+    return average
+
+
+def equals(metric: str, value: float, sep: str = "=") -> str:
+    """A score and its number as a line prints them: rmse=310.6881, f1 of 1 = 0.6169. A
+    name with a label gets the spaces, or it reads as 1=0.6169."""
+    return f"{metric} = {value:.4f}" if " " in metric else f"{metric}{sep}{value:.4f}"
+
+
 def task_for_metric(metric: str) -> Task:
     try:
-        return REGISTRY[metric].task
+        return REGISTRY[split_name(metric)[0]].task
     except KeyError:
         raise ValueError(f"unknown metric {metric!r}; expected one of {sorted(REGISTRY)}") from None
 
 
 def direction(metric: str) -> Direction:
     try:
-        return REGISTRY[metric].direction
+        return REGISTRY[split_name(metric)[0]].direction
     except KeyError:
         raise ValueError(f"unknown metric {metric!r}; expected one of {sorted(REGISTRY)}") from None
 
@@ -392,7 +474,7 @@ def requires_proba(metric: str) -> bool:
     The coder's `probabilities.csv` is optional in general but mandatory when the
     run's primary metric answers True here.
     """
-    return metric in PROBA_METRICS
+    return split_name(metric)[0] in PROBA_METRICS
 
 
 def threshold_free(metric: str) -> bool:
@@ -410,7 +492,7 @@ def threshold_free(metric: str) -> bool:
 
 def metric_module(metric: str) -> str:
     """Where a metric's function can be imported from."""
-    spec = REGISTRY.get(metric)
+    spec = REGISTRY.get(split_name(metric)[0])
     return spec.module if spec is not None else "sklearn.metrics"
 
 
@@ -420,6 +502,7 @@ def sklearn_function(metric: str) -> str:
     Derived where possible, hand-mapped for the curated panel whose names are our
     own shorthand (`rmse`, `brier`) rather than sklearn scorer names.
     """
+    metric = split_name(metric)[0]
     spec = REGISTRY.get(metric)
     if spec is not None and spec.sklearn_func:
         return spec.sklearn_func
@@ -442,6 +525,37 @@ _CURATED_FUNCS = {
 }
 
 
+def own_call(metric: str, labels: Sequence[Any]) -> tuple[str, str]:
+    """The function to import and the call that gives this run's own number on a
+    validation split, for the coder's worked cell."""
+    name, label = split_name(metric)
+    func = sklearn_function(name)
+    if label is not None:
+        value = repr(next((v for v in labels if str(v) == label), label))
+        if name == "average_precision":
+            column = f"[:, list(model.classes_).index({value})]"
+            return func, f"{func}(yb == {value}, model.predict_proba(Xb){column})"
+        if len(labels) == 2:
+            # Of the forms that work, the one that raises on labels turned into numbers.
+            return func, f"{func}(yb, model.predict(Xb), pos_label={value})"
+        return func, f"{func}(yb == {value}, model.predict(Xb) == {value})"
+    base, _, how = metric.rpartition("_")
+    if base in ONE_LABEL and how in AVERAGES:
+        return func, f"{func}(yb, model.predict(Xb), average={how!r})"
+    if name in CLASSIFICATION_METRICS and func:
+        if not requires_proba(name):
+            return func, f"{func}(yb, model.predict(Xb))"
+        two, more = len(labels) <= 2, ""
+        if not two and name.startswith("roc_auc"):
+            more = f", multi_class={'ovo' if '_ovo' in name else 'ovr'!r}"
+            more += ", average='weighted'" if name.endswith("_weighted") else ""
+        elif two and "brier" in name:
+            more = f", pos_label={np.unique(np.asarray(labels)).tolist()[-1]!r}"
+        return func, f"{func}(yb, model.predict_proba(Xb){'[:, 1]' if two else ''}{more})"
+    # A number's cell keeps this line until a quality run has measured another one.
+    return "f1_score", "f1_score(yb, model.predict(Xb))"
+
+
 def metric_guidance(metric: str) -> str:
     """One line telling an agent what kind of ruler it is optimizing, or "".
 
@@ -458,6 +572,11 @@ def metric_guidance(metric: str) -> str:
         if func
         else ""
     )
+    if (label := split_name(metric)[1]) is not None:
+        importable += (
+            f"It is about ONE label, '{label}', against all the rest: a score that does not "
+            "name that label is another number. "
+        )
     if not threshold_free(metric):
         return importable
     return (
@@ -469,7 +588,7 @@ def metric_guidance(metric: str) -> str:
 
 
 def resolve_average(average: str | None, *, binary: bool) -> str:
-    """The averaging strategy for f1 / precision / recall.
+    """The averaging strategy for f1 / precision / recall / jaccard.
 
     None means auto, which preserves the pre-v0.4 behaviour exactly: binary on a
     two-class target, macro otherwise. An explicit choice is honoured, except that
@@ -496,11 +615,10 @@ def score(
 ) -> dict[str, float]:
     """Score predictions against the truth.
 
-    `open_vocabulary` says a prediction may be a value the target column never
-    contains, which is only true of the prompt path: a model that will not answer
-    usably yields a sentinel. It makes such a prediction count as WRONG instead of
-    being treated as a new class, which would otherwise turn a binary target
-    multiclass and make the metric raise.
+    An answer the truth has no row of, a prompt's unusable reply or a label that only
+    the training rows hold, counts as WRONG and is no label of its own, which would pull
+    an average down twice for one bad answer. `open_vocabulary` is a prompt run, whose
+    micro average leaves an unusable reply out.
     """
     classes = np.unique(np.asarray(y_true))
     inputs = Inputs(
@@ -511,6 +629,25 @@ def score(
         average=resolve_average(average, binary=len(classes) <= 2),
         open_vocabulary=open_vocabulary,
     )
+    by_name = {str(c): c for c in classes}
+    about = [(name, label) for name, label in map(split_name, include) if label is not None]
+    asked = about[0][1] if about else None
+    if y_proba is not None and asked in by_name and len(classes) == 2:
+        one = np.asarray(y_proba, dtype=float)
+        if one.ndim == 1:
+            # One column is the last label's, except where the score asked for reads
+            # probabilities itself: there the coder was told to write the named label's.
+            told = any(requires_proba(name) for name, _ in about)
+            first = told and by_name[asked] == classes[0]
+            pair = [one, 1 - one] if first else [1 - one, one]
+            inputs = replace(inputs, y_proba=np.column_stack(pair))
+
+    def of_label(spec: MetricSpec, label: str) -> float:
+        # Rows that hold none of the label score 0 for every try.
+        if label not in by_name:
+            return 0.0
+        return spec.compute(replace(inputs, label=by_name[label]))
+
     values: dict[str, float] = {}
     for name, spec in PANEL.items():
         if spec.task != task:
@@ -519,20 +656,48 @@ def score(
             continue
         if spec.binary_only and not inputs.binary:
             continue
-        values[name] = spec.compute(inputs)
+        # On two labels average_precision names one nobody picked, so --average still
+        # decides the scores beside it.
+        labelled = name == "average_precision" or average in (None, "binary")
+        if asked is not None and name in ONE_LABEL and labelled:
+            values[f"{name} of {asked}"] = of_label(spec, asked)
+        else:
+            values[name] = spec.compute(inputs)
     # The panel stays small so history is comparable and cheap across every run.
     # A primary metric from the wider vocabulary is computed ON TOP, on request —
     # scoring all 49 every iteration would be slow and would bury the comparison.
     for name in include:
         if name in values:
             continue
-        extra = REGISTRY.get(name)
+        base, label = split_name(name)
+        extra = REGISTRY.get(base)
         if extra is None or extra.task != task:
             continue
         if extra.needs_proba and y_proba is None:
             continue
-        values[name] = extra.compute(inputs)
+        values[name] = extra.compute(inputs) if label is None else of_label(extra, label)
     return values
+
+
+def label_scores(y_true: Sequence[Any], answers: Sequence[Any]) -> dict[str, dict[str, Any]]:
+    """Per label: the records that hold it, how many answers said it, how many of those
+    were right, and its three scores. An answer that is no label counts against the
+    record's own label only."""
+    truth = np.asarray(y_true).tolist()
+    holds, says = Counter(truth), Counter(answers)
+    right = Counter(t for t, a in zip(truth, answers, strict=True) if t == a)
+    out: dict[str, dict[str, Any]] = {}
+    for label in sorted(holds):
+        records, said, found = holds[label], says[label], right[label]
+        out[str(label)] = {
+            "records": records,
+            "said": said,
+            "found": found,
+            "precision": found / said if said else 0.0,
+            "recall": found / records,
+            "f1": 2 * found / (records + said),
+        }
+    return out
 
 
 __all__ = [
@@ -540,20 +705,29 @@ __all__ = [
     "CLASSIFICATION_METRICS",
     "CURATED_EXTRAS",
     "LABEL_METRICS",
+    "ONE_LABEL",
     "PANEL",
     "PANEL_METRICS",
+    "PICTURE_NUMBER_EXTRAS",
     "PROBA_METRICS",
     "REGISTRY",
     "REGRESSION_METRICS",
     "Inputs",
     "MetricSpec",
     "direction",
+    "equals",
+    "full_name",
+    "label_scores",
     "metric_guidance",
     "metric_module",
+    "named",
+    "own_call",
+    "pass_average",
     "requires_proba",
     "resolve_average",
     "score",
     "sklearn_function",
+    "split_name",
     "task_for_metric",
     "threshold_free",
 ]

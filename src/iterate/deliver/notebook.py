@@ -349,7 +349,9 @@ def _leaderboard_md(
     history: list[Experiment], metric: str, baseline_score: float | None
 ) -> str:
     """A compact "what was tried" table: every experiment, its score, pass/fail."""
-    rows = ["## What was tried", "", f"| iter | approach | {metric} | result |", "|---|---|---|---|"]
+    # A bar or a line break in a label would end the cell.
+    name = " ".join(metric.split()).replace("|", "\\|")
+    rows = ["## What was tried", "", f"| iter | approach | {name} | result |", "|---|---|---|---|"]
     if baseline_score is not None:
         rows.append(f"| base | baseline | {baseline_score:.4f} | — |")
     for exp in history:

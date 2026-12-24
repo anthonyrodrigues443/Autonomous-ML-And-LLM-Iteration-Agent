@@ -226,6 +226,24 @@ def test_a_run_without_labels_as_reads_whole_number_labels_as_it_did_before(
     assert "--labels-as" not in text
 
 
+@pytest.mark.parametrize("name", ["weight [kg]", "heart rate [/min]"])
+def test_a_target_named_with_brackets_is_said_as_it_is(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    """[/min] was read as a closing tag and ended the run in a traceback."""
+    _stub_run_supervised(monkeypatch)
+    data = tmp_path / "d.csv"
+    pd.DataFrame({"x": range(60), name: [i % 2 for i in range(60)]}).to_csv(data, index=False)
+
+    argv = ["--data", str(data), "--target", name, "--no-research", "--plain"]
+    result = runner.invoke(app, ["run", *argv])
+
+    assert result.exit_code == 0, result.output
+    said = _plain(result.output)
+    assert f"target '{name}' read as classification (2 distinct integer values)" in said
+    assert f"holdout rows have {name} = 1, the label that sorts last" in said
+
+
 def test_labels_as_flips_an_image_csvs_whole_number_labels_and_says_it_came_from_the_flag(
     tmp_path: Path, calls: list[dict[str, Any]]
 ) -> None:
@@ -242,6 +260,24 @@ def test_labels_as_flips_an_image_csvs_whole_number_labels_and_says_it_came_from
             f"labels read as {labels_as} ({how} distinct integer values), from --labels-as"
             in _plain(result.output)
         )
+
+
+@pytest.mark.parametrize("label", ["[pos]", "[/id]"])
+def test_the_picked_metrics_line_prints_a_label_in_brackets_as_the_file_has_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, label: str
+) -> None:
+    from iterate.core.researcher import Findings, Setup
+
+    picked = Findings(setup=Setup(metric="f1", why="the rare one [matters]"))
+    monkeypatch.setattr(researcher_module.Researcher, "research", lambda self, **_: picked)
+    _stub_run_supervised(monkeypatch)
+    data = tmp_path / "tone.csv"
+    pd.DataFrame({"x": range(60), "tone": ["(neg)", label] * 30}).to_csv(data, index=False)
+
+    result = runner.invoke(app, ["run", "--data", str(data), "--target", "tone", "--plain"])
+
+    assert result.exit_code == 0, result.output
+    assert f"metric: f1 of {label} — the rare one [matters]" in _plain(result.output)
 
 
 def test_the_image_metric_step_still_chooses_among_the_metrics_of_the_flags_task(

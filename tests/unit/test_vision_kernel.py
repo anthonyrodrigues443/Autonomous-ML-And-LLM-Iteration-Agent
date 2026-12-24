@@ -151,7 +151,7 @@ def test_one_image_experiment_runs_the_way_a_run_runs_it(experiment: dict[str, A
     assert experiment["score"] == 1.0
     assert experiment["sources"] == ["preamble", "agent"]  # no floor was needed
     assert experiment["stdout_has_fit"]
-    assert experiment["artifacts"] == ["recipe.json"]
+    assert experiment["artifacts"] == ["answers.json", "recipe.json"]
     assert experiment["recipe"]["backbone"] == "simple_cnn"
     assert experiment["recipe"]["predictions_sha256"]
 

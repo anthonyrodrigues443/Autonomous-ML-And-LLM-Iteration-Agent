@@ -261,7 +261,10 @@ def _scored_experiment(desc: str, score: float, code: str) -> Experiment:
     )
 
 
-def test_brief_so_far_is_composed_from_the_carried_best_not_the_llm() -> None:
+@pytest.mark.parametrize(
+    ("metric", "said"), [("f1", "f1=0.6132 via"), ("f1 of 1", "f1 of 1 = 0.6132 via")]
+)
+def test_brief_so_far_is_composed_from_the_carried_best_not_the_llm(metric: str, said: str) -> None:
     # a live run's supervisor claimed "PowerTransformer + threshold scored 0.6437"
     # when the real best was 0.6132 — the so-far slot must come from the record.
     prior = _scored_experiment(
@@ -272,10 +275,10 @@ def test_brief_so_far_is_composed_from_the_carried_best_not_the_llm() -> None:
     fake = _FakeLLM([
         _plan(False, "tune", "so far: PowerTransformer scored 0.6437. next: hyperparameter-search: tune max_iter.")
     ])
-    d = Supervisor(fake, metric="f1").decide(
+    d = Supervisor(fake, metric=metric).decide(
         data_summary="d", baseline=_baseline(), history=[prior], carried_best=prior
     )
-    assert d.brief.startswith("so far: best f1=0.6132")
+    assert d.brief.startswith(f"so far: best {said}")
     assert "0.6437" not in d.brief  # the hallucinated score is discarded
     assert "OneHotEncoder" in d.brief  # the real carried components are stated
     assert d.brief.endswith("next: hyperparameter-search: tune max_iter.")
@@ -409,7 +412,10 @@ def test_a_persistent_guard_violation_falls_back_to_an_untried_lever() -> None:
     assert d.brief.startswith("so far:")  # the fallback move is grounded like any other
 
 
-def test_so_far_without_a_carried_best_states_the_bar_only() -> None:
+@pytest.mark.parametrize(
+    ("metric", "said"), [("f1", "f1=0.5700 is"), ("f1 of 1", "f1 of 1 = 0.5700 is")]
+)
+def test_so_far_without_a_carried_best_states_the_bar_only(metric: str, said: str) -> None:
     # failures so far (or a cross-run history the coder does not hold): the so-far
     # slot must not claim a best the coder was never given.
     failed = Experiment(
@@ -420,10 +426,10 @@ def test_so_far_without_a_carried_best_states_the_bar_only() -> None:
         result=ExperimentResult(experiment_id="f", error="boom"),
     )
     fake = _FakeLLM([_plan(False, "retry", "next: repair the NameError.")])
-    d = Supervisor(fake, metric="f1").decide(
+    d = Supervisor(fake, metric=metric).decide(
         data_summary="d", baseline=_baseline(), history=[failed]
     )
-    assert d.brief.startswith("so far: baseline f1=0.5700 is the bar to beat; no carried best yet.")
+    assert d.brief.startswith(f"so far: baseline {said} the bar to beat; no carried best yet.")
     assert d.brief.endswith("next: repair the NameError.")
 
 

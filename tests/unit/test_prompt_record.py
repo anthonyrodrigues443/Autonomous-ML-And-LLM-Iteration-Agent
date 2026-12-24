@@ -13,6 +13,7 @@ from iterate.core.critic import REJECTED
 from iterate.core.prompting import Prompt
 from iterate.deliver import prompt_record
 from iterate.schemas.experiment import Candidate, Experiment, ExperimentResult, Metrics
+from tests.unit.test_leaderboard import _board, _dataset, _noisy, _run, _scored
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -547,3 +548,138 @@ def test_a_duplicate_the_loop_banked_marks_the_version_it_repeats_where_that_can
     document = _build([dear, cheap], loop_best=cheap)
     assert _marked(document) == ["v2"]
     assert document["versions"][2]["duplicate_of"] == "v1"
+
+
+# ─── the scores of each version ──────────────────────────────────────────────
+
+
+def test_each_version_holds_its_scores_on_one_line() -> None:
+    truth = ["ironic"] * 121 + ["not ironic"] * 119
+    dataset, metric = _dataset(truth), "f1 of not ironic"
+    tries = (
+        _scored(dataset, answers, metric, prompt=True)
+        for answers in (
+            ["not ironic"] * 240,
+            ["ironic"] * 60 + ["not ironic"] * 180,
+            ["ironic"] * 70 + ["not ironic"] * 51 + ["ironic"] * 4 + ["not ironic"] * 115,
+        )
+    )
+    switch = "switch to anthropic claude-haiku-5-5 (effort medium)"
+    result = _run(*tries, best=2, titles=["a longer prompt", switch])
+    result.history[1].candidate.changes["switch"] = {"outcome": "switched"}
+    text = prompt_record.build(
+        task="Say whether the tweet is ironic.",
+        metric=metric,
+        direction="maximize",
+        model_under_test="gemma4:12b",
+        baseline_prompt=BASELINE,
+        baseline_score=0.6630,
+        history=result.history,
+        loop_best=result.best,
+        leaders=_board(result, dataset, metric, prompt=True),
+    )
+
+    assert (
+        """\
+- version: v2
+  kind: switch
+  score: 0.8070175438596491
+  metrics: {accuracy: 0.7708, f1 of not ironic: 0.807, precision of not ironic: 0.6928, \
+recall of not ironic: 0.9664,
+    f1 of ironic: 0.7179, precision of ironic: 0.9459, recall of ironic: 0.5785}
+  by_label:
+    ironic: {records: 121, said: 74, found: 70, precision: 0.9459, recall: 0.5785, f1: 0.7179}
+    not ironic: {records: 119, said: 166, found: 115, precision: 0.6928, recall: 0.9664, f1: 0.807}
+  changed: switch to anthropic claude-haiku-5-5 (effort medium)
+"""
+        in text
+    )
+    versions = yaml.safe_load(text)["versions"]
+    assert all(list(v).index("metrics") < list(v).index("system") for v in versions)
+    assert [("by_label" in v, v["best"]) for v in versions] == [
+        *((True, False), (False, False), (True, True))
+    ]
+
+
+def test_a_version_has_no_key_the_reader_does_not_know() -> None:
+    """A run given the file back tells it from a prompt of the user's own by these keys."""
+    truth = [f"intent {i}" for i in range(13)] * 2
+    dataset, metric = _dataset(truth), "f1_macro"
+    tries = (_scored(dataset, _noisy(truth, seed), metric, prompt=True) for seed in range(4))
+    result = _run(*tries, best=1, over_budget=(2,))
+    first, _, last = result.history
+    first.candidate.changes["pair"] = {"name": "gemma4:12b"}
+    last.candidate.changes |= {REJECTED: "a leak", "duplicate_submission": True}
+
+    document = _build(
+        result.history,
+        loop_best=result.best,
+        leaders=_board(result, dataset, metric, prompt=True),
+        baseline_records=26,
+        baseline_serving={"monthly_usd": 4.2},
+        baseline_pair="gemma4:12b",
+    )
+
+    keys = {key for version in document["versions"] for key in version}
+    assert keys == prompt_record.VERSION_KEYS
+
+
+def test_a_version_after_a_failed_try_holds_the_scores_of_its_own_try() -> None:
+    truth = ["clean"] * 6 + ["toxic"] * 4
+    dataset, metric = _dataset(truth), "f1 of toxic"
+    base, first, last = (
+        _scored(dataset, ["clean"] * n + ["toxic"] * (10 - n), metric, prompt=True)
+        for n in (2, 4, 6)
+    )
+    result = _run(base, first, "the kernel died", "every record came back unusable", last, best=4)
+    unusable = result.history[2].result
+    assert unusable is not None
+    unusable.artifacts[codegen.PROMPT_JSON] = '{"system": "C", "user_template": "{input}"}'
+
+    document = _build(
+        result.history,
+        loop_best=result.best,
+        leaders=_board(result, dataset, metric, prompt=True),
+    )
+
+    versions = {version["version"]: version for version in document["versions"]}
+    assert list(versions) == ["v0", "v1", "v3", "v4"]
+    assert "metrics" not in versions["v3"]
+    # 4 of 8 right among the toxic it said, then 4 of 6, then every one.
+    assert {k: v["metrics"]["precision of toxic"] for k, v in versions.items() if k != "v3"} == {
+        "v0": 0.5,
+        "v1": 0.6667,
+        "v4": 1.0,
+    }
+
+
+def test_the_winners_scores_on_the_whole_holdout_stand_above_the_versions() -> None:
+    dataset, metric = _dataset(["clean"] * 6 + ["toxic"] * 4), "f1 of toxic"
+    answers = ["clean"] * 4 + ["toxic"] * 6
+    result = _run(_scored(dataset, answers, metric, prompt=True))
+    board = _board(result, dataset, metric, prompt=True)
+    text = prompt_record.build(
+        task="t",
+        metric=metric,
+        direction="maximize",
+        model_under_test="gemma4:12b",
+        baseline_prompt=BASELINE,
+        baseline_score=0.8,
+        history=[],
+        final_score={"score": 0.8, "n": 10, "scores": board.saved_row(board.rows[0])},
+    )
+
+    keys = list(yaml.safe_load(text))
+    assert keys.index("full_holdout") < keys.index("versions")
+    assert (
+        """\
+full_holdout:
+  metrics: {accuracy: 0.8, f1 of toxic: 0.8, precision of toxic: 0.6667, recall of toxic: 1.0, \
+f1 of clean: 0.8,
+    precision of clean: 1.0, recall of clean: 0.6667}
+  by_label:
+    clean: {records: 6, said: 4, found: 4, precision: 1.0, recall: 0.6667, f1: 0.8, too_few: true}
+    toxic: {records: 4, said: 6, found: 4, precision: 0.6667, recall: 1.0, f1: 0.8, too_few: true}
+"""
+        in text
+    )

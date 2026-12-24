@@ -641,6 +641,7 @@ def test_a_submission_with_no_validation_score_always_writes(tmp_path: Path) -> 
         pytest.param(codegen.PROBABILITIES_CSV, None, id="probabilities gone"),
         pytest.param(codegen.PROBABILITIES_CSV, "0.8,0.1,0.1\n" * 5, id="probabilities cut short"),
         pytest.param(codegen.PROBABILITIES_CSV, "c0\n" * 6, id="probabilities not numbers"),
+        pytest.param(codegen.PROBABILITIES_CSV, "0.8,0.2\n" * 6, id="probabilities lack a class"),
     ],
 )
 def test_a_submission_no_longer_whole_on_disk_never_blocks_a_submit(

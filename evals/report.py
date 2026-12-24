@@ -50,9 +50,14 @@ def _cell_text(store: Store, cells: list[CellRecord]) -> str:
             return _MISSING
         return f"{cells[0].status} x{len(cells)}"
 
+    from iterate.core.scoring import split_name
+
     captures = []
     for cell in usable:
-        ceiling = store.get_ceiling(cell.dataset, cell.dataset_hash, cell.metric)
+        # A ceiling is filed under the bare name, which since 0.8 a run's metric is not.
+        ceiling = store.get_ceiling(
+            cell.dataset, cell.dataset_hash, cell.metric
+        ) or store.get_ceiling(cell.dataset, cell.dataset_hash, split_name(cell.metric)[0])
         captures.append(
             capture(
                 baseline=cell.baseline,

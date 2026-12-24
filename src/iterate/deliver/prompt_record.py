@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
     from pathlib import Path
 
+    from iterate.deliver.leaderboard import Board
     from iterate.schemas.experiment import Experiment
 
 PROMPTS_YAML = "prompts.yaml"
@@ -34,6 +35,39 @@ _HEADER = (
     "{input} in a user_template is replaced with the record's input columns.\n"
     "{column_name} is replaced with that one column.\n"
 )
+
+
+_ABOVE = ("version", "kind", "score")
+
+# Every key a version can have: how the file is known again when a run is given it back.
+VERSION_KEYS = frozenset(
+    {
+        *("version", "kind", "score", "metrics", "by_label_shows", "by_label", "changed"),
+        *("system", "user_template", "pair", "records", "serving", "rejected", "over_budget"),
+        *("duplicate_of", "best"),
+    }
+)
+
+
+class _Line(dict[str, Any]):
+    """A mapping that dumps on one line, so a version's scores stay short."""
+
+
+def _represent_line(dumper: yaml.Dumper, data: _Line) -> yaml.MappingNode:
+    return dumper.represent_mapping("tag:yaml.org,2002:map", data.items(), flow_style=True)
+
+
+yaml.add_representer(_Line, _represent_line, Dumper=yaml.SafeDumper)
+
+
+def _lines(saved: dict[str, Any]) -> dict[str, Any]:
+    """``Board.saved_row`` with each label's scores on one line."""
+    out: dict[str, Any] = {"metrics": _Line(saved["metrics"])}
+    if shows := saved.get("by_label_shows"):
+        out["by_label_shows"] = shows
+    if by_label := saved.get("by_label"):
+        out["by_label"] = {name: _Line(scores) for name, scores in by_label.items()}
+    return out
 
 
 class _Block(str):
@@ -158,6 +192,7 @@ def build(
     settings: dict[str, Any] | None = None,
     baseline_pair: str | None = None,
     switches: dict[str, Any] | None = None,
+    leaders: Board | None = None,
 ) -> str:
     """Render the whole record. Pure, so it is testable without a run.
 
@@ -250,6 +285,14 @@ def build(
         best = _real_best(position_of.get(id(loop_best)), entries, repeats, direction)
     for index, entry in enumerate(entries):
         entry["best"] = index == best
+    if leaders is not None:
+        for entry in entries:
+            row = leaders.rows[int(entry["version"][1:])]
+            if row.values:
+                # Above the prompt text; every try's label scores are in the csv files.
+                rest = {k: entry.pop(k) for k in list(entry) if k not in _ABOVE}
+                labels = entry["version"] == "v0" or rest["best"]
+                entry.update(_lines(leaders.saved_row(row, labels=labels)) | rest)
 
     document: dict[str, Any] = {
         "task": task,
@@ -262,6 +305,8 @@ def build(
     if final_score is not None:
         document["best_score_on_full_holdout"] = round(float(final_score["score"]), 4)
         document["full_holdout_records"] = int(final_score["n"])
+        if scores := final_score.get("scores"):
+            document["full_holdout"] = _lines(scores)
         document["note"] = (
             "Per-version scores below are on the smaller slice every candidate was "
             "ranked against, each over the records its pass got answers for. "
@@ -293,4 +338,4 @@ def write(run_dir: Path, **kwargs: Any) -> Path:
     return path
 
 
-__all__ = ["PROMPTS_YAML", "build", "write"]
+__all__ = ["PROMPTS_YAML", "VERSION_KEYS", "build", "write"]

@@ -8,17 +8,37 @@ input must not add a way for a run to fail to start.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import re
+import subprocess
+from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 import pytest
+import typer
+from typer.testing import CliRunner
 
-from iterate.adapters.data.tabular import load_csv
+from iterate import cli as cli_module
+from iterate.adapters.data.tabular import DEFAULT_SEED, dataset_from_frames, load_csv
 from iterate.core.researcher import Setup
-from iterate.core.setup import default_setup, resolve, target_task, validate
+from iterate.core.scoring import ONE_LABEL
+from iterate.core.setup import (
+    check_average,
+    check_label,
+    default_setup,
+    refuse_labels,
+    resolve,
+    target_task,
+    validate,
+    whose_number,
+    with_label,
+)
+from tests.unit.image_fixtures import png
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
     from pathlib import Path
+
+    from iterate.adapters.data.tabular import TabularDataset
 
 
 def _dataset(values: list[object], tmp_path: Path, name: str = "y"):  # type: ignore[no-untyped-def]
@@ -176,3 +196,673 @@ def test_every_registry_metric_of_the_right_task_validates(tmp_path: Path) -> No
     ds = _binary(tmp_path)
     for name in CLASSIFICATION_METRICS:
         assert validate(name, ds) is None, name
+
+
+# ─── the label a score is about ──────────────────────────────────────────────
+
+# The exit code of a run that reached its first try, or its first call to a model.
+_STARTED = 7
+
+
+def _sides(train: list[Any], holdout: list[Any]) -> TabularDataset:
+    """The user's own two files, with these labels in them."""
+    frames = [pd.DataFrame({"a": range(len(y)), "y": y}) for y in (train, holdout)]
+    return dataset_from_frames(*frames, "y")
+
+
+def _in_loop_order(labels: list[Any]) -> list[Any]:
+    """The labels as the holdout's file has to list them for a run to read them in this order."""
+    rows = pd.Series(labels).sample(frac=1, random_state=DEFAULT_SEED).index
+    return pd.Series(labels, index=rows).sort_index().tolist()
+
+
+def _said(output: str) -> str:
+    """What a run printed, out of its error box and on one line."""
+    return " ".join("".join(ch for ch in output if ch not in "│╭╰─╮╯").split())
+
+
+@pytest.fixture
+def start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[..., Any]]:
+    """`iterate run` on the user's own two files, stopped at its first try or its first
+    call to a model. ``pictures`` makes the one column a path to an image."""
+
+    def stop(*_: Any, **__: Any) -> None:
+        raise typer.Exit(_STARTED)
+
+    def run(
+        train: list[Any],
+        holdout: list[Any],
+        *flags: str,
+        target: str = "y",
+        columns: int = 1000,
+        pictures: bool = False,
+    ) -> Any:
+        for k, (side, labels) in enumerate((("train", train), ("holdout", holdout))):
+            cells = [f"{side} {i}" for i in range(len(labels))]
+            if pictures:
+                cells = [f"{side}/{i}.png" for i in range(len(labels))]
+                for i, path in enumerate(cells):
+                    png(tmp_path / path, i, klass=k)
+            pd.DataFrame({"a": cells, target: labels}).to_csv(f"{side}.csv", index=False)
+        files = ["--train", "train.csv", "--holdout", "holdout.csv", "--target", target]
+        return CliRunner(env={"COLUMNS": str(columns)}).invoke(
+            cli_module.app,
+            ["run", *files, "--no-research", "--plain", "--memory", "memory.db", *flags],
+        )
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ITERATE_RUNS_DIR", str(tmp_path / "runs"))
+    monkeypatch.setattr("iterate.core.agent_loop.run_supervised", stop)
+    monkeypatch.setattr(cli_module, "_probe_target", stop)
+    cli_module.get_settings.cache_clear()
+    yield run
+    cli_module.get_settings.cache_clear()
+
+
+@pytest.mark.parametrize(
+    ("labels", "typed", "name"),
+    [
+        ([0.0, 1.0], "f1 of 1", "f1 of 1.0"),
+        ([0, 1], "f1 of 1.0", "f1 of 1"),
+        ([False, True], "f1 of true", "f1 of True"),
+        ([False, True], "recall of FALSE", "recall of False"),
+        ([False, True], "f1 of true ", "f1 of True"),
+        (["ironic", "not ironic"], "F1 OF  not ironic ", "f1 of not ironic"),
+        ([" ironic", "not ironic"], "f1 of ironic", "f1 of  ironic"),
+        (["toxic", "Toxic", " Toxic"], "f1 of Toxic", "f1 of Toxic"),
+        (["in stock", "out of stock"], "Recall Of out of stock", "recall of out of stock"),
+        (["a", "b"], "f1_macro", "f1_macro"),
+    ],
+    ids=[
+        "decimal",
+        "whole",
+        "true",
+        "false",
+        "true-and-a-space",
+        "spaces",
+        "the-files-own-space",
+        "the-exact-one-first",
+        "of-in-it",
+        "no-label",
+    ],
+)
+def test_a_typed_label_becomes_the_columns_own(labels: list[Any], typed: str, name: str) -> None:
+    metric, _ = cli_module._checked_names(typed, None)
+    assert metric is not None
+    assert with_label(metric, _sides(labels * 10, labels * 3)) == name
+
+
+@pytest.mark.parametrize(
+    ("train", "holdout", "typed", "said"),
+    [
+        (
+            ["ironic"] * 7 + ["not ironic"] * 5,
+            ["ironic"] * 2 + ["not ironic"] * 3,
+            "Ironic",
+            "no row of 'y' is labelled 'Ironic'; its labels are ironic (9), not ironic (8)",
+        ),
+        (
+            [0, 1] * 9,
+            [0, 1, 1],
+            "2",
+            "no row of 'y' is labelled '2'; its labels are 0 (10), 1 (11)",
+        ),
+        (
+            [False, True] * 9,
+            [True],
+            "yes",
+            "no row of 'y' is labelled 'yes'; its labels are False (9), True (10)",
+        ),
+        (
+            ["1", "x"] * 9,
+            ["1"],
+            "1.0",
+            "no row of 'y' is labelled '1.0'; its labels are 1 (10), x (9)",
+        ),
+        (
+            [f"l{i:02d}" for i in range(12)] * 5,
+            ["l03"],
+            "l99",
+            "no row of 'y' is labelled 'l99'; its labels are l00 (5), l01 (5), l02 (5), l03 (6), "
+            "l04 (5), l05 (5), l06 (5), l07 (5), l08 (5), l09 (5) and 2 more",
+        ),
+    ],
+    ids=["capitals", "number", "bool", "text-is-no-number", "twelve"],
+)
+def test_a_label_nobody_has_is_refused_with_the_labels(
+    train: list[Any], holdout: list[Any], typed: str, said: str
+) -> None:
+    with pytest.raises(ValueError, match="no row of") as refused:
+        with_label(f"f1 of {typed}", _sides(train, holdout))
+    assert str(refused.value) == said
+
+
+@pytest.mark.parametrize("metric", [None, *ONE_LABEL])
+def test_a_label_missing_on_one_side_is_refused(
+    start: Callable[..., Any], metric: str | None
+) -> None:
+    name = metric or "f1"
+    train, held = ["bad", "good"] * 9, ["bad", "unknown"] * 3
+    never_seen = _sides(train, held)
+    never_scored = _sides(["a", "b", "c"] * 9, ["a", "b"] * 3)
+    for asked, data, said in (
+        (
+            f"{name} of unknown",
+            never_seen,
+            "no training rows hold 'unknown', so it cannot be learned",
+        ),
+        (
+            metric,
+            never_seen,
+            f"no training rows hold 'unknown', the label {name} scores when none is picked, so it "
+            f'cannot be learned. Pick one: --metric "{name} of bad"',
+        ),
+        (f"{name} of c", never_scored, "the holdout holds no 'c', so it cannot be scored"),
+    ):
+        with pytest.raises(ValueError, match="cannot be") as refused:
+            check_label(asked, data)
+        assert str(refused.value) == said
+    check_label(f"{name} of bad", never_seen)
+    check_label(f"{name} of b", never_scored)
+    # An average, or a score about no label, does not need the one that sorts last.
+    for flags in (["--metric", "f1", "--average", "macro"], ["--metric", "accuracy"]):
+        assert start(train, held, *flags).exit_code == _STARTED
+    with pytest.raises(ValueError, match="cannot be learned") as refused:
+        check_label(metric, _sides(["a", "b"] * 9, ["c", "d"] * 3))
+    assert "Pick one" not in str(refused.value)
+
+
+@pytest.mark.parametrize(
+    "label", ["$0 to $50", '13" screen', "a `echo ran` b", "it's $5", "C:\\new", "wow!", "it's"]
+)
+def test_a_command_in_a_message_picks_its_label_when_pasted(label: str) -> None:
+    two, three = [label, f"{label} 2"], [label, f"{label} 2", f"{label} 3"]
+    whole = _sides(three * 6, three * 2)
+    said = [
+        whose_number(f"f1 of {label} 2", _sides(two * 9, two * 3), picked=False),
+        whose_number("f1_macro", whole, picked=False),
+    ]
+    for ask in (
+        lambda: check_average("binary", whole),
+        lambda: check_label(None, _sides(three * 6, two * 3), table=True),
+        lambda: check_label(None, _sides(two * 9, [label, "~"] * 3)),
+    ):
+        with pytest.raises(ValueError, match="--metric") as refused:
+            ask()
+        said.append(str(refused.value))
+    for line in said:
+        command = "--metric" + line.partition("--metric")[2]
+        read = subprocess.run(
+            ["sh", "-c", f"printf '%s\\n' {command}"], capture_output=True, text=True, check=True
+        )
+        flag, metric = read.stdout.splitlines()
+        assert flag == "--metric"
+        assert metric in {f"f1 of {name}" for name in three}
+        assert ("--metric 'f1" in line) == (label != "it's")
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        [],
+        ["--metric", "f1 of a"],
+        ["--metric", "accuracy"],
+        ["--metric", "f1", "--average", "macro"],
+    ],
+    ids=["nothing", "the-label-it-holds", "accuracy", "macro"],
+)
+@pytest.mark.parametrize(
+    "train", [["a"] * 18, ["a", "b"] * 9, ["a", "b", "c"] * 6], ids=["one", "two", "three"]
+)
+def test_a_table_whose_holdout_holds_one_label_is_refused(
+    start: Callable[..., Any], train: list[str], flags: list[str]
+) -> None:
+    refused = start(train, ["a"] * 6, *flags)
+    assert refused.exit_code == 2, refused.output
+    assert (
+        "--metric: every holdout row is 'a', so no score can tell a good model from one that "
+        "always says it; the holdout needs rows of another label too" in _said(refused.output)
+    )
+    assert start(train, ["a"] * 6, "--task", "read it").exit_code == _STARTED
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [[], ["--metric", "accuracy"], ["--metric", "f1 of maybe"]],
+    ids=["f1", "accuracy", "picked"],
+)
+def test_a_table_whose_holdout_holds_one_new_label_is_refused_for_what_it_is(
+    start: Callable[..., Any], flags: list[str]
+) -> None:
+    refused = start(["yes", "no"] * 9, ["maybe"] * 6, *flags)
+    assert refused.exit_code == 2, refused.output
+    said = _said(refused.output)
+    assert (
+        "every holdout row is 'maybe', which no training row has, so it cannot be learned" in said
+    )
+
+
+def test_a_picked_label_the_one_label_holdout_lacks_is_the_reason(
+    start: Callable[..., Any],
+) -> None:
+    """On that score a model that always says the other label gets 0, so it would not win."""
+    refused = start(["ok"] * 16 + ["fault"] * 2, ["ok"] * 6, "--metric", "f1 of fault")
+    assert refused.exit_code == 2, refused.output
+    assert "--metric: the holdout holds no 'fault', so it cannot be scored" in _said(refused.output)
+
+
+def test_a_label_written_as_an_emoji_code_is_printed_as_it_is(start: Callable[..., Any]) -> None:
+    labels = [":heart:", ":joy:"]
+    said = _said(start(labels * 9, labels * 3).output)
+    assert "have y = ':joy:', the label that sorts last" in said
+    assert '--metric "f1 of :heart:"' in said
+
+
+def test_the_one_answer_a_free_text_holdout_holds_is_never_printed(
+    start: Callable[..., Any],
+) -> None:
+    refused = start([f"reply number {i}" for i in range(18)], ["zebra crossing"])
+    assert refused.exit_code == 2, refused.output
+    said = _said(refused.output)
+    assert "every holdout row is of one label, which no training row has" in said
+    assert "zebra" not in said
+
+
+@pytest.mark.parametrize(
+    ("common", "rare", "flags", "whose"),
+    [
+        ("clean", "abusive", ["--metric", "f1 of abusive"], "'abusive'"),
+        ("clean", "toxic", [], "'toxic', the label f1 scores when none is picked"),
+        (0, 1, ["--metric", "recall"], "'1', the label recall scores when none is picked"),
+        # A prompt run compares text, where 5 sorts after 10, so its f1 is about the 5s.
+        (10, 5, [], "'5', the label f1 scores when none is picked"),
+    ],
+    ids=["picked", "not-picked", "number", "five-and-ten"],
+)
+def test_a_label_the_loops_rows_lack_is_refused(
+    start: Callable[..., Any], common: Any, rare: Any, flags: list[str], whose: str
+) -> None:
+    train = [common, rare] * 20
+    held = _in_loop_order([common] * 23 + [rare] + [common] * 6)
+    prompt = ["--task", "read it", *flags]
+    refused = start(train, held, *prompt, "--loop-holdout", "23")
+    assert refused.exit_code == 2, refused.output
+    assert (
+        f"--metric: none of the 23 holdout rows the loop scores is {whose}; raise "
+        "--loop-holdout or leave it out" in _said(refused.output)
+    )
+    assert start(train, held, *prompt, "--loop-holdout", "24").exit_code == _STARTED
+    assert start(train, held, *prompt).exit_code == _STARTED
+
+
+@pytest.mark.parametrize(
+    ("task", "rows"),
+    [
+        ([], 12),
+        (["--task", "answer it", "--allow-free-text"], 12),
+        (["--task", "answer it", "--allow-free-text"], 2),
+    ],
+    ids=["table", "prompt", "prompt-on-two-holdout-rows"],
+)
+def test_free_text_has_no_label_to_pick(
+    start: Callable[..., Any], task: list[str], rows: int
+) -> None:
+    answers = [f"answer {i}" for i in range(40)]
+    # They sort ahead of every training answer, so a message that names the first names one.
+    held = [*[f"a hidden reply {i}" for i in range(9)], *answers[:3]][:rows]
+    refused = start(answers, held, *task, "--metric", "f1 of answer 2")
+    assert refused.exit_code == 2
+    assert (
+        "--metric: almost every row of 'y' has an answer of its own, so there is no label to "
+        "pick" in _said(refused.output)
+    )
+    # With no label picked it runs, and none of the holdout's answers is said, or offered,
+    # or in the score's name, which the agents read.
+    begun = start(answers, held, *task, "--metric", "f1")
+    assert begun.exit_code == _STARTED, begun.output
+    named = cli_module._resolve_setup(
+        dataset=_sides(answers, held),
+        explicit="f1",
+        data_summary="",
+        client=None,
+        enabled=False,
+        prompt=bool(task),
+    )
+    assert "hidden" not in begun.output + named.metric
+    assert '--metric "' not in begun.output
+    # Nor is one named by the refusal of a score that reads probabilities.
+    refused = start(answers, held, *task, "--metric", "roc_auc")
+    assert refused.exit_code == 2
+    assert "probabilit" in refused.output
+    assert "hidden" not in refused.output
+
+
+def test_with_no_metric_given_the_checks_are_of_the_one_the_run_takes(
+    start: Callable[..., Any],
+) -> None:
+    """Past two training labels that is f1_macro, which is about no one label."""
+    train, held = ["a", "b", "c"] * 9, ["a", "z"] * 6
+    assert start(train, held, *_PROMPT).exit_code == _STARTED
+    refused = start(train, held, *_PROMPT, "--metric", "f1")
+    assert "no training rows hold 'z', the label f1 scores" in _said(refused.output)
+
+
+def test_average_binary_needs_two_labels(start: Callable[..., Any]) -> None:
+    train, held = ["c1", "c2", "c3"] * 9, ["c1", "c2", "c4"] * 3
+    said = "--average: binary needs two labels and the holdout holds 3; leave it out"
+    for task in ([], ["--task", "read it"]):
+        refused = start(train, held, *task, "--average", "binary")
+        assert refused.exit_code == 2
+        assert f'{said}, or score one label, as in --metric "f1 of c2"' in _said(refused.output)
+        picked = start(train, held, *task, "--average", "binary", "--metric", "f1 of c2")
+        assert picked.exit_code == _STARTED, picked.output
+    # On free text that label would be one of the holdout's answers.
+    answers = [f"answer {i}" for i in range(40)]
+    free = start(answers, answers[:3], "--task", "answer it", "--average", "binary")
+    assert free.exit_code == 2
+    assert said in _said(free.output)
+    assert "one label" not in free.output
+    check_average("binary", _sides(["a", "b"] * 9, ["a", "b"] * 3))
+    check_average("macro", _sides(train, held))
+
+
+def test_a_table_with_two_of_three_labels_in_its_holdout_is_refused(
+    start: Callable[..., Any],
+) -> None:
+    train, held = ["a", "b", "c"] * 9, ["a", "b"] * 3
+    for metric in ([], ["--metric", "f1"], ["--metric", "accuracy"], ["--metric", "roc_auc"]):
+        refused = start(train, held, *metric)
+        assert refused.exit_code == 2, metric
+        assert (
+            "--metric: the holdout holds 2 of the 3 training labels, so it would be scored as "
+            "two; add holdout rows of the missing ones, or score one label, as in "
+            '--metric "f1 of b"' in _said(refused.output)
+        )
+        assert "the other label" not in refused.output
+    picked = start(train, held, "--metric", "f1 of b")
+    assert picked.exit_code == _STARTED, picked.output
+    assert "f1 of b: 3 of the 6 holdout rows have y = 'b', from --metric" in picked.output
+    # The labels it counts, and the one it sends you to, are ones the training rows hold too.
+    with pytest.raises(ValueError, match=r'holds 1 of the 3 training labels.*"f1 of b"'):
+        check_label("f1", _sides(train, ["b", "z"] * 3), table=True)
+    assert start(train, held, "--task", "read it").exit_code == _STARTED
+
+
+_PROMPT = ["--task", "read it"]
+
+
+@pytest.mark.parametrize(
+    ("train", "holdout", "target", "flags", "lines"),
+    [
+        (
+            ["ironic", "not ironic"] * 20,
+            ["ironic"] * 121 + ["not ironic"] * 119,
+            "verdict",
+            [*_PROMPT, "--metric", "f1 of ironic"],
+            ["f1 of ironic: 121 of the 240 holdout rows have verdict = 'ironic', from --metric"],
+        ),
+        (
+            ["ironic", "not ironic"] * 20,
+            ["ironic"] * 121 + ["not ironic"] * 119,
+            "verdict",
+            _PROMPT,
+            [
+                "f1 of not ironic: 119 of the 240 holdout rows have verdict = 'not ironic', the "
+                'label that sorts last. For the other label: --metric "f1 of ironic"'
+            ],
+        ),
+        (
+            [0, 1] * 20,
+            [1] * 374 + [0] * 1035,
+            "Churn",
+            ["--metric", "f1"],
+            [
+                "f1 of 1: 374 of the 1,409 holdout rows have Churn = 1, the label that sorts "
+                'last. For the other label: --metric "f1 of 0"'
+            ],
+        ),
+        (
+            ["hateful", "neutral", "offensive"] * 20,
+            ["hateful"] * 5 + ["neutral"] * 9 + ["offensive"] * 3,
+            "verdict",
+            [],
+            [
+                "f1_macro: the macro average over the 3 labels. For one label: --metric "
+                '"f1 of offensive"'
+            ],
+        ),
+        (
+            ["abusive", "clean"] * 20,
+            _in_loop_order(["abusive"] * 4 + ["clean"] * 196 + ["abusive"] * 9),
+            "verdict",
+            [*_PROMPT, "--metric", "f1 of abusive", "--loop-holdout", "200"],
+            [
+                "f1 of abusive: 4 of the 200 holdout rows the loop scores have verdict = "
+                "'abusive', from --metric"
+            ],
+        ),
+        ([0, 1] * 20, [0, 1] * 6, "Churn", ["--metric", "accuracy"], []),
+        ([0, 1] * 20, [0, 1] * 6, "Churn", ["--metric", "roc_auc"], []),
+        ([i * 1.7 for i in range(60)], [2.5, 3.5, 9.1], "price", ["--metric", "rmse"], []),
+        (
+            ["a", "b", "c"] * 20,
+            ["a"] * 9 + ["b"] * 5 + ["c"] * 7 + ["z"],
+            "verdict",
+            ["--metric", "recall"],
+            [
+                "recall_macro: the macro average over the 4 labels. For one label: --metric "
+                '"recall of b"'
+            ],
+        ),
+        (
+            ["b", "c"] * 20,
+            ["a"] * 4 + ["b"] * 5,
+            "verdict",
+            ["--metric", "f1"],
+            ["f1 of b: 5 of the 9 holdout rows have verdict = 'b', the label that sorts last"],
+        ),
+        (
+            ["clean", "toxic"] * 20,
+            _in_loop_order(["toxic"] * 20 + ["clean"] * 9),
+            "verdict",
+            [*_PROMPT, "--loop-holdout", "20"],
+            [
+                "f1 of toxic: every holdout row the loop scores has verdict = 'toxic', so it "
+                "cannot tell a good try from one that always says 'toxic'"
+            ],
+        ),
+        (
+            ["a", "b", "c"] * 20,
+            _in_loop_order(["a"] * 5 + ["b"] * 15 + ["c"] * 2),
+            "verdict",
+            [*_PROMPT, "--loop-holdout", "20"],
+            [
+                "f1_macro: the macro average over the 2 labels of the 20 holdout rows the loop "
+                'scores. For one label: --metric "f1 of a"'
+            ],
+        ),
+        *(
+            (
+                ["ham", "spam"] * 20,
+                ["ham"] * 9,
+                "verdict",
+                [*_PROMPT, *flags],
+                [
+                    f"{name}: every holdout row has verdict = 'ham', so it cannot tell a good try "
+                    "from one that always says 'ham'"
+                ],
+            )
+            for name, flags in (
+                ("f1 of ham", []),
+                ("f1 of ham", ["--metric", "f1 of ham"]),
+                ("accuracy", ["--metric", "accuracy"]),
+                ("f1_macro", ["--average", "macro"]),
+                # Every answer scores 0 on it here, the right one too.
+                ("matthews_corrcoef", ["--metric", "matthews_corrcoef"]),
+            )
+        ),
+        (
+            [0, 1, 2] * 20,
+            [1] * 9,
+            "churn",
+            _PROMPT,
+            [
+                "f1_macro: every holdout row has churn = 1, so it cannot tell a good try from one "
+                "that always says 1"
+            ],
+        ),
+        (["a", "b"] * 20, ["d"] * 9, "verdict", [*_PROMPT, "--metric", "accuracy"], []),
+        (
+            ["clean", "toxic"] * 20,
+            _in_loop_order(["toxic"] * 20 + ["clean"] * 9),
+            "verdict",
+            [*_PROMPT, "--loop-holdout", "20", "--metric", "accuracy"],
+            [
+                "accuracy: every holdout row the loop scores has verdict = 'toxic', so it cannot "
+                "tell a good try from one that always says 'toxic'"
+            ],
+        ),
+        (
+            ["a", "b", "c"] * 20,
+            ["b"] * 5 + ["d"] * 4,
+            "verdict",
+            _PROMPT,
+            ['f1_macro: the macro average over the 2 labels. For one label: --metric "f1 of b"'],
+        ),
+    ],
+    ids=[
+        "picked",
+        "text",
+        "number",
+        "three",
+        "loop-rows",
+        "accuracy",
+        "roc_auc",
+        "rmse",
+        "rarest-not-in-training",
+        "other-not-in-training",
+        "other-not-in-the-loops-rows",
+        "rarest-not-in-the-loops-rows",
+        "one-label-in-the-holdout",
+        "one-label-in-the-holdout-picked",
+        "one-label-in-the-holdout-accuracy",
+        "one-label-in-the-holdout-macro",
+        "one-label-in-the-holdout-that-scores-all-zero",
+        "one-of-three-in-the-holdout",
+        "one-label-in-the-holdout-no-training-row-has",
+        "one-label-in-the-loops-rows",
+        "average-over-two-labels",
+    ],
+)
+def test_the_line_that_says_whose_number_it_is(
+    start: Callable[..., Any],
+    train: list[Any],
+    holdout: list[Any],
+    target: str,
+    flags: list[str],
+    lines: list[str],
+) -> None:
+    """On a screen of 40 columns, which folds every other line of this length. The command
+    at the end of the line is run as well."""
+    begun = start(train, holdout, *flags, target=target, columns=40)
+    assert begun.exit_code == _STARTED, begun.output
+    about = re.compile(r"holdout rows?.* (have|has) |average over")
+    assert [line for line in begun.output.splitlines() if about.search(line)] == lines
+    for name in re.findall(r'--metric "(.+)"$', "".join(lines)):
+        pasted = start(train, holdout, *flags, "--metric", name, target=target)
+        assert pasted.exit_code == _STARTED, pasted.output
+        assert re.search(f"^{name}: .*, from --metric$", pasted.output, re.MULTILINE)
+
+
+def test_a_picked_label_leaves_one_cut_off_to_tune(
+    start: Callable[..., Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On three labels the Supervisor refuses to tune a cut-off, for their average has none."""
+    supervisors: list[Any] = []
+
+    def loop(**given: Any) -> None:
+        supervisors.append(given["supervisor"])
+        raise typer.Exit(_STARTED)
+
+    monkeypatch.setattr("iterate.core.agent_loop.run_supervised", loop)
+    for metric in ("f1", "f1 of b"):
+        start(["a", "b", "c"] * 9, ["a", "b", "c"] * 3, "--metric", metric)
+    assert [supervisor._multiclass for supervisor in supervisors] == [True, False]
+
+
+# ─── a score that reads probabilities, and a label only one side holds ───────
+
+
+@pytest.mark.parametrize(
+    ("train", "holdout", "pictures_say"),
+    [
+        ("abcd", "abc", "the holdout has no image of 1 training class(es)"),
+        ("abc", "abcd", "no training image is of 1 holdout class(es)"),
+    ],
+    ids=["the-holdout-lacks-one", "the-training-rows-lack-one"],
+)
+def test_a_table_needs_the_same_labels_on_both_sides_for_a_score_from_probabilities(
+    start: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
+    train: str,
+    holdout: str,
+    pictures_say: str,
+) -> None:
+    fit, held = list(train * 9), list(holdout * 3)
+    for metric in ("roc_auc", "log_loss", "average_precision", "average_precision of a"):
+        refused = start(fit, held, "--metric", metric)
+        assert refused.exit_code == 2, metric
+        assert (
+            f"--metric: {metric.removesuffix(' of a')} reads a probability for each label, so the "
+            "training rows and the holdout have to hold the same ones, and only one of them has "
+            "'d'" in _said(refused.output)
+        )
+        check_label(metric, _sides(fit, held))
+    assert start(fit, held, "--metric", "accuracy").exit_code == _STARTED
+    assert start(fit, fit, "--metric", "roc_auc").exit_code == _STARTED
+    # A prompt run and a picture run are told in their own words, or go on.
+    prompt = start(fit, held, "--metric", "roc_auc", *_PROMPT)
+    assert "needs probabilities, which a prompt run cannot produce" in _said(prompt.output)
+    monkeypatch.setattr("iterate.adapters.compute.deps.installed", lambda: {"numpy": "2"})
+    pictures = start(list(train * 3), list(holdout * 2), "--metric", "roc_auc", pictures=True)
+    assert pictures_say in _said(pictures.output)
+
+
+@pytest.mark.parametrize("holdout", [[0], [0, 1, 2]], ids=["one-less", "one-more"])
+def test_a_proposed_score_from_probabilities_falls_back_where_the_sides_differ(
+    holdout: list[int],
+) -> None:
+    for metric in ("roc_auc", "average_precision", "log_loss"):
+        proposed = Setup(metric=metric, why="the target is imbalanced")
+        got = resolve(_sides([0, 1] * 9, holdout * 3), proposed=proposed)
+        assert (got.metric, got.chosen_by_agent) == ("f1", False)
+        assert f"{metric!r} reads a probability for each label" in got.why
+        kept = resolve(_sides([0, 1] * 9, [0, 1] * 3), proposed=proposed)
+        assert (kept.metric, kept.chosen_by_agent) == (metric, True)
+
+
+@pytest.mark.parametrize(("prompt", "metric"), [(True, "f1 of 5"), (False, "f1 of 10")])
+def test_number_labels_sort_as_text_in_a_prompt_run_and_as_numbers_in_a_table_run(
+    prompt: bool, metric: str
+) -> None:
+    """Which is the order the scorer of each has always read them in."""
+    named = cli_module._resolve_setup(
+        dataset=_sides([5, 10] * 20, [5, 10] * 5),
+        explicit="f1",
+        data_summary="",
+        client=None,
+        enabled=False,
+        prompt=prompt,
+    )
+    assert named.metric == metric
+
+
+def test_a_picked_label_passes_the_checks_of_a_picture_run() -> None:
+    data = _sides(["a", "b", "c"] * 9, ["a", "b", "c"] * 3)
+    for name in ONE_LABEL:
+        assert refuse_labels(data, metric=f"{name} of b", average=None) is None
+    missing = _sides(["a", "b", "c", "d"] * 9, ["a", "b", "c"] * 3)
+    assert refuse_labels(missing, metric="f1 of b", average=None) is None
+    assert "needs a probability for every class" in str(
+        refuse_labels(missing, metric="average_precision of b", average=None)
+    )

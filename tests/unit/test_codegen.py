@@ -13,9 +13,10 @@ from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 import pytest
+from sklearn.metrics import accuracy_score, f1_score, root_mean_squared_error
 
 from iterate.adapters.compute.runner import LocalCodeRunner
-from iterate.adapters.data.tabular import load_csv
+from iterate.adapters.data.tabular import load_csv, load_split
 from iterate.core import codegen
 from iterate.core.prompt_runtime import (
     NO_REPLY,
@@ -25,6 +26,7 @@ from iterate.core.prompt_runtime import (
     ProviderSpendLimit,
     TuningBudgetSpent,
 )
+from iterate.core.scoring import task_for_metric
 from tests.unit.prompt_fixtures import (
     TargetUnderTest,
     comments,
@@ -36,6 +38,8 @@ from tests.unit.prompt_fixtures import (
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from iterate.adapters.data.tabular import TabularDataset
 
 
 def _classification_csv(tmp_path: Path) -> Path:
@@ -134,7 +138,7 @@ def test_a_record_the_provider_never_answered_is_left_out_of_a_prompts_score(
     table = codegen.score_predictions(
         ds, "\n".join(truth).encode(), metric="accuracy", experiment_id="e"
     )
-    assert table.artifacts == {}
+    assert json.loads(table.artifacts[codegen.ANSWERS_JSON]) == ds.test_target.tolist()
     assert table.metrics is not None
     assert table.metrics.n_samples == ds.n_test
 
@@ -161,6 +165,26 @@ def test_a_prompts_kernel_pass_is_scored_as_the_host_scores_it(tmp_path: Path) -
     too_many = scored(["__no_reply__"] * (ds.n_test // 5 + 1) + truth[ds.n_test // 5 + 1 :])
     assert "more than one in five is too many to score" in str(too_many.error)
     assert "every record came back unusable" in str(scored(["__unparseable__"] * ds.n_test).error)
+
+
+@pytest.mark.parametrize("line", [None, b"0.2,0.3,0.5\n"], ids=["answers", "a-third-label"])
+def test_a_prompts_micro_average_leaves_an_unusable_reply_out(
+    tmp_path: Path, line: bytes | None
+) -> None:
+    """As its baseline and its session have it, beside probabilities nothing can read too."""
+    ds = load_csv(_classification_csv(tmp_path), target="churn")
+    preds = ["__unparseable__", *(str(t) for t in ds.test_target[1:])]
+    result = codegen.score_predictions(
+        ds,
+        "\n".join(preds).encode(),
+        metric="precision_micro",
+        experiment_id="e",
+        probabilities_csv=line and line * ds.n_test,
+        open_vocabulary=True,
+    )
+    assert result.metrics is not None
+    assert result.metrics.primary_value == 1.0
+    assert result.metrics.values["accuracy"] == (ds.n_test - 1) / ds.n_test
 
 
 def test_a_prompts_probabilities_leave_out_the_record_its_answers_leave_out(
@@ -423,17 +447,44 @@ def test_probability_metric_without_probabilities_is_a_captured_failure(tmp_path
     assert "roc_auc needs probabilities" in result.error
 
 
-def test_a_broken_probabilities_file_never_sinks_a_label_metric_run(tmp_path: Path) -> None:
+@pytest.mark.parametrize("line", [b"garbage\n", b"0.2,0.3,0.5\n"], ids=["words", "a-third-label"])
+def test_a_broken_probabilities_file_never_sinks_a_label_metric_run(
+    tmp_path: Path, line: bytes
+) -> None:
     """The bonus panel is best-effort. An f1 iteration is not lost because the agent
     also wrote a malformed probabilities.csv."""
     ds = load_csv(_classification_csv(tmp_path), target="churn")
     preds = ("\n".join(["1", "0"] * (ds.n_test // 2)) + "\n").encode()
     result = codegen.score_predictions(
-        ds, preds, metric="f1", experiment_id="e", probabilities_csv=b"garbage\nrows\n"
+        ds,
+        preds,
+        metric="f1",
+        experiment_id="e",
+        probabilities_csv=line * ds.n_test,
+        also=("balanced_accuracy",),
     )
     assert result.metrics is not None
     assert result.metrics.primary == "f1"
     assert "roc_auc" not in result.metrics.values
+    assert "balanced_accuracy" in result.metrics.values
+
+
+@pytest.mark.parametrize(
+    ("metric", "names"),
+    [
+        ("f1 of 0", {"f1 of 0", "precision of 0", "recall of 0", "accuracy"}),
+        ("f1_macro", {"f1_macro", "precision_macro", "recall_macro", "accuracy"}),
+    ],
+)
+def test_a_table_try_keeps_each_score_under_its_full_name(
+    tmp_path: Path, metric: str, names: set[str]
+) -> None:
+    ds = load_csv(_classification_csv(tmp_path), target="churn")
+    preds = ("\n".join(["1", "0"] * (ds.n_test // 2)) + "\n").encode()
+    average = metric.partition("_")[2] or None
+    result = codegen.score_predictions(ds, preds, metric=metric, experiment_id="e", average=average)
+    assert result.metrics is not None
+    assert set(result.metrics.values) == names
 
 
 def test_label_metric_gains_the_bonus_panel_when_probabilities_are_valid(tmp_path: Path) -> None:
@@ -489,9 +540,286 @@ def test_integer_class_labels_still_coerce_to_the_class(tmp_path: Path) -> None:
     result = codegen.score_predictions(ds, preds, metric="accuracy", experiment_id="e")
     assert result.metrics is not None
     assert result.metrics.primary_value == 1.0
-    ints = pd.Series([1, 0])
-    assert codegen._coerce(["1.7", "0.2"], target=ints, task="classification") == [1, 0]
-    assert codegen._coerce(["1.7", "0.2"], target=ints, task="regression") == [1.7, 0.2]
+    ints = pd.Series([1, 0], name="churn")
+    assert codegen.read_predictions(["1.0", "0"], ints, task="classification") == [1, 0]
+    with pytest.raises(codegen.PredictionsError, match=r"2 of 2 lines .* line 1 is '1\.7'"):
+        codegen.read_predictions(["1.7", "0.2"], ints, task="classification")
+    assert codegen.read_predictions(["1.7", "0.2"], ints, task="regression") == [1.7, 0.2]
+
+
+# ─── a line of predictions.csv is an answer, or the file goes back ──────────
+
+
+def _labelled(tmp_path: Path, labels: list[Any], metric: str) -> TabularDataset:
+    """60 rows that hold `labels` in turn, 12 of them the holdout."""
+    frame = pd.DataFrame({"x": range(60), "y": (labels * 60)[:60]})
+    frame.to_csv(tmp_path / "data.csv", index=False)
+    return load_csv(tmp_path / "data.csv", target="y", task=task_for_metric(metric))
+
+
+@pytest.mark.parametrize("metric", ["f1 of 1", "average_precision of 1"])
+def test_probabilities_in_predictions_csv_are_never_scored_as_labels(
+    tmp_path: Path, metric: str
+) -> None:
+    """Average precision reads the other file, so a wrong f1 beside it went unseen."""
+    ds = load_csv(_classification_csv(tmp_path), target="churn")
+    right = [0.97 if t else 0.03 for t in ds.test_target]
+    both = "".join(f"{p}\n" for p in right).encode()
+    result = codegen.score_predictions(
+        ds, both, metric=metric, experiment_id="e", probabilities_csv=both
+    )
+    assert result.metrics is None
+    assert result.artifacts == {}
+    assert (
+        f"predictions.csv holds probabilities, not labels: line 1 is {right[0]}. Write the "
+        "label itself on every line, one of 0, 1, as model.predict gives it; probabilities "
+        "go in probabilities.csv"
+    ) in str(result.error)
+
+
+@pytest.mark.parametrize(
+    ("labels", "metric", "passes", "goes_back"),
+    [
+        pytest.param(
+            [0, 1],
+            "accuracy",
+            {"1": 1, "1.0": 1, "True": 1, "true": 1, "0": 0, "0.0": 0, "False": 0},
+            ["0.97", "0.5", "1.7", "2", "-1", "yes", "", "nan"],
+            id="0/1",
+        ),
+        pytest.param(
+            [False, True],
+            "accuracy",
+            {"True": True, "true": True, "False": False, "1": True, "0": False, "1.0": True},
+            ["0.97", "2", "yes"],
+            id="true/false",
+        ),
+        pytest.param(
+            ["ironic", "not ironic"],
+            "accuracy",
+            {"ironic": "ironic", "not ironic": "not ironic"},
+            ["not-ironic", "Ironic", "NOT IRONIC", "1", "0.97"],
+            id="text",
+        ),
+        pytest.param(
+            [1, 2, 3, 4, 5], "accuracy", {"3": 3, "3.0": 3}, ["3.7", "0", "6"], id="a rating 1 to 5"
+        ),
+        pytest.param(
+            [0.5, 2.25, 100.0],
+            "rmse",
+            {"3.7": 3.7, "-12": -12.0, "0": 0.0, "1e3": 1000.0},
+            ["nan", "inf", "-inf", "", "a lot"],
+            id="a number",
+        ),
+    ],
+)
+def test_what_a_line_may_say_for_each_kind_of_target(
+    tmp_path: Path, labels: list[Any], metric: str, passes: dict[str, Any], goes_back: list[str]
+) -> None:
+    ds = _labelled(tmp_path, labels, metric)
+    lines = (list(passes) * ds.n_test)[: ds.n_test]
+
+    def scored(lines: list[str]) -> Any:
+        written = "\n".join(lines).encode()
+        return codegen.score_predictions(ds, written, metric=metric, experiment_id="e")
+
+    # repr, because 1 == 1.0 == True.
+    read = json.loads(scored(lines).artifacts[codegen.ANSWERS_JSON])
+    assert [repr(v) for v in read] == [repr(passes[line]) for line in lines]
+    for line in goes_back:
+        sent_back = scored([*lines[:2], line, *lines[3:]])
+        assert sent_back.metrics is None, line
+        assert "line 3 is" in str(sent_back.error), line
+
+
+@pytest.mark.parametrize(
+    ("labels", "task", "lines", "why"),
+    [
+        (
+            [0, 1],
+            "classification",
+            ["0.04485973244276219", "0.9", "1", "0"],
+            "predictions.csv holds probabilities, not labels: line 1 is 0.04485973244276219. "
+            "Write the label itself on every line, one of 0, 1, as model.predict gives it; "
+            "probabilities go in probabilities.csv",
+        ),
+        (
+            [0, 1],
+            "classification",
+            ["1", "0", "2", "0"],
+            "1 of 4 lines in predictions.csv are not a label of 'Churn': line 3 is '2'. "
+            "Every line must be one of 0, 1",
+        ),
+        (
+            [1.5, 2.5],
+            "regression",
+            ["1", "nan", "inf"],
+            "2 of 3 lines in predictions.csv are not a number: line 2 is 'nan'. "
+            "Every line must be one number",
+        ),
+        (
+            [f"dish {i}" for i in range(10, 23)],
+            "classification",
+            ["dish 10", ""],
+            "1 of 2 lines in predictions.csv are not a label of 'Churn': line 2 is empty. "
+            "Every line must be one of dish 10, dish 11, dish 12, dish 13, dish 14, dish 15, "
+            "dish 16, dish 17, dish 18, dish 19 and 3 more",
+        ),
+        (
+            [" <=50K", " >50K"],
+            "classification",
+            [" >50K", "<=50K"],
+            "1 of 2 lines in predictions.csv are not a label of 'Churn': line 2 is '<=50K'. "
+            "Every line must be one of ' <=50K', ' >50K'",
+        ),
+        (
+            ["leaves", "stays"],
+            "classification",
+            ["leaves ", "stays"],
+            "1 of 2 lines in predictions.csv are not a label of 'Churn': line 1 is 'leaves '. "
+            "Every line must be one of 'leaves', 'stays'",
+        ),
+        (
+            ["leaves, now", "stays"],
+            "classification",
+            ["Leaves", "stays"],
+            "1 of 2 lines in predictions.csv are not a label of 'Churn': line 1 is 'Leaves'. "
+            "Every line must be one of 'leaves, now', 'stays'",
+        ),
+        (
+            [0, 1],
+            "classification",
+            [" 0.9 ", "1"],
+            "predictions.csv holds probabilities, not labels: line 1 is 0.9. Write the label "
+            "itself on every line, one of 0, 1, as model.predict gives it; probabilities go in "
+            "probabilities.csv",
+        ),
+        (
+            ["leaves", "stays"],
+            "classification",
+            ["1", "0"],
+            "2 of 2 lines in predictions.csv are not a label of 'Churn': line 1 is '1'. "
+            "Every line must be one of leaves, stays",
+        ),
+    ],
+    ids=[
+        "probabilities",
+        "no label",
+        "no number",
+        "past ten labels",
+        "a label starts with a space",
+        "a line ends with a space",
+        "a label with a comma",
+        "a probability between spaces",
+        "a code for each word",
+    ],
+)
+def test_a_file_that_goes_back_says_which_line_and_what_to_write(
+    labels: list[Any], task: str, lines: list[str], why: str
+) -> None:
+    train = pd.Series(labels, name="Churn")
+    with pytest.raises(codegen.PredictionsError) as refused:
+        codegen.read_predictions(lines, train, task=task)
+    assert str(refused.value) == why
+
+
+@pytest.mark.parametrize(
+    ("train", "held", "read"),
+    [
+        ([0, 1], ["0", "1", "unknown"], [0, 1]),
+        ([True, False], ["True", "unknown"], [True, False]),
+        (["no", "yes"], ["no", "yes"], ["no", "yes"]),
+    ],
+    ids=["numbers", "true/false", "words"],
+)
+def test_a_session_holds_the_labels_its_train_csv_reads_as(
+    tmp_path: Path, train: list[Any], held: list[str], read: list[Any]
+) -> None:
+    """A word in the holdout makes the host hold both sides as text; the session reads
+    train.csv alone."""
+    for name, labels in (("fit", train), ("held", held)):
+        rows = {"x": range(12), "y": [labels[i % len(labels)] for i in range(12)]}
+        pd.DataFrame(rows).to_csv(tmp_path / f"{name}.csv", index=False)
+    ds = load_split(tmp_path / "fit.csv", tmp_path / "held.csv", target="y")
+
+    labels = codegen.session_labels(codegen._train_csv(ds), "y")
+
+    # repr, because 1 == 1.0 == True.
+    assert [repr(v) for v in labels] == [repr(v) for v in read]
+    assert labels == codegen.kernel_train_frame(ds)["y"].unique().tolist()
+
+
+def test_a_true_false_target_is_scored(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The coder's file, and the one the floor writes when a session leaves none."""
+    ds = _labelled(tmp_path, [False, True, False], "accuracy")
+    assert ds.test_target.dtype == bool
+    two_wrong = [not t if i < 2 else t for i, t in enumerate(ds.test_target)]
+    monkeypatch.chdir(tmp_path)
+    session = {"X_train": ds.train_features, "y_train": ds.train_target}
+    exec(codegen.fallback_baseline("classification"), {**session, "X_holdout": ds.test_features})
+    floor = (tmp_path / codegen.PREDICTIONS_CSV).read_text()
+
+    for written in (pd.Series(two_wrong).to_csv(index=False, header=False), floor):
+        result = codegen.score_predictions(
+            ds, written.encode(), metric="accuracy", experiment_id="e"
+        )
+        assert result.metrics is not None, result.error
+        said = [line == "True" for line in written.split()]
+        assert result.metrics.primary_value == accuracy_score(ds.test_target, said)
+
+
+def test_a_table_try_keeps_its_answers(tmp_path: Path) -> None:
+    """Those and nothing else: never the holdout's own labels, and none from a failed try."""
+    ds = load_csv(_classification_csv(tmp_path), target="churn")
+    answers = [int(i % 3 == 0) for i in range(ds.n_test)]
+    written = "".join(f"{a}\n" for a in answers).encode()
+    result = codegen.score_predictions(ds, written, metric="f1 of 1", experiment_id="e")
+    assert result.succeeded
+    assert result.artifacts == {codegen.ANSWERS_JSON: json.dumps(answers)}
+
+    short = codegen.score_predictions(ds, written[2:], metric="f1 of 1", experiment_id="e")
+    unreadable = codegen.score_predictions(
+        ds, b"9" + written[1:], metric="f1 of 1", experiment_id="e"
+    )
+    no_probabilities = codegen.score_predictions(ds, written, metric="roc_auc", experiment_id="e")
+    for failed in (short, unreadable, no_probabilities):
+        assert not failed.succeeded
+        assert failed.artifacts == {}
+
+
+@pytest.mark.parametrize(
+    ("labels", "metric"),
+    [
+        ([0, 1], "f1 of 1"),
+        ([1.0, 0.0], "f1 of 0.0"),
+        ([True, False], "f1 of False"),
+        (["yes, please", 'a "no"', " maybe"], "f1_macro"),
+        ([1, 2, 3], "f1 of 2"),
+        ([0.5, 2.25, 100.0], "rmse"),
+    ],
+    ids=["0/1", "0.0/1.0", "true/false", "text", "a rating", "a number"],
+)
+def test_kept_answers_score_again_to_the_same_number(
+    tmp_path: Path, labels: list[Any], metric: str
+) -> None:
+    ds = _labelled(tmp_path, labels, metric)
+    truth = ds.test_target.tolist()
+    # Every fourth answer is the next label, so some are wrong and their places count.
+    given = [labels[(labels.index(t) + (i % 4 == 0)) % len(labels)] for i, t in enumerate(truth)]
+    written = pd.Series(given).to_csv(index=False, header=False).encode()
+    result = codegen.score_predictions(ds, written, metric=metric, experiment_id="e")
+    assert result.metrics is not None, result.error
+
+    kept = json.loads(result.artifacts[codegen.ANSWERS_JSON])
+    if metric == "rmse":
+        again = root_mean_squared_error(truth, kept)
+    elif metric == "f1_macro":
+        again = f1_score(truth, kept, average="macro")
+    else:
+        label = next(v for v in labels if metric == f"f1 of {v}")
+        again = f1_score(truth, kept, average=None, labels=[label])[0]
+    assert result.metrics.primary_value == pytest.approx(again)
+    assert [repr(v) for v in kept] == [repr(v) for v in given]
 
 
 # ─── a cell never runs an installer (Sprint 4 Day 5) ─────────────────────────

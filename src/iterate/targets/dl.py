@@ -30,7 +30,14 @@ from sklearn.preprocessing import StandardScaler
 
 from iterate.adapters.compute.base import CodeJob
 from iterate.core import codegen
-from iterate.core.scoring import direction, requires_proba, score, task_for_metric
+from iterate.core.scoring import (
+    PICTURE_NUMBER_EXTRAS,
+    direction,
+    named,
+    requires_proba,
+    score,
+    task_for_metric,
+)
 from iterate.schemas.experiment import ExperimentResult, Metrics
 from iterate.targets import layers as arch
 from iterate.targets.layers import RecipeError, Spec
@@ -803,21 +810,25 @@ class DLModelTarget:
             error = f"recipe refused: {exc}" if isinstance(exc, RecipeError) else str(exc)
             return ExperimentResult(experiment_id=experiment_id, error=error, logs=_tail(log))
         if self._task == "regression":
-            values = self._score_numbers(report.outputs)
+            scored = self._score_numbers(report.outputs)
         else:
-            values = self._score_classes(report.outputs)
-        if isinstance(values, str):
-            return ExperimentResult(experiment_id=experiment_id, error=values, logs=_tail(log))
+            scored = self._score_classes(report.outputs)
+        if isinstance(scored, str):
+            return ExperimentResult(experiment_id=experiment_id, error=scored, logs=_tail(log))
+        values, answers = scored
         metrics = Metrics(
             values=values, primary=m, direction=direction(m), n_samples=self._dataset.n_test
         )
         ran = {"epochs_planned": report.epochs_planned, "epochs_run": report.epochs_run}
-        artifacts = {RECIPE_JSON: json.dumps({**printed(recipe), **ran})}
+        artifacts = {
+            RECIPE_JSON: json.dumps({**printed(recipe), **ran}),
+            codegen.ANSWERS_JSON: json.dumps(answers),
+        }
         return ExperimentResult(
             experiment_id=experiment_id, metrics=metrics, logs=_tail(log), artifacts=artifacts
         )
 
-    def _score_classes(self, outputs: np.ndarray) -> dict[str, float] | str:
+    def _score_classes(self, outputs: np.ndarray) -> tuple[dict[str, float], list[Any]] | str:
         m = self._metric
         y_true = self._dataset.test_target.to_numpy()
         finite = bool(np.isfinite(outputs).all())
@@ -827,17 +838,19 @@ class DLModelTarget:
             need = "one probability column per holdout class" if finite else "finite probabilities"
             return f"{m} needs {need}"
         predicted = [self._classes[i] for i in outputs.argmax(1)]
-        return score(
+        values = score(
             "classification", y_true, predicted, y_proba=proba, average=self._average, include=(m,)
         )
+        return named(values, m, y_true, self._average), predicted
 
-    def _score_numbers(self, outputs: np.ndarray) -> dict[str, float] | str:
+    def _score_numbers(self, outputs: np.ndarray) -> tuple[dict[str, float], list[Any]] | str:
         m = self._metric
         predicted = np.asarray(outputs, dtype=np.float64) * self._scale + self._centre
         if (bad := int((~np.isfinite(predicted)).sum())) > 0:
             return f"{m} needs finite predictions; {bad} of {len(predicted)} are not"
-        include = tuple(dict.fromkeys((m, "pearson", "spearman")))
-        return score("regression", _numbers(self._dataset.test_target), predicted, include=include)
+        include = tuple(dict.fromkeys((m, *PICTURE_NUMBER_EXTRAS)))
+        truth = _numbers(self._dataset.test_target)
+        return score("regression", truth, predicted, include=include), predicted.tolist()
 
     def build_code_job(self, candidate: Candidate) -> CodeJob:
         code = str(candidate.changes["code"])
@@ -901,6 +914,7 @@ class DLModelTarget:
             metric=self._metric,
             experiment_id=experiment_id,
             average=self._average,
+            also=PICTURE_NUMBER_EXTRAS,
         )
         return result.model_copy(update={"logs": stdout_tail})
 

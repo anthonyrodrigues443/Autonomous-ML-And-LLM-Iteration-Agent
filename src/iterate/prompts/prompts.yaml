@@ -230,9 +230,9 @@ coder:
 
     Cell F fits one model and prints validation '{metric}'.
         from sklearn.ensemble import HistGradientBoostingClassifier
-        from sklearn.metrics import f1_score
+        from sklearn.metrics import {val_import}
         model = HistGradientBoostingClassifier().fit(Xa, ya)
-        print('val', f1_score(yb, model.predict(Xb)))
+        print('val', {val_call})
 
     Cell G transforms X_holdout with the SAME fitted objects (never refit), then writes:
         Xh_num = pd.DataFrame(num_imputer.transform(X_holdout[num_cols]), columns=num_cols, index=X_holdout.index)

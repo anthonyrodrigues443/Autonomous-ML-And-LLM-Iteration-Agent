@@ -129,3 +129,30 @@ def test_a_failed_cell_reports_its_status_not_a_score(tmp_path: Path) -> None:
         markdown = build(store, CONFIG)
 
     assert "timeout x1" in markdown
+
+
+@pytest.mark.parametrize(
+    ("filed", "recorded"),
+    [
+        ("f1", "f1 of 1"),
+        ("f1", "f1 of toxic"),
+        ("average_precision", "average_precision of 1"),
+    ],
+)
+def test_a_run_named_by_label_finds_its_ceiling(filed: str, recorded: str, tmp_path: Path) -> None:
+    with Store(tmp_path / "results.db") as store:
+        sweep = store.start_sweep(CONDITIONS)
+        store.put_ceiling(replace(_ceiling(), metric=filed))
+        store.record_cell(sweep, _cell("0.4.0", best=0.65, metric=filed))
+        store.record_cell(sweep, _cell("dev", best=0.65, metric=recorded))
+        markdown = build(store, CONFIG)
+
+        assert "| **0.4.0** | 50% |" in markdown
+        assert "| **dev** | 50% |" in markdown
+
+        # One measured for the label itself is the closer one.
+        store.put_ceiling(replace(_ceiling(), metric=recorded, ceiling=0.80))
+        markdown = build(store, CONFIG)
+
+    assert "| **0.4.0** | 50% |" in markdown
+    assert "| **dev** | 25% |" in markdown

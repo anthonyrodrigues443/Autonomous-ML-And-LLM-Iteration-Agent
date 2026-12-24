@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING, Any
 from iterate.core import screen, slices
 from iterate.core.prompt_runtime import NO_REPLY, _answer_cap, _key, call_key_for, scorer_for
 from iterate.core.prompting import Prompt, render
-from iterate.core.scoring import direction
+from iterate.core.scoring import direction, full_name
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -130,6 +130,11 @@ def _read_only(path: Path) -> sqlite3.Connection:
     return sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
 
 
+def in_full(metric: str, labels: Sequence[Any] | None) -> str:
+    """A recorded score's full name. A run before 0.8 kept "f1" for what is now "f1 of toxic"."""
+    return full_name(metric, [str(label) for label in labels]) if labels else metric
+
+
 def models_of(runs: Sequence[Path], data: Data) -> list[Model]:
     """Every (scope, model) a recorded cache holds spend for, in the order first met,
     with the settings and the holdout scores of each run that recorded them."""
@@ -148,7 +153,8 @@ def models_of(runs: Sequence[Path], data: Data) -> list[Model]:
             continue
         recorded = _prompts_yaml(run)
         doc = recorded[0] if recorded is not None else {}
-        same = doc.get("metric") == data.metric and _start_prompt(doc) in (None, data.prompt)
+        same = in_full(str(doc.get("metric")), data.labels) == in_full(data.metric, data.labels)
+        same = same and _start_prompt(doc) in (None, data.prompt)
         for scope, model in spent:
             entry = found.setdefault((str(scope), str(model)), Model(str(scope), str(model)))
             entry.caches.append(cache)

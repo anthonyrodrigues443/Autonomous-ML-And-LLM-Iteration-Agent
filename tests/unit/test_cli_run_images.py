@@ -99,6 +99,18 @@ def _csv(root: Path, labels: list[Any], name: str = "data.csv") -> Path:
     return root / name
 
 
+def test_the_typed_average_reaches_a_picture_run(
+    tmp_path: Path, calls: list[dict[str, Any]]
+) -> None:
+    csv = _csv(tmp_path / "flat", ["a", "b", "c"] * 8)
+    flags = ["--target", "label", "--metric", "f1", "--average", "weighted", "--no-research"]
+    result = runner.invoke(app, ["run", "--data", str(csv), *flags, "--plain"])
+
+    assert result.exit_code == 0, result.output
+    target = calls[0]["target"]
+    assert (target._metric, target._average) == ("f1_weighted", "weighted")
+
+
 def _watch_torch(monkeypatch: pytest.MonkeyPatch) -> list[bool]:
     """Records every ensure_torch call without installing anything."""
     asked: list[bool] = []
@@ -267,12 +279,15 @@ def test_labels_a_metric_cannot_score_are_refused_before_the_loop(
     frame = pd.read_csv(fit)
     frame[frame.label != "c"].iloc[:6].to_csv(tmp_path / "s" / "held.csv", index=False)
     whole = ["--data", str(fit), "--target", "label"]
-    jaccard = runner.invoke(app, ["run", *whole, "--metric", "jaccard", "--install"])
-    assert jaccard.exit_code == 2
-    assert "--metric jaccard cannot score a 3-class label" in _plain(jaccard.output)
+    brier = runner.invoke(app, ["run", *whole, "--metric", "brier", "--install"])
+    assert brier.exit_code == 2
+    assert "--metric brier cannot score a 3-class label" in _plain(brier.output)
     binary = runner.invoke(app, ["run", *whole, "--average", "binary"])
     assert binary.exit_code == 2
-    assert "average='binary' needs a two-class target" in _plain(binary.output)
+    assert (
+        "--average: binary needs two labels and the holdout holds 3; leave it out, or score one "
+        'label, as in --metric "f1 of c"'
+    ) in _plain(binary.output)
     short = runner.invoke(
         app,
         [
@@ -330,8 +345,8 @@ def _folder_form(tmp_path: Path, form: str) -> list[str]:
 @pytest.mark.parametrize(
     ("flags", "says"),
     [
-        (["--metric", "jaccard"], "--metric jaccard cannot score a 3-class label"),
-        (["--average", "binary"], "average='binary' needs a two-class target"),
+        (["--metric", "brier"], "--metric brier cannot score a 3-class label"),
+        (["--average", "binary"], "--average: binary needs two labels and the holdout holds 3"),
     ],
 )
 def test_a_folder_a_metric_cannot_score_is_refused_before_the_install_and_the_link(
@@ -408,6 +423,29 @@ def test_numbered_class_folders_with_a_number_metric_are_read_as_numbers_before_
     result = runner.invoke(app, argv)
     assert result.exit_code == 0, result.output
     assert calls[0]["dataset"].task == "regression"
+    assert (
+        "--metric rmse reads the labels as regression, where the link read them as classification"
+    ) in _plain(result.output)
+
+
+def test_an_average_over_the_labels_is_not_about_the_one_training_lacks(
+    tmp_path: Path, calls: list[dict[str, Any]]
+) -> None:
+    fit = tmp_path / "fit"
+    for k, name in enumerate(CLASSES[:2]):
+        for i in range(5):
+            png(fit / name / f"{name}_{i}.png", i, klass=k)
+    held = _held_folder(tmp_path / "held", CLASSES[1:])
+    flags = ["--train", str(fit), "--holdout", str(held), "--metric", "f1", "--yes"]
+
+    one = runner.invoke(app, ["run", *flags])
+    assert one.exit_code == 2, one.output
+    assert f"no training rows hold '{CLASSES[2]}'" in _plain(one.output)
+    assert calls == []
+
+    every = runner.invoke(app, ["run", *flags, "--average", "macro"])
+    assert every.exit_code == 0, every.output
+    assert calls[0]["target"]._metric == "f1_macro"
 
 
 def test_a_holdout_class_training_lacks_is_logged_once(
@@ -439,6 +477,27 @@ def test_a_split_that_cannot_be_made_is_a_message_not_a_traceback(
     )
     assert result.exit_code == 2, result.output
     assert "the data could not be split as given" in _plain(result.output)
+    assert calls == []
+
+
+def test_free_text_that_cannot_be_split_never_lists_its_answers(
+    tmp_path: Path, calls: list[dict[str, Any]]
+) -> None:
+    data = tmp_path / "d.csv"
+    rows = [f"question {i},reply number {i}" for i in range(40)]
+    data.write_text("\n".join(["text,reply", *rows]) + "\n", encoding="utf-8")
+    argv = ["--data", str(data), "--target", "reply", "--task", "answer it", "--allow-free-text"]
+
+    result = runner.invoke(app, ["run", *argv])
+
+    assert result.exit_code == 2, result.output
+    said = " ".join(_plain(result.output).replace("│", " ").split())
+    assert (
+        "the data could not be split as given: almost every row of 'reply' has an answer of its "
+        "own, so no split has the same ones on both sides; split the rows yourself and pass "
+        "--train and --holdout" in said
+    )
+    assert "reply number" not in said
     assert calls == []
 
 
@@ -794,8 +853,9 @@ def test_a_winner_that_is_the_agents_own_network_says_nothing_was_saved(
     assert not (run_dir / saved_model.BEST_MODEL).exists()
     best = json.loads((run_dir / "best.json").read_text())
     assert (best["artifact_path"], best["recipe"]) == (None, own)
-    said = _plain(result.output)
+    said = " ".join(_plain(result.output).split())
     assert "no network was saved: the winner is the agent's own network" in said
+    assert f"{run_dir / 'best.json'} holds the code that built it" in said
     assert "saved best model" not in said
 
 
@@ -804,7 +864,36 @@ def test_a_fit_winner_whose_file_never_arrived_says_so(
 ) -> None:
     result, _ = _run_with_a_winner(tmp_path, monkeypatch, network=None)
     assert result.exit_code == 0, result.output
-    assert "no network was saved: the winning try left no network file" in _plain(result.output)
+    assert (
+        "no network was saved: the winning try left no network file; "
+        f"{tmp_path / 'dot' / 'runs' / 'r1' / 'best.json'} holds the code that built it"
+    ) in " ".join(_plain(result.output).split())
+
+
+@pytest.mark.parametrize(
+    ("recipe", "why"),
+    [
+        (
+            {"model": "timm-vit", "epochs": 4, "val": 0.9},
+            "the winner is the agent's own network, which this version does not save",
+        ),
+        (None, "the winning try left no network file"),
+    ],
+    ids=["its own network", "no file"],
+)
+def test_no_file_holds_the_code_of_a_network_when_best_json_is_not_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recipe: dict[str, Any] | None, why: str
+) -> None:
+    (tmp_path / "taken").write_text("a file")
+    output = ("--output", str(tmp_path / "taken" / "model.pt"))
+    result, _ = _run_with_a_winner(
+        tmp_path, monkeypatch, network=None, recipe=recipe, extra=output
+    )
+    assert result.exit_code == 1, result.output
+    said = " ".join(_plain(result.output).split())
+    assert "best.json was not written: [Errno" in said
+    assert f"no network was saved: {why}" in said
+    assert "holds the code" not in said
 
 
 def test_a_network_the_winners_recipe_json_vouches_for_is_delivered(

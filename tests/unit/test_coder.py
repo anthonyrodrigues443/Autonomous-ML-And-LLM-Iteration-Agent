@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import textwrap
 from typing import TYPE_CHECKING, Any
 
 import pandas as pd
@@ -17,12 +18,12 @@ import pytest
 
 from iterate.adapters.compute.deps import Plan, Route
 from iterate.adapters.compute.kernel import Blocked, CellResult, LocalKernel
-from iterate.adapters.data.tabular import load_csv
+from iterate.adapters.data.tabular import load_csv, load_split
 from iterate.core import codegen
 from iterate.core.agent_loop import run_supervised
 from iterate.core.coder import CodingAgent
 from iterate.core.memory import InMemoryMemory
-from iterate.core.prompt_runtime import TUNING_RUN_ENV
+from iterate.core.prompt_runtime import TUNING_RUN_ENV, UNPARSEABLE
 from iterate.core.supervisor import SupervisorDecision
 from iterate.core.terminator import MaxIterations
 from iterate.prompts import PROMPTS
@@ -42,6 +43,8 @@ if TYPE_CHECKING:
     from collections.abc import Collection
     from pathlib import Path
 
+    from iterate.adapters.data.tabular import TabularDataset
+    from iterate.core.coder import CodingResult
     from iterate.core.spend import SpendLedger
     from iterate.schemas.llm import ToolSpec
 
@@ -1005,6 +1008,8 @@ def test_validate_probabilities_mirrors_the_parser() -> None:
     assert _validate_probabilities(b"0.1\n0.9\n", 2) is None
     assert _validate_probabilities(None, 2) is not None
     assert "expected 2" in (_validate_probabilities(b"0.1\n", 2) or "")
+    assert _validate_probabilities(b"0.9,0.1\n0.2,0.8\n", 2) is None
+    assert _validate_probabilities(b"0.9,0.1,0\n0.2,0.8,0\n", 2, 3) is None
 
 
 def test_a_misspelled_name_gets_named_and_corrected() -> None:
@@ -2038,18 +2043,20 @@ def _budget_session(
     stopped: str | None = None,
     call_usd: float = 1.0,
     silent: Collection[str] = (),
+    unusable: dict[str, int] | None = None,
 ) -> tuple[Any, TargetUnderTest, SpendLedger, InProcessKernel]:
     """A prompt session run in this process whose coder runs ``cells`` and then calls
     finish, against a model under test at $1 a call, weighed at ``call_usd`` before any
-    is counted, that never answers the records in ``silent``. The host has opened a run
-    capped at ``cap``, and stopped it for ``stopped`` before the session; with
-    ``counted`` False the kernel is not handed it."""
+    is counted, that never answers the records in ``silent`` and gives each record in
+    ``unusable`` that many unusable replies first. The host has opened a run capped at
+    ``cap``, and stopped it for ``stopped`` before the session; with ``counted`` False
+    the kernel is not handed it."""
     dataset = comments(tmp_path)
     cache = tmp_path / "answers.db"
     ledger = open_ledger(cache, cap=cap, call_usd=call_usd)
     if stopped is not None:
         ledger.stop("tuning_budget", stopped)
-    under_test = TargetUnderTest(truth_of(dataset), fail=fail, silent=silent)
+    under_test = TargetUnderTest(truth_of(dataset), unusable=unusable, fail=fail, silent=silent)
     monkeypatch.setattr("iterate.llm.factory.build_client", lambda *a, **k: under_test)
     if counted:
         monkeypatch.setenv(TUNING_RUN_ENV, ledger.run)
@@ -2418,3 +2425,571 @@ def test_an_inspection_the_budget_stops_ends_at_the_next_cell(tmp_path: Path) ->
 
     assert len(fake.calls) == 1
     assert not any("never run" in code for code in kernel.executed)
+
+
+# ─── probabilities where the labels belong ────────────────────────────────────
+
+_CANNED = codegen.fallback_baseline("classification")
+_ALL_ONES = "pd.Series([1] * 24).to_csv('predictions.csv', index=False, header=False)"
+_PROBABILITIES = """said = pd.Series([0.04485973244276219, 0.97] * 12)
+for name in ('predictions.csv', 'probabilities.csv'):
+    said.to_csv(name, index=False, header=False)"""
+
+
+def _scripted_session(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    responses: list[ChatResponse],
+    *,
+    metric: str = "f1 of 1",
+    dataset: TabularDataset | None = None,
+    starting_code: str | None = None,
+    **family: Any,
+) -> tuple[CodingResult, list[str]]:
+    """A session whose cells run in this process, on `_dataset` unless another is given,
+    and what it was told."""
+    keep_import_hooks(monkeypatch)
+    fake = _FakeLLM(responses)
+    agent = CodingAgent(
+        fake,
+        InProcessKernel(tmp_path / "kernel"),  # type: ignore[arg-type]
+        metric=metric,
+        install=False,
+        max_cells=len(responses),
+        **family,
+    )
+    out = agent.run(
+        dataset=dataset or _dataset(tmp_path),
+        brief="b",
+        experiment_id="it-1",
+        starting_code=starting_code,
+    )
+    return out, _tool_replies(fake)
+
+
+@pytest.mark.parametrize("metric", ["f1 of 1", "average_precision of 1"])
+def test_a_finish_with_probabilities_is_sent_back_with_why(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, metric: str
+) -> None:
+    out, told = _scripted_session(
+        tmp_path,
+        monkeypatch,
+        [_run(_PROBABILITIES), _finish(), _run(_ALL_ONES), _finish(), _finish()],
+        metric=metric,
+    )
+
+    sent_back = [reply for reply in told if reply.startswith("Not done")]
+    assert len(sent_back) == 1
+    assert sent_back[0].startswith(
+        "Not done: predictions.csv holds probabilities, not labels: line 1 is "
+        "0.04485973244276219. Write the label itself on every line, one of 0, 1, as "
+        "model.predict gives it; probabilities go in probabilities.csv. A validation score is "
+        "NOT a submission. Do NOT call finish again until the file exists. "
+    )
+    assert out.result.error is None
+    assert json.loads(out.result.artifacts[codegen.ANSWERS_JSON]) == [1] * 24
+    assert not [c for c in out.cells if c.source == "fallback"]
+
+
+@pytest.mark.parametrize(
+    ("labels", "wrong"), [(["a", "b", "c"], 1), (["a", "b", "c"], 2), (["a", "b"], 3)]
+)
+@pytest.mark.parametrize("metric", ["average_precision of b", "log_loss"])
+def test_probabilities_with_the_wrong_number_of_columns_are_sent_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, labels: list[str], wrong: int, metric: str
+) -> None:
+    """The scorer reads one value per label there, so the whole try would be lost."""
+    dataset = _labelled(tmp_path, labels)
+    n = dataset.n_test
+
+    def write(columns: int) -> ChatResponse:
+        line = ",".join(["0.5", "0.25", "0.25"][:columns] if columns != 2 else ["0.5", "0.5"])
+        return _run(
+            f"open('predictions.csv', 'w').write('b\\n' * {n})\n"
+            f"open('probabilities.csv', 'w').write('{line}\\n' * {n})"
+        )
+
+    out, told = _scripted_session(
+        tmp_path,
+        monkeypatch,
+        [write(wrong), _finish(), write(len(labels)), _finish(), _finish()],
+        metric=metric,
+        dataset=dataset,
+    )
+
+    assert [reply.split(". ")[0] for reply in told if reply.startswith("Not done")] == [
+        f"Not done: {metric} is scored from probabilities, so probabilities.csv is required as "
+        f"well: probabilities.csv has {wrong} value(s) a line and the target has {len(labels)} "
+        "labels; write predict_proba whole, one value per label on every line"
+    ]
+    assert out.result.error is None
+    assert out.result.metrics is not None
+    assert not [c for c in out.cells if c.source == "fallback"]
+
+
+@pytest.mark.parametrize(
+    ("family", "metric", "labels", "wrong", "why", "right"),
+    [
+        (
+            "tabular",
+            "rmse",
+            [200.5 + 3.25 * i for i in range(120)],
+            "nan",
+            "24 of 24 lines in predictions.csv are not a number: line 1 is 'nan'. Every line must "
+            "be one number",
+            310.0,
+        ),
+        (
+            "vision",
+            "accuracy",
+            [0, 1],
+            "0.97",
+            "predictions.csv holds probabilities, not labels: line 1 is 0.97. Write the label "
+            "itself on every line, one of 0, 1, as model.predict gives it; probabilities go in "
+            "probabilities.csv",
+            1,
+        ),
+    ],
+    ids=["a number", "pictures"],
+)
+def test_the_finish_reads_the_file_as_the_scorer_does(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    family: str,
+    metric: str,
+    labels: list[Any],
+    wrong: str,
+    why: str,
+    right: float,
+) -> None:
+    """A number no training row holds is an answer; on classes only a label is one."""
+    dataset = _labelled(tmp_path, labels)
+
+    def write(line: object) -> ChatResponse:
+        return _run(f"open('predictions.csv', 'w').write('{line}\\n' * {dataset.n_test})")
+
+    out, told = _scripted_session(
+        tmp_path,
+        monkeypatch,
+        [write(wrong), _finish(), write(right), _finish(), _finish()],
+        metric=metric,
+        dataset=dataset,
+        family=family,
+        preamble="",
+        cell_prefix="",
+        data_summary="",
+    )
+
+    assert [reply for reply in told if reply.startswith(f"Not done: {why}. ")] == told[1:2]
+    assert not [c for c in out.cells if c.source == "fallback"]
+    assert out.result.error is None
+    assert json.loads(out.result.artifacts[codegen.ANSWERS_JSON]) == [right] * dataset.n_test
+
+
+@pytest.mark.parametrize(
+    ("carried", "banked"),
+    [
+        (None, [_CANNED]),
+        (_ALL_ONES, [_ALL_ONES]),
+        (_PROBABILITIES, [_PROBABILITIES, _CANNED]),
+    ],
+    ids=["nothing carried", "code that worked", "code with the same mistake"],
+)
+def test_a_session_that_never_fixes_it_falls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, carried: str | None, banked: list[str]
+) -> None:
+    out, told = _scripted_session(
+        tmp_path,
+        monkeypatch,
+        [_run(_PROBABILITIES), _finish(), _finish(), _finish()],
+        starting_code=carried,
+    )
+
+    assert [reply.startswith("Not done: predictions.csv holds") for reply in told[1:]] == [True] * 2
+    assert [c.code for c in out.cells if c.source == "fallback"] == banked
+    assert out.result.error is None
+    # `num` tells the label, so the canned baseline has every row right.
+    right = _dataset(tmp_path).test_target.tolist()
+    kept = json.loads(out.result.artifacts[codegen.ANSWERS_JSON])
+    assert kept == ([1] * 24 if banked == [_ALL_ONES] else right)
+
+
+def test_an_earlier_cell_sent_again_after_a_refused_finish_is_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It may be the one that puts the file right. The cell that ran last left the file as
+    it is, so sent again it is still a repeat."""
+    out, told = _scripted_session(
+        tmp_path,
+        monkeypatch,
+        [
+            _run(_ALL_ONES),
+            _run(_PROBABILITIES),
+            _finish(),
+            _run(_PROBABILITIES),
+            _run(_ALL_ONES),
+            _finish(),
+        ],
+    )
+
+    assert [("Not done" in reply, "identical cell" in reply) for reply in told] == [
+        (False, False),
+        (False, False),
+        (True, False),
+        (False, True),
+        (False, False),
+    ]
+    assert json.loads(out.result.artifacts[codegen.ANSWERS_JSON]) == [1] * 24
+    assert not [c for c in out.cells if c.source == "fallback"]
+
+
+def test_a_finish_may_say_a_training_label_no_holdout_row_has(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    train, held = tmp_path / "fit.csv", tmp_path / "held.csv"
+    pd.DataFrame({"num": range(30), "target": ["a", "b", "c"] * 10}).to_csv(train, index=False)
+    pd.DataFrame({"num": range(6), "target": ["a", "b"] * 3}).to_csv(held, index=False)
+    said = ["c", "b", "a", "b", "a", "b"]
+
+    out, told = _scripted_session(
+        tmp_path,
+        monkeypatch,
+        [
+            _run(f"pd.Series({said}).to_csv('predictions.csv', index=False, header=False)"),
+            _finish(),
+        ],
+        metric="f1 of b",
+        dataset=load_split(train, held, target="target"),
+    )
+
+    assert not [reply for reply in told if "Not done" in reply]
+    assert not [c for c in out.cells if c.source == "fallback"]
+    assert json.loads(out.result.artifacts[codegen.ANSWERS_JSON]) == said
+
+
+def test_a_prompt_sessions_answers_are_only_counted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A record the model never answers with a label is written down under a marker, which
+    is no label of the column: it counts as a wrong answer, and the finish stands."""
+    dataset = comments(tmp_path / "data")
+    unusable = {str(dataset.test_features["text"].iloc[0]): 99}
+
+    out, _, _, kernel = _budget_session(
+        tmp_path / "whole", monkeypatch, ("submit(BASE)",), unusable=unusable, max_cells=3
+    )
+
+    written = (kernel.read_output(codegen.PREDICTIONS_CSV) or b"").decode().split("\n")
+    assert written[0] == UNPARSEABLE
+    assert not any(c.source == "fallback" for c in out.cells)
+    assert out.result.metrics is not None
+    assert (out.result.metrics.primary_value, out.result.metrics.n_samples) == (7 / 8, 8)
+
+    one_line_gone = (
+        "lines = open('predictions.csv').readlines()\n"
+        "open('predictions.csv', 'w').writelines(lines[1:])"
+    )
+    out, _, _, _ = _budget_session(
+        tmp_path / "short", monkeypatch, ("submit(BASE)", one_line_gone), max_cells=3
+    )
+
+    assert [c.source for c in out.cells].count("fallback") == 1
+
+
+@pytest.mark.parametrize(
+    ("cell", "why", "submitted"),
+    [
+        (
+            "open('predictions.csv', 'w').write('fine\\n' * 8)",
+            "predictions.csv does not match the answers submit() produced",
+            True,
+        ),
+        (
+            "import os\nos.remove('prompt.json')\n"
+            "lines = open('predictions.csv').read().split('\\n')\n"
+            "open('predictions.csv', 'w').write('\\n'.join([NO_REPLY, *lines[1:]]))",
+            "1 records as never answered that submit() did not report",
+            False,
+        ),
+    ],
+    ids=["other answers", "a record marked by hand"],
+)
+def test_a_prompt_try_that_is_thrown_out_keeps_no_answers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cell: str, why: str, submitted: bool
+) -> None:
+    """Its answers are not the model's, so no table may score them."""
+    out, _, _, _ = _budget_session(tmp_path, monkeypatch, ("submit(BASE)", cell), max_cells=3)
+
+    assert why in str(out.result.error)
+    assert out.result.metrics is None
+    assert codegen.ANSWERS_JSON not in out.result.artifacts
+    assert (codegen.PROMPT_JSON in out.result.artifacts) == submitted
+
+
+# ─── what the opening message says is scored ──────────────────────────────────
+
+
+def _labelled(tmp_path: Path, labels: list[Any]) -> TabularDataset:
+    """120 rows that take the labels in turn, and one column that tells them."""
+    n = 120
+    frame = pd.DataFrame(
+        {"num": range(n), "turn": [i % len(labels) for i in range(n)]}
+        | {"target": [labels[i % len(labels)] for i in range(n)]}
+    )
+    path = tmp_path / "labelled.csv"
+    frame.to_csv(path, index=False)
+    return load_csv(path, target="target")
+
+
+def _opening(
+    dataset: TabularDataset, metric: str, *, family: str = "tabular", **best: Any
+) -> list[str]:
+    """The system message and the task message a session starts from."""
+    fake = _FakeLLM([_finish()])
+    CodingAgent(
+        fake,
+        _FakeKernel([CellResult("loaded", "")]),  # type: ignore[arg-type]
+        metric=metric,
+        family=family,
+        max_cells=1,
+        data_summary="Images: 96 train / 24 holdout at 64px." if family == "vision" else None,
+    ).run(dataset=dataset, brief="b", experiment_id="it-1", **best)
+    return [message.content or "" for message in fake.calls[0]]
+
+
+@pytest.mark.parametrize(
+    ("family", "labels", "metric", "best", "lines"),
+    [
+        (
+            "tabular",
+            [0, 1],
+            "f1 of 1",
+            {"starting_code": "model = 1"},
+            [
+                "optimizing 'f1 of 1' (maximize)",
+                "the metric NAME 'f1 of 1' is not importable. It is about ONE label, '1', against "
+                "all the rest: a score that does not name that label is another number.",
+                "Cell F fits one model and prints validation 'f1 of 1'.",
+                "print('val', f1_score(yb, model.predict(Xb), pos_label=1))",
+                "BEST APPROACH SO FAR (scored f1 of 1 = 0.5676)",
+            ],
+        ),
+        (
+            "prompt",
+            ["ironic", "not ironic"],
+            "f1 of not ironic",
+            {"starting_code": "submit(BASE)"},
+            [
+                "optimizing 'f1 of not ironic' (maximize)",
+                "`evaluate(answers, truth)` returns the 'f1 of not ironic' score.",
+                "the metric NAME 'f1 of not ironic' is not importable. It is about ONE label, "
+                "'not ironic', against all the rest: a score that does not name that label is "
+                "another number.",
+                "BEST APPROACH SO FAR (scored f1 of not ironic = 0.5676)",
+            ],
+        ),
+        (
+            "vision",
+            [0, 1],
+            "f1 of 1",
+            {"starting_recipe": {"backbone": "resnet18"}},
+            [
+                "optimizing 'f1 of 1' (maximize)",
+                "the metric NAME 'f1 of 1' is not importable. It is about ONE label, '1', against "
+                "all the rest: a score that does not name that label is another number.",
+                "BEST RECIPE SO FAR (holdout f1 of 1 = 0.5676): resnet18",
+            ],
+        ),
+        (
+            "tabular",
+            [0, 1],
+            "average_precision of 1",
+            {"starting_code": "model = 1"},
+            [
+                "optimizing 'average_precision of 1' (maximize)",
+                "'average_precision of 1' is scored from PROBABILITIES, not labels.",
+                "for two classes one probability of '1' per line, for more one comma-separated",
+                "Cell F fits one model and prints validation 'average_precision of 1'.",
+                "BEST APPROACH SO FAR (scored average_precision of 1 = 0.5676)",
+            ],
+        ),
+    ],
+    ids=["a table", "a prompt", "pictures", "from probabilities"],
+)
+def test_the_opening_message_names_the_label(
+    tmp_path: Path,
+    family: str,
+    labels: list[Any],
+    metric: str,
+    best: dict[str, Any],
+    lines: list[str],
+) -> None:
+    dataset = _labelled(tmp_path, labels)
+
+    sent = "\n".join(_opening(dataset, metric, family=family, starting_score=0.5676, **best))
+
+    for line in lines:
+        assert sent.count(line) == 1, line
+    assert f"'{metric.split(' of ')[0]}'" not in sent
+
+
+@pytest.mark.parametrize(
+    ("labels", "metric", "call"),
+    [
+        ([0, 1], "f1 of 1", "f1_score(yb, model.predict(Xb), pos_label=1)"),
+        (
+            ["ironic", "not ironic"],
+            "f1 of not ironic",
+            "f1_score(yb, model.predict(Xb), pos_label='not ironic')",
+        ),
+        ([0, 1], "accuracy", "accuracy_score(yb, model.predict(Xb))"),
+        ([0, 1], "roc_auc", "roc_auc_score(yb, model.predict_proba(Xb)[:, 1])"),
+        (
+            ["hate", "neither", "offensive"],
+            "f1_macro",
+            "f1_score(yb, model.predict(Xb), average='macro')",
+        ),
+        (
+            ["hate", "neither", "offensive"],
+            "f1 of offensive",
+            "f1_score(yb == 'offensive', model.predict(Xb) == 'offensive')",
+        ),
+        (
+            [0, 1],
+            "average_precision of 1",
+            "average_precision_score(yb == 1, "
+            "model.predict_proba(Xb)[:, list(model.classes_).index(1)])",
+        ),
+    ],
+    ids=["0/1", "text", "accuracy", "roc_auc", "average of 3", "one of 3", "average_precision"],
+)
+def test_the_example_cell_calls_the_runs_own_score(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    labels: list[Any],
+    metric: str,
+    call: str,
+) -> None:
+    dataset = _labelled(tmp_path, labels)
+
+    system = _opening(dataset, metric)[0]
+
+    head = f"Cell F fits one model and prints validation '{metric}'.\n"
+    cell = system.split(head)[1].split("\n\n")[0]
+    assert cell.endswith(f"    print('val', {call})")
+    exec(
+        textwrap.dedent(cell),
+        {
+            "Xa": dataset.train_features,
+            "ya": dataset.train_target,
+            "Xb": dataset.test_features,
+            "yb": dataset.test_target,
+        },
+    )
+    # `turn` tells the label, so the model has every row right.
+    assert capsys.readouterr().out == "val 1.0\n"
+
+
+@pytest.mark.parametrize(
+    ("train", "metric"),
+    [([0, 1], "f1 of 1"), ([False, True], "f1 of True"), ([0, 1, 2], "f1 of 2")],
+    ids=["numbers", "true/false", "one of 3"],
+)
+def test_the_example_cell_names_the_label_as_the_session_holds_it(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], train: list[Any], metric: str
+) -> None:
+    """The holdout holds a word too, so the host holds both sides as text, while the
+    session's train.csv reads back as numbers or true and false."""
+    for name, labels in (("fit", train), ("held", [*train, "unknown"])):
+        turns = [i % len(labels) for i in range(60)]
+        rows = {"turn": turns, "target": [labels[i] for i in turns]}
+        pd.DataFrame(rows).to_csv(tmp_path / f"{name}.csv", index=False)
+    dataset = load_split(tmp_path / "fit.csv", tmp_path / "held.csv", target="target")
+    session = pd.read_csv(tmp_path / "fit.csv")
+
+    system = _opening(dataset, metric)[0]
+
+    cell = system.split(f"Cell F fits one model and prints validation '{metric}'.\n")[1]
+    x, y = session[["turn"]], session["target"]
+    exec(textwrap.dedent(cell.split("\n\n")[0]), {"Xa": x, "ya": y, "Xb": x, "yb": y})
+    assert capsys.readouterr().out == "val 1.0\n"
+
+
+_RESNET18 = {
+    "backbone": "resnet18",
+    "image_size": 128,
+    "unfreeze": "all",
+    "epochs": 3,
+    "augment": "flip",
+    "lr": 0.001,
+}
+
+
+@pytest.mark.parametrize(
+    ("family", "metric", "best", "lines", "whole"),
+    [
+        (
+            "tabular",
+            "rmse",
+            {},
+            [
+                "optimizing 'rmse' (minimize)",
+                "the metric NAME 'rmse' is not importable. \n",
+                "Cell F fits one model and prints validation 'rmse'.\n"
+                "    from sklearn.ensemble import HistGradientBoostingClassifier\n"
+                "    from sklearn.metrics import f1_score\n"
+                "    model = HistGradientBoostingClassifier().fit(Xa, ya)\n"
+                "    print('val', f1_score(yb, model.predict(Xb)))\n",
+            ],
+            "ce3a6d6ae1b5794ced919a0ac6661d0b38b140e3e888b1f6dd1a82361ee741a1",
+        ),
+        (
+            "tabular",
+            "rmse",
+            {"starting_code": "model = 1", "starting_score": 412.25},
+            ["BEST APPROACH SO FAR (scored rmse=412.2500) "],
+            "8550af8f04d9d834003c1b69d043f3f0dcda75527f1e53257702337ca86424cb",
+        ),
+        (
+            "vision",
+            "accuracy",
+            {},
+            [
+                "optimizing 'accuracy' (maximize)",
+                "the metric NAME 'accuracy' is not importable. Score every try",
+            ],
+            "a3a87bdf49e4736c8b7d0d7e9382b21008407a8cc78e93e570afd06fd39a737d",
+        ),
+        (
+            "vision",
+            "accuracy",
+            {"starting_recipe": _RESNET18, "starting_score": 0.9496},
+            ["BEST RECIPE SO FAR (holdout accuracy 0.9496): resnet18 128px all layers, 3 epochs"],
+            "816ece45f0d5220546cb000beb125d4dfdf467f30717ebdb27771ab22a3ac2eb",
+        ),
+        (
+            "vision",
+            "accuracy",
+            {
+                "starting_recipe": {"model": "vit_tiny", "image_size": 224},
+                "starting_score": 0.9496,
+                "starting_code": "model = 1",
+            },
+            ["BEST SO FAR (holdout accuracy 0.9496): own code: vit_tiny, 224px, trained by this"],
+            "63b07a8042f76803a49f9154f0d1f843b1ec0523e06a79fa9fcac588f2ef0349",
+        ),
+    ],
+    ids=["a number", "a number later", "pictures", "pictures later", "pictures own network"],
+)
+def test_number_and_picture_accuracy_runs_read_the_words_they_read_before(
+    tmp_path: Path, family: str, metric: str, best: dict[str, Any], lines: list[str], whole: str
+) -> None:
+    """`whole` is the sha256 of both opening messages as 0.7.1 wrote them. The lines that
+    name the score are spelled out, so a change in one of them can be read."""
+    labels = [200.5 + 3.25 * i for i in range(120)] if metric == "rmse" else [0, 1]
+
+    sent = "\n".join(_opening(_labelled(tmp_path, labels), metric, family=family, **best))
+
+    for line in lines:
+        assert sent.count(line) == 1, line
+    assert hashlib.sha256(sent.encode()).hexdigest() == whole

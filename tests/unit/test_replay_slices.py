@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 import pytest
+from sklearn.metrics import f1_score
 
 from evals import replay_slices as rs
 from iterate.core import slices
@@ -83,6 +84,32 @@ def test_the_label_scorer_is_iterates_scorer(metric: str, labels: list[str]) -> 
         truth = [rng.choice(pool) for _ in range(n)]
         answers = [rng.choice([*labels, UNPARSEABLE]) for _ in range(n)]
         assert fast(truth, answers) == rs.iterate_score(metric, "classification", truth, answers)
+
+
+@pytest.mark.parametrize(
+    ("label", "labels"),
+    [
+        ("not ironic", ["ironic", "not ironic"]),
+        ("ironic", ["ironic", "not ironic"]),
+        ("b", ["a", "b", "c"]),
+    ],
+)
+def test_the_replays_read_a_run_named_by_label(
+    label: str, labels: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rng = random.Random(11)
+    truth = [rng.choice(labels) for _ in range(60)]
+    answers = [rng.choice([*labels, UNPARSEABLE]) for _ in range(60)]
+    f1 = f1_score(truth, answers, labels=[label], average=None, zero_division=0)[0]
+    metric = f"f1 of {label}"
+    assert rs.iterate_score(metric, "classification", truth, answers) == pytest.approx(f1)
+
+    # The bootstrap calls it two thousand times a close call, so never iterate's scorer.
+    monkeypatch.delattr(rs, "iterate_score")
+    fast = rs.scorer(metric, "classification")
+    assert fast(truth, answers) == pytest.approx(f1)
+    others = [name for name in labels if name != label]
+    assert fast(others, others) == 0.0
 
 
 def test_the_pearson_scorer_reads_an_unusable_answer_as_the_median() -> None:

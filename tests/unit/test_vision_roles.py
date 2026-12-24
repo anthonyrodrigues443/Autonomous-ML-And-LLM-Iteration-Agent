@@ -1312,18 +1312,27 @@ def test_the_history_carries_the_fit_line_the_ledger_and_the_ready_line() -> Non
     assert "FIT {" not in user  # the payload is the harness's, not the model's to read
 
 
-def test_the_so_far_slot_states_the_carried_recipe() -> None:
-    best = first_try()
-    brief = sup._grounded_brief(
-        "next: epochs: keep the recipe and train 6 epochs",
-        metric="accuracy",
-        baseline_score=0.9496,
-        carried=best,
-        family="vision",
+@pytest.mark.parametrize(
+    ("metric", "best", "baseline"),
+    [
+        ("accuracy", "accuracy=0.9785", "accuracy=0.9496"),
+        ("f1 of river", "f1 of river = 0.9785", "f1 of river = 0.9496"),
+    ],
+)
+def test_the_so_far_slot_states_the_carried_recipe(metric: str, best: str, baseline: str) -> None:
+    def brief(carried: Any) -> str:
+        return sup._grounded_brief(
+            "next: epochs: keep the recipe and train 6 epochs",
+            metric=metric,
+            baseline_score=0.9496,
+            carried=carried,
+            family="vision",
+        )
+
+    assert brief(first_try()).startswith(
+        f"so far: best {best} via 'try' (recipe: resnet18 64px all layers, 3 epochs"
     )
-    assert brief.startswith(
-        "so far: best accuracy=0.9785 via 'try' (recipe: resnet18 64px all layers, 3 epochs"
-    )
+    assert brief(None).startswith(f"so far: baseline {baseline}, a small CNN")
 
 
 # ─── the coder, the critic and the researcher ────────────────────────────────

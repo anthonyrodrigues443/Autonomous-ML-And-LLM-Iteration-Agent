@@ -4,6 +4,7 @@ for classes and for numbers without a download or a GPU."""
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import math
@@ -23,10 +24,14 @@ from sklearn.preprocessing import StandardScaler
 
 from evals.config import REPO_ROOT
 from iterate.adapters.compute.base import SupportsCodeGen
+from iterate.adapters.compute.kernel import CellResult
 from iterate.adapters.compute.runner import LocalCodeRunner, RunResult
 from iterate.adapters.data.images import Prepared, prepare_images
 from iterate.adapters.data.tabular import load_csv, load_split
-from iterate.schemas.experiment import Candidate
+from iterate.core import codegen
+from iterate.core.coder import CodingAgent
+from iterate.schemas.experiment import Candidate, ExperimentResult
+from iterate.schemas.llm import ChatResponse, ToolCall
 from iterate.targets import dl
 from iterate.targets.base import BenchmarkTarget
 from iterate.targets.dl import DLModelTarget, FitJob, FitReport, Recipe, RecipeError
@@ -583,6 +588,105 @@ def test_integer_classes_score_the_same_through_run_and_the_code_job(tmp_path: P
         assert by_code.metrics.values[name] == pytest.approx(by_run.metrics.values[name], abs=1e-6)
 
 
+class _LeftBehind:
+    """A kernel that holds the files a session's last submit left, and runs nothing."""
+
+    def __init__(self, files: dict[str, bytes]) -> None:
+        self._files = files
+
+    def start(self, inputs: dict[str, bytes]) -> None:
+        pass
+
+    def run_cell(self, code: str, *, timeout: float) -> CellResult:
+        return CellResult("", "")
+
+    def read_output(self, name: str) -> bytes | None:
+        return self._files.get(name)
+
+    def close(self) -> None:
+        pass
+
+
+class _OnlyFinishes:
+    model = "coder"
+
+    def chat(self, messages: Any, **kwargs: Any) -> ChatResponse:
+        return ChatResponse(model="coder", tool_calls=[ToolCall(id="1", name="finish")])
+
+
+def _session(prepared: Prepared, metric: str, files: dict[str, bytes]) -> ExperimentResult:
+    """A coding session scored on the files it left."""
+    agent = CodingAgent(
+        _OnlyFinishes(),  # type: ignore[arg-type]
+        _LeftBehind(files),  # type: ignore[arg-type]
+        metric=metric,
+        family="vision",
+        data_summary="",
+    )
+    return agent.run(dataset=prepared.dataset, brief="b", experiment_id="it-1").result
+
+
+def test_a_picture_try_keeps_its_answers_beside_its_recipe(tmp_path: Path) -> None:
+    root = tmp_path / "data"
+    labels = [3, 5, 8]
+    pd.DataFrame(_write_labels(root, labels, 8)).to_csv(root / "data.csv", index=False)
+    loaded = load_csv(root / "data.csv", target="label", task="classification")
+    prepared = prepare_images(loaded, root / "data.csv", into=tmp_path / "cache")
+    picks = [i % 3 for i in range(prepared.dataset.n_test)]
+    answers = [labels[pick] for pick in picks]
+    assert answers != prepared.dataset.test_target.tolist()
+
+    class Picks(FakeRunner):
+        def fit(self, job: FitJob) -> FitReport:
+            return FitReport(np.eye(3)[picks], job.recipe.epochs, job.recipe.epochs)
+
+    target = _target(prepared, runner=Picks())
+    written = "".join(f"{answer}\n" for answer in answers).encode()
+    recipe = {
+        "backbone": "simple_cnn",
+        "predictions_sha256": hashlib.sha256(written).hexdigest(),
+    }
+    session = _session(
+        prepared,
+        "accuracy",
+        {
+            codegen.PREDICTIONS_CSV: written,
+            codegen.RECIPE_JSON: json.dumps(recipe).encode(),
+        },
+    )
+    a_recipe = target.run(_cand({"backbone": "simple_cnn", "unfreeze": "all", "epochs": 1}))
+    for result in (target.baseline(), a_recipe, session):
+        assert result.metrics is not None, result.error
+        assert set(result.artifacts) == {codegen.ANSWERS_JSON, codegen.RECIPE_JSON}
+        assert json.loads(result.artifacts[codegen.ANSWERS_JSON]) == answers
+        assert json.loads(result.artifacts[codegen.RECIPE_JSON])["backbone"] == "simple_cnn"
+
+    numbers = _numbers(tmp_path / "numbers")
+    kept = _target(numbers, metric="rmse").baseline().artifacts
+    train = numbers.dataset.train_target.to_numpy(dtype=float)
+    in_its_own_units = _ramp(numbers.dataset.n_test) * train.std() + train.mean()
+    assert json.loads(kept[codegen.ANSWERS_JSON]) == pytest.approx(in_its_own_units.tolist())
+    assert codegen.RECIPE_JSON in kept
+
+
+def test_a_picture_try_on_a_number_has_every_score_its_baseline_has(tmp_path: Path) -> None:
+    prepared = _numbers(tmp_path)
+    target = _target(prepared, metric="rmse")
+    baseline = target.baseline()
+    assert baseline.metrics is not None
+    assert set(baseline.metrics.values) == {"rmse", "mae", "mse", "r2", "pearson", "spearman"}
+
+    truth = pd.Series(prepared.dataset.test_target.tolist())
+    said = truth + pd.Series([9.0, -4.0, 0.5] * len(truth)).head(len(truth))
+    files = {codegen.PREDICTIONS_CSV: said.to_csv(index=False, header=False).encode()}
+    ran = RunResult(stdout="", stderr="", exit_code=0, outputs=files)
+    for tried in (_session(prepared, "rmse", files), target.score_code_job(ran, "it-1")):
+        assert tried.metrics is not None, tried.error
+        assert set(tried.metrics.values) == set(baseline.metrics.values)
+        for name in ("pearson", "spearman"):
+            assert tried.metrics.values[name] == pytest.approx(said.corr(truth, method=name))
+
+
 # ─── the seal ────────────────────────────────────────────────────────────────
 
 
@@ -618,6 +722,29 @@ def test_a_probability_metric_with_a_holdout_only_class_fails_with_the_reason(
     result = _target(prepared, metric="roc_auc").baseline()
     assert result.metrics is None
     assert result.error == "roc_auc needs one probability column per holdout class"
+
+
+def test_a_class_the_holdout_has_no_picture_of_is_no_label_of_an_average(tmp_path: Path) -> None:
+    root = tmp_path / "data"
+    pd.DataFrame(_write(root, 4, 8)).to_csv(root / "train.csv", index=False)
+    pd.DataFrame(_write(root, 3, 4, offset=100)).to_csv(root / "holdout.csv", index=False)
+    loaded = load_split(
+        root / "train.csv", root / "holdout.csv", target="label", task="classification"
+    )
+    prepared = prepare_images(loaded, root / "train.csv", into=tmp_path / "cache")
+
+    class SaysTheFourthOnce(FakeRunner):
+        def fit(self, job: FitJob) -> FitReport:
+            report = super().fit(job)
+            report.outputs[0] = [0, 0, 0, 1]
+            return report
+
+    target = _target(prepared, metric="f1_macro", runner=SaysTheFourthOnce())
+    result = target.run(_cand({"unfreeze": "all", "epochs": 1}))
+
+    assert result.metrics is not None, result.error
+    # One of the four pictures of the first class is missed: its f1 is 6/7.
+    assert result.metrics.values["f1_macro"] == pytest.approx((6 / 7 + 1 + 1) / 3)
 
 
 # ─── out of memory ───────────────────────────────────────────────────────────
@@ -1011,6 +1138,40 @@ def test_the_budget_counts_from_the_top_of_the_call(
     (job,) = runner.jobs
     assert job.deadline == 1000.0 + 540.0
     assert not job.fixed
+
+
+def test_a_picture_try_is_scored_and_named_by_the_average_the_run_uses(tmp_path: Path) -> None:
+    from sklearn.metrics import precision_score, recall_score
+
+    root = tmp_path / "data"
+    rows = [*_write_labels(root, [3], 16), *_write_labels(root, [5, 8], 8)]
+    pd.DataFrame(rows).to_csv(root / "data.csv", index=False)
+    loaded = load_csv(root / "data.csv", target="label", task="classification")
+    prepared = prepare_images(loaded, root / "data.csv", into=tmp_path / "cache")
+    truth = prepared.dataset.test_target.tolist()
+    picks = [i % 2 for i in range(len(truth))]
+
+    class Picks(FakeRunner):
+        def fit(self, job: FitJob) -> FitReport:
+            return FitReport(np.eye(3)[picks], job.recipe.epochs, job.recipe.epochs)
+
+    target = DLModelTarget(
+        prepared.dataset,
+        column=prepared.column.column,
+        metric="f1_weighted",
+        average="weighted",
+        runner=Picks(),
+        image_size=prepared.image_size,
+        profile=prepared.profile,
+    )
+    result = target.run(_cand({"backbone": "simple_cnn", "unfreeze": "all", "epochs": 1}))
+
+    assert result.metrics is not None, result.error
+    said = [[3, 5, 8][pick] for pick in picks]
+    for name, by_hand in (("precision", precision_score), ("recall", recall_score)):
+        assert result.metrics.values[f"{name}_weighted"] == pytest.approx(
+            by_hand(truth, said, average="weighted", zero_division=0)
+        )
 
 
 def test_release_clears_the_kept_traceback_and_empties_the_device_cache(

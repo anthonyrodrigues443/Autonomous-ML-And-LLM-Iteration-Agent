@@ -11,15 +11,17 @@ import io
 import json
 import logging
 import re
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import pandas as pd
 import pytest
 from typer.testing import CliRunner
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Callable, Generator
     from pathlib import Path
+
+    from iterate.schemas.llm import Message, ToolSpec
 
 from iterate import cli as cli_module
 from iterate.cli import (
@@ -31,6 +33,7 @@ from iterate.cli import (
     app,
 )
 from iterate.schemas.experiment import Candidate, Experiment, ExperimentResult, Metrics
+from iterate.schemas.llm import ChatResponse, ToolCall
 
 # Error panels wrap at the terminal width, which can split a phrase a test looks for.
 pytestmark = pytest.mark.unit
@@ -434,7 +437,7 @@ def test_the_spec_path_still_reads_the_source_and_checks_the_baseline(
 
     data = tmp_path / "d.csv"
     _write_tiny_csv(data)
-    (tmp_path / "notes.md").write_text("we used a forest", encoding="utf-8")
+    (tmp_path / "notes [v2].md").write_text("we used a forest", encoding="utf-8")
     memory_db = tmp_path / "memory.db"
     memory_db.write_bytes(_THE_RUN_BEFORE)
     read: list[str] = []
@@ -445,7 +448,7 @@ def test_the_spec_path_still_reads_the_source_and_checks_the_baseline(
         def reconstruct(self, *, source_text: str, **_: Any) -> Candidate:
             read.append(source_text)
             return Candidate(
-                description="the forest of the notes",
+                description="the forest of the notes [/id]",
                 changes={"model": "sklearn.ensemble.RandomForestClassifier"},
                 rationale="r",
             )
@@ -456,7 +459,7 @@ def test_the_spec_path_still_reads_the_source_and_checks_the_baseline(
         app,
         [
             *["run", "--data", str(data), "--target", "churn", "--metric", "f1", "--spec"],
-            *["--source", str(tmp_path / "notes.md"), "--baseline", "0.5"],
+            *["--source", str(tmp_path / "notes [v2].md"), "--baseline", "0.5"],
             *["--memory", str(memory_db)],
         ],
     )
@@ -464,7 +467,7 @@ def test_the_spec_path_still_reads_the_source_and_checks_the_baseline(
     assert read == ["we used a forest"]
     assert captured["baseline_model"] == "sklearn.ensemble.RandomForestClassifier"
     said = _plain(result.output)
-    assert "baseline from source (notes.md): the forest of the notes" in said
+    assert "baseline from source (notes [v2].md): the forest of the notes [/id]" in said
     assert "your reported baseline 0.5000 differs from our re-measurement 0.7000" in said
     (archived,) = tmp_path.glob("memory.*.bak.db")
     assert archived.read_bytes() == _THE_RUN_BEFORE
@@ -820,7 +823,7 @@ def test_a_code_run_hands_the_loop_what_it_ran_on(
     assert record.data_file == "d.csv"
     assert record.fingerprint == train_fingerprint(load_csv(data, target="churn"))
     assert (record.columns, record.target, record.task) == (("feat",), "churn", "classification")
-    assert (record.metric, record.direction) == ("f1", "maximize")
+    assert (record.metric, record.direction) == ("f1 of 1", "maximize")
     assert (record.rows, record.holdout_rows) == (48, 12)
 
 
@@ -888,7 +891,7 @@ def test_run_saves_best_model_and_sidecar(tmp_path: Path, monkeypatch: pytest.Mo
     assert sidecar.exists()
     meta = json.loads(sidecar.read_text())
     assert meta["model"] == "sklearn.linear_model.LogisticRegression"
-    assert meta["metric"] == "f1"
+    assert meta["metric"] == "f1 of 1"
     # The saved artifact is a usable fitted pipeline.
     pipeline = joblib.load(out)
     assert hasattr(pipeline, "predict")
@@ -3418,6 +3421,24 @@ def test_the_size_of_the_starting_prompt_is_read_for_the_estimate(tmp_path: Path
     assert cli_module._prompt_chars("say whether", tmp_path / "missing.txt") == len("say whether")
 
 
+def test_an_earlier_prompts_yaml_is_sized_by_the_version_it_starts_from(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The file holds every version that run tried, and one of them is asked."""
+    import yaml
+
+    versions = [
+        {"version": f"v{n}", "score": 0.5, "best": n == 2, "user_template": "{input}"}
+        | {"system": "x" * 1000 * n}
+        for n in range(5)
+    ]
+    path = tmp_path / "prompts.yaml"
+    path.write_text(yaml.safe_dump({"metric": "f1 of toxic", "versions": versions}))
+
+    assert cli_module._prompt_chars("say whether", path) == len("say whether" + "{input}") + 2000
+    assert capsys.readouterr().out == ""
+
+
 def _baseline_price(family: str, rate: int, **facts_kw: Any) -> tuple[float, str]:
     """What the run's table says the family's baseline costs, a prompt's model at the
     rate the test pages list, so the tests own no dollar figure a price change moves."""
@@ -3855,7 +3876,7 @@ def test_the_summary_shows_the_common_records_comparison_it_banked_on(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Stored, the winner's score is over fewer records and reads as worse than the
-    baseline; the bracket says what the loop weighed."""
+    baseline; the line under the table says what the loop weighed."""
     from iterate.core.agent_loop import COMPARED_ON_COMMON
     from iterate.core.orchestrator import RunResult
 
@@ -3885,7 +3906,7 @@ def test_the_summary_shows_the_common_records_comparison_it_banked_on(
     with cli_module.console.capture() as captured:
         cli_module._render_summary(result, "f1")
     text = " ".join(_plain(captured.get()).split())
-    assert "(0.6875 vs 0.6250 on common records)" in text
+    assert "1: 0.6875 against 0.6250 on those records" in text
     assert "the loop weighed it against the best so far on the records both got answers for" in text
 
 
@@ -6610,3 +6631,1127 @@ def test_a_regional_host_has_no_live_price() -> None:
     )
     public = factory.Provider("openai", base_url="https://api.openai.com/v1", api_key="k")
     assert cli_module._live_price(public, "gpt-4o-mini", task="t")[0] is not None
+
+
+# ─── every score of every try, through the real loop ─────────────────────────
+
+
+class _Models:
+    """Every model a run asks, each request kept as it was sent beside the first tool it
+    offers. A coder session runs the next of ``sessions``, a cell a turn, and finishes; a
+    cell that is a function is called instead. A ``--spec`` run is proposed the next of
+    them. The model under test gives each record the word of the column its prompt says to
+    read, ``trap`` where it names none."""
+
+    model = "fake"
+    _SAYS: ClassVar[dict[str, dict[str, Any]]] = {
+        "review_experiment": {"leak": False, "mirage": False},
+        "summarize_experiment": {"takeaway": "one more column", "what_helped": ["the column"]},
+        "route_message": {"kind": "question"},
+        "read_notebook": {"iteration": 1},
+        "plan_queries": {"queries": ["spam"]},
+    }
+
+    def __init__(self, *sessions: Any) -> None:
+        self._sessions = sessions
+        self._begun = 0
+        self._cells: list[Any] = []
+        self.asked: list[tuple[str, str]] = []
+
+    def chat(self, messages: list[Message], *, tools: list[ToolSpec], **_: Any) -> ChatResponse:
+        sent = [[m.model_dump(mode="json") for m in messages], [vars(t) for t in tools]]
+        self.asked.append((tools[0].name, json.dumps(sent)))
+        name, args = self._reply(tools[0].name, messages)
+        call = ToolCall(id="1", name=name, arguments=args)
+        return ChatResponse(model=self.model, tool_calls=[call])
+
+    def _reply(self, tool: str, messages: list[Message]) -> tuple[str, dict[str, Any]]:
+        if tool == "plan_next":
+            return tool, {
+                "title": f"try {self._begun % len(self._sessions) + 1}",
+                "brief": "next: one more column",
+                "want_research": True,
+                "read_runs": ["00000001"],
+            }
+        if tool == "propose_candidate":
+            return tool, {"model": self._next()}
+        if tool == "answer":
+            named = re.search(r"Read (\w+)", str(messages[0].content))
+            record = dict(line.split(": ") for line in str(messages[-1].content).splitlines())
+            return tool, {"value": record[named.group(1) if named else "trap"]}
+        if tool != "run_cell":
+            return tool, self._SAYS[tool]
+        if not any(m.role == "assistant" for m in messages):
+            self._cells = list(self._next())
+        cell = self._cells.pop(0) if self._cells else None
+        if callable(cell):
+            cell()
+        return (tool, {"code": cell}) if isinstance(cell, str) else ("finish", {})
+
+    def _next(self) -> Any:
+        self._begun += 1
+        return self._sessions[(self._begun - 1) % len(self._sessions)]
+
+
+def _spam_files(folder: Path) -> tuple[Path, Path]:
+    """Sixty training rows and twelve held out, three of them spam. ``trap`` is the label in
+    training and the other label in the holdout, so the baseline gets every row wrong.
+    ``few`` and ``many`` are what two tries answer: ``few`` finds one spam and calls no ham
+    spam, ``many`` finds all three and calls three ham spam."""
+    fit, held = ["spam", "ham"] * 30, ["spam"] * 3 + ["ham"] * 9
+    train, holdout = folder / "fit.csv", folder / "held.csv"
+    pd.DataFrame({"trap": fit, "few": "ham", "many": "ham", "y": fit}).to_csv(train, index=False)
+    pd.DataFrame(
+        {
+            "trap": ["ham"] * 3 + ["spam"] * 9,
+            "few": ["spam"] + ["ham"] * 11,
+            "many": ["spam"] * 6 + ["ham"] * 6,
+            "y": held,
+        }
+    ).to_csv(holdout, index=False)
+    return train, holdout
+
+
+def _submits(column: str) -> str:
+    return f"X_holdout[{column!r}].to_csv('predictions.csv', index=False, header=False)"
+
+
+def _asks(column: str) -> str:
+    return f"submit(Prompt(BASE.system + ' Read {column}.', BASE.user_template))"
+
+
+def _rows_of(csv_file: Path) -> list[dict[str, str]]:
+    import csv
+
+    with csv_file.open(newline="", encoding="utf-8") as handle:
+        return list(csv.DictReader(handle))
+
+
+_IS_IT_SPAM = ("--task", "Is it spam?", "--target-model", "fake")
+
+
+def _the_real_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    models: _Models,
+    *flags: str,
+    numbers: bool = False,
+) -> tuple[Any, Path]:
+    """`iterate run` on the spam rows with its loop, roles and coder real, the cells run in
+    this process, and the run's folder. ``numbers`` writes the labels as 1 for spam and 0."""
+    import itertools
+
+    from iterate.adapters.compute import kernel as kernel_module
+    from iterate.config import get_settings
+    from iterate.llm import factory
+    from tests.unit.prompt_fixtures import InProcessKernel, keep_import_hooks
+
+    train, holdout = _spam_files(tmp_path)
+    for file in (train, holdout) if numbers else ():
+        file.write_text(file.read_text().replace("spam", "1").replace("ham", "0"))
+    kernels = itertools.count()
+    for build in ("build_client", "build_target_client"):
+        monkeypatch.setattr(factory, build, lambda *a, **kw: models)
+    monkeypatch.setattr(
+        kernel_module,
+        "LocalKernel",
+        lambda **kw: InProcessKernel(tmp_path / f"kernel-{next(kernels)}"),
+    )
+    keep_import_hooks(monkeypatch)
+    monkeypatch.setenv("ITERATE_RUNS_DIR", str(tmp_path / "runs"))
+    get_settings.cache_clear()
+    try:
+        result = runner.invoke(
+            app,
+            [
+                *["run", "--train", str(train), "--holdout", str(holdout), "--target", "y"],
+                *["--memory", str(tmp_path / "m.db"), "--no-research", "--notebooks", "none"],
+                *["--plain", *flags],
+            ],
+        )
+    finally:
+        get_settings.cache_clear()
+    (folder,) = (tmp_path / "runs").iterdir()
+    return result, folder
+
+
+@pytest.mark.parametrize(
+    ("picked", "winner", "score"), [("f1 of ham", "1", 0.9), ("f1 of spam", "2", 0.6667)]
+)
+def test_a_picked_label_picks_the_winner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, picked: str, winner: str, score: float
+) -> None:
+    """Try 1 is best at ham (0.9 against 0.8) and try 2 at spam (0.6667 against 0.5)."""
+    models = _Models([_submits("few")], [_submits("many")])
+
+    result, folder = _the_real_run(
+        tmp_path, monkeypatch, models, "--metric", picked, "--max-iterations", "2"
+    )
+
+    assert result.exit_code == 0, result.output
+    assert f"best: try {winner} ({picked} = {score:.4f}" in _plain(result.output)
+    marks = {row["iter"]: row["mark"] for row in _rows_of(folder / "leaderboard.csv")}
+    assert marks == {"base": "", "1": "", "2": "", winner: "best"}
+    best = json.loads((folder / "best.json").read_text())
+    assert (best["description"], best["metric"]) == (f"try {winner}", picked)
+    assert best["score"] == pytest.approx(score, abs=1e-4)
+
+
+# What a session was handed, a line a file.
+_FILES = (
+    "import hashlib, pathlib\n"
+    "for file in sorted(pathlib.Path().iterdir()):\n"
+    "    print(file, hashlib.sha256(file.read_bytes()).hexdigest())"
+)
+_PLANTED = "7373737373"
+_TRIES: dict[str, tuple[Any, ...]] = {
+    "table": ([_submits("few")], [_FILES, _submits("many")]),
+    # The first is thrown out: the file is not what the model said.
+    "prompt": (
+        [_asks("few"), "open('predictions.csv', 'w').write('ham\\n' * 12)"],
+        [_asks("few")],
+        [_FILES, _asks("many")],
+    ),
+    "spec": (
+        "NoSuchModel",
+        "sklearn.linear_model.LogisticRegression",
+        "sklearn.tree.DecisionTreeClassifier",
+    ),
+}
+_LOOP_ROLES = {
+    *("plan_next", "run_cell", "review_experiment", "summarize_experiment"),
+    *("route_message", "read_notebook", "plan_queries"),
+}
+
+
+def _planted(result: ExperimentResult) -> ExperimentResult:
+    """The result with every kept answer, and every score but the main one, swapped for the
+    planted word."""
+    from iterate.core import codegen
+
+    if result.metrics is None:
+        return result
+    main = result.metrics.primary
+    values = {k: v if k == main else float(_PLANTED) for k, v in result.metrics.values.items()}
+    answers = [_PLANTED] * len(json.loads(result.artifacts[codegen.ANSWERS_JSON]))
+    return result.model_copy(
+        update={
+            "metrics": result.metrics.model_copy(update={"values": values}),
+            "artifacts": {**result.artifacts, codegen.ANSWERS_JSON: json.dumps(answers)},
+        }
+    )
+
+
+def _two_runs(
+    kind: str,
+    folder: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    each: Callable[[ExperimentResult], ExperimentResult],
+) -> tuple[list[tuple[str, str]], Any]:
+    """Two runs of one kind on one memory, so the second is told of the first: every request
+    they made, and the second run. ``each`` is handed every result as it is made. The
+    folder, the ids and the dates are the same in every call."""
+    import itertools
+    import shutil
+    import uuid
+    from datetime import UTC, datetime, timedelta
+
+    from iterate.adapters.compute.local import LocalExecutor
+    from iterate.adapters.data.tabular import load_split
+    from iterate.core import codegen
+    from iterate.core import memory as memory_module
+    from iterate.core.agent_loop import run_supervised
+    from iterate.core.coder import CodingAgent
+    from iterate.core.critic import Critic
+    from iterate.core.interactive import RunController
+    from iterate.core.orchestrator import Orchestrator
+    from iterate.core.proposer import Proposer
+    from iterate.core.researcher import Researcher
+    from iterate.core.summarizer import Summarizer
+    from iterate.core.supervisor import Supervisor
+    from iterate.core.terminator import MaxIterations
+    from iterate.llm import factory
+    from iterate.targets.model import ModelTarget
+    from iterate.targets.prompt import PromptTarget
+    from tests.unit.prompt_fixtures import InProcessKernel
+
+    shutil.rmtree(folder, ignore_errors=True)
+    folder.mkdir()
+    ids, days, kernels = itertools.count(1), itertools.count(), itertools.count()
+    dataset = load_split(*_spam_files(folder), target="y")
+    models, until = _Models(*_TRIES[kind]), MaxIterations(len(_TRIES[kind]))
+    metric, family = "f1 of spam", "prompt" if kind == "prompt" else "tabular"
+    session: dict[str, Any] = {}
+    target: Any = ModelTarget(dataset, metric=metric)
+    if kind == "prompt":
+        target = PromptTarget(
+            dataset,
+            metric=metric,
+            task="Is it spam?",
+            target_backend="ollama",
+            target_model="fake",
+            cache_path=folder / "answers.db",
+            run=None,
+            max_workers=1,
+        )
+        session = {
+            "preamble": target.session_preamble(),
+            "extra_inputs": {codegen.META_JSON: target.meta_json()},
+            "floor_cell": codegen.prompt_fallback_baseline(),
+        }
+    db = memory_module.SqliteMemory(folder / "m.db")
+
+    def loop() -> Any:
+        chat = RunController()
+
+        def typed(event: str, _: Any) -> None:
+            if event == "score":
+                chat.submit_line("how did that try do?")
+
+        chat.on_event = typed
+        judge: dict[str, Any] = {"metric": metric, "direction": "maximize", "family": family}
+        return run_supervised(
+            target=target,
+            dataset=dataset,
+            supervisor=Supervisor(models, metric=metric, family=family),
+            make_coder=lambda: CodingAgent(
+                models,
+                InProcessKernel(folder / f"kernel-{next(kernels)}"),
+                metric=metric,
+                controller=chat,
+                install=False,
+                family=family,
+                **session,
+            ),
+            terminator=until,
+            memory=db,
+            data_summary="the rows",
+            summarizer=Summarizer(models, metric=metric),
+            researcher=Researcher(models, sources=[], **judge),
+            critic=Critic(models, **judge),
+            controller=chat,
+            family=family,
+        )
+
+    def spec() -> Any:
+        return Orchestrator(
+            target,
+            Proposer(models),
+            LocalExecutor(),
+            until,
+            db,
+            data_summary="the rows",
+            baseline_model="HistGradientBoostingClassifier",
+        ).run()
+
+    with monkeypatch.context() as patched:
+        patched.setattr(memory_module, "uuid4", lambda: uuid.UUID(int=next(ids) << 96))
+        patched.setattr(
+            memory_module, "_now", lambda: datetime(2026, 1, 1, tzinfo=UTC) + timedelta(next(days))
+        )
+        patched.setattr(factory, "build_client", lambda *a, **kw: models)
+        for home, name in ((codegen, "score_predictions"), (target, "baseline"), (target, "run")):
+            made = getattr(home, name)
+            patched.setattr(home, name, lambda *a, made=made, **kw: each(made(*a, **kw)))
+        _, ran = [spec() if kind == "spec" else loop() for _ in range(2)]
+    return models.asked, ran
+
+
+@pytest.mark.parametrize(
+    ("kind", "roles"),
+    [
+        ("table", _LOOP_ROLES),
+        ("prompt", {*_LOOP_ROLES, "answer"}),
+        ("spec", {"propose_candidate"}),
+    ],
+    ids=["table", "prompt", "spec"],
+)
+def test_no_model_reads_a_kept_answer_or_a_label_score(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, roles: set[str]
+) -> None:
+    """The same runs twice, the second time with a planted word in the place of every kept
+    answer and every score but the main one: no model may be sent another byte. A try that
+    failed, or was thrown out, keeps no answers."""
+    from iterate.core import codegen
+    from tests.unit.prompt_fixtures import keep_import_hooks
+
+    keep_import_hooks(monkeypatch)
+    asked, _ = _two_runs(kind, tmp_path / "run", monkeypatch, lambda result: result)
+    again, ran = _two_runs(kind, tmp_path / "run", monkeypatch, _planted)
+
+    assert {role for role, _ in asked} == roles
+    tries = [exp.result for exp in ran.history]
+    held = [result for result in tries if codegen.ANSWERS_JSON in result.artifacts]
+    assert held == [result for result in tries if result.metrics is not None]
+    assert len(held) == 2
+    assert all(_PLANTED in str(result) for result in held)
+    for before, after in zip(asked, again, strict=True):
+        assert after == before
+        assert _PLANTED not in after[1]
+
+
+@pytest.mark.parametrize(
+    ("task", "flags", "why"),
+    [
+        (
+            None,
+            ["--metric", "f1 of Toxic"],
+            "--metric: no row of 'label' is labelled 'Toxic'; its labels are clean (20), toxic (10)",
+        ),
+        (
+            "say whether the comment is toxic",
+            [*_QWEN, "--tuning-budget", "5", "--metric", "f1 of Toxic"],
+            "--metric: no row of 'label' is labelled 'Toxic'; its labels are clean (20), toxic (10)",
+        ),
+        (
+            None,
+            ["--metric", "accuracy of toxic"],
+            "accuracy is not about one label, so there is none to pick",
+        ),
+        (
+            None,
+            ["--metric", "f1 of "],
+            'no label after "of"; name the one to score, as in --metric "f1 of ironic"',
+        ),
+        (
+            None,
+            ["--metric", "rmse"],
+            "--metric: rmse scores numbers, and 'label' has 2 text labels",
+        ),
+        (
+            "say whether the comment is toxic",
+            [*_QWEN, "--metric", "mae"],
+            "--metric: mae scores numbers, and 'label' has 2 text labels",
+        ),
+        (
+            "say whether the comment is toxic",
+            [*_QWEN, "--metric", "f1 of toxic", "--average", "macro"],
+            "--average macro scores every label and 'f1 of toxic' scores one; drop one of the two",
+        ),
+    ],
+    ids=[
+        "table",
+        "prompt",
+        "a-score-of-no-label",
+        "no-label",
+        "a-score-of-numbers",
+        "a-score-of-numbers-on-a-prompt",
+        "every-label-and-one",
+    ],
+)
+def test_a_wrong_label_stops_before_anything_is_archived_or_paid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, task: str | None, flags: list[str], why: str
+) -> None:
+    under_test = _ProbeClient()
+
+    result, built = _prompt_run(
+        tmp_path, monkeypatch, flags, env=_GROQ_KEY, task=task, probe_client=under_test
+    )
+
+    assert why in _refused(result, tmp_path)
+    assert result.exit_code == 2
+    assert built["harness"] is None
+    assert under_test.requests == []
+
+
+def _two_files(tmp_path: Path, train: list[Any], held: list[Any]) -> list[str]:
+    for name, labels in (("train.csv", train), ("held.csv", held)):
+        rows = [f"{name} comment {i},{label}" for i, label in enumerate(labels)]
+        (tmp_path / name).write_text("\n".join(["text,label", *rows]))
+    return ["--train", "train.csv", "--holdout", "held.csv"]
+
+
+@pytest.mark.parametrize(
+    ("task", "train", "held", "flags", "why"),
+    [
+        (
+            None,
+            ["a", "b", "c"] * 8,
+            ["a", "b"] * 4,
+            [],
+            "--metric: the holdout holds 2 of the 3 training labels, so it would be scored as "
+            "two; add holdout rows of the missing ones, or score one label, as in --metric "
+            '"f1 of b"',
+        ),
+        (
+            "grade it",
+            ["fine", "rude"] * 8,
+            ["fine"] * 39 + ["rude"],
+            ["--loop-holdout", "5"],
+            "--metric: none of the 5 holdout rows the loop scores is 'rude', the label f1 scores "
+            "when none is picked; raise --loop-holdout or leave it out",
+        ),
+        (
+            "grade it",
+            [7, 10] * 8,
+            [5, 10] * 4,
+            [],
+            "--metric: no training rows hold '5', the label f1 scores when none is picked, so it "
+            'cannot be learned. Pick one: --metric "f1 of 10"',
+        ),
+        (
+            None,
+            ["a", "b", "c"] * 8,
+            ["a", "b", "c"] * 3,
+            ["--average", "binary"],
+            "--average: binary needs two labels and the holdout holds 3; leave it out, or score "
+            'one label, as in --metric "f1 of c"',
+        ),
+        (
+            "grade it",
+            ["a", "b", "c"] * 8,
+            ["a", "b", "c"] * 3,
+            ["--average", "binary"],
+            "--average: binary needs two labels and the holdout holds 3; leave it out, or score "
+            'one label, as in --metric "f1 of c"',
+        ),
+    ],
+    ids=[
+        "a-table-short-of-a-label",
+        "a-label-the-loop-leaves-out",
+        "a-prompt-sorts-numbers-as-words",
+        "binary-on-three-labels-table",
+        "binary-on-three-labels-prompt",
+    ],
+)
+def test_a_score_these_files_cannot_give_stops_the_run_at_the_start(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    task: str | None,
+    train: list[Any],
+    held: list[Any],
+    flags: list[str],
+    why: str,
+) -> None:
+    files = _two_files(tmp_path, train, held)
+    under_test = _ProbeClient()
+    if task is not None:
+        flags = [*_QWEN, *flags]
+
+    result, built = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        flags,
+        env=_GROQ_KEY,
+        task=task,
+        data=files,
+        probe_client=under_test,
+    )
+
+    assert why in _refused(result, tmp_path)
+    assert result.exit_code == 2
+    assert built["harness"] is None
+    assert under_test.requests == []
+
+
+def test_a_label_picked_on_free_text_is_refused_and_no_answer_is_printed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    train, held = ([f"{side} answer {i}" for i in range(20)] for side in ("known", "sealed"))
+    files = _two_files(tmp_path, train, held)
+    flags = [*_QWEN, "--allow-free-text", "--metric", "f1 of reply seven"]
+
+    result, built = _prompt_run(tmp_path, monkeypatch, flags, env=_GROQ_KEY, data=files)
+
+    said = _refused(result, tmp_path)
+    assert (
+        "--metric: almost every row of 'label' has an answer of its own, so there is no label "
+        "to pick"
+    ) in said
+    assert "sealed answer" not in said
+    assert result.exit_code == 2
+    assert built["harness"] is None
+
+
+@pytest.mark.parametrize("task", [None, "say whether it is toxic"], ids=["table", "prompt"])
+@pytest.mark.parametrize(
+    ("flags", "line"),
+    [
+        (
+            [],
+            "f1 of toxic: 2 of the 6 holdout rows have label = 'toxic', the label that sorts "
+            'last. For the other label: --metric "f1 of clean"',
+        ),
+        (
+            ["--metric", "f1 of clean"],
+            "f1 of clean: 4 of the 6 holdout rows have label = 'clean', from --metric",
+        ),
+        (
+            ["--average", "macro"],
+            'f1_macro: the macro average over the 2 labels. For one label: --metric "f1 of toxic"',
+        ),
+    ],
+    ids=["nobody-picks", "picked", "every-label"],
+)
+def test_a_run_says_whose_number_it_is_and_scores_that_one(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    flags: list[str],
+    line: str,
+    task: str | None,
+) -> None:
+    under_test = [] if task is None else _QWEN
+    result, built = _prompt_run(
+        tmp_path, monkeypatch, [*under_test, *flags], env=_GROQ_KEY, task=task
+    )
+
+    assert result.exit_code == 0, result.output
+    assert built["harness"] is not None
+    assert line in " ".join(_plain(result.output).split())
+    asked = "macro" if "macro" in flags else None
+    for part in ("target", "coder"):
+        scores_with = built["loop"][part]
+        assert (scores_with._metric, scores_with._average) == (line.partition(":")[0], asked)
+
+
+@pytest.mark.filterwarnings("ignore::pandas.errors.DtypeWarning")
+def test_labels_part_numbers_and_part_words_are_refused_in_words(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """pandas reads a long file in pieces, 262,144 rows each with two columns, and gives each
+    piece a type of its own."""
+    rows = ["a,0", "b,1"] * (262_144 // 2)
+    (tmp_path / "long.csv").write_text("\n".join(["text,label", *rows, "c,yes"]))
+
+    result, built = _prompt_run(tmp_path, monkeypatch, [], task=None, data=["--data", "long.csv"])
+
+    assert (
+        "some labels of 'label' are numbers and some are text, such as 0 and 'yes'; write them "
+        "all one way"
+    ) in _refused(result, tmp_path)
+    assert result.exit_code == 2
+    assert built["harness"] is None
+
+
+def _pictures(root: Path, count: dict[str, int], *, first: int = 0) -> Path:
+    """A folder for each class, no two pictures alike."""
+    from tests.unit.image_fixtures import png
+
+    for k, (label, n) in enumerate(count.items()):
+        for i in range(first, first + n):
+            png(root / label / f"{label}_{i}.png", i, klass=k)
+    return root
+
+
+def _run_on_pictures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *flags: str) -> Any:
+    from iterate.config import get_settings
+
+    monkeypatch.setenv("ITERATE_RUNS_DIR", str(tmp_path / "dot" / "runs"))
+    get_settings.cache_clear()
+    try:
+        return runner.invoke(
+            app,
+            [
+                *["run", "--memory", str(tmp_path / "m.db"), "--notebooks", "none", "--plain"],
+                *flags,
+            ],
+        )
+    finally:
+        get_settings.cache_clear()
+
+
+def test_a_pictures_label_is_checked_again_after_copies_are_dropped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every ant is one picture, so the one held out is a copy of a training picture. Three
+    classes are left without it, enough for the rule on how many there have to be."""
+    from tests.unit.image_fixtures import stub_image_run
+
+    loop = stub_image_run(monkeypatch, tmp_path)
+    folder = _pictures(tmp_path / "pets", {"ant": 5, "bee": 5, "cat": 5, "dog": 5})
+    ants = sorted((folder / "ant").iterdir())
+    for copy in ants[1:]:
+        copy.write_bytes(ants[0].read_bytes())
+    files = sorted(folder.glob("*/*.png"))
+    rows = pd.DataFrame({"image": map(str, files), "label": [f.parent.name for f in files]})
+    rows.to_csv(folder / "pets.csv", index=False)
+    data = ["--data", str(folder / "pets.csv"), "--target", "label"]
+
+    result = _run_on_pictures(tmp_path, monkeypatch, *data, "--metric", "f1 of ant")
+
+    assert result.exit_code == 2, result.output
+    assert "--metric: the holdout holds no 'ant', so it cannot be scored" in _plain(result.output)
+    assert loop == []
+
+
+def _a_picture_winner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *flags: str
+) -> tuple[Any, Path]:
+    """`iterate run` on twelve held out pictures, three of them spam, around a loop that
+    hands back a baseline wrong on every one and a try that finds the spam and calls three
+    ham spam. The int8 step only writes its block. The result, and the run's folder."""
+    from iterate.core import agent_loop, codegen
+    from iterate.core.orchestrator import RunResult
+    from iterate.deliver import int8, saved_model
+    from tests.unit.image_fixtures import stub_image_run
+
+    folder = tmp_path / "dot" / "runs" / "r1"
+
+    def loop(*, dataset: Any, **_: Any) -> RunResult:
+        def scored(name: str, answers: list[str]) -> ExperimentResult:
+            written = "\n".join(answers).encode()
+            return codegen.score_predictions(
+                dataset, written, metric="f1 of spam", experiment_id=name
+            )
+
+        truth = [str(label) for label in dataset.test_target]
+        ham = [i for i, label in enumerate(truth) if label == "ham"]
+        tried = Experiment(
+            candidate=Candidate(
+                description="try 1",
+                changes={"code": "fit()", "cells": [], "recipe": {"backbone": "resnet18"}},
+                rationale="r",
+            ),
+            target="dl-model",
+            hypothesis="h",
+            status="completed",
+            iteration=1,
+            result=scored("e1", ["spam" if i in ham[:3] else y for i, y in enumerate(truth)]),
+        )
+        folder.mkdir(parents=True)
+        (folder / saved_model.BEST_MODEL).write_bytes(b"weights")
+        return RunResult(
+            baseline=scored("b", ["ham" if y == "spam" else "spam" for y in truth]),
+            history=[tried],
+            best=tried,
+            stopped_because="supervisor",
+            run_id="r1",
+        )
+
+    def make(*_: Any, record: Callable[[dict[str, Any]], None], **__: Any) -> int8.Outcome:
+        record({"kept": True})
+        return int8.Outcome()
+
+    stub_image_run(monkeypatch, tmp_path)
+    monkeypatch.setattr(agent_loop, "run_supervised", loop)
+    monkeypatch.setattr(int8, "make", make)
+    fit = _pictures(tmp_path / "fit", {"ham": 6, "spam": 6})
+    held = _pictures(tmp_path / "held", {"ham": 9, "spam": 3}, first=6)
+    data = ["--train", str(fit), "--holdout", str(held)]
+    flags = (*data, "--metric", "f1 of spam", *flags)
+    return _run_on_pictures(tmp_path, monkeypatch, *flags), folder
+
+
+@pytest.mark.parametrize("kind", ["table", "pictures"])
+def test_best_json_holds_the_label_scores(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """The try finds the three spam and calls three of the nine ham spam; the baseline is
+    wrong on all twelve. A picture run writes the file twice, the second time with what its
+    int8 step did."""
+    if kind == "pictures":
+        result, folder = _a_picture_winner(tmp_path, monkeypatch)
+    else:
+        models = _Models([_submits("many")])
+        result, folder = _the_real_run(tmp_path, monkeypatch, models, "--max-iterations", "1")
+
+    assert result.exit_code == 0, result.output
+    said = " ".join(_plain(result.output).split())
+    assert (f"the winning approach is in {folder / 'best.json'}" in said) is (kind == "table")
+    best = json.loads((folder / "best.json").read_text())
+    assert ("int8" in best) is (kind == "pictures")
+    assert best["records"] == 12
+    assert best["metrics"] == {
+        **{"f1 of spam": 0.6667, "precision of spam": 0.5, "recall of spam": 1.0},
+        **{"f1 of ham": 0.8, "precision of ham": 1.0, "recall of ham": 0.6667},
+        "accuracy": 0.75,
+    }
+    nothing = {"found": 0, "precision": 0.0, "recall": 0.0, "f1": 0.0, "too_few": True}
+    assert best["by_label"] == {
+        "ham": {
+            **{"records": 9, "said": 6, "found": 6, "too_few": True},
+            **{"precision": 1.0, "recall": 0.6667, "f1": 0.8},
+        },
+        "spam": {
+            **{"records": 3, "said": 6, "found": 3, "too_few": True},
+            **{"precision": 0.5, "recall": 1.0, "f1": 0.6667},
+        },
+    }
+    assert best["baseline"]["by_label"] == {
+        "ham": {"records": 9, "said": 3, **nothing},
+        "spam": {"records": 3, "said": 9, **nothing},
+    }
+    assert best["baseline"]["metrics"]["accuracy"] == 0.0
+
+
+def test_a_table_that_cannot_be_worked_out_never_costs_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from iterate.deliver import leaderboard
+
+    def broken(*_: Any) -> Any:
+        raise RuntimeError("no such label")
+
+    monkeypatch.setattr(leaderboard, "label_scores", broken)
+
+    result, folder = _the_real_run(
+        tmp_path, monkeypatch, _Models([_submits("many")]), "--max-iterations", "1"
+    )
+
+    assert result.exit_code == 0, result.output
+    said = _plain(result.output)
+    assert "1 try 1 ← best 0.6667 +0.6667 0.5000 1.0000 0.7500" in said
+    assert "the scores of the labels could not be worked out: no such label" in said
+    rows = _rows_of(folder / "leaderboard.csv")
+    assert [(row["iter"], row["mark"], row["accuracy"]) for row in rows] == [
+        ("base", "", "0.0"),
+        ("1", "best", "0.75"),
+    ]
+    best = json.loads((folder / "best.json").read_text())
+    assert (best["records"], best["metrics"]["accuracy"]) == (12, 0.75)
+    assert "by_label" not in best
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        OSError(28, "No space left on device"),
+        # Half of an emoji in a title a model wrote.
+        UnicodeEncodeError("utf-8", "\ud83d", 0, 1, "surrogates not allowed"),
+    ],
+    ids=["a full disk", "a letter utf-8 has no bytes for"],
+)
+def test_files_that_cannot_be_written_never_cost_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    from iterate.deliver import leaderboard
+
+    def broken(*_: Any) -> Any:
+        raise error
+
+    monkeypatch.setattr(leaderboard, "write", broken)
+
+    result, folder = _the_real_run(
+        tmp_path, monkeypatch, _Models([_submits("many")]), "--max-iterations", "1"
+    )
+
+    assert result.exit_code == 0, result.output
+    said = _plain(result.output)
+    assert f"the leaderboard files were not written: {error}" in said
+    assert "1 try 1 ← best 0.6667 +0.6667" in said
+    assert "every score of every try" not in said
+    assert "by_label" in json.loads((folder / "best.json").read_text())
+
+
+def _said_and_failed(result: Any) -> str:
+    """What a run that lost a file said: its exit code is 1, and no traceback ended it."""
+    assert isinstance(result.exception, SystemExit), result.exception
+    assert result.exit_code == 1
+    return " ".join(_plain(result.output).split())
+
+
+@pytest.mark.parametrize("kind", ["table", "pictures"])
+def test_an_output_that_cannot_be_written_never_costs_the_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    (tmp_path / "taken").write_text("a file")
+    output = ("--output", str(tmp_path / "taken" / "model"))
+    if kind == "pictures":
+        result, folder = _a_picture_winner(tmp_path, monkeypatch, *output)
+    else:
+        models = _Models([_submits("many")])
+        result, folder = _the_real_run(
+            tmp_path, monkeypatch, models, "--max-iterations", "1", *output
+        )
+
+    said = _said_and_failed(result)
+    lost = {"table": ["best.json"], "pictures": ["the network", "best.json"]}[kind]
+    assert re.findall(r"(best\.json|the \w+) (?:was|were) not written: \[Errno", said) == lost
+    assert "← best 0.6667 +0.6667" in said
+    assert "(f1 of spam = 0.6667, +0.6667 vs baseline)" in said
+    if kind == "pictures":
+        kept = f"it is still at {folder / 'best_model.pt'} best.json was not written"
+        assert kept in said
+        assert (folder / "best_model.pt").read_bytes() == b"weights"
+
+
+def test_a_photo_report_that_cannot_be_copied_never_costs_the_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def full(*_: Any) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr("iterate.cli._copy_report", full)
+    result, folder = _a_picture_winner(tmp_path, monkeypatch)
+
+    said = _said_and_failed(result)
+    assert "monitor.json was not written: [Errno 28] No space left on device" in said
+    assert "← best 0.6667 +0.6667" in said
+    assert "it is still at" not in said
+    assert "load it: from iterate.vision import load" in said
+    assert (folder / "best.json").is_file()
+
+
+def test_a_spec_winner_that_cannot_be_written_never_costs_the_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "taken").write_text("a file")
+    data = tmp_path / "d.csv"
+    _write_tiny_csv(data)
+    monkeypatch.chdir(tmp_path)
+    _stub_run_orchestrator(monkeypatch, best_model="sklearn.linear_model.LogisticRegression")
+    flags = ["--spec", "--output", str(tmp_path / "taken" / "m.joblib"), "--memory", "m.db"]
+
+    result = runner.invoke(app, ["run", "--data", "d.csv", "--target", "churn", *flags])
+
+    said = _said_and_failed(result)
+    assert re.findall(r"(best\.json|the model) was not written: \[Errno", said) == [
+        "the model",
+        "best.json",
+    ]
+    assert "load it:" not in said
+    assert "best: winner sklearn.linear_model.LogisticRegression (f1" in said
+
+
+@pytest.mark.parametrize("what", ["prompts.yaml", "the notebooks"])
+@pytest.mark.parametrize(
+    "error",
+    [
+        OSError(28, "No space left on device"),
+        UnicodeEncodeError("utf-8", "\ud83d", 0, 1, "surrogates not allowed"),
+    ],
+    ids=["a full disk", "a letter utf-8 has no bytes for"],
+)
+def test_a_prompt_or_a_notebook_that_cannot_be_written_never_costs_the_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, what: str, error: Exception
+) -> None:
+    from iterate.deliver import notebook, prompt_record
+
+    def broken(*_: Any, **__: Any) -> Any:
+        raise error
+
+    home, name = (prompt_record, "write") if what == "prompts.yaml" else (notebook, "save_notebook")
+    monkeypatch.setattr(home, name, broken)
+    flags = ("--max-iterations", "1", "--notebooks", "best", *_IS_IT_SPAM)
+
+    result, folder = _the_real_run(tmp_path, monkeypatch, _Models([_asks("many")]), *flags)
+
+    said = _said_and_failed(result)
+    assert f"{what} {'was' if what == 'prompts.yaml' else 'were'} not written: {error}" in said
+    assert said.count("not written") == 1
+    assert "1 try 1 ← best 0.6667 +0.6667" in said
+    assert ("prompts written to" in said) == (what != "prompts.yaml")
+    assert (folder / "prompts.yaml").exists() == (what != "prompts.yaml")
+    assert (folder / "best.ipynb").exists() == (what == "prompts.yaml")
+
+
+def test_a_ctrl_c_while_the_winner_is_rescored_keeps_the_loops_score(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from iterate.targets.prompt import PromptTarget
+
+    def pressed(self: Any) -> Any:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(PromptTarget, "baseline", pressed)
+    flags = [*_QWEN, "--loop-holdout", "2", "--tuning-budget", "5"]
+
+    result, _ = _prompt_run(tmp_path, monkeypatch, flags, env=_GROQ_KEY, winner_prompt={})
+
+    assert result.exit_code == 0, result.output
+    said = " ".join(_plain(result.output).split())
+    assert "final re-score stopped by Ctrl-C; keeping the loop score" in said
+    assert "Run summary" in said
+    written = _prompts_yaml(tmp_path)
+    assert written["versions"]
+    assert not {"best_score_on_full_holdout", "full_holdout"} & set(written)
+
+
+def _stopped_by_a_word(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: str, *flags: str, numbers: bool = False
+) -> tuple[str, Path, dict[str, str]]:
+    """A run whose first try is the cell ``first``, with "stop" typed inside its second: what
+    it said, its folder, and the files there were when the process ended."""
+    import os
+
+    from iterate.core import interactive
+
+    class _Exited(SystemExit):
+        pass
+
+    left: dict[str, str] = {}
+
+    def exit_now(code: int) -> None:
+        (folder,) = (tmp_path / "runs").iterdir()
+        left.update({file.name: file.read_text() for file in folder.iterdir() if file.is_file()})
+        raise _Exited(code)
+
+    chats: list[Any] = []
+    controller = interactive.RunController
+    monkeypatch.setattr(
+        interactive, "RunController", lambda: chats.append(controller()) or chats[-1]
+    )
+    monkeypatch.setattr(os, "_exit", exit_now)
+    _on_a_terminal(monkeypatch)
+    models = _Models([first], [lambda: chats[0].submit_line("stop")])
+    flags = ("--max-iterations", "3", *flags)
+    result, folder = _the_real_run(tmp_path, monkeypatch, models, *flags, numbers=numbers)
+    return " ".join(_plain(result.output).split()), folder, left
+
+
+def _csv_rows(text: str, *names: str) -> list[tuple[str, ...]]:
+    import csv
+
+    return [tuple(row[name] for name in names) for row in csv.DictReader(text.splitlines())]
+
+
+def test_a_typed_stop_writes_the_leaderboard_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stopped inside its second try. What counts is what is on disk when the process ends."""
+    said, folder, left = _stopped_by_a_word(tmp_path, monkeypatch, _submits("many"))
+
+    assert _csv_rows(left["leaderboard.csv"], "iter", "mark", "accuracy") == [
+        ("base", "", "0.0"),
+        ("1", "best", "0.75"),
+    ]
+    assert _csv_rows(left["leaderboard_by_label.csv"], "iter", "label", "found") == [
+        ("base", "ham", "0"),
+        ("base", "spam", "0"),
+        ("1", "ham", "6"),
+        ("1", "spam", "3"),
+    ]
+    assert "1 try 1 ← best 0.6667 +0.6667" in said
+    assert f"every score of every try: {folder / 'leaderboard.csv'}" in said
+    assert "best.json" not in left
+    line = f"stopped before best.json was written; the winner is in {tmp_path / 'm.db'}"
+    assert line in said
+
+
+def test_a_stopped_prompt_run_on_number_labels_counts_its_answers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    flags = (*_IS_IT_SPAM, "--notebooks", "best")
+    said, _, left = _stopped_by_a_word(tmp_path, monkeypatch, _asks("many"), *flags, numbers=True)
+
+    assert _csv_rows(left["leaderboard_by_label.csv"], "iter", "label", "said", "found") == [
+        ("base", "0", "3", "0"),
+        ("base", "1", "9", "0"),
+        ("1", "0", "6", "6"),
+        ("1", "1", "6", "3"),
+    ]
+    assert "prompts.yaml" not in left
+    assert "best.ipynb" in left
+    assert "stopped before prompts.yaml was written; the winner is in best.ipynb" in said
+
+
+def test_a_stopped_run_with_no_winner_names_no_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    said, _, _ = _stopped_by_a_word(tmp_path, monkeypatch, _submits("trap"))
+
+    assert "no candidate beat the baseline." in said
+    assert "stopped before" not in said
+
+
+def test_a_stopped_prompt_run_with_no_winner_says_which_file_is_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Left to finish, it writes the file whether or not a prompt won."""
+    said, _, left = _stopped_by_a_word(tmp_path, monkeypatch, _asks("trap"), *_IS_IT_SPAM)
+
+    assert "no candidate beat the baseline." in said
+    assert "prompts.yaml" not in left
+    assert "stopped before prompts.yaml was written >> stopped" in said
+
+
+@pytest.mark.parametrize("flags", [(), ("--loop-holdout", "6")], ids=["whole", "part"])
+def test_a_prompt_run_on_number_labels_counts_its_answers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flags: tuple[str, ...]
+) -> None:
+    """The model answers in words, and the table read the labels as numbers."""
+    import yaml
+
+    flags = ("--max-iterations", "1", *_IS_IT_SPAM, *flags)
+    models = _Models([_asks("many")])
+
+    result, folder = _the_real_run(tmp_path, monkeypatch, models, *flags, numbers=True)
+
+    assert result.exit_code == 0, result.output
+    assert ("12 records answered: " in result.output) == ("--loop-holdout" in flags)
+    names = ("iter", "label", "records", "said", "found")
+    rows = _csv_rows((folder / "leaderboard_by_label.csv").read_text(), *names)
+    whole = [("0", "9", "6", "6"), ("1", "3", "6", "3")]
+    written = yaml.safe_load((folder / "prompts.yaml").read_text())
+    if "--loop-holdout" in flags:
+        assert [row[1:] for row in rows if row[0] == "final"] == whole
+        assert sum(int(row[2]) for row in rows if row[0] == "1") == 6
+        by_label = written["full_holdout"]["by_label"]
+    else:
+        assert rows == [
+            ("base", "0", "9", "3", "0"),
+            ("base", "1", "3", "9", "0"),
+            *(("1", *row) for row in whole),
+        ]
+        by_label = written["versions"][1]["by_label"]
+    assert [(k, v["records"], v["said"], v["found"]) for k, v in by_label.items()] == [
+        (label, *map(int, counts)) for label, *counts in whole
+    ]
+
+
+def test_a_prompt_runs_fallback_is_never_the_winner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The provider never answers one record, so the starting prompt's answers are not all
+    kept, and the session that submits nothing is given the most common answer for every
+    row. It finds the spam the starting prompt misses, and it is no prompt's score."""
+    import yaml
+
+    class _Silent(_Models):
+        def _reply(self, tool: str, messages: list[Message]) -> tuple[str, dict[str, Any]]:
+            if tool == "answer" and "few: spam" in str(messages[-1].content):
+                raise RuntimeError("APIConnectionError: Connection error.")
+            return super()._reply(tool, messages)
+
+    models = _Silent(["raise RuntimeError('a broken idea')"])
+    flags = ("--max-iterations", "1", *_IS_IT_SPAM)
+
+    result, folder = _the_real_run(tmp_path, monkeypatch, models, *flags)
+
+    assert result.exit_code == 0, result.output
+    said = " ".join(_plain(result.output).split())
+    assert "no candidate beat the baseline." in said
+    assert "← best" not in said
+    mark = "fallback: no prompt was submitted"
+    assert mark in said
+    rows = _csv_rows((folder / "leaderboard.csv").read_text(), "iter", "mark", "f1 of spam")
+    assert [row[:2] for row in rows] == [("base", ""), ("1", mark)]
+    assert float(rows[1][2]) > float(rows[0][2])
+    versions = yaml.safe_load((folder / "prompts.yaml").read_text())["versions"]
+    assert [(v.get("kind"), v["best"]) for v in versions] == [
+        ("baseline", True),
+        ("fallback", False),
+    ]
+
+
+def test_the_rescored_winner_is_the_final_row_and_the_top_of_prompts_yaml(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The winner says toxic to all six records of the holdout, and two of them are. The loop
+    scored it on two."""
+    result, _ = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        [*_QWEN, "--loop-holdout", "2", "--tuning-budget", "5"],
+        env=_GROQ_KEY,
+        winner_prompt={},
+        answer="toxic",
+    )
+
+    assert result.exit_code == 0, result.output
+    whole = _prompts_yaml(tmp_path)["full_holdout"]
+    assert whole["metrics"] == {
+        **{"f1 of toxic": 0.5, "precision of toxic": 0.3333, "recall of toxic": 1.0},
+        **{"f1 of clean": 0.0, "precision of clean": 0.0, "recall of clean": 0.0},
+        "accuracy": 0.3333,
+    }
+    assert [
+        (label, row["records"], row["said"], row["found"])
+        for label, row in whole["by_label"].items()
+    ] == [("clean", 4, 0, 0), ("toxic", 2, 6, 2)]
+    *_, final = _rows_of(tmp_path / ".iterate/runs/t/leaderboard.csv")
+    assert (final["iter"], final["records"], final["f1 of toxic"]) == ("final", "6", "0.5")
+    assert (
+        "vs baseline) on the whole holdout, 6 records answered: f1 of toxic = 0.5000, the number "
+        "to quote" in _plain(result.output)
+    )
