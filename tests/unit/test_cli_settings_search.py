@@ -210,7 +210,7 @@ def test_the_choice_line_names_the_setting_its_scores_the_runner_up_and_the_spre
     ) in text
     assert "serving the starting prompt a month at 1,000 requests an hour: anthropic " in text
     assert "no --serving-budget: --serving-budget " in text
-    assert "settings search, f1 on the 100 of the first 100 training records" in text
+    assert "settings search, f1 of toxic on the 100 of the first 100 training records" in text
 
 
 def test_prompts_yaml_keeps_the_settings_block_after_the_screen_and_call_is_the_choice(

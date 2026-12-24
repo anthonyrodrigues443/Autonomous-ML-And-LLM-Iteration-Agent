@@ -37,14 +37,27 @@ def test_every_offered_class_metric_scores_on_that_many_classes(k: int) -> None:
     assert ("top_k_accuracy" in offered) is (k > 2)
 
 
-def test_a_holdout_missing_a_class_offers_no_probability_metric() -> None:
-    data = _data(["a", "b", "c", "d"] * 4, ["a", "b", "c"] * 3)
+@pytest.mark.parametrize(
+    ("train", "holdout", "said"),
+    [
+        ("abcd", "abc", "the holdout has no image of 1 training class(es)"),
+        ("abc", "abcde", "no training image is of 2 holdout class(es)"),
+    ],
+    ids=["the-holdout-lacks-one", "the-training-images-lack-two"],
+)
+def test_a_class_on_one_side_only_offers_no_probability_metric(
+    train: str, holdout: str, said: str
+) -> None:
+    data = _data([*train] * 4, [*holdout] * 3)
     offered = setup.offered_for_images(data)
     assert not set(offered) & PROBA_METRICS
     assert "accuracy" in offered
-    assert "no image of 1 training class(es)" in str(
-        setup.refuse_labels(data, metric="roc_auc", average=None)
-    )
+    for metric in ("roc_auc", "average_precision of a"):
+        assert setup.refuse_labels(data, metric=metric, average=None) == (
+            f"--metric {metric} needs a probability for every class, and {said}; choose a "
+            "metric that reads labels, such as accuracy"
+        )
+    assert setup.refuse_labels(data, metric="accuracy", average=None) is None
 
 
 def test_a_two_class_holdout_under_more_training_classes_is_refused_whatever_the_metric() -> None:
@@ -53,20 +66,36 @@ def test_a_two_class_holdout_under_more_training_classes_is_refused_whatever_the
         assert "add holdout images of the missing classes" in str(
             setup.refuse_labels(data, metric=metric, average=None)
         )
-    # Why: the panel reads two classes off the holdout, so the first prediction of the
-    # missing class fails the scoring, after a baseline has trained for its full length.
-    with pytest.raises(ValueError, match="multiclass"):
-        score("classification", ["a", "b"] * 3, ["a", "b", "c"] * 2, include=("accuracy",))
+    # Why: the panel reads two classes off the holdout, so its f1 is about "b" alone, and
+    # what a model does with the missing class shows only as a wrong answer.
+    values = score("classification", ["a", "b"] * 3, ["a", "b", "c"] * 2, include=("accuracy",))
+    assert values == pytest.approx(
+        {"accuracy": 2 / 6, "f1": 2 / 5, "precision": 1 / 2, "recall": 1 / 3}
+    )
 
 
 def test_an_average_the_class_count_cannot_take_is_refused() -> None:
     three = _data(["a", "b", "c"] * 4, ["a", "b", "c"] * 2)
-    assert "needs a two-class target" in str(
-        setup.refuse_labels(three, metric=None, average="binary")
+    assert setup.refuse_labels(three, metric=None, average="binary") == (
+        "--average: binary needs two labels and the holdout holds 3; leave it out, or score one "
+        'label, as in --metric "f1 of c"'
     )
     assert setup.refuse_labels(three, metric=None, average="macro") is None
     two = _data(["a", "b"] * 4, ["a", "b"] * 2)
     assert setup.refuse_labels(two, metric=None, average="binary") is None
+
+
+def test_a_metric_is_judged_by_the_name_it_is_scored_under() -> None:
+    """Past two classes jaccard is scored as jaccard_macro, as on a table."""
+    three = _data(["a", "b", "c"] * 4, ["a", "b", "c"] * 2)
+    assert setup.refuse_labels(three, metric="jaccard", average=None) is None
+    assert setup.refuse_labels(three, metric="jaccard", average="weighted") is None
+    assert "cannot score a 3-class label" in str(
+        setup.refuse_labels(three, metric="brier", average=None)
+    )
+    two = _data(["a", "b"] * 4, ["a", "b"] * 2)
+    for metric in ("jaccard", "f1", "brier"):
+        assert setup.refuse_labels(two, metric=metric, average=None) is None
 
 
 def test_numbers_offer_one_name_per_ruler_and_nothing_a_negative_prediction_breaks() -> None:

@@ -43,6 +43,8 @@ from textual.binding import Binding
 from textual.widgets import Input, OptionList, RichLog, Static
 from textual.widgets.option_list import Option
 
+from iterate.core.scoring import equals
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
@@ -169,7 +171,7 @@ class IterateTUI(App[Any]):
         self._suppress_palette_for = ""
 
     def compose(self) -> ComposeResult:
-        yield Static(self._title_line, id="status")
+        yield Static(self._title_line, id="status", markup=False)
         # markup/highlight off: log lines contain bracketed text like
         # "coder[iter-01]" that rich markup would misparse.
         yield RichLog(id="log", wrap=True, markup=False, highlight=False, auto_scroll=True)
@@ -365,10 +367,14 @@ class IterateTUI(App[Any]):
                 else:
                     best = "  ← best so far" if payload.get("is_best") else ""
                     score = payload.get("score")
-                    shown_score = f"{float(str(score)):.4f}" if score is not None else "?"
+                    said = "?"
+                    if score is not None:
+                        said = equals(str(payload.get("metric")), float(str(score)))
                     self.post_line(
-                        Text(f"✓ iteration {payload.get('iteration')} scored {shown_score}{best}",
-                             style="bold green")
+                        Text(
+                            f"✓ iteration {payload.get('iteration')}: {said}{best}",
+                            style="bold green",
+                        )
                     )
 
     # ── the run ───────────────────────────────────────────────────────────

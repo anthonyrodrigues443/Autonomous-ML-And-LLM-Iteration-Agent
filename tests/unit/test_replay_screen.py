@@ -49,6 +49,7 @@ def _run(
     answered: range | None = None,
     n: int = 30,
     call: dict[str, Any] | None = None,
+    metric: str = "f1",
 ) -> Path:
     """A recorded run of ``n`` training comments: its cache answers the starting prompt
     on ``answered`` of them (all by default) at the setting ``call`` (CALL by default),
@@ -68,7 +69,7 @@ def _run(
             "target": "label",
             "features": ["text"],
             "labels": ["clean", "toxic"],
-            "metric": "f1",
+            "metric": metric,
             "task_kind": "classification",
             "sample_kind": "classification",
             "numeric_range": None,
@@ -79,7 +80,7 @@ def _run(
         (kept / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
     doc = {
         "task": "say whether the comment is toxic",
-        "metric": "f1",
+        "metric": metric,
         "model_under_test": model,
         "call": call,
         "versions": [
@@ -109,7 +110,8 @@ def _run(
     return run
 
 
-def _runs(tmp_path: Path) -> list[Path]:
+def _runs(tmp_path: Path, metrics: tuple[str, str, str] = ("f1", "f1", "f1")) -> list[Path]:
+    first, second, third = metrics
     return [
         _run(
             tmp_path,
@@ -120,6 +122,7 @@ def _runs(tmp_path: Path) -> list[Path]:
             folder=True,
             start=0.80,
             tuned=0.80,
+            metric=first,
         ),
         _run(
             tmp_path,
@@ -130,6 +133,7 @@ def _runs(tmp_path: Path) -> list[Path]:
             folder=False,
             start=0.60,
             tuned=0.85,
+            metric=second,
         ),
         _run(
             tmp_path,
@@ -141,6 +145,7 @@ def _runs(tmp_path: Path) -> list[Path]:
             start=0.0,
             tuned=0.0,
             answered=range(1),
+            metric=third,
         ),
     ]
 
@@ -160,6 +165,25 @@ def test_the_replay_chooses_as_the_screen_does_and_sets_the_tuned_scores_beside_
     assert by["anthropic claude-haiku-4-5"]["holdout_start"] == [0.60]
     assert by["openai gpt-4o-mini"]["answered_base"] == 1
     assert "more than 1 in 5" in str(by["openai gpt-4o-mini"]["left_out"])
+
+
+@pytest.mark.parametrize(
+    "metrics", [("f1 of toxic", "f1", "f1"), ("f1", "f1 of toxic", "f1 of toxic")]
+)
+def test_runs_from_before_and_after_the_label_joined_the_name_are_read_together(
+    tmp_path: Path, metrics: tuple[str, str, str]
+) -> None:
+    before = replay_screen.replay(_runs(tmp_path / "before"))
+    mixed = replay_screen.replay(_runs(tmp_path / "mixed", metrics))
+    assert mixed["models"] == before["models"]
+    assert mixed["tuned_best"] == before["tuned_best"] == "anthropic claude-haiku-4-5"
+
+
+def test_a_run_scored_on_the_other_label_sets_no_score_beside_the_choice(tmp_path: Path) -> None:
+    result = replay_screen.replay(_runs(tmp_path, ("f1", "f1 of clean", "f1")))
+    by = {r["model"]: r for r in result["models"]}
+    assert by["anthropic claude-haiku-4-5"]["holdout_start"] == []
+    assert by["ollama gemma4:12b"]["holdout_start"] == [0.80]
 
 
 def test_the_table_prints_one_row_per_model_and_writes_no_network_call(

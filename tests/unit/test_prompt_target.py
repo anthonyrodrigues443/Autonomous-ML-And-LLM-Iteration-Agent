@@ -6,9 +6,12 @@ import json
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from sklearn.metrics import f1_score
 
-from iterate.adapters.data.tabular import load_csv
+from iterate.adapters.data.tabular import load_csv, load_split
 from iterate.core import codegen
+from iterate.core import setup as run_setup
+from iterate.core.scoring import full_name
 from iterate.schemas.experiment import Candidate
 from iterate.schemas.llm import ChatResponse, ToolCall, Usage
 from iterate.targets.base import BenchmarkTarget
@@ -100,6 +103,23 @@ def test_a_high_cardinality_target_is_treated_as_free_text(tmp_path: Path) -> No
     path.write_text("\n".join(lines), encoding="utf-8")
 
     assert label_set(load_csv(path, target="answer", stratify=False)) is None
+
+
+@pytest.mark.parametrize("metric", ["accuracy", "f1"])
+def test_no_score_is_named_after_a_free_text_answer(
+    tmp_path: Path, scripted: Any, metric: str
+) -> None:
+    """Two holdout rows look like two labels, and each label is one row's sealed answer."""
+    for name, rows in (("train", 40), ("sealed", 2)):
+        lines = ["text,answer", *(f"question {i},{name} answer {i}" for i in range(rows))]
+        (tmp_path / f"{name}.csv").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    data = load_split(tmp_path / "train.csv", tmp_path / "sealed.csv", target="answer")
+    scripted("no idea")
+
+    result = _target(data, metric=metric).baseline()
+
+    assert result.metrics is not None
+    assert sorted(result.metrics.values) == ["accuracy", "f1", "precision", "recall"]
 
 
 def test_the_baseline_prompt_is_built_from_the_task(dataset: TabularDataset) -> None:
@@ -268,6 +288,31 @@ def test_a_one_shot_job_that_marks_rows_submit_did_not_report_is_not_scored(
 
     assert result.metrics is None
     assert "submit() did not report" in str(result.error)
+    assert codegen.ANSWERS_JSON not in result.artifacts
+    assert codegen.PROMPT_JSON in result.artifacts
+
+
+@pytest.mark.parametrize("average", [None, "macro", "weighted"])
+def test_a_one_shot_job_is_scored_under_the_names_the_baseline_has(
+    dataset: TabularDataset, scripted: Any, average: str | None
+) -> None:
+    """The same answers get the same scores under the same names, so the run's table has one
+    column for each."""
+    from iterate.adapters.compute.runner import RunResult
+
+    scripted("toxic")
+    metric = full_name("f1", dataset.test_target, average)
+    target = _target(dataset, metric=metric, average=average)
+    preds = "\n".join(["toxic"] * dataset.n_test).encode()
+    outputs = {codegen.PREDICTIONS_CSV: preds}
+
+    base = target.baseline().metrics
+    coded = target.score_code_job(RunResult("", "", 0, outputs=outputs), "iter-01").metrics
+
+    assert base is not None
+    assert coded is not None
+    assert len(base.values) == 4
+    assert (coded.primary, coded.values) == (metric, base.values)
 
 
 def test_the_session_preamble_exposes_the_three_helpers(dataset: TabularDataset) -> None:
@@ -555,12 +600,14 @@ def test_open_vocabulary_leaves_clean_predictions_identical() -> None:
 def test_a_sentinel_does_not_pollute_a_macro_average() -> None:
     """Without naming the labels the sentinel becomes a class with an f1 of zero and
     drags macro down, penalising the run twice for one bad answer."""
+    from sklearn.metrics import f1_score
+
     from iterate.core.scoring import score
 
     truth = ["a", "b", "c", "a", "b", "c"]
     preds = ["a", "b", "c", "a", "b", "__unparseable__"]
 
-    naive = score("classification", truth, preds, average="macro", include=("f1",))["f1"]
+    naive = f1_score(truth, preds, average="macro")
     fixed = score(
         "classification", truth, preds, average="macro", include=("f1",), open_vocabulary=True
     )["f1"]
@@ -1128,6 +1175,8 @@ def _session(
     cells: tuple[str, ...] = ("submit(BASE)", "answers = submit(BASE)"),
     starting_code: str | None = None,
     failing: int = 2,
+    metric: str = "accuracy",
+    average: str | None = None,
 ) -> Any:
     """A coding session whose coder runs `cells` (by default it submits twice; not the
     same cell again, which the coder would turn away unrun), against a model under test
@@ -1170,11 +1219,12 @@ def _session(
             return self.replies.pop(0) if len(self.replies) > 1 else self.replies[0]
 
     monkeypatch.setattr("iterate.llm.factory.build_client", lambda *a, **k: Flaky("toxic"))
-    target = _target(dataset, cache_path=tmp_path / "answers.db")
+    target = _target(dataset, cache_path=tmp_path / "answers.db", metric=metric, average=average)
     agent = CodingAgent(
         Coder(),  # type: ignore[arg-type]
         _InProcessKernel(tmp_path / "kernel"),  # type: ignore[arg-type]
-        metric="accuracy",
+        metric=metric,
+        average=average,
         preamble=target.session_preamble(),
         extra_inputs={codegen.META_JSON: target.meta_json()},
         floor_cell=codegen.prompt_fallback_baseline(),
@@ -2133,3 +2183,115 @@ def test_the_board_is_a_job_output_kept_like_the_prompt(dataset: TabularDataset)
 
     assert codegen.BOARD_JSONL in job.outputs
     assert result.artifacts[codegen.BOARD_JSONL] == board.decode()
+
+
+# ─── what a pass is scored on, and under which names ──────────────────────────
+
+
+@pytest.mark.parametrize("metric", ["f1", "recall", "f1 of {first}", None])
+@pytest.mark.parametrize(
+    ("train", "holdout"),
+    [
+        (["0", "1"], ["0.0", "1.0"]),
+        (["0.0", "1.0"], ["0", "1"]),
+        (["0", "1"], ["False", "True"]),
+        (["False", "True"], ["0", "1"]),
+    ],
+    ids=lambda labels: "/".join(labels),
+)
+def test_labels_written_in_two_types_still_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    train: list[str],
+    holdout: list[str],
+    metric: str | None,
+) -> None:
+    """The model answers in the training rows' spelling, and a right answer counts."""
+    for name, labels in (("train.csv", train), ("holdout.csv", holdout)):
+        rows = [f"{name} comment {i},{labels[i % 2]}" for i in range(20)]
+        (tmp_path / name).write_text("\n".join(["text,label", *rows]), encoding="utf-8")
+    ds = load_split(tmp_path / "train.csv", tmp_path / "holdout.csv", target="label")
+
+    def said(number: int) -> int:
+        return (number + (number % 5 == 0)) % 2
+
+    class FourInFive(ScriptedClient):
+        def chat(self, messages: list[Message], **kwargs: Any) -> ChatResponse:
+            self._answer = train[said(int(str(messages[-1].content).split()[-1]))]
+            return super().chat(messages, **kwargs)
+
+    monkeypatch.setattr("iterate.llm.factory.build_client", lambda *a, **k: FourInFive(""))
+    if metric is not None:
+        metric = run_setup.with_label(metric.format(first=train[0]), ds)
+    run_setup.check_label(metric, ds)
+    main = full_name(run_setup.resolve(ds, explicit=metric).metric, ds.test_target.astype(str))
+    result = _target(ds, metric=main).baseline()
+
+    assert result.metrics is not None, result.error
+    assert result.metrics.values["accuracy"] == 0.8
+    label = train[0] if metric == f"f1 of {train[0]}" else train[1]
+    assert result.metrics.values[f"f1 of {label}"] == pytest.approx(
+        f1_score(
+            [i % 2 for i in range(20)],
+            [said(i) for i in range(20)],
+            pos_label=train.index(label),
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("metric", "average", "names"),
+    [
+        ("accuracy", None, ["f1 of toxic", "precision of toxic", "recall of toxic"]),
+        (
+            "f1 of not toxic",
+            None,
+            ["f1 of not toxic", "precision of not toxic", "recall of not toxic"],
+        ),
+        ("f1_macro", None, ["f1_macro", "f1 of toxic", "precision of toxic", "recall of toxic"]),
+        ("f1_macro", "macro", ["f1_macro", "precision_macro", "recall_macro"]),
+        ("accuracy", "macro", ["f1_macro", "precision_macro", "recall_macro"]),
+    ],
+)
+def test_a_prompt_baseline_and_its_tries_store_the_same_names(
+    dataset: TabularDataset,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    metric: str,
+    average: str | None,
+    names: list[str],
+) -> None:
+    session = _session(dataset, tmp_path, monkeypatch, misses=0, metric=metric, average=average)
+    target = _target(dataset, metric=metric, average=average)
+    switched = target.switch_pass(target.baseline_prompt)
+    for result in (target.baseline(), switched, session.result):
+        assert result.metrics is not None, result.error
+        assert set(result.metrics.values) == {"accuracy", *names}
+
+
+def test_a_label_whose_every_record_went_unanswered_never_changes_the_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The answered records hold two of the three labels, and read alone they would give
+    the scores of two."""
+    rows = [f"comment number {i},{'c' if i % 8 == 0 else 'ab'[i % 2]}" for i in range(_ROWS)]
+    path = tmp_path / "three.csv"
+    path.write_text("\n".join(["text,label", *rows]), encoding="utf-8")
+    three = load_csv(path, target="label")
+    truth = dict(zip(three.test_features["text"], three.test_target, strict=True))
+    assert sorted(truth.values()).count("c") == 1
+    assert set(truth.values()) == {"a", "b", "c"}
+
+    class Silent(ScriptedClient):
+        def chat(self, messages: list[Message], **kwargs: Any) -> ChatResponse:
+            if truth.get(str(messages[-1].content)) == "c":
+                raise RuntimeError("APIConnectionError: Connection error.")
+            return super().chat(messages, **kwargs)
+
+    monkeypatch.setattr("iterate.llm.factory.build_client", lambda *a, **k: Silent("a"))
+    result = _target(three, metric="f1_macro").baseline()
+
+    assert result.metrics is not None, result.error
+    assert result.metrics.n_samples == three.n_test - 1
+    names = {"f1_macro", "precision_macro", "recall_macro", "accuracy"}
+    assert set(result.metrics.values) == names

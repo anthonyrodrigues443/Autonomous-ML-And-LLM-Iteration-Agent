@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from importlib import resources
 from typing import TYPE_CHECKING, Any, NamedTuple
 
+from iterate.core.scoring import equals
 from iterate.targets import layers as arch
 
 if TYPE_CHECKING:
@@ -622,7 +623,7 @@ def evidence(cells: Sequence[Any], metric: str) -> str:
                 f"{chosen.train_key} {chosen.train[0]:.3f} -> {chosen.train[-1]:.3f}{trend}"
             )
         if chosen.val is not None:
-            parts.append(f"val {metric} {chosen.val:.4f}")
+            parts.append(f"val {equals(metric, chosen.val, ' ')}")
         gap = chosen.gap
         if gap is not None and gap > GAP.get(chosen.train_key, 0.03):
             parts.append(f"train above val by {gap:.3f}")

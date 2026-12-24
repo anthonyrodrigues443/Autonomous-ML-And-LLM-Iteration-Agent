@@ -112,7 +112,7 @@ def test_the_top_2_are_two_models_each_by_its_best_entrant_and_both_are_searched
     _screened(result, tmp_path)
     # Haiku at thinking off ranks second on the base rows, but the check goes to Sonnet.
     assert (
-        "top-2 check, f1 over both chunks on the 120 records both answered: anthropic "
+        "top-2 check, f1 of toxic over both chunks on the 120 records both answered: anthropic "
         "claude-haiku-5-5 (effort low) 1.0000, anthropic claude-sonnet-5-5"
     ) in text
     kept = _yaml(tmp_path)
@@ -190,7 +190,7 @@ def test_ollama_thinking_on_is_left_out_of_the_screen_by_the_time_rule_after_one
     assert (
         "settings search: every other setting was left out, so the model screen's choice stands"
     ) in text
-    assert "settings search, f1 on the" not in text
+    assert "settings search, f1 of toxic on the" not in text
     assert "settings search of" not in text
     assert "settings: chosen" not in text
     assert text.count("chosen: ollama ") == 1
@@ -419,7 +419,7 @@ def test_a_pinned_search_that_left_every_other_setting_out_sizes_from_the_starti
         "settings search: every other setting was left out, so anthropic claude-haiku-5-5 goes "
         "on at the setting it starts at"
     ) in text
-    assert "settings search, f1 on the" not in text
+    assert "settings search, f1 of toxic on the" not in text
     assert "settings: chosen" not in text
     assert built["settings"].thinking == "disabled"
     assert "one answer: about 50 tokens (the chosen setting's pass on 100 training records)" in (
@@ -568,7 +568,7 @@ def test_a_start_its_probe_moved_to_thinking_is_screened_once(
     ) in text
     assert "probe of openai gpt-6-luna (effort low)" not in text
     assert "and again thinking for" not in text
-    screen = text[text.index("screen, f1 on the") : text.index("top-2 check")]
+    screen = text[text.index("screen, f1 of toxic on the") : text.index("top-2 check")]
     assert screen.count("openai gpt-6-luna") == 1
     rows = _yaml(tmp_path)["screen"]["ranked"]
     luna = [row for row in rows if row["model"] == "gpt-6-luna"]
@@ -796,7 +796,7 @@ def test_a_search_the_model_screen_answered_whole_says_so_once(
         "settings search: the model screen had answered every setting not left out, so its "
         "choice stands"
     ) in text
-    assert "settings search, f1 on the 100 records" not in text
+    assert "settings search, f1 of toxic on the 100 records" not in text
     assert "settings search top-2 check" not in text
     assert "settings: chosen" not in text
     assert text.count("chosen: ollama gemma4:12b (thinking on), ") == 1

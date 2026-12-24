@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING
 
 import pandas as pd
 import pytest
 
-from iterate.adapters.data.tabular import TabularDataset, load_csv
+from iterate.adapters.data.tabular import TabularDataset, dataset_from_frames, load_csv
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -299,7 +300,22 @@ def test_load_split_warns_when_the_holdout_has_an_unseen_class(
     with caplog.at_level("WARNING"):
         ds = load_split(train, holdout, target="churn")
     assert ds.n_test == 20
-    assert "absent from train" in caplog.text
+    assert "holdout has 1 class(es) absent from train: ['7']" in caplog.text
+
+
+def test_the_unseen_class_warning_names_none_where_every_row_has_its_own_answer(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """There a class is one sealed row's answer, and the log reaches a file."""
+    from iterate.adapters.data.tabular import load_split
+
+    for name, rows in (("train", 60), ("sealed", 5)):
+        lines = ["text,answer", *(f"question {i},{name} answer {i}" for i in range(rows))]
+        (tmp_path / f"{name}.csv").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    with caplog.at_level("DEBUG"):
+        load_split(tmp_path / "train.csv", tmp_path / "sealed.csv", target="answer")
+    assert "holdout has 5 class(es) absent from train" in caplog.text
+    assert "sealed answer" not in caplog.text
 
 
 def test_load_split_hash_covers_both_files(tmp_path: Path) -> None:
@@ -316,6 +332,100 @@ def test_load_split_hash_covers_both_files(tmp_path: Path) -> None:
     frame.loc[3, "f2"] = 99.0
     frame.to_csv(train, index=False)
     assert load_split(train, holdout, target="churn").data_hash not in (before, after_holdout)
+
+
+@pytest.mark.parametrize(
+    ("train_writes", "holdout_writes", "train_holds", "holdout_holds"),
+    [
+        (["0", "1"], ["0", "1", "unknown"], ["0", "1"], ["0", "1", "unknown"]),
+        (["0", "1", "unknown"], ["0", "1"], ["0", "1", "unknown"], ["0", "1"]),
+        (["0", "1"], ["0.0", "1.0"], [0, 1], [0, 1]),
+        (["0.0", "1.0"], ["0", "1"], [0.0, 1.0], [0.0, 1.0]),
+        (["0", "1"], ["False", "True"], [0, 1], [0, 1]),
+        (["False", "True"], ["0.0", "1.0"], [False, True], [False, True]),
+        # A word on one side only turns that side's numbers into text.
+        (["0.0", "1.0"], ["0", "1", "unknown"], ["0.0", "1.0"], ["0.0", "1.0", "unknown"]),
+        (["0", "1", "unknown"], ["0.0", "1.0"], ["0", "1", "unknown"], ["0", "1"]),
+        (["False", "True"], ["0", "1", "?"], ["False", "True"], ["False", "True", "?"]),
+        (["0", "1"], ["false", "true", "?"], ["0", "1"], ["0", "1", "?"]),
+        (["0", "1", "?"], ["2", "1"], ["0", "1", "?"], ["2", "1"]),
+        # Whole numbers here would turn 1.5 into the label 1.
+        (["0", "1"], ["0.0", "1.0", "1.5"], [0, 1], [0.0, 1.0, 1.5]),
+    ],
+)
+def test_two_files_that_write_a_label_two_ways_hold_it_one_way(
+    tmp_path: Path,
+    train_writes: list[str],
+    holdout_writes: list[str],
+    train_holds: list[object],
+    holdout_holds: list[object],
+) -> None:
+    from iterate.adapters.data.tabular import load_split
+
+    def write(name: str, labels: list[str]) -> Path:
+        rows = [f"{i},{labels[i % len(labels)]}" for i in range(30)]
+        (tmp_path / name).write_text("\n".join(["x,y", *rows]) + "\n", encoding="utf-8")
+        return tmp_path / name
+
+    ds = load_split(
+        write("train.csv", train_writes), write("holdout.csv", holdout_writes), target="y"
+    )
+    for features, target, holds in (
+        (ds.train_features, ds.train_target, train_holds),
+        (ds.test_features, ds.test_target, holdout_holds),
+    ):
+        # repr, because 1 == 1.0 == True.
+        for row, label in zip(features["x"], target.tolist(), strict=True):
+            assert repr(label) == repr(holds[row % len(holds)])
+
+
+@pytest.mark.filterwarnings("ignore::pandas.errors.DtypeWarning")
+@pytest.mark.parametrize(
+    ("files", "stray_row"),
+    [
+        (["stray"], 2060),
+        (["stray"], 2048),
+        (["stray", "clean"], 2060),
+        (["clean", "stray"], 2060),
+    ],
+    ids=["one file", "ahead of the other labels", "the training file", "the holdout file"],
+)
+def test_labels_that_mix_numbers_and_words_are_refused_by_name(
+    tmp_path: Path, files: list[str], stray_row: int
+) -> None:
+    """pandas reads a big file in pieces, so a stray word leaves numbers in one piece and
+    text in the next."""
+    from iterate.adapters.data.tabular import load_split
+
+    # Over half of the 2**20 cells pandas reads at a time, so row 2,048 starts a new piece.
+    zeros, header = "0," * 255, ",".join([*(f"f{i}" for i in range(255)), "y"])
+    clean = [str(i % 2) for i in range(2061)]
+    stray = ["yes" if i == stray_row else label for i, label in enumerate(clean)]
+    for name, labels in (("stray", stray), ("clean", clean)):
+        rows = (zeros + label for label in labels)
+        (tmp_path / name).write_text("\n".join([header, *rows]) + "\n", encoding="utf-8")
+    assert {type(label) for label in pd.read_csv(tmp_path / "stray")["y"]} == {int, str}
+
+    paths = [tmp_path / name for name in files]
+    with pytest.raises(ValueError, match="numbers") as refused:
+        load_csv(paths[0], target="y") if len(paths) == 1 else load_split(*paths, target="y")
+    assert re.fullmatch(
+        "some labels of 'y' are numbers and some are text, such as [01] and 'yes'; "
+        "write them all one way",
+        str(refused.value),
+    )
+
+
+def test_a_refusal_of_mixed_answers_names_none_of_them() -> None:
+    questions = [f"question {i}" for i in range(10)]
+    train = pd.DataFrame({"q": questions, "a": [f"reply {i}" for i in range(10)]})
+    held = pd.DataFrame({"q": questions, "a": [*range(700, 709), "what it says"]})
+
+    with pytest.raises(ValueError, match="numbers") as refused:
+        dataset_from_frames(train, held, target="a", task="classification")
+    assert str(refused.value) == (
+        "some labels of 'a' are numbers and some are text; write them all one way"
+    )
 
 
 # ─── how the task is decided ───────────────────────────────────────────────

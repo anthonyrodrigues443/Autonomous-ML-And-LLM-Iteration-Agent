@@ -1203,9 +1203,17 @@ def scorer_for(
     the replay's close call scores a thousand resamples."""
     import numpy as np
 
-    from iterate.core.scoring import PANEL, REGISTRY, Inputs, direction, resolve_average
+    from iterate.core.scoring import (
+        PANEL,
+        REGISTRY,
+        Inputs,
+        direction,
+        resolve_average,
+        split_name,
+    )
 
-    spec = PANEL.get(metric) or REGISTRY[metric]
+    name, label = split_name(metric)
+    spec = PANEL.get(name) or REGISTRY[name]
     sign = 1.0 if direction(metric) == "maximize" else -1.0
 
     def score(truth: Sequence[Any], answers: Sequence[Any]) -> float:
@@ -1222,6 +1230,7 @@ def scorer_for(
             classes=classes,
             average=resolve_average(None, binary=len(classes) <= 2),
             open_vocabulary=task_kind != "regression",
+            label=label,
         )
         return sign * float(spec.compute(inputs))
 

@@ -37,6 +37,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from iterate.core import call_settings, screen, tuning
 from iterate.core.prompt_runtime import NO_REPLY
+from iterate.core.scoring import split_name
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -646,7 +647,7 @@ def spread(provider: str, metric: str | None = None) -> Spread | None:
     ``metric`` where one is named; None where no recorded run asked one setting twice,
     or where they were measured in another metric."""
     found = SAME_SETTING_SPREAD.get(provider)
-    if found is None or (metric is not None and found.metric != metric):
+    if found is None or (metric is not None and found.metric != split_name(metric)[0]):
         return None
     return found
 

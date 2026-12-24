@@ -5,7 +5,7 @@
 # {column_name} is replaced with that one column.
 
 task: say whether the comment is toxic
-metric: f1
+metric: f1 of toxic
 direction: maximize
 model_under_test: gemma4:12b
 call:
@@ -36,6 +36,7 @@ versions:
 - version: v0
   kind: baseline
   score: 0.7
+  metrics: {f1 of toxic: 0.7}
   changed: the starting prompt, measured like any other candidate
   system: |-
     say whether the comment is toxic

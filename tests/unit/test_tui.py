@@ -256,6 +256,67 @@ def test_ordinary_chatter_stays_dim() -> None:
     assert not _specialist_style("loaded: (1200, 1) train / (300, 1) holdout")
 
 
+@pytest.mark.parametrize(
+    ("metric", "scores", "rows"),
+    [
+        (
+            "f1 of 1",
+            (0.5, 0.4, 0.6169),
+            ["✓ iteration 1: f1 of 1 = 0.4000", "✓ iteration 2: f1 of 1 = 0.6169  ← best so far"],
+        ),
+        (
+            "rmse",
+            (350.0, 400.0, 310.6881),
+            ["✓ iteration 1: rmse=400.0000", "✓ iteration 2: rmse=310.6881  ← best so far"],
+        ),
+    ],
+    ids=["a label", "no label"],
+)
+def test_the_full_screens_row_names_the_label(
+    metric: str, scores: tuple[float, ...], rows: list[str]
+) -> None:
+    """A real loop's events, a baseline and two tries, as the screen prints them."""
+    from types import SimpleNamespace
+
+    from iterate.core.agent_loop import run_supervised
+    from iterate.core.coder import CodingResult
+    from iterate.core.memory import InMemoryMemory
+    from iterate.core.scoring import direction
+    from iterate.core.supervisor import SupervisorDecision
+    from iterate.core.terminator import MaxIterations
+    from iterate.schemas.experiment import ExperimentResult, Metrics
+
+    baseline, *tries = (
+        ExperimentResult(
+            experiment_id="x",
+            metrics=Metrics(values={metric: score}, primary=metric, direction=direction(metric)),
+        )
+        for score in scores
+    )
+    sessions = iter([CodingResult(result=result, cells=[]) for result in tries])
+    ctrl = RunController()
+    app = IterateTUI(lambda: None, ctrl, title="t")
+    shown: list[object] = []
+    app.post_line = shown.append  # type: ignore[method-assign]
+    ctrl.on_event = app.render_event
+
+    run_supervised(
+        target=SimpleNamespace(name="tabular-model", baseline=lambda: baseline),  # type: ignore[arg-type]
+        dataset=object(),  # type: ignore[arg-type]
+        supervisor=SimpleNamespace(  # type: ignore[arg-type]
+            decide=lambda **_: SupervisorDecision(False, "a try", "next: one more column")
+        ),
+        make_coder=lambda: SimpleNamespace(run=lambda **_: next(sessions)),  # type: ignore[arg-type,return-value]
+        terminator=MaxIterations(2),
+        memory=InMemoryMemory(),
+        data_summary="d",
+        controller=ctrl,
+    )
+
+    printed = [getattr(line, "plain", "") for line in shown]
+    assert [line for line in printed if line.startswith("✓ iteration")] == rows
+
+
 @pytest.mark.parametrize("quit_now", [True, False])
 def test_the_caller_is_told_when_the_loop_may_still_be_running(
     monkeypatch: pytest.MonkeyPatch, quit_now: bool

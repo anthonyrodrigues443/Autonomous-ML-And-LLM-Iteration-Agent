@@ -2,18 +2,26 @@
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING
 
+import joblib
 import pandas as pd
 import pytest
+from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score
 
-from iterate.adapters.data.tabular import load_csv
+from iterate.adapters.data.tabular import load_csv, load_split
+from iterate.core import codegen
+from iterate.core import setup as run_setup
+from iterate.core.scoring import PROBA_METRICS, full_name, split_name
 from iterate.schemas.experiment import Candidate, ExperimentResult
 from iterate.targets.base import BenchmarkTarget
 from iterate.targets.model import ModelTarget
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from iterate.adapters.data.tabular import TabularDataset
 
 
 def _classification_csv(tmp_path: Path) -> Path:
@@ -284,3 +292,160 @@ def test_labels_only_code_still_scores_a_label_metric(tmp_path: Path) -> None:
 
     assert result.error is None, result.error
     assert result.metrics is not None
+
+
+# ─── a split the user made, and the labels on its two sides ─────────────────
+
+
+def _split(tmp_path: Path, train: list[str], holdout: list[str]) -> TabularDataset:
+    """Two files that hold their labels in turn. `num` tells the label, but for every
+    seventh row, which has the next one's."""
+    paths = []
+    for name, labels in (("train.csv", train), ("holdout.csv", holdout)):
+        lines = ["row,num,y"]
+        for i in range(60):
+            place = i % len(labels)
+            lines.append(f"{i},{(place + (i % 7 == 0)) % len(labels)},{labels[place]}")
+        paths.append(tmp_path / name)
+        paths[-1].write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return load_split(*paths, target="y")
+
+
+def _baseline_as_the_run_starts_it(ds: TabularDataset, metric: str | None) -> ExperimentResult:
+    """The label checks, the score's full name and the baseline, in the run's own order."""
+    if metric is not None:
+        metric = run_setup.with_label(metric, ds)
+    run_setup.check_label(metric, ds, table=True)
+    metric = run_setup.resolve(ds, explicit=metric).metric
+    return ModelTarget(ds, metric=full_name(metric, ds.test_target)).baseline()
+
+
+@pytest.mark.parametrize("metric", ["f1", "recall", "average_precision", "f1 of {first}", None])
+@pytest.mark.parametrize(
+    ("train", "holdout"),
+    [
+        (["0", "1"], ["0.0", "1.0"]),
+        (["0.0", "1.0"], ["0", "1"]),
+        (["0", "1"], ["False", "True"]),
+        (["False", "True"], ["0", "1"]),
+    ],
+    ids=lambda labels: "/".join(labels),
+)
+def test_labels_written_in_two_types_still_run(
+    tmp_path: Path, train: list[str], holdout: list[str], metric: str | None
+) -> None:
+    """The run scores what it scores where both files write a label the same way."""
+    typed = None if metric is None else metric.format(first=train[0])
+    two_ways = _baseline_as_the_run_starts_it(_split(tmp_path, train, holdout), typed)
+    one_way = _baseline_as_the_run_starts_it(_split(tmp_path, train, train), typed)
+    assert two_ways.metrics is not None
+    assert one_way.metrics is not None
+    assert two_ways.metrics.values == one_way.metrics.values
+    assert two_ways.artifacts == one_way.artifacts
+
+    ds = _split(tmp_path, train, holdout)
+    truth = [row % 2 for row in ds.test_features["row"]]
+    said = [int(answer) for answer in json.loads(two_ways.artifacts[codegen.ANSWERS_JSON])]
+    label = train[0] if metric == "f1 of {first}" else train[1]
+    assert two_ways.metrics.values[f"f1 of {label}"] == pytest.approx(
+        f1_score(truth, said, pos_label=train.index(label))
+    )
+
+
+@pytest.mark.parametrize(
+    ("train", "holdout", "metric"),
+    [
+        pytest.param(["a", "b", "c"], ["a", "b", "c", "d"], None, id="one more"),
+        pytest.param(["a", "b"], ["a", "b", "c"], "accuracy", id="one more than two"),
+        pytest.param(["a", "b", "c", "d"], ["a", "b", "c"], None, id="one fewer"),
+        pytest.param(["a", "b", "c"], ["a", "b"], "f1 of b", id="two of three, one picked"),
+        pytest.param(["0", "1"], ["0", "1", "unknown"], None, id="a word in the holdout"),
+        pytest.param(["0", "1", "x"], ["0", "1"], "f1 of 1", id="a word in the training rows"),
+        pytest.param(["a", "b", "c"], ["a", "b", "d"], None, id="another in its place"),
+        pytest.param(["no", "yes"], ["No", "yes"], "accuracy", id="another of two in its place"),
+    ],
+)
+def test_a_holdout_with_other_labels_than_the_training_rows_still_runs(
+    tmp_path: Path, train: list[str], holdout: list[str], metric: str | None
+) -> None:
+    """The baseline and a coded try are scored without the probabilities, which have no
+    column for the odd label."""
+    ds = _split(tmp_path, train, holdout)
+    result = _baseline_as_the_run_starts_it(ds, metric)
+    assert result.metrics is not None
+    truth = [holdout[row % len(holdout)] for row in ds.test_features["row"]]
+    said = json.loads(result.artifacts[codegen.ANSWERS_JSON])
+    expected = {"accuracy": accuracy_score(truth, said)}
+    for score in (f1_score, precision_score, recall_score):
+        name = score.__name__.removesuffix("_score")
+        if len(holdout) == 2:
+            one = holdout[1]
+            expected[f"{name} of {one}"] = score(
+                [t == one for t in truth], [a == one for a in said]
+            )
+        else:
+            expected[f"{name}_macro"] = score(
+                truth, said, labels=holdout, average="macro", zero_division=0
+            )
+    assert result.metrics.values == pytest.approx(expected)
+
+    main = result.metrics.primary
+    model = joblib.load(ModelTarget(ds, metric=main).save_model({}, tmp_path / "model.joblib"))
+    probabilities = pd.DataFrame(model.predict_proba(ds.test_features))
+    coded = codegen.score_predictions(
+        ds,
+        "\n".join(said).encode(),
+        metric=main,
+        experiment_id="e",
+        probabilities_csv=probabilities.to_csv(index=False, header=False).encode(),
+    )
+    assert coded.metrics is not None, coded.error
+    assert coded.metrics.values == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("average", [None, "macro", "weighted"])
+def test_a_script_is_scored_under_the_names_the_baseline_has(
+    tmp_path: Path, average: str | None
+) -> None:
+    """The same answers get the same scores under the same names, so the run's table has one
+    column for each."""
+    ds = _split(tmp_path, ["no", "yes"], ["no", "yes"])
+    metric = full_name("f1", ds.test_target, average)
+    target = ModelTarget(ds, metric=metric, average=average)
+    base = target.baseline()
+    assert base.metrics is not None
+    said = json.loads(base.artifacts[codegen.ANSWERS_JSON])
+    code = f"def train_and_predict(X_train, y_train, X_holdout):\n    return {said}\n"
+
+    coded = _run_code(target, code)
+
+    assert coded.metrics is not None, coded.error
+    # The script writes no probabilities, so it has none of the scores that need them.
+    of_labels = {
+        name: value
+        for name, value in base.metrics.values.items()
+        if split_name(name)[0] not in PROBA_METRICS
+    }
+    assert len(of_labels) == 4
+    assert (coded.metrics.primary, coded.metrics.values) == (metric, of_labels)
+
+
+@pytest.mark.parametrize(
+    ("labels", "metric"),
+    [
+        (["0", "1"], "f1 of 1"),
+        (["False", "True"], "accuracy"),
+        (["ironic", "not ironic"], "f1 of ironic"),
+        (["1.5", "2.25", "7.0"], "rmse"),
+    ],
+)
+def test_the_baseline_keeps_its_answers(tmp_path: Path, labels: list[str], metric: str) -> None:
+    """And a try that names a model does: one for each holdout row, in their order."""
+    ds = _split(tmp_path, labels, labels)
+    target = ModelTarget(ds, metric=metric)
+    shallow = {"params": {"max_depth": 2, "max_iter": 3}}
+    tried = target.run(Candidate(description="d", changes=shallow, rationale="r"))
+    for result, spec in ((target.baseline(), {}), (tried, shallow)):
+        model = joblib.load(target.save_model(spec, tmp_path / "model.joblib"))
+        answers = model.predict(ds.test_features).tolist()
+        assert result.artifacts == {codegen.ANSWERS_JSON: json.dumps(answers)}

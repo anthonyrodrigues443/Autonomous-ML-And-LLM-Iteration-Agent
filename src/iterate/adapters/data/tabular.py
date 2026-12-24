@@ -17,6 +17,7 @@ import hashlib
 import logging
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any
 
 import pandas as pd
 from sklearn.model_selection import train_test_split
@@ -25,6 +26,10 @@ DEFAULT_TEST_SIZE = 0.2
 DEFAULT_SEED = 42
 # Above this many distinct target values, a numeric target is treated as regression.
 _MAX_CLASSES_FOR_STRATIFY = 20
+# Above this share of rows carrying their own distinct answer, the column is one-off
+# text rather than a set of categories — 48 unique summaries in 60 rows is not a
+# 48-class problem, and a count alone cannot tell the two apart.
+_MOSTLY_UNIQUE = 0.5
 
 LABELS_AS = {"classes": "classification", "numbers": "regression"}
 
@@ -60,6 +65,12 @@ class TabularDataset:
     def n_test(self) -> int:
         return len(self.test_features)
 
+    @property
+    def same_labels(self) -> bool:
+        """Whether both sides hold the same labels. Where they do not, a column of
+        probabilities has no label to be read by."""
+        return set(self.train_target.unique()) == set(self.test_target.unique())
+
 
 def _content_hash(frame: pd.DataFrame) -> str:
     """A stable content fingerprint of a dataframe — lightweight data versioning."""
@@ -87,6 +98,13 @@ def looks_like_classification(target: pd.Series) -> bool:
     if bool((numbers % 1 != 0).any()):
         return False
     return bool(numbers.nunique() <= _MAX_CLASSES_FOR_STRATIFY)
+
+
+def mostly_unique(target: pd.Series) -> bool:
+    """Whether most rows have an answer of their own, as free text does. The RATIO decides
+    this, not the count: 150 intents across 2,400 rows are a closed set, just a big one."""
+    values = target.dropna()
+    return bool(values.nunique() / max(1, len(values)) > _MOSTLY_UNIQUE)
 
 
 def describe_target(target: pd.Series) -> str:
@@ -180,8 +198,16 @@ def split_frame(
     feature_frame = frame[features]
     target_col = frame[target]
     resolved = _resolve_task(target_col, task, labels_as)
+    if resolved == "classification":
+        _refuse_mixed(target_col)
 
     stratify_on = target_col if (stratify and resolved == "classification") else None
+    if stratify_on is not None and mostly_unique(target_col):
+        # scikit-learn refuses it too, and its message lists every one of the answers.
+        raise ValueError(
+            f"almost every row of {target!r} has an answer of its own, so no split has the same "
+            "ones on both sides; split the rows yourself and pass --train and --holdout"
+        )
     train_feat, test_feat, train_tgt, test_tgt = train_test_split(
         feature_frame,
         target_col,
@@ -203,6 +229,48 @@ def split_frame(
         task=resolved,
         labels_as=labels_as,
     )
+
+
+def _refuse_mixed(labels: pd.Series) -> None:
+    """pandas reads a big file in pieces, and one stray word leaves numbers in one piece
+    and text in the next. Such labels cannot be sorted, or matched to an answer."""
+    values = labels.dropna().unique()
+    texts = [v for v in values if isinstance(v, str)]
+    if texts and len(texts) < len(values):
+        number = next(v for v in values if not isinstance(v, str))
+        # The word itself, and not a number that was read as text beside it.
+        word = next((v for v in texts if _number(v) is None), texts[0])
+        # Where almost every row has a label of its own, one is a holdout answer.
+        such = "" if mostly_unique(labels) else f", such as {number} and {word!r}"
+        raise ValueError(
+            f"some labels of {str(labels.name)!r} are numbers and some are text{such}; "
+            "write them all one way"
+        )
+
+
+def _number(label: Any) -> float | None:
+    """The number a label stands for, true and false included, or None for a word."""
+    text = str(label).strip().lower()
+    try:
+        return float({"true": "1", "false": "0"}.get(text, text))
+    except ValueError:
+        return None
+
+
+def _in_one_type(train: pd.Series, holdout: pd.Series) -> tuple[pd.Series, pd.Series]:
+    """Both sides' labels in one type. Two files can write one label as 1 and 1.0, as 1
+    and True, or as 1.0 and "1" where only one of them also holds a word, and a name or a
+    count reads the text. The training rows' way of writing it is kept."""
+    numeric = [pd.api.types.is_numeric_dtype(side) for side in (train, holdout)]
+    if train.dtype == holdout.dtype or not any(numeric):
+        return train, holdout
+    if not all(numeric):
+        written = {_number(v): str(v) for v in train.unique()}
+        written.pop(None, None)
+        as_train = {v: written.get(_number(v), str(v)) for v in holdout.unique()}
+        return train.astype(str), holdout.map(as_train)
+    cast = holdout.astype(train.dtype)
+    return train, cast if bool((cast == holdout).all()) else holdout
 
 
 def dataset_from_frames(
@@ -249,21 +317,27 @@ def dataset_from_frames(
     resolved = _resolve_task(train[target], task, labels_as)
     if labels_as is not None:
         task_for_labels(holdout[target], labels_as)
+    train_target, test_target = train[target], holdout[target]
     if resolved == "classification":
-        unseen = set(holdout[target].dropna().unique()) - set(train[target].dropna().unique())
+        for side in (train_target, test_target):
+            _refuse_mixed(side)
+        train_target, test_target = _in_one_type(train_target, test_target)
+        unseen = set(test_target.unique()) - set(train_target.unique())
         if unseen:
+            # Where every row has an answer of its own, a class is a holdout answer.
+            named = [] if mostly_unique(train_target) else sorted(str(v) for v in unseen)[:5]
             log.warning(
-                "holdout has %d class(es) absent from train: %s",
+                "holdout has %d class(es) absent from train%s",
                 len(unseen),
-                sorted(str(v) for v in unseen)[:5],
+                f": {named}" if named else "",
             )
 
     n_train, n_test = len(train), len(holdout)
     return TabularDataset(
         train_features=train[features],
-        train_target=train[target],
+        train_target=train_target,
         test_features=holdout[features],
-        test_target=holdout[target],
+        test_target=test_target,
         target=target,
         features=features,
         seed=seed,

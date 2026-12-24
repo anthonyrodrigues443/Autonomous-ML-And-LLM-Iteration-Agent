@@ -146,7 +146,7 @@ def test_the_better_model_on_the_base_sample_is_chosen_and_named_with_the_runner
     assert "screen of ollama gemma4:12b on the first 24 records: 23 calls, free" in text
     assert "screen of ollama qwen3:14b on the first 24 records: 23 calls, free" in text
     assert (
-        "screen, f1 on the 24 records every model answered: ollama gemma4:12b 1.0000; ollama qwen3:14b"
+        "screen, f1 of toxic on the 24 records every model answered: ollama gemma4:12b 1.0000; ollama qwen3:14b"
         in text
     )
     assert (
@@ -219,7 +219,7 @@ def test_the_top_2_are_checked_on_the_rows_past_the_base_sample_and_win_on_both_
     )
     assert "screen of ollama gemma4:12b on 20 more records: 20 calls, free" in text
     assert (
-        "top-2 check, f1 over both chunks on the 120 records both answered: ollama qwen3:14b"
+        "top-2 check, f1 of toxic over both chunks on the 120 records both answered: ollama qwen3:14b"
     ) in text
     assert "chosen: ollama qwen3:14b" in text
     assert "and 1.0000 over both chunks" not in text.split("chosen:")[1].split(";")[0]
@@ -329,7 +329,7 @@ def test_the_end_lines_and_prompts_yaml_carry_the_leaderboard(
     spend = _spend(tmp_path)
     assert spend["deepseek-v4-pro"][0] == spend["deepseek-flash"][0] == 24
     assert (
-        "model screen, f1 on the 24 of the first 24 training records every model answered:"
+        "model screen, f1 of toxic on the 24 of the first 24 training records every model answered:"
     ) in text
     # The leaderboard names what the screen spent, the probe apart.
     assert (
@@ -1079,7 +1079,7 @@ def test_a_head_to_head_that_decides_the_choice_is_said_with_no_check_rows(
     _screened(result, tmp_path)
     assert built["model"] == "qwen3:14b"
     found = re.search(
-        r"top 2 head to head, f1 on the 24 records both answered: ollama qwen3:14b "
+        r"top 2 head to head, f1 of toxic on the 24 records both answered: ollama qwen3:14b "
         r"([0-9.]+), ollama gemma4:12b ([0-9.]+)",
         text,
     )
@@ -1123,7 +1123,7 @@ def test_money_out_still_checks_the_top_2_when_both_are_free(
     _screened(result, tmp_path)
     assert gemma.calls == qwen.calls == 120
     assert "the tuning budget ran out during the screen" in text
-    assert "top-2 check, f1 over both chunks on the 120 records both answered" in text
+    assert "top-2 check, f1 of toxic over both chunks on the 120 records both answered" in text
     assert (
         "chosen: ollama gemma4:12b, 1.0000 on the first 100 records and 1.0000 over both chunks"
     ) in text
@@ -1195,7 +1195,7 @@ def test_the_notice_holds_when_one_of_the_top_2_is_left_out_on_its_check_rows(
         "the top 2, ranks first"
     ) in text
     assert (
-        "screen, f1 on the 100 records every model answered: ollama qwen3:14b 0.9706; "
+        "screen, f1 of toxic on the 100 records every model answered: ollama qwen3:14b 0.9706; "
         "deepseek deepseek-flash 0.9552"
     ) in text
     assert built["model"] == "qwen3:14b"
@@ -1425,7 +1425,7 @@ def test_a_typed_stop_in_the_loop_still_shows_the_leaderboard(
         on_loop=typed_stop,
     )
     assert "stopped — everything already saved is under .iterate/" in text
-    assert "model screen, f1 on the 24 of the first 24 training records" in text
+    assert "model screen, f1 of toxic on the 24 of the first 24 training records" in text
 
 
 def test_the_rule_says_which_of_the_top_2_were_left_out_on_the_check_rows() -> None:

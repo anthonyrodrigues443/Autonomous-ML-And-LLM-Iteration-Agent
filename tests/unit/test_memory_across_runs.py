@@ -408,6 +408,23 @@ def test_an_earlier_prompt_runs_best_is_the_pass_its_loop_kept_on_the_records_bo
     assert "best f1 0.7000 on that run's data, by 'A: define the hard case'" in index
 
 
+def test_an_earlier_prompt_runs_best_is_never_a_session_that_submitted_no_prompt(
+    memory: Memory,
+) -> None:
+    """The fallback's score is the baseline's own or the most common answer's, above the
+    baseline only by which records got a reply."""
+    name = "prompt ollama/gemma4:12b"
+    fallback = _experiment("broke off", 0.70, target=name)
+    fallback.candidate.changes["cells"] = [{"code": "submit(BASE)", "source": "fallback"}]
+    fallback.result.artifacts["prompt.json"] = "{}"  # type: ignore[union-attr]
+    _earlier(memory, [fallback], name=name)
+    now = memory.start_run(name, _scored(0.5))
+
+    index = earlier_runs_index(memory.earlier_runs(name, now), None, name)
+
+    assert "nothing beat its baseline, f1 0.5000 on that run's data" in index
+
+
 def test_the_supervisor_gets_the_index_when_the_db_holds_earlier_runs(memory: Memory) -> None:
     earlier = _earlier(memory, [_experiment("class weights", 0.81)], record=_record())
     llm = _LLM(_plan(BASELINE, "baseline"))

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Protocol
 
+from iterate.core.scoring import equals
 from iterate.prompts import PROMPTS
 from iterate.schemas.experiment import Candidate
 from iterate.schemas.llm import Message, ToolSpec
@@ -239,7 +240,7 @@ def _format_history(history: list[Experiment], metric: str) -> list[str]:
         if result is None:
             outcome = "not run"
         elif result.succeeded and result.metrics is not None:
-            outcome = f"{metric}={result.metrics.primary_value:.4f}"
+            outcome = equals(metric, result.metrics.primary_value)
         else:
             outcome = f"FAILED ({result.error})"
         lines.append(f"- {exp.candidate.changes} -> {outcome}")

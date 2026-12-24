@@ -11,6 +11,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from iterate.core.codegen import components_used, validate_train_and_predict
+from iterate.core.scoring import equals
 from iterate.prompts import PROMPTS
 from iterate.schemas.experiment import Candidate
 from iterate.schemas.llm import Message, ToolSpec
@@ -210,7 +211,7 @@ def _format_history(history: list[Experiment], metric: str) -> list[str]:
             lines.append(f"- {desc}{used} -> not run")
             continue
         if result.succeeded and result.metrics is not None:
-            lines.append(f"- {desc}{used} -> {metric}={result.metrics.primary_value:.4f}")
+            lines.append(f"- {desc}{used} -> {equals(metric, result.metrics.primary_value)}")
         else:
             summary = (result.error or "").splitlines()[0] if result.error else "failed"
             lines.append(f"- {desc}{used} -> FAILED: {summary}")

@@ -6,11 +6,12 @@ identically. Sqlite-specific tests verify on-disk persistence + roundtrip.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 import time
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -294,3 +295,148 @@ def test_a_hard_stop_gives_up_on_a_db_another_connection_holds(tmp_path: Path) -
 
     assert time.monotonic() - started < 5.0
     assert _end(db, run_id) == (None, None)
+
+
+# ─── A database an earlier release wrote ─────────────────────────────────
+
+
+_SCHEMA_0_7_1 = """
+CREATE TABLE runs (
+    id              TEXT PRIMARY KEY,
+    target_name     TEXT NOT NULL,
+    baseline_json   TEXT NOT NULL,
+    started_at      TEXT NOT NULL,
+    finished_at     TEXT,
+    stopped_because TEXT
+);
+CREATE TABLE experiments (
+    id              TEXT PRIMARY KEY,
+    run_id          TEXT NOT NULL,
+    target_name     TEXT NOT NULL,
+    experiment_json TEXT NOT NULL,
+    created_at      TEXT NOT NULL,
+    FOREIGN KEY (run_id) REFERENCES runs(id)
+);
+CREATE INDEX idx_experiments_target ON experiments(target_name, created_at);
+CREATE TABLE proposer_failures (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id          TEXT NOT NULL,
+    target_name     TEXT NOT NULL,
+    iteration       INTEGER NOT NULL,
+    current_model   TEXT NOT NULL,
+    error           TEXT NOT NULL,
+    created_at      TEXT NOT NULL,
+    FOREIGN KEY (run_id) REFERENCES runs(id)
+);
+CREATE INDEX idx_proposer_failures_target
+    ON proposer_failures(target_name, created_at);
+CREATE TABLE run_records (
+    run_id          TEXT PRIMARY KEY,
+    record_json     TEXT NOT NULL,
+    FOREIGN KEY (run_id) REFERENCES runs(id)
+);
+"""
+
+
+def _written_by_0_7_1(db: Path, baseline: dict[str, float], tried: dict[str, float]) -> None:
+    """One table run of one try, as 0.7.1 left it on disk."""
+    when = "2026-12-21T09:15:02.927242"
+
+    def scored(name: str, values: dict[str, float]) -> dict[str, Any]:
+        metrics = {"values": values, "primary": "f1", "direction": "maximize", "n_samples": 1409}
+        return {
+            "experiment_id": name,
+            "metrics": metrics,
+            "failure_cases": [],
+            "artifacts": {},
+            "logs": None,
+            "duration_seconds": None,
+            "cost_usd": None,
+            "error": None,
+            "created_at": f"{when}Z",
+        }
+
+    experiment = {
+        "id": "4635404d",
+        "candidate": {
+            "id": "cfdf0efc",
+            "description": "Balanced Weights for Imbalance",
+            "changes": {"code": "fit()"},
+            "rationale": "r",
+            "source": "proposer",
+            "citations": [],
+            "expected_improvement": None,
+            "created_at": f"{when}Z",
+        },
+        "target": "tabular-model",
+        "hypothesis": "h",
+        "status": "completed",
+        "iteration": 1,
+        "result": scored("exp-1", tried),
+        "digest": None,
+        "parent_id": None,
+        "created_at": f"{when}Z",
+        "started_at": None,
+        "finished_at": None,
+    }
+    record = {
+        "data_file": "churn.csv",
+        "fingerprint": "9f2c",
+        "columns": ["tenure"],
+        "target": "Churn",
+        "task": "classification",
+        "metric": "f1",
+        "direction": "maximize",
+        "rows": 5634,
+        "holdout_rows": 1409,
+    }
+    at = f"{when}+00:00"
+    base = json.dumps(scored("baseline", baseline))
+    conn = sqlite3.connect(db)
+    conn.executescript(_SCHEMA_0_7_1)
+    conn.execute(
+        "INSERT INTO runs VALUES (?, ?, ?, ?, ?, ?)",
+        ("1f68d382", "tabular-model", base, at, at, "max_iterations"),
+    )
+    conn.execute(
+        "INSERT INTO experiments VALUES (?, ?, ?, ?, ?)",
+        ("4635404d", "1f68d382", "tabular-model", json.dumps(experiment), at),
+    )
+    conn.execute("INSERT INTO run_records VALUES (?, ?)", ("1f68d382", json.dumps(record)))
+    conn.commit()
+    conn.close()
+
+
+def _dump(db: Path) -> list[str]:
+    conn = sqlite3.connect(db)
+    try:
+        return list(conn.iterdump())
+    finally:
+        conn.close()
+
+
+def test_a_0_7_1_database_opens_and_keeps_its_names(tmp_path: Path) -> None:
+    db = tmp_path / "memory.db"
+    baseline = {"accuracy": 0.7935, "precision": 0.6388, "recall": 0.5107, "f1": 0.5676}
+    tried = {"accuracy": 0.7559, "precision": 0.5286, "recall": 0.7406, "f1": 0.6169}
+    _written_by_0_7_1(db, baseline, tried)
+    written = _dump(db)
+
+    memory = SqliteMemory(db)
+    (experiment,) = memory.history("tabular-model")
+    (run,) = memory.earlier_runs("tabular-model")
+    assert _dump(db) == written
+
+    assert run.experiments == (experiment,)
+    assert run.record is not None
+    assert (run.record.metric, run.record.task) == ("f1", "classification")
+    assert experiment.result is not None
+    for stored, values in ((run.baseline, baseline), (experiment.result, tried)):
+        assert stored.metrics is not None
+        assert (stored.metrics.primary, stored.metrics.values) == ("f1", values)
+        # What the scores of a label would be worked out from.
+        assert stored.artifacts == {}
+
+    now = Metrics(values={"f1 of 1": 0.6}, primary="f1 of 1", direction="maximize")
+    new = memory.start_run("tabular-model", ExperimentResult(experiment_id="b", metrics=now))
+    assert memory.earlier_runs("tabular-model", exclude=new) == [run]

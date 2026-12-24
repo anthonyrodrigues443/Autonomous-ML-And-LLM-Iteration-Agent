@@ -154,7 +154,8 @@ def judged_as_itself(metric: str) -> bool:
     reads the same on each; a loss has no top to measure a distance from."""
     from iterate.core import scoring
 
-    return metric in scoring.CLASSIFICATION_METRICS and scoring.direction(metric) == "maximize"
+    name = scoring.split_name(metric)[0]
+    return name in scoring.CLASSIFICATION_METRICS and scoring.direction(name) == "maximize"
 
 
 def judge(
@@ -190,7 +191,8 @@ def judge(
     # on its class and on the rest of the holdout.
     if judged == "accuracy" and 0 < holdout < SMALL_HOLDOUT:
         notes.append(f"one image of {holdout:,} is {1 / holdout:.4f}")
-    words = f"{judged} {q:.{places}f} on the CPU, {_compared(drop, places)} fp32's {f:.{places}f}"
+    name = f"{judged} =" if " " in judged else judged
+    words = f"{name} {q:.{places}f} on the CPU, {_compared(drop, places)} fp32's {f:.{places}f}"
     if notes:
         words += f" ({'; '.join(notes)})"
     if not kept:

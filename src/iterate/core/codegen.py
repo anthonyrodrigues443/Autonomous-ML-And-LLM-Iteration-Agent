@@ -8,19 +8,28 @@ labels. A code candidate is a `Candidate` whose ``changes`` carries ``"code"``.
 from __future__ import annotations
 
 import ast
+import contextlib
 import csv
 import io
 import json
+import math
 import re
 import sys
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from iterate.core.scoring import direction, requires_proba, score, task_for_metric
+from iterate.core.scoring import (
+    direction,
+    named,
+    pass_average,
+    requires_proba,
+    score,
+    task_for_metric,
+)
 from iterate.schemas.experiment import ExperimentResult, Metrics
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
 
     import pandas as pd
 
@@ -1412,6 +1421,17 @@ def kernel_train_frame(dataset: TabularDataset) -> pd.DataFrame:
     return pd.read_csv(io.BytesIO(_train_csv(dataset)))
 
 
+def session_labels(train_csv: bytes, target: str) -> list[Any]:
+    """The labels as a session reads them from train.csv: numbers again, where a word in
+    the holdout made the host hold them as text."""
+    import pandas as pd
+
+    labels: list[Any] = (
+        pd.read_csv(io.BytesIO(train_csv), usecols=[target])[target].unique().tolist()
+    )
+    return labels
+
+
 def kernel_holdout_frame(dataset: TabularDataset) -> pd.DataFrame:
     """The holdout's features as a session reads holdout.csv: what a host pass renders
     them from, so a later submit at the same pair, and a delivered Run All, find its
@@ -1439,13 +1459,17 @@ def task_for_metric_safe(dataset: TabularDataset) -> str:
     return dataset.task
 
 
-def parse_probabilities(probabilities_csv: bytes | None, *, expected: int) -> list[list[float]]:
+def parse_probabilities(
+    probabilities_csv: bytes | None, *, expected: int, labels: int | None = None
+) -> list[list[float]]:
     """Parse `probabilities.csv` into rows of floats. Raises ValueError with a
     reason the agent can act on.
 
     One value per line for binary (the positive class), or one comma-separated
     value per class for multiclass. Shape agreement with the label set is checked
-    downstream by `core.scoring`, which owns what each shape means.
+    downstream by `core.scoring`, which owns what each shape means. ``labels``, how
+    many the training rows hold, refuses any other shape here, while a session can
+    still mend it.
     """
     # `is None` rather than falsy: a zero-byte file exists and "was not found" would
     # send the agent looking for a write bug it doesn't have.
@@ -1471,6 +1495,12 @@ def parse_probabilities(probabilities_csv: bytes | None, *, expected: int) -> li
     widths = {len(row) for row in rows}
     if len(widths) != 1:
         raise ValueError(f"{PROBABILITIES_CSV} rows have inconsistent widths: {sorted(widths)}")
+    width = len(rows[0])
+    if labels is not None and width != labels and not (width == 1 and labels <= 2):
+        raise ValueError(
+            f"{PROBABILITIES_CSV} has {width} value(s) a line and the target has {labels} labels; "
+            "write predict_proba whole, one value per label on every line"
+        )
     return rows
 
 
@@ -1502,11 +1532,12 @@ def score_predictions(
     probabilities_csv: bytes | None = None,
     average: str | None = None,
     open_vocabulary: bool = False,
+    also: Sequence[str] = (),
 ) -> ExperimentResult:
     """Score a script's predictions against the held-back holdout labels.
 
-    `open_vocabulary` (the prompt path) makes an answer outside the target's values
-    count as wrong instead of becoming a new class. A missing or malformed
+    `open_vocabulary` (the prompt path) takes an answer outside the target's values as
+    a wrong one, where a table or a picture run refuses the file. A missing or malformed
     predictions file is a captured failure, never an exception. A bad probability
     file sinks the experiment only when the primary metric needs probabilities.
     """
@@ -1524,6 +1555,8 @@ def score_predictions(
     kept: list[int] | None = None
     if open_vocabulary:
         from iterate.core.prompt_runtime import NO_REPLY, UNPARSEABLE
+
+        average = pass_average(average, metric, truth)
 
         # A record the provider never answered is left out of the score, and kept in
         # order so another pass can be compared on the records both got an answer for.
@@ -1548,7 +1581,7 @@ def score_predictions(
 
     needs_proba = requires_proba(metric)
     y_proba: list[list[float]] | list[float] | None = None
-    if probabilities_csv is not None or needs_proba:
+    if needs_proba or (probabilities_csv is not None and dataset.same_labels):
         try:
             rows = parse_probabilities(probabilities_csv, expected=expected)
             if kept is not None:
@@ -1566,17 +1599,18 @@ def score_predictions(
     try:
         task = task_for_metric(metric)
         if open_vocabulary:
-            y_true, y_pred = _as_the_host_scores(preds, truth, dataset, task=task)
+            y_true, y_pred = as_the_host_scores(preds, truth, dataset, task=task)
         else:
             y_true = truth.to_numpy()
-            y_pred = _coerce(preds, target=truth, task=task)
+            y_pred = read_predictions(preds, dataset.train_target, task=task)
+            artifacts[ANSWERS_JSON] = json.dumps(y_pred)
         values = score(
             task,
             y_true,
             y_pred,
             y_proba=y_proba,
             average=average,
-            include=(metric,),
+            include=(metric, *also),
             open_vocabulary=open_vocabulary,
         )
     except Exception as exc:
@@ -1588,7 +1622,7 @@ def score_predictions(
                     y_true,
                     y_pred,
                     average=average,
-                    include=(metric,),
+                    include=(metric, *also),
                     open_vocabulary=open_vocabulary,
                 )
             except Exception:
@@ -1599,8 +1633,11 @@ def score_predictions(
             return _failed(
                 experiment_id, f"could not score predictions ({type(exc).__name__}: {exc})"
             )
+    from iterate.core.setup import is_free_text
+
+    free_text = open_vocabulary and is_free_text(dataset)
     metrics = Metrics(
-        values=values,
+        values=named(values, metric, y_true, average, free_text=free_text),
         primary=metric,
         direction=direction(metric),
         n_samples=len(preds),
@@ -1608,7 +1645,7 @@ def score_predictions(
     return ExperimentResult(experiment_id=experiment_id, metrics=metrics, artifacts=artifacts)
 
 
-def _as_the_host_scores(
+def as_the_host_scores(
     preds: list[str], truth: Any, dataset: TabularDataset, *, task: str
 ) -> tuple[Any, list[Any]]:
     """A prompt's answers scored as the host scores them: an unusable one is a wrong
@@ -1627,21 +1664,68 @@ def _as_the_host_scores(
     return truth.astype(str).to_numpy(), list(preds)
 
 
-def _coerce(preds: list[str], *, target: object, task: str) -> list[int | float | str]:
-    """Coerce string predictions to the holdout target's own type, so labels line
-    up (e.g. int 0/1 vs string "0"/"1" would otherwise be a 'mixed types' error).
-    A number to predict stays a float whatever the column's dtype. A text label stays
-    as read, spaces at either end included, as the model that wrote it holds it."""
-    if task == "regression":
-        return [float(p) for p in preds]
-    kind = getattr(getattr(target, "dtype", None), "kind", "O")
-    if kind in "iu":  # integer labels (the common 0/1 classification target)
-        return [int(float(p)) for p in preds]
-    if kind == "b":
-        return [bool(int(float(p))) for p in preds]
-    if kind == "f":  # continuous (regression) or float labels
-        return [float(p) for p in preds]
-    return list(preds)  # string / categorical labels
+class PredictionsError(ValueError):
+    """A line of predictions.csv that is no answer; the message says what to write."""
+
+
+def read_predictions(preds: list[str], train: Any, *, task: str) -> list[Any]:
+    """The lines of predictions.csv in the training column's own type: one of its
+    labels, or a finite number. A line that is neither raises, because the nearest
+    label would be scored as an answer the model never gave."""
+    labels = [] if task == "regression" else train.unique().tolist()
+    as_text = {str(v): v for v in labels}
+    # True == 1 == 1.0, so a line may write a number or a true/false label any of these ways.
+    as_number = {v: v for v in labels if isinstance(v, int | float)}
+
+    def read(line: str) -> Any:
+        if line in as_text:
+            return as_text[line]
+        text = line.strip().lower()
+        try:
+            number = float({"true": "1", "false": "0"}.get(text, text) if labels else text)
+        except ValueError:
+            return None
+        if labels:
+            return as_number.get(number)
+        return number if math.isfinite(number) else None
+
+    out = [read(line) for line in preds]
+    bad = [i for i, value in enumerate(out) if value is None]
+    if bad:
+        raise PredictionsError(_unread(preds, bad, sorted(as_text), name=train.name))
+    return out
+
+
+def _unread(preds: list[str], bad: list[int], labels: list[str], *, name: Any) -> str:
+    first = preds[bad[0]]
+    where = f"line {bad[0] + 1} is {repr(first[:40]) if first.strip() else 'empty'}"
+    if not labels:
+        return (
+            f"{len(bad):,} of {len(preds):,} lines in predictions.csv are not a number: "
+            f"{where}. Every line must be one number"
+        )
+    # A space at an end, or a comma, can be seen only between quotes.
+    quoted = first.strip() in labels or any(v != v.strip() or "," in v for v in labels)
+    known = ", ".join(map(repr if quoted else str, labels[:10]))
+    if len(labels) > 10:
+        known += f" and {len(labels) - 10} more"
+    with contextlib.suppress(ValueError):
+        if 0 < float(first) < 1:
+            return (
+                f"predictions.csv holds probabilities, not labels: line {bad[0] + 1} is "
+                f"{first.strip()}. Write the label itself on every line, one of {known}, as "
+                "model.predict gives it; probabilities go in probabilities.csv"
+            )
+    return (
+        f"{len(bad):,} of {len(preds):,} lines in predictions.csv are not a label of "
+        f"{str(name)!r}: {where}. Every line must be one of {known}"
+    )
+
+
+def rejected(result: ExperimentResult, reason: str) -> ExperimentResult:
+    """A scored try thrown out: no scores, and none of the answers they were read from."""
+    kept = {name: text for name, text in result.artifacts.items() if name != ANSWERS_JSON}
+    return result.model_copy(update={"error": reason, "metrics": None, "artifacts": kept})
 
 
 def _failed(experiment_id: str, reason: str) -> ExperimentResult:
@@ -1670,6 +1754,7 @@ __all__ = [
     "package_for_import",
     "parse_probabilities",
     "prediction_rows",
+    "rejected",
     "required_imports",
     "runs_installer",
     "score_predictions",

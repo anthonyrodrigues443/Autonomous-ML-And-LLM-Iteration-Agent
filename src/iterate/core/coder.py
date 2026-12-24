@@ -19,7 +19,16 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from iterate.core import codegen
-from iterate.core.scoring import direction, metric_guidance, requires_proba, task_for_metric
+from iterate.core.scoring import (
+    PICTURE_NUMBER_EXTRAS,
+    direction,
+    equals,
+    metric_guidance,
+    own_call,
+    requires_proba,
+    split_name,
+    task_for_metric,
+)
 from iterate.prompts import PROMPTS
 from iterate.schemas.experiment import ExperimentResult
 from iterate.schemas.llm import Message, ToolSpec
@@ -169,7 +178,9 @@ def _missing_module(error: str | None) -> str | None:
     return match.group(1) if match else None
 
 
-def _validate_predictions(preds: bytes | None, n_test: int) -> str | None:
+def _validate_predictions(
+    preds: bytes | None, n_test: int, *, train: Any = None, task: str = "classification"
+) -> str | None:
     """Why a `finish` should be rejected, or None if predictions are valid. Same
     front-half checks as scoring, run at finish time so we don't end empty-handed."""
     if not preds:
@@ -193,6 +204,11 @@ def _validate_predictions(preds: bytes | None, n_test: int) -> str | None:
             "each line must be ONE value, but the file has an index column "
             "(lines look like '0,1'); rewrite with .to_csv(..., index=False, header=False)"
         )
+    if train is not None:
+        try:
+            codegen.read_predictions(lines, train, task=task)
+        except codegen.PredictionsError as exc:
+            return str(exc)
     return None
 
 
@@ -205,16 +221,20 @@ def _proba_requirement(metric: str) -> str:
     """
     if not requires_proba(metric):
         return ""
+    label = split_name(metric)[1]
+    whose = f"probability of '{label}'" if label else "positive-class probability"
     return (
         f"\n    6. '{metric}' is scored from PROBABILITIES, not labels. As well as "
         f"'{codegen.PREDICTIONS_CSV}', write predict_proba output to "
         f"'{codegen.PROBABILITIES_CSV}' in the same X_holdout order: for two classes "
-        "one positive-class probability per line, for more one comma-separated value "
+        f"one {whose} per line, for more one comma-separated value "
         "per class per line, no header, no index. finish is rejected without it."
     )
 
 
-def _validate_probabilities(probs: bytes | None, n_test: int) -> str | None:
+def _validate_probabilities(
+    probs: bytes | None, n_test: int, labels: int | None = None
+) -> str | None:
     """Why a `finish` should be rejected for want of probabilities, or None if they
     are valid. Only consulted when the primary metric needs them.
 
@@ -223,7 +243,7 @@ def _validate_probabilities(probs: bytes | None, n_test: int) -> str | None:
     that guard already caught the worst failure of the v0.2 live runs.
     """
     try:
-        codegen.parse_probabilities(probs, expected=n_test)
+        codegen.parse_probabilities(probs, expected=n_test, labels=labels)
     except ValueError as exc:
         return str(exc)
     return None
@@ -330,6 +350,7 @@ class CodingAgent:
         # kernel's folder before the loop knows whether the try won.
         self._keep_model = keep_model
         self._watched: set[str] = set()
+        self._train: Any = None
 
     def _nudge(self, key: str) -> str:
         """The family's own wording for a nudge where it has one. The tabular nudges
@@ -375,6 +396,7 @@ class CodingAgent:
             inputs.update(self._extra_inputs)
         if starting_files:
             inputs.update(starting_files)
+        self._train = dataset.train_target
         if self._keep_model is not None:
             self._keep_model.unlink(missing_ok=True)
         self._kernel.start(inputs)
@@ -393,6 +415,7 @@ class CodingAgent:
                 starting_score=starting_score,
                 family=self._family,
                 starting_recipe=starting_recipe,
+                labels=codegen.session_labels(inputs[codegen.TRAIN_CSV], dataset.target),
             )
             self._drive(
                 messages,
@@ -452,15 +475,12 @@ class CodingAgent:
                 probabilities_csv=probs,
                 average=self._average,
                 open_vocabulary=self._family == "prompt",
+                also=PICTURE_NUMBER_EXTRAS if self._family == "vision" else (),
             )
             # The live path reads outputs here, not through `score_code_job`, so
             # the submitted prompt must be picked up here or it never reaches the
             # experiment record.
             if (submitted := self._kernel.read_output(codegen.PROMPT_JSON)) is not None:
-                artifacts = {
-                    **result.artifacts,
-                    codegen.PROMPT_JSON: submitted.decode(errors="replace"),
-                }
                 if swapped := codegen.submission_was_swapped(
                     submitted, preds, expected=dataset.n_test
                 ) or codegen.unreported_no_reply(submitted, preds, expected=dataset.n_test):
@@ -468,12 +488,16 @@ class CodingAgent:
                     # they did not come from the model under test. Verifiable, so a
                     # hard rejection rather than a Critic flag.
                     log.warning("coder[%s]: %s", experiment_id, swapped)
-                    result = result.model_copy(update={"error": swapped, "metrics": None})
+                    result = codegen.rejected(result, swapped)
+                artifacts = {
+                    **result.artifacts,
+                    codegen.PROMPT_JSON: submitted.decode(errors="replace"),
+                }
                 result = result.model_copy(update={"artifacts": artifacts})
             elif self._family == "prompt" and (
                 unreported := codegen.unreported_no_reply(None, preds, expected=dataset.n_test)
             ):
-                result = result.model_copy(update={"error": unreported, "metrics": None})
+                result = codegen.rejected(result, unreported)
             if (
                 self._family == "prompt"
                 and (board := self._kernel.read_output(codegen.BOARD_JSONL)) is not None
@@ -509,10 +533,19 @@ class CodingAgent:
                 self._controller.live_cells = None
             self._kernel.close()
 
+    def _refused(self, preds: bytes | None, n_test: int) -> str | None:
+        """Why these predictions cannot be scored, or None. A prompt session's answers are
+        written by the harness, unusable ones included, so only their count is checked."""
+        train = None if self._family == "prompt" else self._train
+        return _validate_predictions(preds, n_test, train=train, task=task_for_metric(self._metric))
+
     def _unusable(self, preds: bytes | None, probs: bytes | None, n_test: int) -> bool:
-        return _validate_predictions(preds, n_test) is not None or (
-            requires_proba(self._metric) and _validate_probabilities(probs, n_test) is not None
+        return self._refused(preds, n_test) is not None or (
+            requires_proba(self._metric) and self._no_probabilities(probs, n_test) is not None
         )
+
+    def _no_probabilities(self, probs: bytes | None, n_test: int) -> str | None:
+        return _validate_probabilities(probs, n_test, self._train.nunique())
 
     def _budget_spent(self) -> bytes | None:
         """Why the session's calls to the model under test were stopped for money, or
@@ -713,13 +746,13 @@ class CodingAgent:
                     return  # nothing to verify: an inspection submits nothing
                 # Verified finish: only end if valid predictions were actually written.
                 preds = self._kernel.read_output(codegen.PREDICTIONS_CSV)
-                reason = _validate_predictions(preds, n_test)
+                reason = self._refused(preds, n_test)
                 if reason is None and requires_proba(self._metric):
                     # Caught here rather than at scoring time: rejecting the finish
                     # sends the model back into the session with a turn left to write
                     # the file, instead of losing the whole iteration to the floor.
                     probs = self._kernel.read_output(codegen.PROBABILITIES_CSV)
-                    proba_reason = _validate_probabilities(probs, n_test)
+                    proba_reason = self._no_probabilities(probs, n_test)
                     if proba_reason is not None:
                         reason = (
                             f"{self._metric} is scored from probabilities, so "
@@ -796,6 +829,8 @@ class CodingAgent:
                         ),
                     )
                 )
+                # An earlier cell can put the file right. Only the last one is a repeat.
+                del recent_cells[:-1]
                 continue
             code = call.arguments.get("code")
             if not isinstance(code, str) or not code.strip():
@@ -984,10 +1019,7 @@ class CodingAgent:
         for label, code in candidates:
             cell_result = self._kernel.run_cell(self._prefixed(code), timeout=self._cell_timeout)
             cells.append(_cell(code, cell_result, "fallback"))
-            if (
-                _validate_predictions(self._kernel.read_output(codegen.PREDICTIONS_CSV), n_test)
-                is None
-            ):
+            if self._refused(self._kernel.read_output(codegen.PREDICTIONS_CSV), n_test) is None:
                 log.info(
                     "coder[%s]: session ended without a valid submission; banked the %s as a floor",
                     experiment_id,
@@ -1224,6 +1256,7 @@ def _build_messages(
     starting_score: float | None = None,
     family: str = "tabular",
     starting_recipe: dict[str, Any] | None = None,
+    labels: Sequence[Any] = (),
 ) -> list[Message]:
     """The session's opening messages.
 
@@ -1251,15 +1284,18 @@ def _build_messages(
             better=_PROMPTS["better"]["minimize" if direction == "minimize" else "maximize"],
         )
     else:
+        val_import, val_call = own_call(metric, labels)
         system = _PROMPTS["system"].format(
             metric=metric,
             direction=direction,
             predictions_csv=codegen.PREDICTIONS_CSV,
             proba_requirement=_proba_requirement(metric),
             metric_note=metric_guidance(metric),
+            val_import=val_import,
+            val_call=val_call,
         )
     if starting_code and starting_code.strip():
-        score = f" (scored {metric}={starting_score:.4f})" if starting_score is not None else ""
+        score = f" (scored {equals(metric, starting_score)})" if starting_score is not None else ""
         # Built by concatenation, not str.format — the code may contain braces.
         starting_point = (
             f"\nBEST APPROACH SO FAR{score} — start from this and apply the brief's "
@@ -1304,6 +1340,7 @@ def _vision_messages(
     starting_point = ""
     if starting_recipe:
         score = f"{starting_score:.4f}" if starting_score is not None else "unscored"
+        score = f"= {score}" if " " in metric else score
         recipe = vision_levers.describe(starting_recipe)
         if starting_recipe.get("model") and starting_code and starting_code.strip():
             # Concatenation, not str.format — the code carries braces.

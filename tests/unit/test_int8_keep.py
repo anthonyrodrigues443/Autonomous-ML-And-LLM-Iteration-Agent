@@ -195,6 +195,8 @@ def test_a_drop_under_a_ten_thousandth_is_printed_at_the_places_that_show_it() -
         "top_k_accuracy",
         "matthews_corrcoef",
         "d2_log_loss_score",
+        "f1 of Black-grass",
+        "average_precision of 1",
     ],
 )
 def test_a_metric_where_higher_is_better_is_judged_as_it_is(metric: str) -> None:

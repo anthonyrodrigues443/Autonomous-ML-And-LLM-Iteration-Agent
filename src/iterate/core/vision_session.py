@@ -634,7 +634,9 @@ class Session:
             on_disk = (self.workdir / codegen.PREDICTIONS_CSV).read_bytes()
             if self.task != "regression":
                 probs = (self.workdir / codegen.PROBABILITIES_CSV).read_bytes()
-                codegen.parse_probabilities(probs, expected=len(self.holdout_paths))
+                codegen.parse_probabilities(
+                    probs, expected=len(self.holdout_paths), labels=len(self.classes)
+                )
         except (OSError, ValueError):
             return None
         if not isinstance(saved, dict) or "model" in saved:
@@ -666,7 +668,7 @@ class Session:
     def _write(self, out: np.ndarray, line: dict[str, Any], network: Network | None = None) -> None:
         import pandas as pd
 
-        from iterate.core.scoring import direction
+        from iterate.core.scoring import direction, equals
 
         # Only a fit is held against a fit, and a tie keeps the earlier one. Nothing is
         # written and no SUBMITTED line is printed, so the host carries the kept recipe.
@@ -675,7 +677,7 @@ class Session:
             beats = new < kept if direction(self.metric) == "minimize" else new > kept
             if not beats:
                 print(
-                    f"KEPT the earlier submission: its val {self.metric} {kept:.4f} "
+                    f"KEPT the earlier submission: its val {equals(self.metric, kept, ' ')} "
                     f"is not beaten by {float(new):.4f}"
                 )
                 return

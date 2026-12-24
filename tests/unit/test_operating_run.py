@@ -5,7 +5,6 @@ and the one `operating:` line at the end of a run."""
 
 from __future__ import annotations
 
-import hashlib
 import itertools
 import json
 import re
@@ -48,7 +47,6 @@ from iterate.core.terminator import Composite, MaxIterations, Patience
 from iterate.core.tuning import per_call_usd, small_money
 from iterate.schemas.experiment import Candidate, ExperimentDigest, ExperimentResult, Metrics
 from iterate.schemas.llm import ChatResponse, Message, ToolCall, Usage
-from tests.unit import screen_fixtures as fx
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -2387,7 +2385,7 @@ def test_what_a_run_writes_is_what_iterate_cost_reads_and_the_end_line_opens_tha
             f"setup 1 100 10 {usd(1)} 1.0 s",
             f"researcher 1 100 10 {usd(1)} 1.0 s",
             "",
-            f"by experiment, f1 (baseline {found.baseline_score:.4f}) calls cost time",
+            f"by experiment, f1 of 1 (baseline {found.baseline_score:.4f}) calls cost time",
             f"before the loop 1 {usd(1)} 1.0 s setup",
             f"1 0.9500 7 {usd(7)} 7.0 s researcher, supervisor, coder 3, summarizer, critic",
             f"2 0.9700 5 {usd(5)} 5.0 s supervisor, coder 2, summarizer, critic",
@@ -2415,42 +2413,3 @@ def test_what_a_run_writes_is_what_iterate_cost_reads_and_the_end_line_opens_tha
     )
     latest = runner.invoke(app, ["cost", "--memory", str(db)])
     assert _words(latest.output) == second_lines
-
-
-# ─── the pinned screens ──────────────────────────────────────────────────────
-
-# sha256 of each pinned golden as main (fafc1dc) kept it:
-# git show fafc1dc:tests/fixtures/screen/<name> | shasum -a 256
-# They hold for the one change that added the operating line: drop the test below at the
-# next intended change to a pinned screen.
-_MAIN = {
-    "pinned-main-budget-too-small.txt": (
-        "5618bf104557fd084f48d4021f105f444645a6dbd6148c073d119641e8cb434c"
-    ),
-    "pinned-main-claude-effort.txt": (
-        "339e3aa8705a076bea49813ffbf2d39a611e9c6c03ec65dde369df9bd4eba23a"
-    ),
-    "pinned-main-ollama-default.txt": (
-        "570c43d7b76894413128eb73e4ed3d9f6ccb6ac057b7cd78546cccbacef28528"
-    ),
-    "pinned-search-claude-budget.txt": (
-        "d3176a63ffa1fc233c1ad9d3a8c30a5aa2c385b770b3ec6a71f8055e0895c12c"
-    ),
-    "pinned-main-claude-effort.yaml": (
-        "e0dbfc53c00e7e93ef3a1f4a4b5b4e55b90d2db1ad5b460f102d101407f561a6"
-    ),
-    "pinned-main-ollama-default.yaml": (
-        "bfaab43e88c1c8c893caa020c2716b18537e24a1f8a6e2e5271d648d39312d67"
-    ),
-}
-_LINE = re.compile(r" operating: [^;]*; by role and experiment: iterate cost \S+(?: --memory \S+)?")
-
-
-@pytest.mark.parametrize("name", sorted(_MAIN))
-def test_a_pinned_golden_differs_from_mains_by_the_operating_line_alone(name: str) -> None:
-    """A run that reached its summary gains one line; the run refused at its probe and
-    the two prompts.yaml records are main's, byte for byte."""
-    now = (fx.SCREEN / name).read_text()
-    said = _LINE.findall(now)
-    assert len(said) == (1 if name.endswith(".txt") and "too-small" not in name else 0)
-    assert hashlib.sha256(_LINE.sub("", now).encode()).hexdigest() == _MAIN[name]

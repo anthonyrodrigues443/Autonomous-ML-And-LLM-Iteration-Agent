@@ -474,9 +474,9 @@ def test_the_end_lines_show_the_switch_table_and_the_pair_the_run_ended_at(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _, _, text, _ = _won_on_haiku(tmp_path, monkeypatch)
-    table = text[text.index("switches, f1 on the holdout") :]
+    table = text[text.index("switches, f1 of toxic on the holdout") :]
     assert table.startswith(
-        "switches, f1 on the holdout, then alone on a training chunk (in recorded runs "
+        "switches, f1 of toxic on the holdout, then alone on a training chunk (in recorded runs "
         "replayed free, one pair asked against itself switched in 4 of 26 (15%) of tries): "
         "iteration 2, after a new best prompt: "
         "anthropic claude-haiku-5-5 (thinking off) to anthropic claude-haiku-5-5 (effort low): "
@@ -1285,7 +1285,8 @@ def test_the_summary_marks_a_switch_row_stayed_or_switched(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A lost switch can show a higher holdout score than the best (it won the holdout,
-    then lost the training rows); its row says it stayed."""
+    then lost the training rows); its row says it stayed. One that cost too much says so
+    beside it."""
     from iterate.core.orchestrator import RunResult
     from iterate.schemas.experiment import Candidate, Experiment, ExperimentResult, Metrics
 
@@ -1308,22 +1309,28 @@ def test_the_summary_marks_a_switch_row_stayed_or_switched(
     best = scored(1, "Baseline Evaluation", 0.7619, {"prompt": "p"})
     lost = scored(2, "switch to claude-haiku-4-5", 0.7660, {"switch": {"outcome": "stayed"}})
     won = scored(3, "switch to gpt-4.1-mini", 0.7600, {"switch": {"outcome": "switched"}})
+    dear = {"over_budget": 1412.4, "switch": {"outcome": "stayed"}}
+    both = scored(4, "switch to gpt-4.1", 0.7700, dear)
     baseline = ExperimentResult(
         experiment_id="b",
         metrics=Metrics(values={"f1": 0.7364}, primary="f1", direction="maximize", n_samples=240),
     )
     result = RunResult(
-        baseline=baseline, history=[best, lost, won], best=best, stopped_because="max_iterations"
+        baseline=baseline,
+        history=[best, lost, won, both],
+        best=best,
+        stopped_because="max_iterations",
     )
     with cli_module.console.capture() as captured:
         cli_module._render_summary(result, "f1")
     rows = {
-        line.split("│")[1].strip(): line
+        words[0]: line
         for line in captured.get().splitlines()
-        if line.count("│") >= 4 and line.split("│")[1].strip().isdigit()
+        if (words := line.split()) and words[0].isdigit()
     }
     marks = {
         iteration: [mark for mark in ("← best", "stayed", "switched") if mark in row]
         for iteration, row in rows.items()
     }
-    assert marks == {"1": ["← best"], "2": ["stayed"], "3": ["switched"]}
+    assert marks == {"1": ["← best"], "2": ["stayed"], "3": ["switched"], "4": ["stayed"]}
+    assert "over the serving budget: $1,412 a month, stayed" in rows["4"]

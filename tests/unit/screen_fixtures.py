@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 from iterate.core import api_prices
 from iterate.llm import factory
+from iterate.schemas.experiment import Metrics
 
 if TYPE_CHECKING:
     import pytest
@@ -196,6 +197,18 @@ def any_shape_counter() -> Any:
     return count
 
 
+def name_the_baseline(loop: dict[str, Any], result: Any) -> None:
+    """An ``on_loop`` that keeps the stubbed baseline's score as a run keeps its own,
+    under the full name of the run's metric: the stub calls every score "f1"."""
+    scored, name = result.baseline.metrics, loop["run_record"].metric
+    result.baseline.metrics = Metrics(
+        values={name: scored.primary_value},
+        primary=name,
+        direction=scored.direction,
+        n_samples=scored.n_samples,
+    )
+
+
 __all__ = [
     "SCREEN",
     "any_shape_counter",
@@ -203,6 +216,7 @@ __all__ = [
     "claude_counts",
     "counter",
     "listed",
+    "name_the_baseline",
     "page",
     "serve_lists",
     "serve_pages",

@@ -18,7 +18,7 @@ from iterate.core import slices
 from iterate.core.call_settings import CallSettings
 from iterate.core.prompt_runtime import NO_REPLY, UNPARSEABLE, _key, call_key_for
 from iterate.core.prompting import render
-from iterate.core.scoring import score
+from iterate.core.scoring import named, score
 from iterate.core.spend import SPEND_TABLES
 from tests.unit.test_replay_screen import PROMPT, _truth
 
@@ -81,6 +81,7 @@ def _run(
     panel: bool = True,
     recorded: dict[str, float] | None = None,
     n: int = _N,
+    metric: str = "f1",
 ) -> Path:
     """A recorded run of Haiku 5.5 at ``call`` on ``n`` training comments and a holdout
     of _HELD: its baseline's holdout answers, right but on ``held_wrong``, none on
@@ -100,7 +101,7 @@ def _run(
             "target": "label",
             "features": ["text"],
             "labels": ["clean", "toxic"],
-            "metric": "f1",
+            "metric": metric,
             "task_kind": "classification",
             "sample_kind": "classification",
             "numeric_range": None,
@@ -110,7 +111,7 @@ def _run(
         }
         (kept / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
     doc = {
-        "metric": "f1",
+        "metric": metric,
         "model_under_test": _HAIKU,
         "call": call,
         "versions": [{"version": "v0", "score": 0.5, **PROMPT.as_dict(), "best": True}],
@@ -173,19 +174,24 @@ def _run(
     conn.close()
 
     answered = [j for j in range(_HELD) if held[j] != NO_REPLY]
-    values = score(
-        "classification",
-        [_held_truth(j) for j in answered],
-        [held[j] for j in answered],
-        include=("f1",),
-        open_vocabulary=True,
+    truth = [_held_truth(j) for j in answered]
+    values = named(
+        score(
+            "classification",
+            truth,
+            [held[j] for j in answered],
+            include=(metric,),
+            open_vocabulary=True,
+        ),
+        metric,
+        truth,
     )
     if not panel:
-        values = {"f1": values["f1"]}
+        values = {metric: values[metric]}
     values.update(recorded or {})
     baseline = {
         "experiment_id": "baseline",
-        "metrics": {"values": values, "primary": "f1", "n_samples": len(answered)},
+        "metrics": {"values": values, "primary": metric, "n_samples": len(answered)},
         "artifacts": {"answers.json": json.dumps(held)},
     }
     memory = sqlite3.connect(run / ".iterate" / "memory.db")
@@ -251,6 +257,28 @@ def test_each_bar_and_each_tie_rule_are_counted_exactly(tmp_path: Path) -> None:
     assert _counts(group["c"]) == (6, 1, 1)
     assert result["totals"]["c"] == group["c"]
     assert result["providers"]["anthropic"]["a"] == group["a"]
+
+
+@pytest.mark.parametrize(
+    ("metric", "newer"),
+    [("f1 of toxic", "xyz"), ("f1 of clean", "xyz"), ("f1 of toxic", "y")],
+    ids=["the last label", "a picked label", "beside older runs"],
+)
+def test_the_replays_read_a_run_named_by_label(metric: str, newer: str, tmp_path: Path) -> None:
+    """Every error in the three draws calls a clean comment toxic, so they stand in the same
+    order whichever label is scored."""
+    bare = _three(tmp_path / "bare")
+    labelled = _three(tmp_path / "labelled", metric=metric)
+    runs = [b if a.name in newer else a for a, b in zip(bare, labelled, strict=True)]
+
+    (before,) = replay_switch.replay(bare)["pairs"]
+    (now,) = replay_switch.replay(runs)["pairs"]
+
+    assert now["runs"] == ["x", "y", "z"]
+    assert now["draws"] == {"holdout": 3, "a": 3, "b": 3, "b_stand_in": 3, "c": 3}
+    assert [_counts(now[bar]) for bar in now["draws"]] == [
+        _counts(before[bar]) for bar in now["draws"]
+    ]
 
 
 def test_the_best_draw_on_the_holdout_as_incumbent_never_switches(tmp_path: Path) -> None:

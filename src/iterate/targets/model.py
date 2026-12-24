@@ -15,12 +15,14 @@ the sandboxed code-gen path (v0.2).
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
 import joblib
+import numpy as np
 from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
 from sklearn.model_selection import train_test_split
@@ -31,7 +33,7 @@ from threadpoolctl import threadpool_limits
 from iterate.adapters.compute.base import CodeJob
 from iterate.adapters.models.registry import Task, build_estimator
 from iterate.core import codegen
-from iterate.core.scoring import direction, score, task_for_metric
+from iterate.core.scoring import direction, named, score, task_for_metric
 from iterate.schemas.experiment import ExperimentResult, Metrics
 
 if TYPE_CHECKING:
@@ -212,6 +214,7 @@ class ModelTarget:
             probabilities_csv=run_result.outputs.get(codegen.PROBABILITIES_CSV),
             metric=self._metric,
             experiment_id=experiment_id,
+            average=self._average,
         )
         return result.model_copy(update={"logs": stdout_tail})
 
@@ -226,23 +229,26 @@ class ModelTarget:
                 # predict_proba a probability primary fails scoring with a reason.
                 probabilities = (
                     pipeline.predict_proba(self._dataset.test_features)
-                    if hasattr(pipeline, "predict_proba")
+                    if hasattr(pipeline, "predict_proba") and self._dataset.same_labels
                     else None
                 )
+        truth = self._dataset.test_target
+        values = score(
+            self._task,
+            truth,
+            predictions,
+            y_proba=probabilities,
+            average=self._average,
+            include=(self._metric,),
+        )
         metrics = Metrics(
-            values=score(
-                self._task,
-                self._dataset.test_target,
-                predictions,
-                y_proba=probabilities,
-                average=self._average,
-                include=(self._metric,),
-            ),
+            values=named(values, self._metric, truth, self._average),
             primary=self._metric,
             direction=direction(self._metric),
             n_samples=self._dataset.n_test,
         )
-        return ExperimentResult(experiment_id=experiment_id, metrics=metrics)
+        answers = {codegen.ANSWERS_JSON: json.dumps(np.asarray(predictions).tolist())}
+        return ExperimentResult(experiment_id=experiment_id, metrics=metrics, artifacts=answers)
 
     def save_model(self, spec: dict[str, Any], path: Path) -> Path:
         """Fit ``spec`` on the training data and persist the fitted pipeline to ``path``.
