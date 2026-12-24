@@ -794,6 +794,23 @@ def test_a_label_whose_twin_is_not_listed_is_still_told_from_it(
         assert head is None or any(head in name for name in _scores(screen)["base"])
 
 
+def test_labels_with_twins_off_the_table_still_differ_from_each_other(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The ten weakest all end in a space, and no short name shows that and the middle too."""
+    kinds = ("Men", "Women", "Boys", "Girls", "Baby", "Work", "Travel", "Party", "Sports", "Rain")
+    paths = [f"Clothing, Shoes & Jewelry > {kind} > Shoes > Sneakers" for kind in (*kinds, "Home")]
+    padded = [f"{path} " for path in paths]
+    truth = [*paths, *padded] * 4
+    turned = dict(zip(padded, [*padded[1:], padded[0]], strict=True))
+    said = [turned.get(v, v) if i < len(truth) / 4 else v for i, v in enumerate(truth)]
+    result = _run(*(_scored(_dataset(truth), said, "f1_macro") for _ in range(2)))
+
+    screen = _screen(monkeypatch, result, _board(result, _dataset(truth), "f1_macro"))
+
+    assert len(_by_label(screen)) == 10
+
+
 @pytest.mark.parametrize(
     ("whole", "short"),
     [

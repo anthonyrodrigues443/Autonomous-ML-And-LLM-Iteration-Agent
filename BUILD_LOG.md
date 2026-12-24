@@ -638,13 +638,18 @@ A last look read only the fixes made since, about 165 lines, with two readers an
 - When the provider left records out of the last pass over the whole holdout, the final number was said to be on all of them.
 - Smaller ones: a label told from its twin only when both were listed, `:joy:` as a label printed as a picture, so the command the run prints was refused when pasted, the refusal of a one-label holdout gave the wrong reason where no training row has that label or the holdout lacks the one you picked, and with `--notebooks none` the last lines named `best.json` without its folder, also when it had not been written.
 
-Those last fixes, 96 lines, got two readers and a checker of their own. Eight more, all small. Seven are fixed, and a label with a tab in it, whose printed `--metric` command does not survive being pasted, waits for Day 8:
-- The check for a copied version knew only `score: 0.` and `score: 1.`. A version of a number run (`score: 9.64`) went through, 500 calls of 500, and so did one with just that line deleted, every label's scores still in it. Any line of its scores counts now.
-- The same check turned away prompts of the user's own that v0.7.1 ran: a `.txt` that shows an alert with `system: payments` and `score: 0.93`, or a `.yaml` list of examples marked `best: yes`. It goes by what only a run writes now, and says how to pass a prompt that still looks like one.
+Those last fixes, 96 lines, got two readers and a checker of their own, and the lines that settled what they found got two readers more. Eighteen things, all small but the first four. One waits for Day 8: a label with a tab in it, whose printed `--metric` command does not survive being pasted.
+- The check for a copied version knew only `score: 0.` and `score: 1.`. A version of a number run (`score: 9.64`) went through, 500 calls of 500, and so did one with just that line deleted, every label's scores still in it. Every line a run writes its scores on counts now, but for labels of about 120 letters and more, which are cut in the middle.
+- The same check turned away prompts of the user's own that v0.7.1 ran: a `.txt` that shows an alert with `system: payments` and `score: 0.93`, a `.yaml` list of examples marked `best: yes`, or one of `pair` and `score`. It goes by what only a run writes now. A prompt that still looks like one is refused with a way to pass it.
+- v0.7.1 read a `prompts.yaml` given back as one text, so the file that run wrote has the whole older file as a prompt, six old scores in it. Given to this version it went to the model, 560 calls of 568. The text of the version picked is checked too now.
+- A whole `prompts.yaml` under another name was refused a line at a time. Who deleted each line it named ended with `best_score_on_full_holdout` in the prompt. It is told to take a `.yaml` name now.
+- The checker's way of looking was kept and widened: every mix of a version's keys left in, 1,556,352 copies of 452 `prompts.yaml` files, as `.txt` and as `.yaml`. A text in quotes still leaked, 1 copy in 200. None does now, but where the run's own prompt was an older file. The other way round, 43,236 text files of all kinds read as they did in v0.7.1, but for 8 that show a run's record and 2 that begin with a byte order mark.
+- That mark hid a file's first line from the check, 135 cut versions of 137. It is taken off now, and no longer sent to the model.
+- The check took 10 seconds on a line of 60,000 spaces. Its time grows with the length now, and a test holds it to that.
 - On a holdout of one label the first line said that always saying that label would win. With `matthews_corrcoef` and the correlations nothing can win there. The line is now true for every score.
 - With `--notebooks none`, a photo run whose `best.json` could not be written no longer said that no network was saved, or why.
-- A long label that differs from another only by a space lost that space in its short name when the other one was not in the table.
-- Two of the fixes had no test that failed without them.
+- A long label that differs from another only by a space lost that space in its short name when the other one was not in the table. The first fix for that went too far: where many labels have such a twin, ten long names in a table could read the same.
+- Two of the fixes had no test that failed without them, and then eleven parts of the new patterns had none.
 
 **Live runs, gemma4:12b on Ollama, no fees, on a frozen copy of the source.**
 - **Churn, `--metric f1`, no label given.** The run took f1 of 1 and said so. Two tries, 0.5565 and 0.6131 against 0.5676 at the start; every `f1_score` the coder wrote has `pos_label=1`. The table shows what the win cost: recall of 1 from 0.5107 to 0.7246, precision of 1 from 0.6388 to 0.5314. This is the sample run in the README.
@@ -654,7 +659,7 @@ Those last fixes, 96 lines, got two readers and a checker of their own. Eight mo
 - **tweet_irony, `--metric "f1 of ironic"`**, a prompt run, 1,000 calls. f1 of ironic went from 0.6569 to 0.6728, and the table shows what it is made of: recall of ironic 0.5537 to 0.6033, its precision 0.8072 to 0.7604, f1 of the other label 0.7372 to 0.7308, accuracy 0.7000 both times. `prompts.yaml` has every score of both versions, and `v1` is marked best.
 - **Paid: churn, `--metric "f1 of 0"`, Claude Sonnet 5.6.** One try, 0.8643 to 0.8766, 20 calls, 89 seconds, $0.37. All seven scoring calls in its cells had `pos_label=0`.
 
-**Tests.** 7,223 passed and 65 skipped on a fresh install without torch, none failed. Every new rule was also broken by hand, about 660 breaks in all, and a test had to fail each time. 31 slipped through at first and got a test. Three changed nothing when broken, so those lines were dropped, and one only changes a colour. One break showed the bug in the shortened label names.
+**Tests.** 7,280 passed and 65 skipped on a fresh install without torch, none failed. Every new rule was also broken by hand, about 800 breaks in all, and a test had to fail each time. 66 slipped through at first and got a test. Five changed nothing when broken, so those lines were dropped, and one only changes a colour. One break showed the bug in the shortened label names.
 
 **Not in it.** Nothing throws a try out yet: bars and the cases a metric hides in are Day 2. The label that matters to you is not worked out, the one that sorts last stays the default. The number run's worked cell still shows a classifier, until a quality run measures another one.
 

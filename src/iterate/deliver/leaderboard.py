@@ -282,8 +282,14 @@ def _apart(labels: Iterable[str], most: int, every: Iterable[str]) -> dict[str, 
         for k, v in whole.items()
         if k in listed or v in same
     }
-    texts = set(whole.values())
-    return {label: _name(whole[label], texts - {whole[label]}, most) for label in listed}
+    texts, shown = set(whole.values()), {whole[label] for label in listed}
+    names = {}
+    for label in listed:
+        text = whole[label]
+        name = _name(text, texts - {text}, most)
+        # No name tells it from all of them: then from those in the table.
+        names[label] = _name(text, shown - {text}, most) if name == _cut(text, most) else name
+    return names
 
 
 def _name(text: str, others: set[str], most: int) -> str:
