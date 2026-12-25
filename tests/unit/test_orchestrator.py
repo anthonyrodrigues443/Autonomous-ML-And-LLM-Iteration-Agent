@@ -6,16 +6,32 @@ here we keep the loop logic deterministic and fast.
 
 from __future__ import annotations
 
-from typing import Any
+import contextlib
+import logging
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
 from iterate.adapters.compute.local import LocalExecutor
-from iterate.core.memory import InMemoryMemory
+from iterate.core.memory import InMemoryMemory, SqliteMemory
 from iterate.core.orchestrator import Orchestrator, RunResult
 from iterate.core.proposer import ProposerError
 from iterate.core.terminator import Composite, LoopState, MaxIterations, Patience, Terminator
 from iterate.schemas.experiment import Candidate, ExperimentResult, Metrics
+from tests.unit.test_agent_loop import (
+    _FAILS,
+    _WHO_PAID,
+    _WHO_PAID_SAID,
+    _f1s,
+    _finds,
+    _from_the_look_to_the_files,
+    _one_bar,
+)
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from iterate.core.evals import Judge
 
 
 class _FakeTarget:
@@ -287,3 +303,162 @@ def test_a_spec_winner_over_the_serving_budget_is_stamped_and_never_the_best() -
     res = _orch(target, _FakeProposer([_cand("a.A")]), MaxIterations(1), wall=wall).run()
     assert res.best is not None
     assert "over_budget" not in res.best.candidate.changes
+
+
+# ─── a try that breaks a bar is recorded and never wins (v0.8 Day 2) ─────────
+
+
+class _KeptTarget:
+    """A base that finds 60 of the 100 with y = yes and says yes to 60 of the other 300, an f1
+    of 0.5455, and a try for each model name."""
+
+    name = "fake-target"
+
+    def __init__(self, tries: dict[str, tuple[int, int]]) -> None:
+        self._tries = tries
+
+    def baseline(self) -> ExperimentResult:
+        return _finds(60, 60)
+
+    def run(self, candidate: Candidate) -> ExperimentResult:
+        return _finds(*self._tries[candidate.changes["model"]])
+
+
+def _judged(
+    judge: Judge | None, *tries: tuple[int, int], **given: Any
+) -> tuple[RunResult, _FakeProposer]:
+    """A run whose tries, of the models m.1, m.2 and on, find these numbers of rows."""
+    named = {f"m.{n}": found for n, found in enumerate(tries, 1)}
+    proposer = _FakeProposer([_cand(name) for name in named])
+    parts: dict[str, Any] = {
+        "terminator": MaxIterations(len(tries)),
+        "memory": InMemoryMemory(),
+    }
+    result = Orchestrator(
+        _KeptTarget(named),
+        proposer,  # type: ignore[arg-type]
+        LocalExecutor(),
+        data_summary="x",
+        baseline_model="base.Model",
+        judge=judge,
+        **(parts | given),
+    ).run()
+    return result, proposer
+
+
+@pytest.mark.parametrize("before", [[(60, 40)], []], ids=["after a best", "with no best"])
+def test_a_try_that_breaks_a_bar_is_never_the_best(
+    before: list[tuple[int, int]], tmp_path: Path
+) -> None:
+    """The last two tries lose 15 and 10 of the 60 the base finds and score highest."""
+    with contextlib.closing(SqliteMemory(tmp_path / "memory.db")) as memory:
+        result, proposer = _judged(
+            _one_bar(),
+            *before,
+            (45, 0),
+            (50, 0),
+            memory=memory,
+            terminator=Composite(MaxIterations(9), Patience(2)),
+        )
+        recorded = memory.history("fake-target", result.run_id)
+
+    assert result.best is (result.history[0] if before else None)
+    # Neither counts as a gain, and the next one is proposed from the model that was kept.
+    assert result.stopped_because == "patience"
+    assert proposer.calls[-1]["current_model"] == ("m.1" if before else "base.Model")
+    assert _f1s(recorded)[-2:] == pytest.approx([90 / 145, 100 / 150])
+    broke = "finds clearly fewer with y = yes than the base"
+    marks = [exp.candidate.changes.get("failed_eval") for exp in recorded]
+    assert marks == [None] * len(before) + [broke, broke]
+
+
+def test_the_next_best_that_passes_wins() -> None:
+    """The first try scores 0.6207 and is thrown out, so 0.6 has only the base to beat."""
+    result, proposer = _judged(_one_bar(), (45, 0), (60, 40), (60, 50))
+
+    assert _f1s(result.history) == pytest.approx([90 / 145, 120 / 200, 120 / 210])
+    assert result.best is result.history[1]
+    assert [call["current_model"] for call in proposer.calls] == ["base.Model", "base.Model", "m.2"]
+
+
+def test_a_try_that_reaches_your_number_wins() -> None:
+    """At least 70 of 100 were asked for and the base finds 60. The highest score finds 69."""
+    result, proposer = _judged(
+        _one_bar(at_least=0.7), (60, 20), (75, 150), (69, 0), (75, 120), (75, 150)
+    )
+
+    assert _f1s(result.history) == pytest.approx(
+        [120 / 180, 150 / 325, 138 / 169, 150 / 295, 150 / 325]
+    )
+    # Both that reach it score under the base's 0.5455.
+    models = [call["current_model"] for call in proposer.calls]
+    assert models == ["base.Model", "base.Model", "m.2", "m.2", "m.4"]
+    assert result.best is result.history[3]
+    broke = result.history[2].candidate.changes["failed_eval"]
+    assert broke == "finds under 70 of 100 with y = yes"
+
+
+def test_a_try_that_reaches_your_number_still_has_to_fit_the_serving_budget() -> None:
+    from tests.unit.test_agent_loop import _linear_wall
+
+    _, price = _linear_wall(None)
+    wall, _ = _linear_wall(price - 1)
+
+    result, _ = _judged(_one_bar(at_least=0.7), (75, 150), wall=wall)
+
+    assert "reached_eval" in result.history[0].candidate.changes
+    assert result.best is None
+
+
+@pytest.mark.parametrize(("breaks", "won", "lines"), _FAILS)
+def test_a_judge_that_fails_stops_nothing(
+    breaks: str,
+    won: int,
+    lines: list[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    result, said = _from_the_look_to_the_files(
+        lambda judge, memory: _judged(judge, (45, 0), (60, 40), memory=memory)[0],
+        breaks,
+        tmp_path,
+        monkeypatch,
+        caplog,
+    )
+
+    assert said == lines
+    assert result.stopped_because == "max_iterations"
+    assert result.best is result.history[won - 1]
+    assert (tmp_path / "leaderboard.csv").exists()
+
+
+def test_who_paid_is_said_at_a_new_best(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.INFO, logger="iterate.core.evals"):
+        result, _ = _judged(_one_bar(), *_WHO_PAID)
+
+    assert result.best is result.history[2]
+    said = [record.getMessage() for record in caplog.records if record.name.endswith("evals")]
+    assert said == _WHO_PAID_SAID
+
+
+def test_a_start_that_fails_halfway_holds_no_try(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A run from another model asks the first one too, for the bars. Where that fails the run
+    says no bar holds a try, so none is thrown out."""
+
+    def boom(*_: object, **__: object) -> None:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr("iterate.targets.model.ModelTarget.answer", boom)
+    judge = _one_bar()
+    judge.other_start = True
+
+    with caplog.at_level(logging.INFO, logger="iterate.core.evals"):
+        result, _ = _judged(judge, (45, 0))
+
+    said = [record.getMessage() for record in caplog.records if record.name.endswith("evals")]
+    assert said[0] == "evals: no bar holds a try in this run (RuntimeError: boom)"
+    assert result.best is result.history[0]
+    assert "failed_eval" not in result.history[0].candidate.changes

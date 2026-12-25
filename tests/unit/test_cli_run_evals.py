@@ -1,0 +1,831 @@
+"""The question a table run asks before it starts, through `iterate run` itself: what it
+shows, when it asks, what a no leaves behind, and what a yes sets going."""
+
+from __future__ import annotations
+
+import dataclasses
+import itertools
+import json
+import re
+import signal
+import sqlite3
+import sys
+import threading
+import time
+from typing import TYPE_CHECKING, Any, ClassVar
+
+import numpy as np
+import pandas as pd
+import pytest
+import typer
+
+from iterate import cli as cli_module
+from iterate import userconfig
+from iterate.adapters.research.papers import Paper
+from iterate.core import evals, profile, weak_spots
+from tests.unit import evals_fixtures as made
+from tests.unit.prompt_fixtures import InProcessKernel, keep_import_hooks
+from tests.unit.test_cli_run import (
+    _IS_IT_SPAM,
+    _a_picture_winner,
+    _asks,
+    _Models,
+    _plain,
+    _spam_files,
+    _submits,
+    app,
+    runner,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator, Sequence
+    from pathlib import Path
+    from types import ModuleType
+
+    from iterate.adapters.data.tabular import TabularDataset
+
+pytestmark = pytest.mark.unit
+
+_HEAD = "How every try will be judged      "
+_BY_CODE = "worked out by code in N s from 400 training rows"
+_KERNELS = itertools.count()
+_LOOK_AT = evals.look_at
+_LOOKS: dict[str, evals.Look] = {}
+
+
+class _Roles(_Models):
+    """The models of a run with research on. The Researcher would score it by accuracy."""
+
+    _SAYS: ClassVar[dict[str, dict[str, Any]]] = {
+        **_Models._SAYS,
+        "choose_setup": {"metric": "accuracy", "starting_model": "sklearn.svm.SVC", "why": "w"},
+        "suggest_techniques": {"suggestions": []},
+    }
+
+    @property
+    def tools(self) -> list[str]:
+        return [tool for tool, _ in self.asked]
+
+
+class _Papers:
+    """One paper on any question: with none the Researcher is never asked for a metric."""
+
+    name = "fake"
+
+    def __init__(self, cache_dir: Any = None) -> None:
+        pass
+
+    def search(self, query: str, *, limit: int = 5) -> list[Paper]:
+        return [Paper(title="Who says yes", identifier="10.1/yes", abstract="Some do.")]
+
+
+@pytest.fixture(autouse=True)
+def _no_paper_is_fetched(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("iterate.core.researcher.OpenAlexClient", _Papers)
+    monkeypatch.setattr("iterate.core.researcher.ArxivClient", _Papers)
+
+
+@pytest.fixture(autouse=True)
+def _a_table_is_looked_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The look is most of what a short run costs, and most runs here are on one table."""
+
+    def look(dataset: TabularDataset, average: str | None = None) -> evals.Look:
+        if dataset.data_hash not in _LOOKS:
+            _LOOKS[dataset.data_hash] = _LOOK_AT(dataset)
+        return dataclasses.replace(_LOOKS[dataset.data_hash], average=average)
+
+    monkeypatch.setattr(evals, "look_at", look)
+
+
+def _terminal(monkeypatch: pytest.MonkeyPatch, *, reads: bool = True, shows: bool = True) -> None:
+    """``reads``: the run owns the terminal it reads from. ``shows``: what it prints reaches
+    one, told from inside, since the runner swaps stdout only once the command has started."""
+
+    def owns() -> bool:
+        monkeypatch.setattr(sys.stdout, "isatty", lambda: shows)
+        return reads
+
+    monkeypatch.setattr(cli_module, "_stdin_owns_tty", owns)
+    monkeypatch.setattr(signal, "signal", lambda *args, **kwargs: None)
+    userconfig.save_user_config({"backend": "ollama"})
+
+
+def _run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    models: _Models,
+    *flags: str,
+    typed: str | None = None,
+    columns: int = 1000,
+) -> Any:
+    """`iterate run` for one try, with its loop, roles and coder real and the cells run in
+    this process. ``typed`` is what stands on its stdin."""
+    from iterate.adapters.compute import kernel as kernel_module
+    from iterate.config import get_settings
+    from iterate.llm import factory
+
+    for build in ("build_client", "build_target_client"):
+        monkeypatch.setattr(factory, build, lambda *args, **kwargs: models)
+    monkeypatch.setattr(
+        kernel_module,
+        "LocalKernel",
+        lambda **kwargs: InProcessKernel(tmp_path / f"kernel-{next(_KERNELS)}"),
+    )
+    keep_import_hooks(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    get_settings.cache_clear()
+    try:
+        return runner.invoke(
+            app,
+            ["run", *flags, "--target", "y", "--max-iterations", "1", "--plain"],
+            input=typed,
+            env={"COLUMNS": str(columns)},
+        )
+    finally:
+        get_settings.cache_clear()
+
+
+def _files(
+    folder: Path, train: pd.DataFrame, held: pd.DataFrame, said: Sequence[Any] | None = None
+) -> list[str]:
+    """The user's own two files. A try can submit ``said``, the truth where none is given. It
+    has one value in training, so nobody learns from it."""
+    train.assign(said=train["y"].iloc[0]).to_csv(folder / "train.csv", index=False)
+    held.assign(said=held["y"] if said is None else said).to_csv(folder / "held.csv", index=False)
+    return ["--train", "train.csv", "--holdout", "held.csv"]
+
+
+def _yes_and_no(folder: Path) -> list[str]:
+    """Four hundred training rows and two hundred held out. About one in four says "yes", and
+    the base misses many of them."""
+    return _files(folder, made.frame(400), made.frame(200, seed=1))
+
+
+def _counted(*labels: Sequence[Any]) -> list[pd.DataFrame]:
+    """A table for each side, with these labels in it and nothing else to learn from."""
+    return [pd.DataFrame({"a": range(len(y)), "y": y}) for y in labels]
+
+
+def _screens(output: str) -> list[tuple[str, list[str]]]:
+    """Each time the evals were shown: what the header says, N for the seconds the look took,
+    and the lines under it."""
+    lines = [line.rstrip() for line in output.splitlines()]
+    return [
+        (
+            re.sub(r" in \d+ s ", " in N s ", line.removeprefix(_HEAD)),
+            list(itertools.takewhile(bool, lines[at + 2 :])),
+        )
+        for at, line in enumerate(lines)
+        if line.startswith(_HEAD)
+    ]
+
+
+def _everything(folder: Path) -> dict[str, bytes | None]:
+    """Every file and folder below this one, and what each file holds."""
+    return {
+        str(path.relative_to(folder)): path.read_bytes() if path.is_file() else None
+        for path in sorted(folder.rglob("*"))
+    }
+
+
+def _at_each_question(
+    monkeypatch: pytest.MonkeyPatch, look: Callable[[], Any] = lambda: "asked"
+) -> list[Any]:
+    """What ``look`` finds whenever a question is on the screen, before the answer is read."""
+    found: list[Any] = []
+    ask = typer.prompt
+
+    def asked(*args: Any, **kwargs: Any) -> Any:
+        found.append(look())
+        return ask(*args, **kwargs)
+
+    monkeypatch.setattr(typer, "prompt", asked)
+    return found
+
+
+@pytest.mark.parametrize(
+    ("flags", "older", "head"),
+    [
+        ((), False, "as in your run of "),
+        ((), True, "worked out by code "),
+        (("--fresh",), False, "worked out by code "),
+    ],
+    ids=["the next run", "a file from before the evals", "fresh"],
+)
+def test_the_pause_comes_before_anything_is_paid_or_written(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    flags: tuple[str, ...],
+    older: bool,
+    head: str,
+) -> None:
+    _terminal(monkeypatch)
+    files = _yes_and_no(tmp_path)
+    changed = "y = no must not get worse\nyes\n"
+    first = _run(tmp_path, monkeypatch, _Roles([_submits("said")]), *files, typed=changed)
+    assert first.exit_code == 0, first.output
+    if older:
+        with sqlite3.connect(tmp_path / ".iterate" / "memory.db") as db:
+            db.execute("DROP TABLE run_evals")
+        db.close()
+    models = _Roles([_submits("said")])
+    before = _everything(tmp_path)
+    at = _at_each_question(monkeypatch, lambda: (_everything(tmp_path), models.tools))
+
+    result = _run(tmp_path, monkeypatch, models, *files, *flags, typed="no\n")
+
+    assert result.exit_code == 1, result.output
+    assert _screens(result.output)[0][0].startswith(head)
+    assert at == [(before, [])]
+    assert (_everything(tmp_path), models.tools) == (before, [])
+
+
+@pytest.mark.parametrize("ends", ["well", "badly", "at once"])
+def test_a_slow_look_says_what_it_is_doing(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], ends: str
+) -> None:
+    """A slow look ends while the line about it is still being written. That line goes on once
+    the run waits for it, or once something else is on the screen."""
+    slow = (
+        "looking at 1,200 training rows to work out how every try will be judged. A big file"
+        " can take a minute."
+    )
+    screen = f"{_HEAD}worked out by code in 4 s from a random 100 of 1,200 training rows"
+    broke = (
+        "the evals could not be worked out (MemoryError: too many rows), so only the main score"
+        " decides in this run"
+    )
+    seen = evals.look_at(made.table(100, 100))
+    begun, go_on = threading.Event(), threading.Event()
+    dim, show, now = cli_module._dim, cli_module._show_evals, [100.0]
+
+    class Timer(threading.Timer):
+        def join(self, timeout: float | None = None) -> None:
+            go_on.set()
+            super().join(timeout)
+
+    def says(line: str) -> None:
+        if line == slow:
+            begun.set()
+            go_on.wait(5)
+        dim(line)
+
+    def shows(*args: Any) -> None:
+        show(*args)
+        go_on.set()
+
+    def look(*args: Any) -> evals.Look:
+        assert ends == "at once" or begun.wait(5)
+        if ends == "badly":
+            raise MemoryError("too many rows")
+        now[0] += 4.2
+        return seen
+
+    monkeypatch.setenv("COLUMNS", "1000")
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(threading, "Timer", Timer)
+    monkeypatch.setattr(cli_module, "_dim", says)
+    monkeypatch.setattr(cli_module, "_show_evals", shows)
+    monkeypatch.setattr(evals, "look_at", look)
+    if ends != "at once":
+        monkeypatch.setattr(cli_module, "_SLOW_LOOK", 0.0)
+    running = set(threading.enumerate())
+
+    judge = cli_module._settle_evals(made.table(), metric=None, average=None, yes=True, memory=None)
+
+    assert set(threading.enumerate()) <= running
+    first = {"well": [slow, screen], "badly": [slow, broke], "at once": [screen]}[ends]
+    said = [line.rstrip() for line in capsys.readouterr().out.splitlines() if line.strip()]
+    assert said[: len(first)] == first
+    assert (judge is None) == (ends == "badly")
+
+
+@pytest.mark.parametrize("word", ["no", "n", "stop", "quit", "exit", " No. ", None])
+def test_no_ends_the_run_with_nothing_spent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, word: str | None
+) -> None:
+    """What stands behind the word is never read. None: Ctrl-D, or a terminal that closes."""
+    _terminal(monkeypatch)
+    files = _yes_and_no(tmp_path)
+    models = _Roles([_submits("said")])
+    typed = "" if word is None else f"{word}\nyes\n"
+    before = _everything(tmp_path)
+
+    result = _run(tmp_path, monkeypatch, models, *files, typed=typed)
+
+    assert result.exit_code == 1, result.output
+    assert len(_screens(result.output)) == 1
+    assert (_everything(tmp_path), models.tools) == (before, [])
+
+
+def test_a_change_shows_the_whole_screen_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Enter alone and words nobody can read ask again under the same screen."""
+    _terminal(monkeypatch)
+    asked = _at_each_question(monkeypatch)
+    typed = "\nalso watch the young\ny = no must not get worse\nstart over\nno\n"
+
+    result = _run(tmp_path, monkeypatch, _Roles([]), *_yes_and_no(tmp_path), typed=typed)
+
+    first, changed, over = _screens(result.output)
+    important, measured = (
+        next(at for at, line in enumerate(first[1]) if line.startswith(name))
+        for name in ("important", "measured")
+    )
+    assert measured == important + 1
+    mine = " " * 12 + (
+        "y = no has a bar, as you asked. A try that finds clearly fewer than the base is thrown out."
+    )
+    assert first[0] == _BY_CODE
+    assert changed == (
+        f"{_BY_CODE}, with your changes",
+        [*first[1][:measured], mine, *first[1][measured:]],
+    )
+    assert over == first
+    assert result.output.count("\nI could not read that. I can read: yes, no, ") == 1
+    assert len(asked) == 4
+
+
+def test_the_screen_loses_no_word(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Labels in square brackets, which rich reads as a style, and a terminal eighty wide."""
+    sides = (made.frame(400), made.frame(200, seed=1))
+    files = _files(tmp_path, *(side.assign(y="[" + side["y"] + "]") for side in sides))
+    _terminal(monkeypatch)
+
+    wide, narrow = (
+        re.sub(r" in \d+ s ", " in N s ", result.output[result.output.index(_HEAD) :])
+        for result in (
+            _run(tmp_path, monkeypatch, _Roles([]), *files, typed="what\nno\n", columns=columns)
+            for columns in (1000, 80)
+        )
+    )
+
+    assert "important   y = [yes] has a bar, because" in wide
+    assert "I can read: yes, no, " in wide
+    assert "y = [no] must not get worse" in wide
+    assert narrow.split() == wide.split()
+    lines = narrow.partition("your data")[2].partition("yes to start")[0].splitlines()
+    heads = {line[:12].strip() for line in lines[1:]}
+    assert heads == {"", "main", "important", "measured", "groups"}
+    assert max(map(len, narrow.splitlines())) <= 80
+
+
+@pytest.mark.parametrize(
+    ("reads", "shows"), [(False, True), (True, False)], ids=["nobody types", "output to a file"]
+)
+def test_a_script_is_never_asked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reads: bool, shows: bool
+) -> None:
+    """It gets the screen a person gets, and starts."""
+    files = _yes_and_no(tmp_path)
+    _terminal(monkeypatch)
+    person = _run(tmp_path, monkeypatch, _Roles([]), *files, typed="no\n")
+    _terminal(monkeypatch, reads=reads, shows=shows)
+    asked = _at_each_question(monkeypatch)
+
+    result = _run(tmp_path, monkeypatch, _Roles([_submits("said")]), *files)
+
+    assert result.exit_code == 0, result.output
+    assert asked == []
+    assert _screens(result.output) == _screens(person.output)
+    assert "best: try 1 (f1 of yes = 1.0000" in result.output
+
+
+def test_yes_skips_the_pause_on_a_csv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The try calls no "no" a "yes" and gives away six of the "yes" the base finds: a better
+    f1, and a loss too big to be luck."""
+    table = made.table(400, 200)
+    truth = table.test_target.to_numpy()
+    base = evals.answers_of(made.base(table, "f1 of yes"))
+    fewer = made.moved(np.where(truth == "yes", base, "no"), truth, "yes", lost=6)
+    many, found = (truth == "yes").sum(), (fewer == "yes").sum()
+    answers = "\n".join(fewer)
+    files = _yes_and_no(tmp_path)
+    _terminal(monkeypatch)
+    person = _run(tmp_path, monkeypatch, _Roles([]), *files, typed="no\n")
+    asked = _at_each_question(monkeypatch)
+
+    result = _run(
+        tmp_path,
+        monkeypatch,
+        _Roles([f"open('predictions.csv', 'w').write({answers!r})"]),
+        *files,
+        "--yes",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert asked == []
+    assert _screens(result.output) == _screens(person.output)
+    out = f"1 thrown out: finds {found} of the {many} with y = yes, the base {found + 6}"
+    assert out in result.output.splitlines()
+    kept = (
+        f"no try was kept. Try 1 beat the base on f1 of yes ({2 * found / (found + many):.4f}) and"
+        " broke a bar: it finds clearly fewer with y = yes than the base."
+    )
+    assert f"\n{kept}" in result.output
+
+
+@pytest.mark.parametrize(
+    ("table", "flags", "metric", "main"),
+    [
+        (
+            "labels",
+            ("--metric", "f1"),
+            "f1 of yes",
+            "f1 of y = yes, the label that sorts last, because you typed f1 and no label. For the"
+            ' other, type: main is f1 of no (in a script: --metric "f1 of no").',
+        ),
+        ("1 and 0", ("--metric", "f1 of 0"), "f1 of 0", "f1 of y = 0, as you asked."),
+        ("labels", ("--metric", "accuracy"), "accuracy", "accuracy, as you asked."),
+        ("labels", ("--metric", "roc_auc"), "roc_auc", "roc_auc, as you asked."),
+        (
+            "labels",
+            ("--average", "macro"),
+            "f1_macro",
+            "f1_macro, the average of f1 over both labels, as you asked.",
+        ),
+        ("labels", ("--average", "weighted"), "f1_weighted", "f1_weighted, as you asked."),
+        ("a number", ("--metric", "rmse"), "rmse", "rmse, as you asked. The lowest wins."),
+        (
+            "a number",
+            ("--average", "macro"),
+            "mae",
+            "mae, how far off a prediction of y is on average, because it reads in the unit of"
+            " your column. The lowest wins.",
+        ),
+    ],
+    ids=[
+        *("f1", "f1 of 0", "accuracy", "roc_auc", "average macro", "average weighted"),
+        *("rmse", "average macro on a number"),
+    ],
+)
+def test_your_metric_is_kept(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    table: str,
+    flags: tuple[str, ...],
+    metric: str,
+    main: str,
+) -> None:
+    train, held = made.frame(400), made.frame(200, seed=1)
+    if table == "1 and 0":
+        train, held = (side.assign(y=1 * (side["y"] == "yes")) for side in (train, held))
+    elif table == "a number":
+        train, held = (side.assign(y=100 + 10 * side["x"] + side["z"]) for side in (train, held))
+    files = _files(tmp_path, train, held)
+
+    result = _run(tmp_path, monkeypatch, _Roles([_submits("said")]), *files, *flags)
+
+    assert result.exit_code == 0, result.output
+    ((_, lines),) = _screens(result.output)
+    assert f"main        {main}" in lines
+    assert f"Running on tabular-model; target='y', metric={metric}, mode=" in result.output
+    (folder,) = (tmp_path / ".iterate" / "runs").iterdir()
+    assert json.loads((folder / "evals.json").read_text())["main"] == metric
+
+
+_AB, _AZ = ["a", "b"] * 30, ["a", "z"] * 30
+_NOBODY_LEARNS_Z = (
+    "no training rows hold 'z', the label f1 scores when none is picked, so it cannot be learned."
+    ' Pick one: --metric "f1 of a"'
+)
+
+
+@pytest.mark.parametrize(
+    ("train", "held", "flags", "why", "looks"),
+    [
+        (_AB, _AB, ("--metric", "rmse"), "rmse scores numbers, and 'y' has 2 text labels", 0),
+        (
+            _AB,
+            ["a", "b", "z"] * 20,
+            ("--metric", "roc_auc"),
+            "roc_auc reads a probability for each label, so the training rows and the holdout have"
+            " to hold the same ones, and only one of them has 'z'",
+            0,
+        ),
+        (
+            ["a"] * 60,
+            _AB,
+            (),
+            "every training row is 'a', so there is nothing to learn; the training rows need"
+            " another label too",
+            0,
+        ),
+        (
+            _AB,
+            ["a"] * 60,
+            (),
+            "every holdout row is 'a', so no score can tell a good model from one that always says"
+            " it; the holdout needs rows of another label too",
+            0,
+        ),
+        (
+            _AB,
+            ["y", "z"] * 30,
+            (),
+            "no training row has a label the holdout has, so nothing learned from them can be scored",
+            0,
+        ),
+        (_AB, _AZ, (), _NOBODY_LEARNS_Z, 1),
+    ],
+    ids=[
+        *("rmse on labels", "roc_auc", "one label to learn", "one held out", "none in common"),
+        "no evals to start on",
+    ],
+)
+def test_a_table_nothing_can_score_is_refused_as_on_day_1(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    train: list[str],
+    held: list[str],
+    flags: tuple[str, ...],
+    why: str,
+    looks: int,
+) -> None:
+    """All but the last are refused before the data is looked at. That one starts on a score
+    the evals pick, and here they cannot be worked out."""
+    looked: list[Any] = []
+
+    def broken(*args: Any) -> Any:
+        looked.append(args)
+        raise ValueError("no such column")
+
+    monkeypatch.setattr(evals, "look_at", broken)
+    _terminal(monkeypatch)
+    asked = _at_each_question(monkeypatch)
+    files = _files(tmp_path, *_counted(train, held))
+    models = _Roles([_submits("said")])
+    before = _everything(tmp_path)
+
+    result = _run(tmp_path, monkeypatch, models, *files, *flags, typed="yes\n")
+
+    assert result.exit_code == 2, result.output
+    assert f"Invalid value: --metric: {why}" in _plain(result.output)
+    assert (len(looked), asked) == (looks, [])
+    assert (_everything(tmp_path), models.tools) == (before, [])
+
+
+@pytest.mark.parametrize("yes", [(), ("--yes",)], ids=["alone", "with --yes"])
+@pytest.mark.parametrize(
+    ("kind", "target"), [("prompt", "y"), ("photo", "label")], ids=["prompt", "photo"]
+)
+def test_prompt_and_photo_runs_are_as_on_day_1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, target: str, yes: tuple[str, ...]
+) -> None:
+    _terminal(monkeypatch)
+    asked = _at_each_question(monkeypatch)
+    looked: list[Any] = []
+    monkeypatch.setattr(evals, "look_at", lambda *args: looked.append(args))
+    flags = ("--metric", "f1", *yes)
+    if kind == "photo":
+        result, folder = _a_picture_winner(tmp_path, monkeypatch, *flags)
+    else:
+        train, held = map(str, _spam_files(tmp_path))
+        flags = ("--train", train, "--holdout", held, *_IS_IT_SPAM, *flags)
+        result = _run(tmp_path, monkeypatch, _Models([_asks("many")]), *flags)
+        (folder,) = (tmp_path / ".iterate" / "runs").iterdir()
+
+    assert result.exit_code == 0, result.output
+    assert (asked, looked, _screens(result.output)) == ([], [], [])
+    whose = (
+        f"f1 of spam: 3 of the 12 holdout rows have {target} = 'spam', the label that sorts last."
+        ' For the other label: --metric "f1 of ham"'
+    )
+    assert whose in result.output.splitlines()
+    assert "best: try 1" in result.output
+    assert "rows each try got right" not in result.output
+    written = {path.name for path in folder.iterdir()}
+    assert "leaderboard.csv" in written
+    assert written.isdisjoint({"evals.json", "leaderboard_by_group.csv"})
+
+
+_BROKE = "ValueError: no such column"
+
+
+@pytest.mark.parametrize(
+    ("home", "part", "says", "best"),
+    [
+        (profile, "study", _BROKE, "f1 of yes = 1.0000"),
+        (
+            weak_spots,
+            "first_answers",
+            f"groups      None could be looked for, because the base could not be asked: {_BROKE}\n",
+            "f1 of yes = 1.0000",
+        ),
+        (weak_spots, "find", _BROKE, "f1 of yes = 1.0000"),
+        (
+            evals,
+            "look_at",
+            f"the evals could not be worked out ({_BROKE}), so only the main score decides in this"
+            " run\n",
+            "accuracy=1.0000",
+        ),
+    ],
+    ids=["the study", "the base's answers", "the groups", "everywhere"],
+)
+def test_a_table_the_first_model_cannot_fit_still_starts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    home: ModuleType,
+    part: str,
+    says: str,
+    best: str,
+) -> None:
+    """With no evals at all nothing is asked, and the Researcher picks the score as on Day 1."""
+
+    def broken(*args: Any) -> Any:
+        raise ValueError("no such column")
+
+    monkeypatch.setattr(evals, "look_at", _LOOK_AT)
+    monkeypatch.setattr(home, part, broken)
+    _terminal(monkeypatch)
+    asked = _at_each_question(monkeypatch)
+    typed = None if part == "look_at" else "yes\n"
+    files = _yes_and_no(tmp_path)
+
+    result = _run(tmp_path, monkeypatch, _Roles([_submits("said")]), *files, typed=typed)
+
+    assert result.exit_code == 0, result.output
+    assert f"\nbest: try 1 ({best}" in result.output
+    assert len(asked) == (part != "look_at")
+    before_the_start = result.output.partition("\nRunning on ")[0]
+    assert says in re.sub(r" +\n", "\n", before_the_start)
+
+
+@pytest.mark.parametrize(
+    ("train", "held", "why", "main"),
+    [
+        (
+            ["a", "b", "c"] * 20,
+            _AB,
+            "the holdout holds 2 of the 3 training labels, so it would be scored as two; add holdout"
+            ' rows of the missing ones, or score one label, as in --metric "f1 of b"',
+            "f1_macro, the average of f1 over the labels, so a rare label counts as much as a"
+            " common one.",
+        ),
+        (
+            _AB,
+            _AZ,
+            _NOBODY_LEARNS_Z,
+            "f1_macro, the average of f1 over both labels, because y = b has no holdout row, so it"
+            " has no f1 of its own.",
+        ),
+    ],
+    ids=["two of three labels held out", "a held out label nobody can learn"],
+)
+def test_the_two_odd_files_start(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    train: list[str],
+    held: list[str],
+    why: str,
+    main: str,
+) -> None:
+    """With f1 typed they are refused as before, and what the refusal says to type starts."""
+    files = _files(tmp_path, *_counted(train, held))
+
+    started = _run(tmp_path, monkeypatch, _Roles([_submits("said")]), *files)
+
+    assert started.exit_code == 0, started.output
+    ((_, lines),) = _screens(started.output)
+    assert f"main        {main}" in lines
+    assert "Run summary, 60 holdout rows. main: f1_macro, higher is better" in started.output
+    before = _everything(tmp_path)
+
+    refused = _run(tmp_path, monkeypatch, _Roles([]), *files, "--metric", "f1")
+
+    assert refused.exit_code == 2, refused.output
+    assert f"Invalid value: --metric: {why}" in _plain(refused.output)
+    assert _everything(tmp_path) == before
+    (way_out,) = re.findall(r'--metric "(.+)"', _plain(refused.output))
+
+    again = _run(tmp_path, monkeypatch, _Roles([_submits("said")]), *files, "--metric", way_out)
+
+    assert again.exit_code == 0, again.output
+    assert f"Run summary, 60 holdout rows. main: {way_out}, higher is better" in again.output
+
+
+def test_free_text_names_no_label(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Four holdout answers stand in training too, and the try gets those right. No line typed
+    here is a whole label, so any label in the output was put there by the run."""
+    known = [f"known {i:02}" for i in range(20)]
+    held = known[10:14] + [f"sealed {i:02}" for i in range(16)]
+    files = _files(tmp_path, *_counted(known, held), said=known[10:14] + known[:1] * 16)
+    _terminal(monkeypatch)
+    typed = [
+        *("group 1 must not get worse", "y = known must not get worse", "drop the bar"),
+        *("find at least 1 in 10 of y = sealed", "main is f1 of sealed", "main is f1"),
+        *("what can I type", "main is accuracy", "yes", ""),
+    ]
+
+    result = _run(tmp_path, monkeypatch, _Roles([_submits("said")]), *files, typed="\n".join(typed))
+
+    assert result.exit_code == 0, result.output
+    assert len(_screens(result.output)) == 4
+    why = (
+        "important   No bar and no group, because almost every row of y has an answer of its own: a"
+        " label is then an answer of the sealed holdout, so none is named."
+    )
+    assert why in _screens(result.output)[0][1]
+    assert "\nbest: try 1 (accuracy=0.2000" in result.output
+    label = r"(?:known|sealed) \d\d"
+    assert re.findall(label, result.output) == []
+    (folder,) = (tmp_path / ".iterate" / "runs").iterdir()
+    own = {"train.csv", "holdout.csv", "best.ipynb"}
+    written = {path.name: path.read_text() for path in folder.iterdir() if path.name not in own}
+    assert {"best.json", "evals.json", "leaderboard.csv"} <= set(written)
+    assert {name: re.findall(label, text) for name, text in written.items()} == {
+        name: [] for name in written
+    }
+    assert b"sealed " not in (tmp_path / ".iterate" / "memory.db").read_bytes()
+
+
+@pytest.fixture
+def _in_india(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    with monkeypatch.context() as clock:
+        clock.setenv("TZ", "Asia/Kolkata")
+        time.tzset()
+        yield
+    time.tzset()
+
+
+@pytest.mark.usefixtures("_in_india")
+@pytest.mark.parametrize(
+    ("typed", "kept", "head", "line"),
+    [
+        ("y = no must not get worse\n", {}, "as in your run of Jan 3", ""),
+        ("", {}, "as in your run of Jan 3", ""),
+        ("", {"main": "accuracy"}, _BY_CODE, ""),
+        (
+            "y = no must not get worse\n",
+            {"bars": [{}]},
+            _BY_CODE,
+            "the evals of your last run here could not be read ('label'), so code wrote new ones",
+        ),
+    ],
+    ids=["a change typed", "nothing typed", "code picks another score now", "nobody can read them"],
+)
+def test_the_next_run_comes_up_with_the_same_evals(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    typed: str,
+    kept: dict[str, Any],
+    head: str,
+    line: str,
+) -> None:
+    """The first run was on the evening of January 2 in London, when it was January 3 here.
+    ``kept``: what the memory holds in place of what that run wrote."""
+    _terminal(monkeypatch)
+    files = _yes_and_no(tmp_path)
+    first = _run(tmp_path, monkeypatch, _Roles([_submits("said")]), *files, typed=f"{typed}yes\n")
+    assert first.exit_code == 0, first.output
+    with sqlite3.connect(tmp_path / ".iterate" / "memory.db") as db:
+        ((stored,),) = db.execute("SELECT evals_json FROM run_evals")
+        db.execute(
+            "UPDATE run_evals SET evals_json = ?, created_at = '2027-01-02T20:00:00+00:00'",
+            (json.dumps(json.loads(stored) | kept),),
+        )
+    db.close()
+
+    result = _run(tmp_path, monkeypatch, _Roles([]), *files, typed="start over\nno\n")
+
+    was = _screens(first.output)
+    assert _screens(result.output) == [(head, was[0 if kept else -1][1]), was[0]]
+    assert line in result.output.splitlines()
+
+
+def test_the_researcher_is_asked_for_no_metric(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The research inside the loop stays."""
+    _terminal(monkeypatch)
+    models = _Roles([_submits("said")])
+    at = _at_each_question(monkeypatch, lambda: models.tools)
+
+    result = _run(tmp_path, monkeypatch, models, *_yes_and_no(tmp_path), typed="yes\n")
+
+    assert result.exit_code == 0, result.output
+    assert at == [[]]
+    assert "suggest_techniques" in models.tools
+    assert "choose_setup" not in models.tools
+
+
+def test_a_spec_run_asks_for_a_starting_model_after_the_yes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Researcher answers with a model and with accuracy, which was not on offer."""
+    _terminal(monkeypatch)
+    models = _Roles("sklearn.linear_model.LogisticRegression")
+    at = _at_each_question(monkeypatch, lambda: models.tools)
+    made.frame(600).to_csv(tmp_path / "all.csv", index=False)
+
+    result = _run(tmp_path, monkeypatch, models, "--data", "all.csv", "--spec", typed="yes\n")
+
+    assert result.exit_code == 0, result.output
+    assert at == [[]]
+    assert models.tools[:2] == ["plan_queries", "choose_setup"]
+    question = json.loads(models.asked[1][1])[0][-1]["content"]
+    assert "Allowed metric names (choose exactly one, spelled exactly as here):\nf1\n\n" in question
+    assert "\nstarting model: sklearn.svm.SVC\n" in result.output
+    assert "Running on tabular-model; target='y', metric=f1 of yes, mode=spec" in result.output

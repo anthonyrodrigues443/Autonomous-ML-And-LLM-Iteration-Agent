@@ -2,15 +2,26 @@
 
 from __future__ import annotations
 
+import contextlib
 from typing import TYPE_CHECKING
 
 import pytest
 
+from iterate.core.memory import InMemoryMemory, SqliteMemory
 from iterate.core.supervisor import Supervisor, SupervisorError, lever_markers_for_brief
-from iterate.schemas.experiment import Candidate, Experiment, ExperimentResult, Metrics
+from iterate.schemas.experiment import (
+    Candidate,
+    Experiment,
+    ExperimentDigest,
+    ExperimentResult,
+    Metrics,
+)
 from iterate.schemas.llm import ChatResponse, Message, ToolCall
+from tests.unit.test_agent_loop import _finds, _judged_loop, _one_bar
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from iterate.core.supervisor import SupervisorDecision
     from iterate.schemas.llm import ToolSpec
 
@@ -2085,3 +2096,186 @@ def test_the_recorded_stsb_run_is_stopped_once_two_scale_briefs_have_lost() -> N
     ) in nudge
     assert decision.title.removeprefix("untried move: ") in _PROMPT_MOVES
     assert "describe-the-scale" not in decision.brief.split("next:", 1)[1]
+
+
+# ─── a try that broke a bar (v0.8 Day 2) ─────────────────────────────────────
+
+
+def _held(
+    title: str,
+    found: tuple[int, int],
+    *,
+    at_least: float | None = None,
+    code: str = "x = 1",
+    hypothesis: str = "h",
+    digest: ExperimentDigest | None = None,
+    iteration: int = 1,
+) -> Experiment:
+    """A try that finds these numbers of rows, held to a bar on y = yes as a run holds it. The
+    base finds 60 of the 100."""
+    exp = Experiment(
+        candidate=Candidate(description=title, changes={"code": code}, rationale="r"),
+        target="tabular-model",
+        hypothesis=hypothesis,
+        status="completed",
+        iteration=iteration,
+        result=_finds(*found),
+        digest=digest,
+    )
+    judge = _one_bar(at_least)
+    judge.start(_finds(60, 60))
+    judge.stamp(exp)
+    return exp
+
+
+@pytest.mark.parametrize(
+    ("digest", "idea"),
+    [
+        (None, "a random forest"),
+        (ExperimentDigest(what_helped=["500 trees beat boosting"]), "500 trees beat boosting"),
+    ],
+    ids=["no digest", "digest"],
+)
+@pytest.mark.parametrize("before", [[(60, 40)], []], ids=["beside a best", "with no best"])
+def test_a_broken_bar_counts_as_a_loss(
+    before: list[tuple[int, int]], digest: ExperimentDigest | None, idea: str
+) -> None:
+    """The forest scores 0.6207, over the best's 0.6, and loses 15 of the 60 the base finds."""
+    kept = [_held("tuned boosting", found) for found in before]
+    forest = _held("a random forest", (45, 0), hypothesis=_FOREST_HYPOTHESIS, digest=digest)
+    fake = _FakeLLM(
+        [
+            _plan(False, "again", _FOREST_REBRIEF),
+            _plan(False, "enc", "next: categorical-encoding: frequency-encode the city."),
+        ]
+    )
+
+    decision = Supervisor(fake, metric="f1 of yes").decide(
+        data_summary="d",
+        baseline=_finds(60, 60),
+        history=[*kept, forest],
+        carried_best=kept[0] if kept else None,
+    )
+
+    broke = "it finds clearly fewer with y = yes than the base"
+    refused = (
+        f"'randomforest' was already measured this run and thrown out: {broke}; pick a different "
+        "technique"
+    )
+    assert refused in str(fake.calls[1][-1].content)
+    assert decision.title == "enc"
+    lost = f"Known dead ends this run (do NOT retry): {idea} — settled: thrown out, {broke}."
+    assert decision.brief.endswith(f" {lost}")
+
+
+def test_two_ideas_one_bar_threw_out_are_both_dead_ends() -> None:
+    from iterate.core.supervisor import _dead_ends
+
+    said = _dead_ends([_held("class weights", (45, 0)), _held("a random forest", (50, 0))])
+
+    assert "class weights" in said
+    assert "a random forest" in said
+
+
+def test_a_kept_try_is_not_measured_against_a_thrown_out_one() -> None:
+    """Nothing has beaten the base yet, and the highest score was thrown out."""
+    from iterate.core.supervisor import _dead_ends
+
+    kept = _held("city", (60, 90), digest=ExperimentDigest(what_helped=["city by its share"]))
+
+    assert _dead_ends([kept]) == ""
+    assert "city" not in _dead_ends([kept, _held("a random forest", (45, 0))])
+
+
+def test_a_prompt_class_that_broke_a_bar_has_lost() -> None:
+    """Its first session scores highest and is thrown out, so a third brief is sent back."""
+    best = _prompt_try(_READ, 0.80)
+    broke = _prompt_try(_FEW_SHOT, 0.90)
+    broke.candidate.changes["failed_eval"] = "finds clearly fewer with y = yes than the base"
+    second = _prompt_try("next: few-shot: swap in six harder examples.", 0.77)
+
+    decision, _ = _prompt_decide([best, broke, second], best, _FEW_SHOT, _RULE)
+
+    assert decision.title == "decision-rule"
+
+
+def test_the_scoreboard_counts_kept_tries_only() -> None:
+    from iterate.core.supervisor import _technique_table, earlier_runs_index, earlier_runs_read
+
+    kept = _held("boosting", (60, 40), digest=ExperimentDigest(techniques=["boosting"], score=0.6))
+    both = ExperimentDigest(techniques=["boosting", "a forest"], score=0.6207)
+    table = _technique_table([kept, _held("both", (45, 0), digest=both)], "f1 of yes")
+    assert table == (
+        "Technique scoreboard (best f1 of yes when each appeared): boosting 0.6000 (x1)"
+    )
+
+    memory = InMemoryMemory()
+    result, *_ = _judged_loop(_one_bar(), (45, 0), memory=memory)
+    earlier = memory.earlier_runs("tabular-model")
+    line = earlier_runs_index(earlier, None, "tabular-model")
+    lost = "no try that broke no bar beat its baseline"
+    assert line.endswith(f"; {lost}, f1 of yes = 0.5455 on that run's data; 1 experiment")
+    read = earlier_runs_read(earlier, [result.run_id], "tabular")
+    assert f"what won: {lost}" in read.splitlines()
+
+
+def test_a_try_that_reaches_your_number_wins(tmp_path: Path) -> None:
+    """The run's winner is found again from its memory file: the fourth try, which scores under
+    the base's 0.5455 and under the first and third."""
+    from iterate.core.supervisor import best_of_run
+
+    tries = [(60, 20), (75, 150), (69, 0), (75, 120), (75, 150)]
+    with contextlib.closing(SqliteMemory(tmp_path / "memory.db")) as memory:
+        result, *_ = _judged_loop(_one_bar(at_least=0.7), *tries, memory=memory)
+    with contextlib.closing(SqliteMemory(tmp_path / "memory.db")) as memory:
+        (run,) = memory.earlier_runs("tabular-model")
+
+    winner = best_of_run(run.experiments, run.baseline)
+
+    assert winner is not None
+    assert winner.id == run.experiments[3].id
+    assert result.best is not None
+    assert result.best.id == winner.id
+
+
+def test_both_lists_of_tries_say_which_was_thrown_out() -> None:
+    from iterate.core.supervisor import _experiment_index, _format_history
+
+    run = [_held("boosting", (60, 40)), _held("a forest", (45, 0), iteration=2)]
+
+    broke = (
+        "[thrown out, it finds clearly fewer with y = yes than the base: a real score, but never "
+        "the winner]"
+    )
+    assert _format_history(run, "f1 of yes") == [
+        "- boosting -> f1 of yes = 0.6000",
+        f"- a forest -> f1 of yes = 0.6207 {broke}",
+    ]
+    assert _experiment_index(run).splitlines() == [
+        "iter 1: 'boosting' -> 0.6000",
+        f"iter 2: 'a forest' -> 0.6207 {broke}",
+    ]
+
+
+def test_a_suspicious_gain_that_broke_a_bar_still_reads_as_thrown_out() -> None:
+    """The Critic flags a try whose holdout beats its own validation, and still lets it win."""
+    from iterate.core.critic import Verdict, stamp
+    from iterate.core.supervisor import _format_history
+
+    exp = _held("a forest", (45, 0))
+    stamp(exp, Verdict(mirage=True, reason="the holdout beats every validation score"))
+
+    (line,) = _format_history([exp], "f1 of yes")
+
+    assert "thrown out, it finds clearly fewer with y = yes than the base" in line
+
+
+def test_the_list_says_which_try_reached_your_number() -> None:
+    from iterate.core.supervisor import _format_history
+
+    exp = _held("a lower cutoff", (75, 150), at_least=0.7)
+
+    assert _format_history([exp], "f1 of yes") == [
+        "- a lower cutoff -> f1 of yes = 0.4615 [it finds at least 70 of 100 with y = yes, which "
+        "the base does not]"
+    ]

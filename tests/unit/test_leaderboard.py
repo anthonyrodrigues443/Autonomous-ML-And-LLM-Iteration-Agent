@@ -36,7 +36,8 @@ from typer.testing import CliRunner
 
 from iterate import cli as cli_module
 from iterate.adapters.data.tabular import TabularDataset, load_csv, with_smaller_holdout
-from iterate.core import codegen
+from iterate.core import codegen, critic
+from iterate.core.evals import Bar, Evals, Group, Look
 from iterate.core.interactive import RunController
 from iterate.core.orchestrator import Orchestrator, RunResult
 from iterate.core.prompt_runtime import NO_REPLY, UNPARSEABLE
@@ -44,12 +45,14 @@ from iterate.core.prompting import Prompt
 from iterate.deliver import leaderboard, prompt_record
 from iterate.schemas.experiment import Candidate, Experiment, ExperimentResult
 from iterate.ui.tui import IterateTUI
+from tests.unit.evals_fixtures import churn, judged, moved
 from tests.unit.test_cli_run import _stub_run_orchestrator
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
     from pathlib import Path
 
+    from iterate.core.evals import Judge
     from iterate.deliver.leaderboard import Board
 
 pytestmark = pytest.mark.unit
@@ -1075,7 +1078,8 @@ def test_titles_and_labels_in_brackets_print_as_typed(
 
     assert ran.exit_code == 0, ran.output
     lines = ran.output.splitlines()
-    assert "f1 of [/id]: 6 of the 12 holdout rows have tone = '[/id]', from --metric" in lines
+    assert "main        f1 of tone = [/id], as you asked." in lines
+    assert {"tone = [/id]", "tone = [pos]"} <= {line.partition("   ")[0] for line in lines}
     assert any("target='tone', metric=f1 of [/id], mode=spec" in line for line in lines)
     assert "Run summary, 12 holdout rows. main: f1 of [/id], higher is better" in lines
     assert "[/id]  ← best" in ran.output
@@ -1183,3 +1187,139 @@ def test_the_first_line_says_what_a_bare_label_is(
     result = _run(_scored(dataset, truth, metric))
     screen = _screen(monkeypatch, result, _board(result, dataset, metric))
     assert f"Run summary, 12 holdout rows. {said}" in screen.splitlines()
+
+
+# ─── how the run judged its tries ────────────────────────────────────────────
+
+
+def _judged(result: RunResult, dataset: TabularDataset, evals: Evals) -> Judge:
+    """The judge of a finished run, each try of it held to the bars as the loop does it."""
+    judge = judged(evals, Look(dataset), result.baseline)
+    for tried in result.history:
+        judge.stamp(tried)
+    return judge
+
+
+@pytest.mark.parametrize(
+    ("labels", "metric", "bars", "held"),
+    [
+        pytest.param(2, "f1 of yes", [Bar("yes")], ["yes"], id="a bar"),
+        pytest.param(2, "f1 of yes", [Bar("yes"), Bar("no")], ["yes", "no"], id="two bars"),
+        pytest.param(3, "f1_macro", [Bar("no")], ["no"], id="one of three labels"),
+        pytest.param(2, "f1 of yes", [], [], id="no bar"),
+        pytest.param(2, "recall of yes", [Bar("yes")], [], id="the main score"),
+        pytest.param(2, "f1 of yes", [Bar("yes", "x > 9")], [], id="a bar in a group"),
+    ],
+)
+def test_important_stands_between_main_and_measured(
+    labels: int,
+    metric: str,
+    bars: list[Bar],
+    held: list[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    truth = ["no", "yes", "unsure"][:labels] * 40
+    dataset = _dataset(truth)
+    answers = {name: _noisy(truth, seed) for seed, name in enumerate(("base", "1", "2"))}
+    result = _run(*(_scored(dataset, said, metric) for said in answers.values()), best=1)
+    judge = _judged(result, dataset, Evals(metric, tuple(bars)))
+
+    board = cli_module._leaderboard(result, dataset, metric, tmp_path, prompt=False, judge=judge)
+
+    shown = _scores(_screen(monkeypatch, result, board))
+    written = {row["iter"]: row for row in _csv(tmp_path / "leaderboard.csv")}
+    for name, said in answers.items():
+        recalls = {f"recall of {x}": _of_label(truth, said, x)[f"recall of {x}"] for x in held}
+        cells = [(head, f"{recall:.4f}") for head, recall in recalls.items()]
+        if cells:
+            cells[0] = (f"important {cells[0][0]}", cells[0][1])
+        head, *rest = [cell for cell in shown[name].items() if cell[0] != "vs base"]
+        assert head[0] == f"main {metric}"
+        assert rest[: len(held)] == cells
+        assert rest[len(held)][0].startswith("measured ")
+        after = " ".join(head for head, _ in rest[len(held) :])
+        assert "important" not in after
+        assert not any(recall in after for recall in recalls)
+        assert {x: float(written[name][x]) for x in recalls} == pytest.approx(recalls)
+
+
+def test_a_thrown_out_try_says_why(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    dataset, metric = churn(), "f1 of 1"
+    truth = dataset.test_target
+    monthly = (dataset.test_features["Contract"] == "Month-to-month").to_numpy()
+    base = moved(truth, truth, "1", lost=183)
+    base = moved(base, truth, "0", lost=106, where=monthly)
+    fewer = moved(base, truth, "1", lost=20)
+    both = moved(fewer, truth, "0", lost=114, where=monthly)
+    result = _run(
+        *(_scored(dataset, said, metric) for said in (base, fewer, moved(base, truth, "1", won=9))),
+        _scored(dataset, both, metric),
+        best=2,
+        titles=["Fewer trees, each of them a deep one", "Class weights", "A bigger model"],
+    )
+    group = 'Contract == "Month-to-month"', "0", "Contract is Month-to-month"
+    bars = (Bar("1"), Bar("0", group[0], by="you", words=group[2]))
+    judge = _judged(result, dataset, Evals(metric, bars, (Group(*group),)))
+
+    board = cli_module._leaderboard(result, dataset, metric, tmp_path, prompt=False, judge=judge)
+
+    why = "finds 171 of the 374 with Churn = 1, the base 191"
+    more = (
+        f"{why}; finds 224 of the 444 with Churn = 0 where Contract is Month-to-month, the base 338"
+    )
+    screen = _screen(monkeypatch, result, board)
+    assert [line for line in screen.splitlines() if " thrown out: " in line] == [
+        f"1 thrown out: {why}",
+        f"3 thrown out: {more}",
+    ]
+    assert "Fewer trees, each of them a deep one  thrown out " in screen
+    assert "A bigger model  thrown out " in screen
+    assert "Class weights  ← best " in screen
+    narrow = _screen(monkeypatch, result, board, width=80).splitlines()
+    second = next(i for i, line in enumerate(narrow) if "Class weights" in line)
+    assert narrow[second - 1].strip() == "thrown out"
+    files = [
+        "leaderboard.csv",
+        "leaderboard_by_label.csv",
+        "leaderboard_by_group.csv",
+        "evals.json",
+    ]
+    assert board.files == [tmp_path / name for name in files]
+    assert sorted(path.name for path in tmp_path.iterdir()) == sorted(files)
+    assert f"beside it: {files[1]}, {files[2]} and {files[3]}" in screen.splitlines()
+    assert [(row["iter"], row["mark"], row["error"]) for row in _csv(tmp_path / files[0])] == [
+        ("base", "", ""),
+        ("1", "thrown out", why),
+        ("2", "best", ""),
+        ("3", "thrown out", more),
+    ]
+
+
+@pytest.mark.parametrize("kind", ["a table", "a table with no judge", "a prompt"])
+def test_a_leak_says_it_was_not_kept(
+    kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    truth, metric, prompt = ["no", "yes"] * 40, "f1 of yes", kind == "a prompt"
+    dataset = _dataset(truth)
+    answers = (_noisy(truth, 1), truth, _noisy(truth, 2), _noisy(truth, 3))
+    result = _run(
+        *(_scored(dataset, said, metric, prompt=prompt) for said in answers),
+        best=3,
+        titles=["More trees", "Fewer trees", "Class weights"],
+    )
+    critic.stamp(result.history[0], critic.Verdict(leak=True, reason="a column holds the answer"))
+    critic.stamp(result.history[1], critic.Verdict(mirage=True, reason="a large gain"))
+    judge = _judged(result, dataset, Evals(metric)) if kind == "a table" else None
+
+    board = cli_module._leaderboard(result, dataset, metric, tmp_path, prompt=prompt, judge=judge)
+
+    screen = _screen(monkeypatch, result, board)
+    assert "More trees  not kept: the Critic found a leak " in screen
+    assert screen.count("not kept") == 1
+    assert [row["mark"] for row in _csv(tmp_path / "leaderboard.csv")] == [
+        "",
+        "not kept: the Critic found a leak",
+        "",
+        "best",
+    ]

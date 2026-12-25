@@ -317,6 +317,26 @@ def test_the_full_screens_row_names_the_label(
     assert [line for line in printed if line.startswith("✓ iteration")] == rows
 
 
+def test_the_full_screen_says_which_try_was_thrown_out() -> None:
+    """A best, a try that scores higher and breaks the bar, and one that only scores lower."""
+    from tests.unit.test_agent_loop import _judged_loop, _one_bar
+
+    ctrl = RunController()
+    app = IterateTUI(lambda: None, ctrl, title="t")
+    shown: list[object] = []
+    app.post_line = shown.append  # type: ignore[method-assign]
+    ctrl.on_event = app.render_event
+
+    _judged_loop(_one_bar(), (60, 40), (45, 0), (60, 50), controller=ctrl)
+
+    printed = [getattr(line, "plain", "") for line in shown]
+    assert [line for line in printed if line.startswith("✓ iteration")] == [
+        "✓ iteration 1: f1 of yes = 0.6000  ← best so far",
+        "✓ iteration 2: f1 of yes = 0.6207  thrown out",
+        "✓ iteration 3: f1 of yes = 0.5714",
+    ]
+
+
 @pytest.mark.parametrize("quit_now", [True, False])
 def test_the_caller_is_told_when_the_loop_may_still_be_running(
     monkeypatch: pytest.MonkeyPatch, quit_now: bool

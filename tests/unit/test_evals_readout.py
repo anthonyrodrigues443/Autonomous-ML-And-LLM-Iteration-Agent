@@ -228,3 +228,71 @@ def test_a_database_that_is_not_a_memory_db_raises(tmp_path: Path) -> None:
 
     with pytest.raises(UnreadableRunError):
         read(path)
+
+
+# ─── the marks a run's bars leave (v0.8 Day 2) ───────────────────────────────
+
+
+def _marked(score: float, iteration: int, **marks: str) -> dict[str, Any]:
+    payload = _experiment(score, iteration=iteration)
+    payload["candidate"]["changes"].update(marks)
+    return payload
+
+
+@pytest.mark.parametrize(("kept", "best"), [(0.64, 0.64), (0.58, None)])
+def test_a_thrown_out_score_cannot_become_the_best(
+    tmp_path: Path, kept: float, best: float | None
+) -> None:
+    broke = "finds clearly fewer with y = yes than the base"
+    db = _write_db(
+        tmp_path / "memory.db",
+        baseline=_metrics(0.60),
+        experiments=[_marked(0.71, 1, failed_eval=broke), _experiment(kept, iteration=2)],
+    )
+
+    (run,) = read(db)
+
+    assert run.best == best
+    assert [row.thrown_out for row in run.experiments] == [True, False]
+
+
+def test_a_score_that_reached_your_number_is_the_best_under_the_baseline(tmp_path: Path) -> None:
+    reached = "finds at least 70 of 100 with y = yes, which the base does not"
+    db = _write_db(
+        tmp_path / "memory.db",
+        baseline=_metrics(0.55),
+        experiments=[
+            _marked(0.46, 1, reached_eval=reached),
+            _marked(0.67, 2, failed_eval="finds under 70 of 100 with y = yes"),
+            _marked(0.51, 3, reached_eval=reached),
+        ],
+    )
+
+    (run,) = read(db)
+
+    assert run.best == pytest.approx(0.51)
+    assert [row.reached for row in run.experiments] == [True, False, True]
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [{}, None, "a note", ["a", "list"]],
+    ids=["no marks", "no changes", "a note", "a list"],
+)
+def test_a_database_without_the_marks_reads_as_before(tmp_path: Path, changes: Any) -> None:
+    """Neither try beat its baseline, and neither is marked."""
+    old = _experiment(0.58, iteration=1)
+    old["candidate"]["changes"] = changes
+    db = _write_db(
+        tmp_path / "memory.db",
+        baseline=_metrics(0.60),
+        experiments=[old, _experiment(0.55, iteration=2)],
+    )
+
+    (run,) = read(db)
+
+    assert run.best is None
+    assert [(row.score, row.thrown_out, row.reached) for row in run.experiments] == [
+        (0.58, False, False),
+        (0.55, False, False),
+    ]

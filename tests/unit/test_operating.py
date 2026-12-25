@@ -1990,6 +1990,31 @@ def test_a_free_run_reads_no_api_fees_in_every_row(tmp_path: Path) -> None:
     ]
 
 
+def test_a_try_that_broke_a_bar_reads_as_thrown_out(tmp_path: Path) -> None:
+    from iterate.cli import _cost_pass
+
+    db, run_id = tmp_path / "memory.db", "a-run-with-a-bar"
+    _add_run(db, run_id, "2026-12-26T10:00:00+00:00")
+    broke = _experiment(2, 0.7601, run_id=run_id)
+    broke.candidate.changes["failed_eval"] = "finds clearly fewer with y = yes than the base"
+    with contextlib.closing(SqliteMemory(db)) as memory:
+        memory.record(run_id, _experiment(1, 0.7542, run_id=run_id))
+        memory.record(run_id, broke)
+
+    found = read_run(db)
+
+    assert isinstance(found, RunCost)
+    assert [(fact.score, fact.thrown_out, fact.rejected) for fact in found.experiments] == [
+        (0.7542, False, False),
+        (0.7601, True, False),
+    ]
+    _, *passes = found.by_iteration()
+    assert [_cost_pass(each, width=1, live=False) for each in passes] == [
+        ("  1  0.7542", []),
+        ("  2  0.7601", ["thrown out"]),
+    ]
+
+
 def test_an_unpriced_run_reads_no_dollars_anywhere(tmp_path: Path) -> None:
     found = _scored_run(tmp_path / "memory.db", HarnessPrice.unpriced("regional host"))
 

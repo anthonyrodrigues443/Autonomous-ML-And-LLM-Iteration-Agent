@@ -221,6 +221,13 @@ def _said(output: str) -> str:
     return " ".join("".join(ch for ch in output if ch not in "│╭╰─╮╯").split())
 
 
+def _main_line(output: str) -> str:
+    """The line of a table's evals that names the main score, on one line."""
+    ends = r"^(?: {12}(?:Careful|Too few)|important)"
+    (line,) = re.findall(rf"^main {{8}}(.+?)(?={ends})", output, re.MULTILINE | re.DOTALL)
+    return " ".join(line.split())
+
+
 @pytest.fixture
 def start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[..., Any]]:
     """`iterate run` on the user's own two files, stopped at its first try or its first
@@ -384,7 +391,7 @@ def test_a_command_in_a_message_picks_its_label_when_pasted(label: str) -> None:
     ]
     for ask in (
         lambda: check_average("binary", whole),
-        lambda: check_label(None, _sides(three * 6, two * 3), table=True),
+        lambda: check_label("f1", _sides(three * 6, two * 3), table=True),
         lambda: check_label(None, _sides(two * 9, [label, "~"] * 3)),
     ):
         with pytest.raises(ValueError, match="--metric") as refused:
@@ -453,9 +460,13 @@ def test_a_picked_label_the_one_label_holdout_lacks_is_the_reason(
 
 def test_a_label_written_as_an_emoji_code_is_printed_as_it_is(start: Callable[..., Any]) -> None:
     labels = [":heart:", ":joy:"]
-    said = _said(start(labels * 9, labels * 3).output)
-    assert "have y = ':joy:', the label that sorts last" in said
-    assert '--metric "f1 of :heart:"' in said
+    for flags, line in (
+        (_PROMPT, "have y = ':joy:', the label that sorts last"),
+        (["--metric", "f1"], "main f1 of y = :joy:, the label that sorts last"),
+    ):
+        said = _said(start(labels * 9, labels * 3, *flags).output)
+        assert line in said
+        assert '--metric "f1 of :heart:"' in said
 
 
 def test_the_one_answer_a_free_text_holdout_holds_is_never_printed(
@@ -566,11 +577,12 @@ def test_average_binary_needs_two_labels(start: Callable[..., Any]) -> None:
     check_average("macro", _sides(train, held))
 
 
-def test_a_table_with_two_of_three_labels_in_its_holdout_is_refused(
+def test_a_table_with_two_of_three_labels_in_its_holdout_needs_a_score_that_works(
     start: Callable[..., Any],
 ) -> None:
+    """A score that would count two labels is refused, and one that reads every row starts."""
     train, held = ["a", "b", "c"] * 9, ["a", "b"] * 3
-    for metric in ([], ["--metric", "f1"], ["--metric", "accuracy"], ["--metric", "roc_auc"]):
+    for metric in (["--metric", "f1"], ["--metric", "roc_auc"]):
         refused = start(train, held, *metric)
         assert refused.exit_code == 2, metric
         assert (
@@ -579,9 +591,16 @@ def test_a_table_with_two_of_three_labels_in_its_holdout_is_refused(
             '--metric "f1 of b"' in _said(refused.output)
         )
         assert "the other label" not in refused.output
-    picked = start(train, held, "--metric", "f1 of b")
-    assert picked.exit_code == _STARTED, picked.output
-    assert "f1 of b: 3 of the 6 holdout rows have y = 'b', from --metric" in picked.output
+    average = "f1_macro, the average of f1 over the labels"
+    for metric, main in (
+        ([], f"{average}, so a rare label counts as much as a common one."),
+        (["--metric", "accuracy"], "accuracy, as you asked."),
+        (["--metric", "f1", "--average", "macro"], f"{average}, as you asked."),
+        (["--metric", "f1 of b"], "f1 of y = b, as you asked."),
+    ):
+        begun = start(train, held, *metric)
+        assert begun.exit_code == _STARTED, begun.output
+        assert _main_line(begun.output) == main
     # The labels it counts, and the one it sends you to, are ones the training rows hold too.
     with pytest.raises(ValueError, match=r'holds 1 of the 3 training labels.*"f1 of b"'):
         check_label("f1", _sides(train, ["b", "z"] * 3), table=True)
@@ -617,8 +636,8 @@ _PROMPT = ["--task", "read it"]
             "Churn",
             ["--metric", "f1"],
             [
-                "f1 of 1: 374 of the 1,409 holdout rows have Churn = 1, the label that sorts "
-                'last. For the other label: --metric "f1 of 0"'
+                "f1 of Churn = 1, the label that sorts last, because you typed f1 and no label. "
+                'For the other, type: main is f1 of 0 (in a script: --metric "f1 of 0").'
             ],
         ),
         (
@@ -627,8 +646,8 @@ _PROMPT = ["--task", "read it"]
             "verdict",
             [],
             [
-                "f1_macro: the macro average over the 3 labels. For one label: --metric "
-                '"f1 of offensive"'
+                "f1_macro, the average of f1 over the labels, so a rare label counts as much as "
+                "a common one."
             ],
         ),
         (
@@ -641,25 +660,34 @@ _PROMPT = ["--task", "read it"]
                 "'abusive', from --metric"
             ],
         ),
-        ([0, 1] * 20, [0, 1] * 6, "Churn", ["--metric", "accuracy"], []),
-        ([0, 1] * 20, [0, 1] * 6, "Churn", ["--metric", "roc_auc"], []),
-        ([i * 1.7 for i in range(60)], [2.5, 3.5, 9.1], "price", ["--metric", "rmse"], []),
+        (
+            [0, 1] * 20,
+            [0, 1] * 6,
+            "Churn",
+            ["--metric", "accuracy"],
+            ["accuracy, as you asked."],
+        ),
+        ([0, 1] * 20, [0, 1] * 6, "Churn", ["--metric", "roc_auc"], ["roc_auc, as you asked."]),
+        (
+            [i * 1.7 for i in range(60)],
+            [2.5, 3.5, 9.1],
+            "price",
+            ["--metric", "rmse"],
+            ["rmse, as you asked. The lowest wins."],
+        ),
         (
             ["a", "b", "c"] * 20,
             ["a"] * 9 + ["b"] * 5 + ["c"] * 7 + ["z"],
             "verdict",
             ["--metric", "recall"],
-            [
-                "recall_macro: the macro average over the 4 labels. For one label: --metric "
-                '"recall of b"'
-            ],
+            ["recall_macro, as you asked."],
         ),
         (
             ["b", "c"] * 20,
             ["a"] * 4 + ["b"] * 5,
             "verdict",
             ["--metric", "f1"],
-            ["f1 of b: 5 of the 9 holdout rows have verdict = 'b', the label that sorts last"],
+            ["f1 of verdict = b, the label that sorts last, because you typed f1 and no label."],
         ),
         (
             ["clean", "toxic"] * 20,
@@ -763,15 +791,24 @@ def test_the_line_that_says_whose_number_it_is(
     lines: list[str],
 ) -> None:
     """On a screen of 40 columns, which folds every other line of this length. The command
-    at the end of the line is run as well."""
+    at the end of the line is run as well. On a table the main line of the evals says it, in
+    place of a line of its own."""
     begun = start(train, holdout, *flags, target=target, columns=40)
     assert begun.exit_code == _STARTED, begun.output
     about = re.compile(r"holdout rows?.* (have|has) |average over")
-    assert [line for line in begun.output.splitlines() if about.search(line)] == lines
-    for name in re.findall(r'--metric "(.+)"$', "".join(lines)):
+    said = [line for line in begun.output.splitlines() if about.search(line)]
+    table = "--task" not in flags
+    if table:
+        said.append(_main_line(begun.output))
+    assert said == lines
+    for name in re.findall(r'--metric "(.+)"(?:\)\.)?$', "".join(lines)):
         pasted = start(train, holdout, *flags, "--metric", name, target=target)
         assert pasted.exit_code == _STARTED, pasted.output
-        assert re.search(f"^{name}: .*, from --metric$", pasted.output, re.MULTILINE)
+        score, _, label = name.partition(" of ")
+        if table:
+            assert _main_line(pasted.output) == f"{score} of {target} = {label}, as you asked."
+        else:
+            assert re.search(f"^{name}: .*, from --metric$", pasted.output, re.MULTILINE)
 
 
 def test_a_picked_label_leaves_one_cut_off_to_tune(

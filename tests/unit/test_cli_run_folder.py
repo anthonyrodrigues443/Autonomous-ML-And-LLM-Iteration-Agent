@@ -80,14 +80,21 @@ def test_a_csv_still_needs_a_target(tmp_path: Path) -> None:
     assert "--target is required for a CSV" in _plain(result.output)
 
 
-def test_folder_flags_are_refused_on_a_csv(tmp_path: Path) -> None:
+def test_folder_flags_are_refused_on_a_csv(
+    tmp_path: Path, loop_calls: list[dict[str, Any]]
+) -> None:
+    """--yes is no folder flag: on a table it skips the question about the evals."""
     frame = pd.DataFrame({"f1": range(20), "y": [i % 2 for i in range(20)]})
     frame.to_csv(tmp_path / "t.csv", index=False)
-    result = runner.invoke(
-        app, ["run", "--data", str(tmp_path / "t.csv"), "--target", "y", "--yes"]
-    )
-    assert result.exit_code != 0
-    assert "describe a folder of images" in _plain(result.output)
+    argv = ["run", "--data", str(tmp_path / "t.csv"), "--target", "y", "--yes"]
+    for flags in (["--labels", str(tmp_path / "t.csv")], ["--key", "f1"]):
+        result = runner.invoke(app, [*argv, *flags])
+        assert result.exit_code != 0
+        assert "--labels and --key describe a folder of images" in _plain(result.output)
+    assert loop_calls == []
+    result = runner.invoke(app, argv)
+    assert result.exit_code == 0, result.output
+    assert [type(c["target"]).__name__ for c in loop_calls] == ["ModelTarget"]
 
 
 def test_a_folder_and_a_file_cannot_be_mixed(tmp_path: Path) -> None:
