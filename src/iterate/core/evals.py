@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from iterate.adapters.data.tabular import TabularDataset
+    from iterate.core.groups import Rule
     from iterate.core.weak_spots import First, Paid, Spot
     from iterate.schemas.experiment import Experiment, ExperimentResult
 
@@ -262,8 +263,19 @@ class Look:
             names.sort(key=lambda label: self.shares.get(label, 0.0))
         return tuple(names)
 
+    @cached_property
+    def _found(self) -> dict[On, Spot]:
+        return {(str(spot.rule), spot.label): spot for spot in self.spots}
+
     def spot(self, on: On) -> Spot | None:
-        return next((s for s in self.spots if (str(s.rule), s.label) == on), None)
+        return self._found.get(on)
+
+    def rule(self, text: str) -> Rule:
+        """The rule a bar or a group is kept as."""
+        for (rule, _), spot in self._found.items():
+            if rule == text:
+                return spot.rule
+        return groups.read(text, self.dataset.train_features, saved=True)
 
     def finds(self, on: On) -> float | None:
         """The share of a label's training records the base finds, all of them or a group's."""
@@ -514,6 +526,7 @@ class Judge:
     broken: dict[str, tuple[Verdict, ...]] = field(default_factory=dict)
     _base: np.ndarray | None = None
     _plain: np.ndarray | None = None
+    _held: dict[str, np.ndarray] = field(default_factory=dict)
 
     @property
     def dataset(self) -> TabularDataset:
@@ -527,15 +540,13 @@ class Judge:
     def _truth(self) -> np.ndarray:
         return np.asarray(self.dataset.test_target.astype(str), dtype=object)
 
-    @cached_property
-    def _rows(self) -> dict[str, np.ndarray]:
-        """The holdout rows each bar is about, by rule."""
-        train, held = self.dataset.train_features, self.dataset.test_features
-        everyone = np.ones(len(held), dtype=bool)
-        return {
-            rule: groups.read(rule, train).mask(held) if rule else everyone
-            for rule in {bar.group for bar in self.evals.bars}
-        }
+    def _rows(self, rule: str) -> np.ndarray:
+        """The holdout rows a bar with this rule is about."""
+        if rule not in self._held:
+            features = self.dataset.test_features
+            everyone = np.ones(len(features), dtype=bool)
+            self._held[rule] = self.look.rule(rule).mask(features) if rule else everyone
+        return self._held[rule]
 
     def start(self, baseline: ExperimentResult) -> list[str]:
         """Take the answers the bars are held against. Where the run starts from another model
@@ -613,11 +624,11 @@ class Judge:
         return weak_spots.paid_lines(paid, self.look.target, than, spelled=True)
 
     def paid(self, old: np.ndarray, new: np.ndarray) -> list[Paid]:
-        train, held = self.dataset.train_features, self.dataset.test_features
         watched = [
-            weak_spots.Watched(number, groups.read(g.rule, train), g.label, g.words or g.rule)
+            weak_spots.Watched(number, self.look.rule(g.rule), g.label, g.words or g.rule)
             for number, g in enumerate(self.evals.groups, 1)
         ]
+        held = self.dataset.test_features
         return weak_spots.who_paid(held, self._truth, list(old), list(new), watched)
 
     def to_drop(self, experiment_id: str) -> str:
@@ -625,14 +636,17 @@ class Judge:
         bars = [self.evals.named(v.bar, self.look.target) for v in self.broken[experiment_id]]
         return ", then ".join(f"drop the bar on {bar}" for bar in bars)
 
-    def to_stop(self, paid: list[Paid]) -> str | None:
+    def to_stop(self, paid: list[Paid], said: np.ndarray | None = None) -> str | None:
         """What to type at the next pause so that a win like this one is none, for the label
-        that lost most. None where a bar is on it already."""
+        that lost most: its group where a bar there throws ``said``, the winner's answers, out,
+        else the whole label. None where a bar is on it already."""
         lost = [p for p in paid if p.fell]
         if not lost:
             return None
         most = max(lost, key=lambda p: p.before - p.after)
         rule = self.evals.groups[most.number - 1].rule if most.number else ""
+        if rule and said is not None and self._broken(Bar(most.label, rule), said) is None:
+            rule = ""
         on = (rule, most.label)
         if any(bar.on == on for bar in self.evals.bars):
             return None
@@ -650,7 +664,7 @@ class Judge:
         assert self._base is not None
         if not bar.label:
             return self._further_off(bar, said)
-        rows = self._rows[bar.group] & (self._truth == bar.label)
+        rows = self._rows(bar.group) & (self._truth == bar.label)
         records = int(rows.sum())
         if not records:
             return None
@@ -672,7 +686,7 @@ class Judge:
         return verdict if (lost - won) / spread > SURE else None
 
     def _further_off(self, bar: Bar, said: np.ndarray) -> Verdict | None:
-        rows = self._rows[bar.group]
+        rows = self._rows(bar.group)
         records = int(rows.sum())
         if records < 2:
             return None

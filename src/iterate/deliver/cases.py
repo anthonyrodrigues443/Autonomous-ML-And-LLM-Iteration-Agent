@@ -15,7 +15,7 @@ from rich.cells import cell_len
 from rich.table import Table
 from rich.text import Text
 
-from iterate.core import groups, weak_spots
+from iterate.core import weak_spots
 from iterate.core.evals import answers_of
 from iterate.core.weak_spots import FEWEST
 
@@ -92,7 +92,7 @@ def build(result: RunResult, judge: Judge) -> Cases | None:
         out.append(line(part, label))
         for number, group in enumerate(evals.groups, 1):
             if group.label == label:
-                inside = groups.read(group.rule, dataset.train_features).mask(held)
+                inside = judge.look.rule(group.rule).mask(held)
                 out.append(line(inside & part, label, number))
     best = str(result.best.iteration) if result.best is not None else None
     names = tuple(name for name, _ in tries)
@@ -102,7 +102,7 @@ def build(result: RunResult, judge: Judge) -> Cases | None:
         changed = weak_spots.paid_lines(paid, judge.look.target)
         if changed and not any(p.fell or (p.few and p.after < p.before) for p in paid):
             changed[-1] += " Nothing got clearly worse."
-        if (stop := judge.to_stop(paid)) is not None:
+        if (stop := judge.to_stop(paid, tries[names.index(best)][1])) is not None:
             changed.append(f"Not fine with you? At your next run, type: {stop}")
     return Cases(judge.look.target, numbers, names, best, tuple(out), tuple(changed))
 

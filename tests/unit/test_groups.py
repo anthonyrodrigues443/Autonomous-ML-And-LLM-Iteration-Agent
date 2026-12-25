@@ -292,7 +292,8 @@ def test_every_rule_code_writes_can_be_read_back(letters: int) -> None:
     written = [rule for rule, _ in weak_spots.every_group(frame)]
     assert written
     for rule in written:
-        assert read(str(rule), frame).mask(frame).tolist() == rule.mask(frame).tolist(), str(rule)
+        again = read(str(rule), frame, saved=True)
+        assert again.mask(frame).tolist() == rule.mask(frame).tolist(), str(rule)
 
 
 # ─── A text that is no rule ─────────────────────────────────────────────────
