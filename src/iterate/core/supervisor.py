@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any
 
 from iterate.core import codegen, ledger
 from iterate.core import vision_levers as vl
+from iterate.core.evals import STAMP
 from iterate.core.scoring import direction, equals, metric_guidance, threshold_free
 from iterate.prompts import PROMPTS
 from iterate.schemas.llm import Message, ToolSpec
@@ -1816,6 +1817,8 @@ def _prompt_dead_lever_reason(
             continue
         if score is None or changes.get("critic_rejected") or changes.get("over_budget"):
             continue
+        if changes.get(STAMP):
+            continue
         new, bar = changes.get(COMPARED_ON_COMMON) or (score, high)
         if (new < bar) if minimize else (new > bar):
             if _prompt_class(exp.hypothesis) == lever:
@@ -1945,6 +1948,8 @@ def _format_history(history: list[Experiment], metric: str, family: str = "tabul
                     f" [over the serving budget at ${float(over):,.0f} a month: a real "
                     "score, but never the winner]"
                 )
+            elif failed := exp.candidate.changes.get(STAMP):
+                outcome += f" [thrown out, it {failed}: a real score, but never the winner]"
             elif _was_floor_banked(exp):
                 # The score came from the harness's fallback submit, not the lever —
                 # the supervisor must not credit the lever for it.
@@ -2115,6 +2120,8 @@ def best_of_run(
         changes = exp.candidate.changes
         new = _holdout_score(exp)
         if new is None or changes.get("critic_rejected") or "over_budget" in changes:
+            continue
+        if STAMP in changes:
             continue
         if prompt_floor(exp):
             continue

@@ -8,6 +8,7 @@ ephemeral; `SqliteMemory(path)` is one sqlite file with no server and no auth.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 from dataclasses import asdict, dataclass
@@ -272,7 +273,34 @@ CREATE TABLE IF NOT EXISTS run_records (
     record_json     TEXT NOT NULL,
     FOREIGN KEY (run_id) REFERENCES runs(id)
 );
+CREATE TABLE IF NOT EXISTS run_evals (
+    run_id          TEXT PRIMARY KEY,
+    kept_for        TEXT NOT NULL,
+    evals_json      TEXT NOT NULL,
+    created_at      TEXT NOT NULL,
+    FOREIGN KEY (run_id) REFERENCES runs(id)
+);
 """
+
+
+def saved_evals(db_path: Path, kept_for: str) -> tuple[datetime, dict[str, object]] | None:
+    """The evals an earlier run on the same data kept. Read only: a run that has not started
+    yet must leave the file as it is."""
+    if not db_path.exists():
+        return None
+    try:
+        with contextlib.closing(
+            sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+        ) as conn:
+            row = conn.execute(
+                "SELECT evals_json, created_at FROM run_evals WHERE kept_for = ? "
+                "ORDER BY created_at DESC LIMIT 1",
+                (kept_for,),
+            ).fetchone()
+        return None if row is None else (_parse_iso(row[1]), json.loads(row[0]))
+    except (sqlite3.Error, ValueError):
+        # A file from before this table, or no memory of ours at all.
+        return None
 
 
 class SqliteMemory:
@@ -300,6 +328,16 @@ class SqliteMemory:
         self._conn.execute(
             "INSERT OR REPLACE INTO run_records (run_id, record_json) VALUES (?, ?)",
             (run_id, record.to_json()),
+        )
+        self._conn.commit()
+
+    def keep_evals(self, run_id: str, kept_for: str, evals: dict[str, object]) -> None:
+        """How the run judged its tries, found again by ``kept_for``: the training rows, the
+        target and the score the user typed."""
+        self._conn.execute(
+            "INSERT OR REPLACE INTO run_evals (run_id, kept_for, evals_json, created_at) "
+            "VALUES (?, ?, ?, ?)",
+            (run_id, kept_for, json.dumps(evals), _now().isoformat()),
         )
         self._conn.commit()
 

@@ -26,6 +26,7 @@ from iterate.adapters.compute.local import run_in_process
 from iterate.core import vision_levers as vl
 from iterate.core.critic import stamp as stamp_verdict
 from iterate.core.critic import was_rejected
+from iterate.core.evals import STAMP
 from iterate.core.orchestrator import RunResult
 from iterate.core.researcher import credited
 from iterate.core.scoring import equals
@@ -49,6 +50,7 @@ if TYPE_CHECKING:
     from iterate.adapters.data.tabular import TabularDataset
     from iterate.core.coder import CodingAgent
     from iterate.core.critic import Critic
+    from iterate.core.evals import Judge
     from iterate.core.interactive import RunController
     from iterate.core.memory import EarlierRun, Memory, RunRecord
     from iterate.core.operating import OperatingTally
@@ -198,6 +200,9 @@ def run_supervised(
     operating: OperatingTally | None = None,
     # What this run ran on, kept in memory for the runs after it to read.
     run_record: RunRecord | None = None,
+    # The evals every try is scored on beside the main score. One that lost an important
+    # score is stamped and can never become the best, whatever it scored.
+    judge: Judge | None = None,
 ) -> RunResult:
     """Run the Supervisor + Coder loop until the terminator, the user or the serving
     budget stops it; the Supervisor's model never does.
@@ -227,9 +232,13 @@ def run_supervised(
         stopped_because = (tuning_stop() if tuning_stop else None) or "baseline_failed"
         return RunResult(baseline=baseline, history=[], best=None, stopped_because=stopped_because)
 
+    if judge is not None:
+        judge.start(baseline)
     run_id = memory.start_run(target.name, baseline)
     if run_record is not None:
         memory.describe_run(run_id, run_record)
+    if judge is not None and hasattr(memory, "keep_evals"):
+        memory.keep_evals(run_id, judge.kept_for, judge.evals.kept())
     earlier = memory.earlier_runs(target.name, exclude=run_id)
     earlier_index = earlier_runs_index(earlier, run_record, target.name) if earlier else ""
     earlier_read = ""
@@ -335,6 +344,7 @@ def run_supervised(
                     on_experiment=on_experiment,
                     current_run=current_run,
                     operating=operating,
+                    judge=judge,
                 )
             else:
                 try:
@@ -516,6 +526,7 @@ def run_supervised(
                         if switcher is not None:
                             switcher.mark_session(experiment)
                         _hold_against_the_wall(experiment, wall, iteration, briefed_budget)
+                        _hold_against_the_evals(experiment, judge, iteration)
                         if summarizer is not None:
                             experiment = _digest(summarizer, experiment, iteration)
                         experiment = _sanitize_unmeasured_digest(experiment, decision.brief)
@@ -530,6 +541,7 @@ def run_supervised(
                             )
                             stamp_verdict(experiment, critic.review(experiment, previous_best=bar))
                         last_experiment = experiment
+                        before = best
                         best, outcome = _settle(
                             experiment,
                             title=decision.title,
@@ -545,6 +557,9 @@ def run_supervised(
                             on_experiment=on_experiment,
                             operating=operating,
                         )
+                        if judge is not None and best is experiment:
+                            for line in judge.who_paid(before, experiment):
+                                log.info("agent loop: %s", line)
             if switcher is not None and planned is None:
                 switcher.after_session(
                     last_experiment,
@@ -678,6 +693,7 @@ def _settle(
             and _improves(result, best, baseline, baseline.metrics.direction, paired)
             and not was_rejected(experiment)
             and "over_budget" not in experiment.candidate.changes
+            and STAMP not in experiment.candidate.changes
             and not prompt_floor(experiment)
         )
     outcome: AttemptOutcome = "improved" if won else "no_improvement"
@@ -721,6 +737,7 @@ def _switch_iteration(
     on_experiment: Callable[..., None] | None,
     current_run: list[Experiment],
     operating: OperatingTally | None = None,
+    judge: Judge | None = None,
 ) -> tuple[Experiment | None, AttemptOutcome, Experiment]:
     """One iteration that asks the best prompt at another pair: no Supervisor, Coder,
     Critic or Summarizer. The steers drained for it wait for the next brief."""
@@ -747,6 +764,7 @@ def _switch_iteration(
             wall=wall,
             iteration=iteration,
             budget=wall.budget if wall is not None else None,
+            judge=judge,
         ),
     )
     current_run.append(experiment)
@@ -769,10 +787,17 @@ def _switch_iteration(
 
 
 def _stamped(
-    experiment: Experiment, *, wall: Wall | None, iteration: int, budget: float | None
+    experiment: Experiment,
+    *,
+    wall: Wall | None,
+    iteration: int,
+    budget: float | None,
+    judge: Judge | None = None,
 ) -> bool:
     _hold_against_the_wall(experiment, wall, iteration, budget)
-    return "over_budget" in experiment.candidate.changes
+    _hold_against_the_evals(experiment, judge, iteration)
+    changes = experiment.candidate.changes
+    return "over_budget" in changes or STAMP in changes
 
 
 def _make_interpreter(
@@ -1065,6 +1090,20 @@ def _hold_against_the_wall(
             priced.host,
             money(budget) if budget is not None else "the wall's",
         )
+
+
+def _hold_against_the_evals(experiment: Experiment, judge: Judge | None, iteration: int) -> None:
+    """Score the finished experiment on the evals, and stamp one that lost an important
+    score. A judge that breaks stamps nothing: the main score still decides."""
+    if judge is None:
+        return
+    try:
+        why = judge.stamp(experiment)
+    except Exception:
+        log.warning("agent loop: iteration %d was not held against the evals", iteration, exc_info=True)
+        return
+    if why is not None:
+        log.info("agent loop: iteration %d is thrown out: it %s", iteration, why)
 
 
 def _sanitize_unmeasured_digest(experiment: Experiment, brief: str) -> Experiment:

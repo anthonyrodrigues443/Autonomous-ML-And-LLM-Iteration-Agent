@@ -16,6 +16,7 @@ import yaml
 
 from iterate.core import codegen
 from iterate.core.critic import REJECTED
+from iterate.core.evals import STAMP
 from iterate.core.prompting import Prompt
 from iterate.core.supervisor import _was_floor_banked
 
@@ -127,6 +128,7 @@ def _eligible(entry: dict[str, Any]) -> bool:
         entry.get("score") is not None
         and not entry.get("rejected")
         and not entry.get("over_budget")
+        and not entry.get(STAMP)
     )
 
 
@@ -263,6 +265,8 @@ def build(
             entry["rejected"] = rejected
         if over:
             entry["over_budget"] = over
+        if failed := changes.get(STAMP):
+            entry[STAMP] = str(failed)
         result = experiment.result
         answers = result.artifacts.get(codegen.ANSWERS_JSON) if result is not None else None
         if changes.get("duplicate_submission"):

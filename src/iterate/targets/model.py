@@ -218,6 +218,18 @@ class ModelTarget:
         )
         return result.model_copy(update={"logs": stdout_tail})
 
+    def answer(self, spec: dict[str, Any]) -> tuple[Any, Any, list[Any]]:
+        """The spec's answers on the held rows, unscored, with its chances and the labels
+        they stand for: a fold of the first model."""
+        with threadpool_limits(limits=self._max_threads):
+            pipeline = self._build_and_fit(spec)
+            with _silence_native_stdio():
+                said = pipeline.predict(self._dataset.test_features)
+                if not hasattr(pipeline, "predict_proba"):
+                    return said, None, []
+                chances = pipeline.predict_proba(self._dataset.test_features)
+                return said, chances, list(pipeline.classes_)
+
     def _evaluate(self, spec: dict[str, Any], *, experiment_id: str) -> ExperimentResult:
         with threadpool_limits(limits=self._max_threads):
             pipeline = self._build_and_fit(spec)

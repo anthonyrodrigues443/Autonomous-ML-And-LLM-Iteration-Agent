@@ -89,6 +89,12 @@ class Board:
     label: str | None = None
     # Whether a label is a number or true/false, which says little alone.
     bare: bool = False
+    # The scores a try must not lose, which stand beside the main one.
+    important: tuple[str, ...] = ()
+    # Why each try that broke a bar was thrown out, by iter.
+    thrown: dict[str, str] = field(default_factory=dict)
+    # What to type at the next pause so that such a try can win, by iter.
+    to_drop: dict[str, str] = field(default_factory=dict)
 
     @property
     def best(self) -> Row | None:
@@ -330,7 +336,9 @@ def _columns(board: Board, *, large: bool = False) -> list[list[_Column]]:
     """The score columns in the units they move in: precision and recall of one label are
     read together, so they stay together. ``large``: the main score and its change as
     3.4618e+17, for a screen with no room for the whole number beside the names."""
-    names = [board.metric, *measured(board)[0]]
+    others = measured(board)[0]
+    held = [name for name in board.important if name in others]
+    names = [board.metric, *held, *(name for name in others if name not in held)]
     picked = [label for _, label in map(split_name, names) if label is not None]
     short = _apart(picked, 14, board.labels())
     base = board.rows[0].values.get(board.metric)
@@ -347,7 +355,8 @@ def _columns(board: Board, *, large: bool = False) -> list[list[_Column]]:
     pairs: dict[str, list[_Column]] = {}
     for i, name in enumerate(names[1:]):
         cells = [number(r.values.get(name)) for r in board.rows]
-        column = _Column("" if i else "measured", _head(name, short), cells)
+        role = "important" if held and i == 0 else "measured" if i == len(held) else ""
+        column = _Column(role, _head(name, short), cells)
         own = name.replace("recall", "precision", 1) if name.startswith("recall") else ""
         if own in pairs:
             pairs[own].append(column)
@@ -500,6 +509,7 @@ def render(board: Board, width: int) -> list[Any]:
         for table in tables(board, width):
             out += ["", table]
         out.append("")
+    out += [Text(f"{name} thrown out: {why}", "dim") for name, why in board.thrown.items()]
     missing = measured(board)[1]
     if missing:
         why = ": no try wrote probabilities" if all(map(requires_proba, missing)) else ""
@@ -534,7 +544,8 @@ def write(board: Board, folder: Path) -> list[Path]:
     labels: list[list[Any]] = [["iter", "label", *_LABEL_COLUMNS, "too_few"]]
     for row in rows:
         values = [row.values.get(name) for name in metrics]
-        scores.append([row.iter, row.tried, row.mark, row.records, *values, row.error])
+        why = row.error or board.thrown.get(row.iter)
+        scores.append([row.iter, row.tried, row.mark, row.records, *values, why])
         for name, entry in row.by_label.items():
             few = "yes" if entry.get("too_few") else ""
             labels.append([row.iter, name, *(entry[k] for k in _LABEL_COLUMNS), few])

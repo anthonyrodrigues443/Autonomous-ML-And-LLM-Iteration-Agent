@@ -19,6 +19,7 @@ from datetime import UTC, datetime
 from time import perf_counter
 from typing import TYPE_CHECKING
 
+from iterate.core.evals import STAMP
 from iterate.core.proposer import ProposerError
 from iterate.core.scoring import equals
 from iterate.core.terminator import AttemptOutcome, LoopState
@@ -26,6 +27,7 @@ from iterate.schemas.experiment import Experiment
 
 if TYPE_CHECKING:
     from iterate.adapters.compute.base import ComputeBackend
+    from iterate.core.evals import Judge
     from iterate.core.memory import Memory, RunRecord
     from iterate.core.operating import OperatingTally
     from iterate.core.proposer import SupportsPropose
@@ -99,6 +101,8 @@ class Orchestrator:
         operating: OperatingTally | None = None,
         # What this run ran on, kept in memory for the runs after it to read.
         run_record: RunRecord | None = None,
+        # The evals every try is scored on beside the main score, as on the code path.
+        judge: Judge | None = None,
     ) -> None:
         self._target = target
         self._proposer = proposer
@@ -111,6 +115,7 @@ class Orchestrator:
         self._wall = wall
         self._operating = operating
         self._run_record = run_record
+        self._judge = judge
 
     def run(self) -> RunResult:
         baseline = (
@@ -127,9 +132,13 @@ class Orchestrator:
                 stopped_because="baseline_failed",
             )
 
+        if self._judge is not None:
+            self._judge.start(baseline)
         run_id = self._memory.start_run(self._target.name, baseline)
         if self._run_record is not None:
             self._memory.describe_run(run_id, self._run_record)
+        if self._judge is not None and hasattr(self._memory, "keep_evals"):
+            self._memory.keep_evals(run_id, self._judge.kept_for, self._judge.evals.kept())
         if self._operating is not None:
             self._operating.at(run_id)
         direction = baseline.metrics.direction
@@ -182,6 +191,8 @@ class Orchestrator:
                 )
                 if self._wall is not None:
                     self._wall.stamp(experiment)
+                if self._judge is not None:
+                    self._judge.stamp(experiment)
                 current_run.append(experiment)
                 self._memory.record(run_id, experiment)
                 last_experiment = experiment
@@ -206,6 +217,7 @@ class Orchestrator:
                     result.succeeded
                     and _improves(result, best, baseline, direction)
                     and "over_budget" not in experiment.candidate.changes
+                    and STAMP not in experiment.candidate.changes
                 ):
                     best = experiment
                     model = candidate.changes.get("model")

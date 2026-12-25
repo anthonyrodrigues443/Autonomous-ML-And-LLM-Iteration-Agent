@@ -12,7 +12,7 @@ import functools
 import math
 import shlex
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -435,6 +435,15 @@ def resolve(
         why=proposed.why,
         chosen_by_agent=True,
     )
+
+
+def starting_from(dataset: TabularDataset, metric: str, proposed: Setup | None) -> RunSetup:
+    """A metric already settled, with the model the agent proposed to start from."""
+    settled = resolve(dataset, explicit=metric)
+    if proposed is None:
+        return settled
+    model = _valid_model(proposed.starting_model, settled.starting_model)
+    return replace(settled, starting_model=model)
 
 
 def _valid_model(proposed: str, fallback: str) -> str:
