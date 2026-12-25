@@ -45,7 +45,7 @@ VERSION_KEYS = frozenset(
     {
         *("version", "kind", "score", "metrics", "by_label_shows", "by_label", "changed"),
         *("system", "user_template", "pair", "records", "serving", "rejected", "over_budget"),
-        *("duplicate_of", "best"),
+        *(STAMP, "duplicate_of", "best"),
     }
 )
 

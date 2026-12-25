@@ -51,7 +51,7 @@ def test_the_two_lines_of_churn() -> None:
     assert lines(_churn()) == [
         "27 of 100 rows have Churn = 1."
         " Contract, tenure and OnlineSecurity tell the most about it.",
-        "8 cells of TotalCharges are empty, and 15 rows are there twice.",
+        "8 cells of TotalCharges are empty, and 15 rows repeat an earlier one.",
     ]
 
 
@@ -137,6 +137,11 @@ _EARLY = ROWS / 2 > _AT
             False,
             id="numbers on two rows",
         ),
+        pytest.param(np.where(_EARLY, _U, np.nan), _U**3, True, id="numbers on half of the rows"),
+        pytest.param(np.where(_AT < 59, _U, np.nan), _U**3, False, id="numbers on fewer"),
+        pytest.param(
+            np.where(_EARLY, _A, None), np.where(_EARLY, _B, None), True, id="words empty together"
+        ),
     ],
 )
 def test_near_copies_are_named(one: Any, other: Any, same: bool) -> None:
@@ -144,6 +149,25 @@ def test_near_copies_are_named(one: Any, other: Any, same: bool) -> None:
     assert found.copies == ((("one", "other"),) if same else ())
     said = " ".join(lines(dataclasses.replace(found, empty=(), twice=0)))
     assert ("one and other say nearly the same." in said) is same
+
+
+def test_columns_that_say_one_thing_where_they_are_read_are_no_copies() -> None:
+    """Of a long table a part is read, and a rare word may not be in it."""
+    assert profile._copies(pd.DataFrame({"one": ["a"] * ROWS, "other": ["b"] * ROWS})) == []
+
+
+@pytest.mark.parametrize(
+    ("labels", "each"), [(2, 5), (12, 3), (0, 5)], ids=["two labels", "12 labels", "a number"]
+)
+def test_a_column_of_noise_is_not_said_to_tell(labels: int, each: int) -> None:
+    """The best of a few columns looks like it tells something on a few hundred rows."""
+    rng, rows, named = np.random.default_rng(3), 240, 0
+    for _ in range(25):
+        columns = {f"n{at}": rng.normal(size=rows) for at in range(each)}
+        columns |= {f"w{at}": rng.choice(list("abcdefghijkl"), rows) for at in range(each)}
+        y = [f"k{at % labels}" for at in range(rows)] if labels else rng.normal(size=rows)
+        named += lines(study(_rows(y, **columns)))[0].endswith("the most about it.")
+    assert named <= 4
 
 
 # ─── Which rows are read ────────────────────────────────────────────────────
@@ -168,9 +192,9 @@ def test_a_long_table_is_measured_on_some_rows_and_counted_on_all(
     measured = []
     strength = profile._strength
 
-    def counted(cells: pd.Series, y: pd.Series, labels: bool) -> float:
+    def counted(cells: pd.Series, *args: Any) -> float:
         measured.append(len(cells))
-        return strength(cells, y, labels)
+        return strength(cells, *args)
 
     monkeypatch.setattr(profile, "_strength", counted)
     monkeypatch.setattr(profile, "MOST_ROWS", 60)
@@ -225,7 +249,7 @@ def test_odd_tables_are_studied(y: Sequence[Any], columns: dict[str, Any], said:
 
 def test_infinite_numbers_are_studied() -> None:
     x = np.where(_AT == 90, np.inf, np.where(_AT == 0, -np.inf, X))
-    assert lines(study(_rows(Y, x=x)))[0] == FIRST
+    assert lines(study(_rows(Y, x=x))) == [FIRST]
 
 
 def test_a_column_of_lists_is_left_out() -> None:
@@ -233,6 +257,17 @@ def test_a_column_of_lists_is_left_out() -> None:
     tags = pd.Series([["a", "b"], ["c"]] * (ROWS // 2), dtype=object)
     with_lists = dataset.train_features.assign(tags=tags)
     assert lines(study(dataclasses.replace(dataset, train_features=with_lists))) == [FIRST]
+
+
+def test_a_row_there_three_times_repeats_an_earlier_one_twice() -> None:
+    dataset = _rows([*Y, "yes", "yes"], x=[*X, 0.0, 0.0])
+    assert lines(study(dataset)) == [
+        "26 of 100 rows have y = yes. x tells the most about it.",
+        "2 rows repeat an earlier one.",
+    ]
+    tags = pd.Series([[at] for at in dataset.train_features.index], dataset.train_features.index)
+    other = dataclasses.replace(dataset, train_features=dataset.train_features.assign(tags=tags))
+    assert study(other).twice == 0
 
 
 @pytest.mark.parametrize(
@@ -249,15 +284,39 @@ def test_a_column_of_lists_is_left_out() -> None:
             id="labels less so",
         ),
         pytest.param(
+            [*"a" * 200, *"b" * 99, "c"],
+            "y has 3 labels, from a (67 of 100 rows) to c (under 1 of 100). x tells the most about"
+            " it.",
+            id="a label on one row",
+        ),
+        pytest.param(
             ["b", *"a" * 299],
             "Under 1 of 100 rows have y = b. No column tells much about it by itself.",
             id="one row of 300",
         ),
         pytest.param(
             np.arange(1, 1201) * 1.5,
-            "y is a number: half are under 900.8, 95 of 100 under 1,710, the largest is 1,800."
-            " x tells the most about it.",
+            "y is a number: half are at most 900.8, 95 of 100 at most 1,710, the largest is"
+            " 1,800. x tells the most about it.",
             id="a number",
+        ),
+        pytest.param(
+            [0.0] * 161 + [at / 2 for at in range(1, 141)],
+            "y is a number: half are at most 0, 95 of 100 at most 62.5, the largest is 70."
+            " x tells the most about it.",
+            id="a number that is mostly 0",
+        ),
+        pytest.param(
+            np.arange(1, 1201) * 3.5,
+            "y is a number: half are at most 2,102, 95 of 100 at most 3,990, the largest is"
+            " 4,200. x tells the most about it.",
+            id="a larger number",
+        ),
+        pytest.param(
+            [1880 + at / 10 // 1 for at in range(1400)],
+            "y is a number: half are at most 1950, 95 of 100 at most 2012, the largest is 2019."
+            " x tells the most about it.",
+            id="years",
         ),
     ],
 )
@@ -287,7 +346,7 @@ def test_free_text_names_no_answer() -> None:
             {"empty": (("a", 1234), ("b", 2), ("c", 1))},
             "1,234 cells of a are empty, as are some of 2 more columns.",
         ),
-        ({"twice": 1}, "1 row is there twice."),
+        ({"twice": 1}, "1 row repeats an earlier one."),
         ({"names": ("id", "code")}, "id and code are different on every row."),
         ({"names": tuple("abcd")}, "a, b and 2 more columns are different on every row."),
         ({"single": tuple("abc")}, "a, b and c have one value only."),
@@ -298,7 +357,8 @@ def test_free_text_names_no_answer() -> None:
         ),
         (
             {"names": ("id",), "twice": 2, "empty": (("a", 3), ("b", 1))},
-            "3 cells of a are empty, as are some of 1 more column, and 2 rows are there twice.",
+            "3 cells of a are empty, as are some of 1 more column, and 2 rows repeat an earlier"
+            " one.",
         ),
     ],
 )

@@ -739,10 +739,14 @@ _QA_CELL_OUTPUT_CHARS = 300
 _QA_RENDER_CHARS = 5000
 
 
-def _thrown_out(exp: Experiment) -> str:
-    if (broke := exp.candidate.changes.get(STAMP)) is None:
+def _thrown_out(exp: Experiment, *, earlier: bool = False) -> str:
+    """The mark of a try that broke a bar, or "". A score the Critic rejected is no real one,
+    so it gets none. ``earlier``: a try of an earlier run, whose bars this run may not have."""
+    changes = exp.candidate.changes
+    if (broke := changes.get(STAMP)) is None or changes.get("critic_rejected"):
         return ""
-    return f" [thrown out, it {broke}: a real score, but never the winner]"
+    lost = "it could not win in that run" if earlier else "never the winner"
+    return f" [thrown out, it {broke}: a real score, but {lost}]"
 
 
 def _experiment_index(history: list[Experiment]) -> str:
@@ -761,6 +765,10 @@ def _experiment_index(history: list[Experiment]) -> str:
             flags.append("lever unmeasured")
         note = f" ({', '.join(flags)})" if flags else ""
         note += _thrown_out(exp)
+        if reached := exp.candidate.changes.get(REACHED):
+            lost = any(map(exp.candidate.changes.get, ("critic_rejected", "over_budget", STAMP)))
+            wins = "" if lost else ", so it beats the baseline whatever it scores"
+            note += f" [it {reached}{wins}]"
         lines.append(f"iter {exp.iteration}: {exp.candidate.description!r} -> {shown}{note}")
     return "\n".join(lines)
 
@@ -1259,8 +1267,11 @@ def _dead_ends(history: list[Experiment], best: Experiment | None = None) -> str
         # the same do-NOT-retry channel, labeled with the real stamp.
         score, reason = _holdout_score(exp), ""
         if broke:
-            # Lost whatever it scored, so its idea is named even where no digest has it.
-            reason, helped = f"thrown out, it {broke}", helped or [exp.candidate.description]
+            # Lost whatever it scored, so its idea is named even where no digest has it,
+            # but not one that never ran.
+            reason = f"thrown out, it {broke}"
+            named = exp.candidate.description.removeprefix(_UNTRIED)
+            helped = helped or ([] if _never_ran(exp) else [named])
         elif settled is not None and score is not None and exp is not best:
             best_score, sense = settled
             if score > best_score if sense == "minimize" else score < best_score:
@@ -1288,6 +1299,10 @@ def _dead_ends(history: list[Experiment], best: Experiment | None = None) -> str
                 continue  # hallucinated "X does not exist" while the run used X
             seen += 1
             tokens = _idea_tokens(text)
+            idea, cut, _ = text.partition(" — settled:")
+            if broke and cut:
+                # A bar's words stand in the line of every try it threw out, and name no idea.
+                tokens = _idea_tokens(idea) or frozenset([idea.lower()])
             key = next((k for k in texts if len(k & tokens) >= 2), None)
             if key is None:
                 key = tokens
@@ -1619,7 +1634,8 @@ def _recommissions_a_measured_lost_technique(
     code, because every session's code contains the carried pipeline's markers.
     Only strictly-losing priors count: re-refining the winning technique stays
     legitimate, so a marker the best's own submission holds is skipped. A try that broke
-    a bar lost whatever it scored, also while nothing has beaten the baseline."""
+    a bar lost whatever it scored, also while nothing has beaten the baseline: what it
+    handed in is settled by that, and what its brief asked for only where that ran."""
     best = _holdout_score(carried) if carried is not None else None
     if best is None and not any(STAMP in exp.candidate.changes for exp in history):
         return None
@@ -1647,7 +1663,8 @@ def _recommissions_a_measured_lost_technique(
                     else ""
                 )
                 if marker in _technique_mentions(exp.hypothesis or "") or marker in submitted:
-                    if broke := exp.candidate.changes.get(STAMP):
+                    broke = exp.candidate.changes.get(STAMP)
+                    if broke and (marker in submitted or not _never_ran(exp)):
                         return (
                             f"'{marker}' was already measured this run and thrown out: it {broke}; "
                             "pick a different technique"
@@ -1854,6 +1871,9 @@ def _prompt_dead_lever_reason(
     )
 
 
+_UNTRIED = "untried lever: "
+
+
 def _fallback_move(history: list[Experiment], metric: str = "") -> tuple[str, str] | None:
     """A harness-composed (title, move) from the first lever class never tried this
     run, or None when every class is tried. The last resort after a guard fires
@@ -1863,7 +1883,7 @@ def _fallback_move(history: list[Experiment], metric: str = "") -> tuple[str, st
     ledger_now = run_ledger(history)
     for lever in moves:
         if lever not in ledger_now.tried_levers:
-            return f"untried lever: {lever}", f"next: {lever}: {moves[lever]}."
+            return f"{_UNTRIED}{lever}", f"next: {lever}: {moves[lever]}."
     return None
 
 
@@ -1899,6 +1919,12 @@ def _was_floor_banked(exp: Experiment) -> bool:
     )
 
 
+def _never_ran(exp: Experiment) -> bool:
+    """Whether the score says nothing of the idea the brief asked for: its change never ran,
+    or the session handed in nothing and the harness's fallback scored. A duplicate's did run."""
+    return bool(exp.candidate.changes.get("lever_unmeasured")) or _was_floor_banked(exp)
+
+
 def prompt_floor(exp: Experiment) -> bool:
     """A prompt session's fallback submission: the baseline's own answers, or the most
     common one for every row. Its score is no new prompt's, so it is never the best."""
@@ -1931,7 +1957,9 @@ def _switch_line(switch: dict[str, Any], metric: str) -> str:
     return line + f" -> stayed ({switch.get('why') or 'it did not beat the best'})"
 
 
-def _format_history(history: list[Experiment], metric: str, family: str = "tabular") -> list[str]:
+def _format_history(
+    history: list[Experiment], metric: str, family: str = "tabular", *, earlier: bool = False
+) -> list[str]:
     lines = []
     for exp in history:
         if isinstance(switch := exp.candidate.changes.get("switch"), dict):
@@ -1966,8 +1994,6 @@ def _format_history(history: list[Experiment], metric: str, family: str = "tabul
                     f" [over the serving budget at ${float(over):,.0f} a month: a real "
                     "score, but never the winner]"
                 )
-            elif out := _thrown_out(exp):
-                outcome += out
             elif _was_floor_banked(exp):
                 # The score came from the harness's fallback submit, not the lever —
                 # the supervisor must not credit the lever for it.
@@ -1983,6 +2009,7 @@ def _format_history(history: list[Experiment], metric: str, family: str = "tabul
                 outcome += (
                     " [commissioned lever never executed — the score is the carried pipeline's]"
                 )
+            outcome += _thrown_out(exp, earlier=earlier)
             if reached := exp.candidate.changes.get(REACHED):
                 outcome += f" [it {reached}]"
         elif result is not None and result.error:
@@ -2224,7 +2251,7 @@ def _earlier_record(run: EarlierRun, family: str) -> str:
         f"its baseline: {equals(metric, base.primary_value)}" if base else "its baseline: no score",
         _earlier_winner(run, metric, family),
     ]
-    tried = _format_history(list(run.experiments[-_HISTORY_LIMIT:]), metric, family)
+    tried = _format_history(list(run.experiments[-_HISTORY_LIMIT:]), metric, family, earlier=True)
     for dropped in ((), _DIGEST_LINES, (*_DIGEST_LINES, "    next-idea:")):
         kept = [line for line in tried if not line.startswith(dropped)]
         text = "\n".join([*lines, *(["what it tried:", *kept] if kept else [])])

@@ -7,6 +7,7 @@ from __future__ import annotations
 import csv
 import itertools
 import json
+import logging
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -296,7 +297,7 @@ def _cut(text: str, most: int) -> str:
     return text if cell_len(text) <= most else set_cell_size(text, most - 1).rstrip() + "…"
 
 
-def _apart(labels: Iterable[str], most: int, every: Iterable[str]) -> dict[str, str]:
+def apart(labels: Iterable[str], most: int, every: Iterable[str]) -> dict[str, str]:
     """Each label in this many columns, as a name no other label here can be read as, nor
     one of ``every``, the labels a table has no room for, that differs only in its spaces."""
     listed = list(labels)
@@ -360,7 +361,7 @@ def _columns(board: Board, *, large: bool = False) -> list[list[_Column]]:
     held = [name for name in board.important if name in others]
     names = [board.metric, *held, *(name for name in others if name not in held)]
     picked = [label for _, label in map(split_name, names) if label is not None]
-    short = _apart(picked, 14, board.labels())
+    short = apart(picked, 14, board.labels())
     base = board.rows[0].values.get(board.metric)
     main = [r.values.get(board.metric) for r in board.rows]
     scores = [number(v) for v in main]
@@ -465,7 +466,7 @@ def by_label(board: Board, width: int) -> tuple[Table, str] | None:
     best = board.best if board.best is not None and board.best.by_label else None
     last = board.labels(best)
     shown = shown_labels(last)
-    short = _apart(shown, 28, last)
+    short = apart(shown, 28, last)
     few = {name for name in shown if last[name].get("too_few")}
 
     def f1(row: Row, name: str) -> float | None:
@@ -547,9 +548,15 @@ def render(board: Board, width: int) -> list[Any]:
         out += [Text(note, "dim")] if note else []
     if board.cases is not None:
         out += [""] if out[-1] != "" else []
-        out += [*cases.render(board.cases, width), ""]
+        try:
+            out += [*cases.render(board.cases, width), ""]
+        except Exception as exc:
+            logging.getLogger(__name__).debug("leaderboard: no table of groups", exc_info=True)
+            out += [Text(f"the table of the groups could not be shown: {exc}", "dim"), ""]
     if board.files:
-        where = f"every score of every try: {board.files[0]}"
+        scores = board.files[0].name == SCORES_CSV
+        what = "every score of every try" if scores else "how every try was judged"
+        where = f"{what}: {board.files[0]}"
         if names := [file.name for file in board.files[1:]]:
             beside = " and ".join(filter(None, [", ".join(names[:-1]), names[-1]]))
             where += f"\nbeside it: {beside}"

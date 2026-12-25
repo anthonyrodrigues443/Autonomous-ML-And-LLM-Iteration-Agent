@@ -258,8 +258,8 @@ def test_a_target_named_with_brackets_is_said_as_it_is(
     assert f"target '{name}' read as classification (2 distinct integer values)" in said
     assert f"your data 33 of 100 rows have {name} = 1." in said
     assert (
-        f"main f1_macro, the average of f1 over both labels, because {name} = 1 has only 4 "
-        "holdout rows" in said
+        f"main f1_macro, the average of f1 over both labels, because {name} = 1 has too few "
+        "holdout rows for an f1 of its own" in said
     )
 
 

@@ -33,6 +33,8 @@ if TYPE_CHECKING:
 # cheated (v0.4+). Absent in every earlier database, which is correct: there was no
 # Critic, so nothing was ever rejected.
 _REJECTED_KEY = "critic_rejected"
+# Set by the run's serving budget (v0.7+): too dear to serve, so never the best.
+_OVER_BUDGET_KEY = "over_budget"
 # Set by the run's bars (v0.8+): a try that broke one is never the best, and one that is
 # the first to reach a number the user typed is, whatever it scored.
 _THROWN_OUT_KEY = "failed_eval"
@@ -50,6 +52,7 @@ class ExperimentRow:
     error: str | None
     thrown_out: bool = False
     reached: bool = False
+    over_budget: bool = False
 
     @property
     def counts_as_best(self) -> bool:
@@ -59,7 +62,8 @@ class ExperimentRow:
         reintroduce, in the measurement tool, exactly the bug the Critic was built to
         prevent in the loop.
         """
-        return self.score is not None and not self.rejected and not self.thrown_out
+        barred = self.rejected or self.over_budget or self.thrown_out
+        return self.score is not None and not barred
 
 
 @dataclass(frozen=True)
@@ -143,25 +147,28 @@ def _experiment_row(payload: dict[str, Any]) -> ExperimentRow:
         error=(result.get("error") if isinstance(result, dict) else None),
         thrown_out=bool(changes.get(_THROWN_OUT_KEY)),
         reached=bool(changes.get(_REACHED_KEY)),
+        over_budget=_OVER_BUDGET_KEY in changes,
     )
 
 
 def _best(rows: list[ExperimentRow], baseline: float | None, direction: str) -> float | None:
-    """The best banked score, or None when nothing beat the baseline.
+    """The score of the try the run kept, or None when it kept none, replayed in order as
+    the loop chose it: the first to reach a number the user typed wins under the baseline,
+    and from then on a try has to beat that one.
 
     Returning None rather than the baseline keeps "the agent produced nothing" a
     distinct fact downstream, which is the same distinction the whole harness is
     built to preserve.
     """
-    counted = [e for e in rows if e.counts_as_best]
-    scores = [e.score for e in counted if e.score is not None]
-    if not scores:
-        return None
-    best = max(scores) if direction == "maximize" else min(scores)
-    if baseline is None or any(e.reached for e in counted):
-        return best
-    improved = best > baseline if direction == "maximize" else best < baseline
-    return best if improved else None
+    best: float | None = None
+    for row in rows:
+        if row.score is None or not row.counts_as_best:
+            continue
+        bar = baseline if best is None else best
+        won = bar is None or (row.score > bar if direction == "maximize" else row.score < bar)
+        if won or (best is None and row.reached):
+            best = row.score
+    return best
 
 
 def read(db_path: Path | str) -> list[RunReadout]:

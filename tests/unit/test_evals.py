@@ -542,7 +542,7 @@ def test_the_screen_of_churn() -> None:
             [
                 "27 of 100 rows have Churn = 1. Contract, tenure and OnlineSecurity tell the most"
                 " about it.",
-                "8 cells of TotalCharges are empty, and 15 rows are there twice.",
+                "8 cells of TotalCharges are empty, and 15 rows repeat an earlier one.",
             ],
         ),
         (
@@ -1258,6 +1258,25 @@ class _Memory:
         if self.full:
             raise OSError("no room")
         self.kept.append((run_id, kept_for, kept))
+
+
+def test_a_loss_is_named_by_the_common_values_of_the_training_rows() -> None:
+    """Shop r0 is common in the holdout only, and a third of the loss is there."""
+    common, rare = [f"s{at:02}" for at in range(12)], [f"r{at}" for at in range(21)]
+    shops = {
+        1125: [*common * 80, *rare * 5, *common * 5],
+        300: [*common * 10, *["r0"] * 40, *rare[1:] * 4, *common * 5],
+    }
+    labels = (["no"] * (rows - 60) + ["yes"] * 60 for rows in shops)
+    seen = evals.Look(sides(*labels, shop=lambda rows: shops[rows]))
+    truth = seen.dataset.test_target.to_numpy(dtype=object)
+    there = seen.dataset.test_features["shop"].isin(rare)
+
+    judge = evals.Judge(evals.by_code(seen), seen)
+    (no, _) = judge.paid(truth, np.where(there, "yes", truth))
+
+    assert (no.label, no.words) == ("no", "shop is not one of its 12 most common values")
+    assert (no.group, no.lost) == ((120, 120, 0), 120)
 
 
 def test_a_step_that_fails_says_so_in_one_warning(caplog: pytest.LogCaptureFixture) -> None:

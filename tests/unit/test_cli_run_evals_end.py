@@ -16,6 +16,7 @@ import sqlite3
 import sys
 import uuid
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
 
 import nbformat
@@ -29,7 +30,7 @@ from iterate.adapters.research.papers import Paper
 from iterate.core import codegen, evals, groups, interactive, profile, serving, weak_spots
 from iterate.core import memory as memory_module
 from iterate.core.orchestrator import RunResult
-from iterate.deliver import cases
+from iterate.deliver import cases, leaderboard
 from iterate.targets.model import ModelTarget
 from tests.unit import evals_fixtures as made
 from tests.unit import test_cli_run as whole
@@ -38,7 +39,6 @@ from tests.unit.test_cli_run import _Models, _on_a_terminal, _submits, _the_real
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
-    from pathlib import Path
 
     from iterate.schemas.experiment import Experiment, ExperimentResult
 
@@ -48,6 +48,7 @@ _METRIC = "f1 of yes"
 _BAR = "group 2 must not get worse"
 _FIND = "find at least 70% of y = yes"
 _FEWER = "finds clearly fewer with y = no where plan is year than the base"
+_FEWER_NO = "finds clearly fewer with y = no than the base"
 _WHY = "It is kept because it finds at least 70 of 100 with y = yes, which the base does not."
 _THROWN_OUT = "thrown-out.ipynb"
 
@@ -108,7 +109,9 @@ def _answers() -> dict[str, np.ndarray]:
         # Both find 70 of 100 "yes" at a lower f1 than the base's. "low" pays in group 2.
         "reach": more(more(base, label="yes", won=10), label="no", lost=40, where=~year),
         "low": more(more(base, label="yes", won=10), label="no", lost=40, where=year),
-        # An f1 between the base's and that of those two.
+        # As "low", with an f1 between the two and the base's.
+        "costly": more(more(base, label="yes", won=10), label="no", lost=35, where=year),
+        # An f1 between the base's and that of those three.
         "between": more(base, label="yes", lost=3),
         # The base's f1 to the last digit, paid for in group 2.
         "tie": more(more(base, label="yes", won=31), label="no", lost=53, where=year),
@@ -332,9 +335,18 @@ def _rows(text: str, *names: str) -> list[tuple[str, ...]]:
             [_BAR, "y = no must not get worse"],
             None,
             1,
-            "no try was kept. Try 1 beat the base on f1 of yes ({bold:.4f}) and broke a bar: it"
-            f" {_FEWER} and finds clearly fewer with y = no than the base.",
+            "no try was kept. Try 1 beat the base on f1 of yes ({bold:.4f}) and broke 2 bars: it"
+            f" {_FEWER} and {_FEWER_NO}.",
             "drop the bar on group 2, then drop the bar on y = no",
+        ),
+        (
+            ["bold"],
+            ["find at least 95% of y = yes", _BAR, "y = no must not get worse"],
+            None,
+            1,
+            "no try was kept. Try 1 beat the base on f1 of yes ({bold:.4f}) and broke 3 bars: it"
+            f" finds under 95 of 100 with y = yes and {_FEWER} and {_FEWER_NO}.",
+            "drop the bar on y = yes, then drop the bar on group 2, then drop the bar on y = no",
         ),
         (
             ["shy", "reach"],
@@ -354,10 +366,19 @@ def _rows(text: str, *names: str) -> list[tuple[str, ...]]:
             f" it {_FEWER}.",
             "drop the bar on group 2",
         ),
+        # Both are under the base. With its bar gone the first still finds 70 of 100.
+        (
+            ["costly", "reach"],
+            [_FIND, _BAR],
+            2,
+            1,
+            f"Try 1 scored higher ({{costly:.4f}}) and broke a bar: it {_FEWER}.",
+            "drop the bar on group 2",
+        ),
     ],
     ids=[
-        *("no try kept", "another winner", "the highest of two", "two bars"),
-        *("a number of yours", "a bar beside your number"),
+        *("no try kept", "another winner", "the highest of two", "two bars", "three bars"),
+        *("a number of yours", "a bar beside your number", "your number under the base"),
     ],
 )
 def test_the_last_line_names_what_was_thrown_out(
@@ -435,6 +456,7 @@ def test_a_leak_is_told_with_no_way_to_let_it_win(
 
 
 _LEAK = {"critic_rejected": "leak: it reads y"}
+_DEAR = {"over_budget": 36.79}
 
 
 def _judge(*typed: str) -> evals.Judge:
@@ -464,10 +486,12 @@ def _ends_on(
     base: ExperimentResult | None = None,
     best: Experiment | None = None,
     budget: float | None = None,
+    held_back: Sequence[str] = (),
     notebook: Path | None = None,
     columns: int = 1000,
 ) -> list[str]:
-    """The last lines of a run that ended with these tries."""
+    """The last lines of a run that ended with these tries. ``held_back``: what the budget kept
+    from being tried."""
     monkeypatch.setenv("COLUMNS", str(columns))
     base = base or _base()
     assert base.metrics is not None
@@ -475,6 +499,8 @@ def _ends_on(
     wall = None
     if budget is not None:
         wall = serving.Wall(requests_per_hour=1000, prices=serving.load_prices(), budget=budget)
+        for network in held_back:
+            wall.record_refusal(network, 40.0, "brief refused", network=network)
     with cli_module.console.capture() as shown:
         cli_module._render_summary(
             result, base.metrics.primary, judge=judge, thrown_out=notebook, wall=wall
@@ -599,34 +625,115 @@ def test_nothing_is_said_of_a_try_that_would_not_have_won(
     assert said == [_best(winner) if winner else "no candidate beat the baseline."]
 
 
-def test_a_price_is_not_blamed_for_a_broken_bar(monkeypatch: pytest.MonkeyPatch) -> None:
-    """One try beat the base and costs too much. Another beat it within the budget, and a bar
-    threw it out."""
+@pytest.mark.parametrize(
+    ("first", "held_back"),
+    [(("better", _DEAR), []), (("same", {}), ["resnet50"])],
+    ids=["another try costs too much", "one was held back"],
+)
+def test_a_price_is_not_blamed_for_a_broken_bar(
+    monkeypatch: pytest.MonkeyPatch, first: tuple[str, dict[str, Any]], held_back: list[str]
+) -> None:
+    """Try 2 beat the base within the budget, and a bar threw it out."""
     judge = _judge(_BAR)
-    tries = _tried(judge, "better", over_budget=36.79), _tried(judge, "bold", 2)
+    name, stopped_by = first
+    tries = _tried(judge, name, **stopped_by), _tried(judge, "bold", 2)
 
-    said = _ends_on(monkeypatch, judge, *tries, budget=20.0)
+    said = _ends_on(monkeypatch, judge, *tries, budget=20.0, held_back=held_back)
 
     assert said[0].startswith("no try was kept. Try 2 beat the base on f1 of yes")
-    assert _FOR_THE_MONEY not in said
+    assert not [line for line in said if "within the serving budget" in line]
+
+
+@pytest.mark.parametrize("judged", [True, False], ids=["a judge", "no judge"])
+def test_a_price_is_not_blamed_for_a_leak(monkeypatch: pytest.MonkeyPatch, judged: bool) -> None:
+    """Try 2 beat the base within the budget, and the Critic found a leak in it."""
+    judge = _judge()
+    tries = _tried(judge, "better", **_DEAR), _tried(judge, "bold", 2, **_LEAK)
+
+    start = "the base" if judged else "the baseline"
+    assert _ends_on(monkeypatch, judge if judged else None, *tries, budget=20.0) == [
+        f"no try was kept. Try 2 scored higher than {start} ({_f1('bold'):.4f}) and the Critic"
+        " found a leak in it."
+    ]
+
+
+def test_a_try_that_reached_your_number_alone_leaves_the_price_its_words(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Try 2 finds enough and scores under the base, and only what costs too much beat it."""
+    judge = _judge(_FIND, _BAR)
+    tries = _tried(judge, "better", **_DEAR), _tried(judge, "low", 2)
+
+    first, last = _ends_on(monkeypatch, judge, *tries, budget=20.0)
+
+    assert first.startswith(
+        "no try was kept. Try 2 finds at least 70 of 100 with y = yes, and broke"
+    )
+    assert last == _FOR_THE_MONEY
+
+
+def test_a_bar_that_cost_no_win_leaves_the_price_its_words(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The try that broke a bar only ties with the base."""
+    judge = _judge(_BAR)
+    tries = _tried(judge, "better", **_DEAR), _tried(judge, "tie", 2)
+
+    assert _ends_on(monkeypatch, judge, *tries, budget=20.0) == [_FOR_THE_MONEY]
+
+
+_REACHES = "finds at least 70 of 100 with y = yes, but"
+_LEAKS = f"{_REACHES} the Critic found a leak in it."
+_COSTS = f"{_REACHES} it costs more to serve than your budget."
 
 
 @pytest.mark.parametrize(
-    "stopped_by",
-    [_LEAK, {"over_budget": 36.79}],
-    ids=["a leak", "a price"],
+    ("tries", "said"),
+    [
+        ([("reach", _LEAK)], ["no try was kept. Try 1 {leaks}"]),
+        ([("reach", _DEAR)], ["no try was kept. Try 1 {costs}"]),
+        ([("reach", {**_LEAK, **_DEAR})], ["no try was kept. Try 1 {leaks}"]),
+        ([("costly", _LEAK), ("reach", _DEAR)], ["no try was kept. Try 2 {costs}"]),
+        ([("reach", _DEAR), ("costly", _DEAR)], ["no try was kept. Try 2 {costs}"]),
+        (
+            [("better", _LEAK), ("reach", _DEAR)],
+            [
+                "no try was kept. Try 1 scored higher than the base ({better:.4f}) and the Critic"
+                " found a leak in it.",
+                "Try 2 {costs}",
+            ],
+        ),
+        (
+            [("better", _LEAK), ("same", {})],
+            [
+                "no try was kept. Try 1 scored higher than the base ({better:.4f}) and the Critic"
+                " found a leak in it."
+            ],
+        ),
+    ],
+    ids=[
+        *("a leak", "a price", "both", "a leak and a price", "the higher of two"),
+        *("a leak that would have won and a price", "a leak that would have won"),
+    ],
 )
 def test_a_try_that_reached_your_number_is_not_denied(
-    monkeypatch: pytest.MonkeyPatch, stopped_by: dict[str, Any]
+    monkeypatch: pytest.MonkeyPatch, tries: list[tuple[str, dict[str, Any]]], said: list[str]
 ) -> None:
     """It finds what the user asked for, and something else than a bar kept it from winning."""
     judge = _judge(_FIND)
-    reach = _tried(judge, "reach", **stopped_by)
-    assert evals.REACHED in reach.candidate.changes
+    ended = [_tried(judge, name, i, **stopped) for i, (name, stopped) in enumerate(tries, 1)]
+    assert evals.REACHED in ended[0].candidate.changes
 
-    said = " ".join(_ends_on(monkeypatch, judge, reach, budget=20.0))
+    words = {"leaks": _LEAKS, "costs": _COSTS, "better": _f1("better")}
+    assert _ends_on(monkeypatch, judge, *ended, budget=20.0) == [s.format(**words) for s in said]
 
-    assert "none finds at least 70 of 100" not in said
+
+def test_your_number_beside_two_broken_bars(monkeypatch: pytest.MonkeyPatch) -> None:
+    judge = _judge(_FIND, _BAR, "y = no must not get worse")
+
+    assert _ends_on(monkeypatch, judge, _tried(judge, "low")) == [
+        "no try was kept. Try 1 finds at least 70 of 100 with y = yes, and broke 2 other bars: it"
+        f" {_FEWER} and {_FEWER_NO}. To let it win, at your next run type: drop the bar on group"
+        " 2, then drop the bar on y = no"
+    ]
 
 
 def test_only_the_tries_that_beat_the_base_are_counted(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -641,17 +748,24 @@ def test_only_the_tries_that_beat_the_base_are_counted(monkeypatch: pytest.Monke
     assert f"ry 2 beat the base on f1 of yes ({_f1('bold'):.4f}) and broke a bar" in said
 
 
-def test_a_try_that_would_not_win_gets_no_advice(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Try 1 scored higher than the winner and lower than the base, so with its bar gone the
-    base stays the best."""
+@pytest.mark.parametrize("name", ["between", "same"])
+def test_a_try_that_would_not_win_gets_no_advice(
+    name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Try 1 scored higher than the winner and no higher than the base, so with its bar gone
+    the base stays the best."""
     judge = _judge(_FIND)
-    between, reach = _tried(judge, "between"), _tried(judge, "reach", 2)
-    assert _f1("reach") < _f1("between") < _f1("same")
+    higher, reach = _tried(judge, name), _tried(judge, "reach", 2)
+    assert _f1("reach") < _f1(name) <= _f1("same")
+    notebook = Path("runs", _THROWN_OUT)
 
-    said = " ".join(_ends_on(monkeypatch, judge, between, reach, best=reach))
+    said = _ends_on(monkeypatch, judge, higher, reach, best=reach, notebook=notebook)
 
-    assert _WHY in said
-    assert "To let it win" not in said
+    assert said == [
+        *(_best("reach"), _WHY),
+        f"Try 1 scored higher ({_f1(name):.4f}) and broke a bar: it finds under 70 of 100"
+        f" with y = yes. Its notebook: {notebook}.",
+    ]
 
 
 @functools.cache
@@ -666,11 +780,11 @@ def _number() -> tuple[Any, ExperimentResult]:
 
 
 def _ends_on_a_number(
-    monkeypatch: pytest.MonkeyPatch, *, winner: bool
+    monkeypatch: pytest.MonkeyPatch, *, winner: bool, alone: bool = False, **stopped_by: Any
 ) -> tuple[evals.Judge, float, str]:
     """The last line of a run scored by mae, where the lowest wins, and how far off its try 2
     is. Tries 1 and 2 are closer than the base over all rows and clearly further off on a
-    yearly plan, where the user put a bar."""
+    yearly plan, where the user put a bar. ``alone``: without try 1."""
     dataset, base = _number()
     group = evals.Group('plan == "year"', "", "plan is year")
     bar = evals.Bar("", group.rule, by="you", words=group.words)
@@ -682,11 +796,12 @@ def _ends_on_a_number(
     for number, (there, elsewhere) in enumerate(((1.3, 0.2), (1.3, 0.1), (0.9, 0.9)), 1):
         wrong = (started.astype(float) - truth) * np.where(year, there, elsewhere)
         off.append(float(np.abs(wrong).mean()))
-        tries.append(made.tried(dataset, truth + wrong, "mae", iteration=number))
+        tries.append(made.tried(dataset, truth + wrong, "mae", iteration=number, **stopped_by))
         judge.stamp(tries[-1])
     assert [evals.STAMP in t.candidate.changes for t in tries] == [True, True, False]
     kept = tries.pop()
-    said = _ends_on(monkeypatch, judge, *tries, base=base, best=kept if winner else None)
+    best = kept if winner else None
+    said = _ends_on(monkeypatch, judge, *tries[alone:], base=base, best=best)
     return judge, off[1], said[-1]
 
 
@@ -706,9 +821,27 @@ def test_on_a_number_the_closest_try_is_named(
 def test_on_a_number_the_lowest_is_not_called_the_highest(
     monkeypatch: pytest.MonkeyPatch, winner: bool
 ) -> None:
-    *_, said = _ends_on_a_number(monkeypatch, winner=winner)
+    *_, off, said = _ends_on_a_number(monkeypatch, winner=winner)
+    *_, one = _ends_on_a_number(monkeypatch, winner=winner, alone=True)
 
-    assert "high" not in said
+    kept, over = "no try was kept. ", "beat the base on mae"
+    if winner:
+        kept, over = "", "scored better"
+    assert said.startswith(
+        f"{kept}2 tries {over} and broke a bar. The best of them, try 2 ({off:.4f}), is clearly"
+        " further off on the rows where plan is year "
+    )
+    assert one.startswith(f"{kept}Try 2 {over} ({off:.4f}) and broke a bar: it is clearly further")
+    assert "high" not in said + one
+
+
+def test_a_leak_on_a_number_scored_better(monkeypatch: pytest.MonkeyPatch) -> None:
+    *_, off, said = _ends_on_a_number(monkeypatch, winner=False, alone=True, **_LEAK)
+
+    assert said == (
+        f"no try was kept. Try 2 scored better than the base ({off:.4f}) and the Critic found a"
+        " leak in it."
+    )
 
 
 # ─── what to type so that a win is none ──────────────────────────────────────
@@ -883,31 +1016,56 @@ _FULL = OSError(28, "No space left on device")
 _BROKEN = RuntimeError("a broken step")
 
 
-@pytest.mark.parametrize("press", [None, _Person.stop], ids=["the last try", "a typed stop"])
+_AT_THE_END = pytest.mark.parametrize(
+    "press", [None, _Person.stop], ids=["the last try", "a typed stop"]
+)
+_BOARDS = ("leaderboard.csv", "leaderboard_by_label.csv", "leaderboard_by_group.csv")
+
+
+def _ends_without(
+    ran: _Ran, press: Callable[[_Person], None] | None, *costs: str, says: str
+) -> None:
+    """The run of "bold" and "better" keeps its last lines and all its files but ``costs``, and
+    only the line ``says`` tells of what broke."""
+    lines = [" ".join(line.split()) for line in ran.output.splitlines()]
+    assert [line for line in lines if says.rpartition(": ")[2] in line] == [says]
+    assert ran.last[0] == _won(2, "better")[0]
+    named = f"Try 1 scored higher ({_f1('bold'):.4f}) and broke a bar: it {_FEWER}."
+    assert ran.last[1].startswith(named)
+    assert ("Its notebook: " in ran.last[1]) == (_THROWN_OUT not in costs)
+    # A typed stop ends with 0 whatever broke, and so does a run that lost its table alone.
+    assert ran.exit_code == int(press is None and _THROWN_OUT in costs)
+    files = {*_BOARDS, "evals.json", "best.ipynb", _THROWN_OUT, *["best.json"][: press is None]}
+    assert files - {*ran.files} == {*costs}
+
+
+def _breaks(error: Exception) -> Callable[..., Any]:
+    def broken(*_: Any, **__: Any) -> Any:
+        raise error
+
+    return broken
+
+
+@_AT_THE_END
 @pytest.mark.parametrize(
-    ("home", "step", "error", "costs", "said"),
+    ("home", "step", "error", "costs", "says"),
     [
-        (
-            cli_module,
-            "_save_thrown_out",
-            _FULL,
-            _THROWN_OUT,
-            f"{_THROWN_OUT} was not written: {_FULL}",
-        ),
+        (cli_module, "_save_thrown_out", _FULL, [_THROWN_OUT], f"{_THROWN_OUT} was not written"),
+        (cli_module, "_save_thrown_out", _BROKEN, [_THROWN_OUT], f"{_THROWN_OUT} was not written"),
         (
             evals.Judge,
             "to_stop",
             _BROKEN,
-            "leaderboard_by_group.csv",
-            f"how each try did on the groups could not be worked out: {_BROKEN}",
+            [_BOARDS[2]],
+            "how each try did on the groups could not be worked out",
         ),
-        (cli_module, "_save_thrown_out", _BROKEN, _THROWN_OUT, None),
-        (cases, "render", _BROKEN, None, None),
-        (evals.Evals, "write", _BROKEN, "evals.json", None),
+        (cases, "render", _BROKEN, [], "the table of the groups could not be shown"),
+        (leaderboard, "write", _BROKEN, _BOARDS, "the leaderboard files were not written"),
+        (evals.Evals, "write", _BROKEN, ["evals.json"], "evals.json was not written"),
     ],
     ids=[
-        *("a full disk", "the groups counted", "the notebook saved", "the groups drawn"),
-        "the evals written",
+        *("a full disk", "the notebook saved", "the groups counted", "the groups drawn"),
+        *("the tables written", "the evals written"),
     ],
 )
 def test_a_step_that_fails_at_the_end_costs_nothing_else(
@@ -916,36 +1074,55 @@ def test_a_step_that_fails_at_the_end_costs_nothing_else(
     home: Any,
     step: str,
     error: Exception,
-    costs: str | None,
-    said: str | None,
+    costs: Sequence[str],
+    says: str,
     press: Callable[[_Person], None] | None,
 ) -> None:
-    """The finished run keeps its table, its last lines and its other files, and one line says
-    what broke. Where ``said`` is None any line with the error will do."""
-
-    def broken(*_: Any, **__: Any) -> Any:
-        raise error
-
-    monkeypatch.setattr(home, step, broken)
+    monkeypatch.setattr(home, step, _breaks(error))
     person = _Person(_BAR, "yes")
     third = [] if press is None else [[functools.partial(press, person)]]
 
     ran = _play(tmp_path / "run", "bold", "better", *third, person=person)
 
+    _ends_without(ran, press, *costs, says=f"{says}: {error}")
     lines = [" ".join(line.split()) for line in ran.output.splitlines()]
     assert [line for line in lines if line.startswith("2 try 2 ← best ")]
-    told = [line for line in lines if str(error) in line]
-    assert len(told) == 1
-    assert said is None or told == [said]
-    assert ran.last[0] == _won(2, "better")[0]
-    named = f"Try 1 scored higher ({_f1('bold'):.4f}) and broke a bar: it {_FEWER}."
-    assert ran.last[1].startswith(named)
-    assert ("Its notebook: " in ran.last[1]) == (costs != _THROWN_OUT)
-    if error is _FULL:
-        assert ran.exit_code == (1 if press is None else 0)
-    boards = {"leaderboard.csv", "leaderboard_by_label.csv", "leaderboard_by_group.csv"}
-    files = boards | {"evals.json", "best.ipynb", _THROWN_OUT, *["best.json"][: press is None]}
-    assert files - {costs} <= {*ran.files}
+    first = ran.folder / "leaderboard.csv", "every score of every try"
+    if step == "write" and home is leaderboard:
+        first = ran.folder / "evals.json", "how every try was judged"
+    where = [line for line in lines if line.endswith(f": {first[0]}")]
+    assert where == [f"{first[1]}: {first[0]}"]
+
+
+class _Undrawn:
+    def __rich_console__(self, *_: Any) -> Any:
+        raise _BROKEN
+
+
+@_AT_THE_END
+@pytest.mark.parametrize("whole_table", [True, False], ids=["all of it", "a part of it"])
+def test_a_table_that_cannot_be_drawn_costs_nothing_else(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    whole_table: bool,
+    press: Callable[[_Person], None] | None,
+) -> None:
+    render = leaderboard.render
+
+    def one_part(*args: Any) -> list[Any]:
+        head, line, _, *rest = render(*args)
+        return [head, line, _Undrawn(), *rest]
+
+    monkeypatch.setattr(leaderboard, "render", _breaks(_BROKEN) if whole_table else one_part)
+    person = _Person(_BAR, "yes")
+    third = [] if press is None else [[functools.partial(press, person)]]
+
+    ran = _play(tmp_path / "run", "bold", "better", *third, person=person)
+
+    what = "the table of the tries" if whole_table else "a part of the table"
+    _ends_without(ran, press, says=f"{what} could not be shown: {_BROKEN}")
+    for part in ("Run summary, ", "rows each try got right", "every score of every try: "):
+        assert (f"\n{part}" in ran.output) == (not whole_table)
 
 
 def _no_words(judge: evals.Judge, experiment_id: str) -> str:
@@ -964,18 +1141,29 @@ def test_last_lines_that_cannot_be_made_cost_no_file(
     assert tables | {"evals.json", "best.json", "best.ipynb", _THROWN_OUT} <= {*ran.files}
 
 
+@pytest.mark.parametrize(
+    ("home", "step"),
+    [(evals.Judge, "to_drop"), (cli_module, "_thrown_out")],
+    ids=["the words", "the tries"],
+)
+@_BESIDE
 def test_last_lines_that_cannot_be_made_say_so_and_nothing_false(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, home: Any, step: str, winner: bool
 ) -> None:
-    """The try beat the base, whatever broke while the line on it was made."""
+    """Tries 1 and 2 beat the base, whatever broke while the line on them was made, and only
+    the first for the money."""
     judge = _judge(_BAR)
-    bold = _tried(judge, "bold")
-    monkeypatch.setattr(evals.Judge, "to_drop", _no_words)
+    tries = [_tried(judge, "better", **_DEAR), _tried(judge, "bold", 2), _tried(judge, "better", 3)]
+    monkeypatch.setattr(home, step, _breaks(_BROKEN))
 
-    said = _ends_on(monkeypatch, judge, bold)
+    said = _ends_on(
+        monkeypatch, judge, *tries[: 2 + winner], best=tries[2] if winner else None, budget=20.0
+    )
 
-    assert "no candidate beat the baseline." not in said
-    assert [line for line in said if str(_BROKEN) in line]
+    line = f"no try was kept, and why could not be worked out: {_BROKEN}"
+    if winner:
+        line = f"whether a better try broke a bar could not be worked out: {_BROKEN}"
+    assert said == [_best("better"), line][not winner :]
 
 
 # ─── a run that starts from an earlier winner ────────────────────────────────
@@ -1161,12 +1349,18 @@ def test_no_model_reads_the_evals_before_day_4(tmp_path: Path) -> None:
     assert _ANSWER.encode() in (tmp_path / "with" / "first" / "m.db").read_bytes()
 
     told = f"thrown out, it finds clearly fewer with y = no where {_WORDS} 2 than the base"
+    # What the second run reads of the first is said of that run alone.
+    here, there = (
+        f" [{told}: a real score, but {lost}]"
+        for lost in ("never the winner", "it could not win in that run")
+    )
+    assert [any(there in sent for _, sent in ran.asked) for ran in runs] == [False, True]
     readers = set()
     for ran, plain in zip(runs, without, strict=True):
         for (role, sent), day_1 in zip(ran.asked, plain.asked, strict=True):
             if told in sent:
                 readers.add(role)
-            as_before = sent.replace(f" [{told}: a real score, but never the winner]", "")
+            as_before = sent.replace(here, "").replace(there, "")
             lost = f"settled: its holdout was {_f1('low'):.4f}, not the best."
             assert (role, as_before.replace(f"settled: {told}.", lost)) == day_1
     assert readers == {"plan_next", "run_cell", "read_notebook"}

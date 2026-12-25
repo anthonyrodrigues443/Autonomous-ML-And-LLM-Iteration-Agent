@@ -1411,7 +1411,7 @@ def test_on_an_unpriced_harness_calls_with_no_usage_make_the_tokens_a_floor(
     assert "dollars" not in "\n".join(lines)
 
 
-def test_a_run_that_made_no_harness_call_has_no_table_by_role(tmp_path: Path) -> None:
+def test_a_run_that_made_no_harness_call_has_no_table(tmp_path: Path) -> None:
     db = tmp_path / "memory.db"
     _start(db, RUN)
     _operating(db, RUN, _ollama(), [])
@@ -1423,6 +1423,7 @@ def test_a_run_that_made_no_harness_call_has_no_table_by_role(tmp_path: Path) ->
         "operating: no API fees, 0 calls, 0 tokens in and 0 out, 0.0 s in calls"
     )
     assert "by role" not in result.output
+    assert "by experiment" not in result.output
 
 
 def test_cache_hits_are_noted_on_a_priced_harness_only(tmp_path: Path) -> None:
@@ -1507,8 +1508,7 @@ def test_each_pass_says_what_became_of_it(tmp_path: Path) -> None:
     lines = _cost("--memory", str(db)).output.splitlines()
     passes = lines[lines.index(next(x for x in lines if x.startswith("by experiment"))) + 1 :]
 
-    assert passes[0].split() == ["before", "the", "loop", "0", "$0.00"]
-    said = [line.split("   ")[0] + " | " + line.rsplit("   ", 1)[-1] for line in passes[1:7]]
+    said = [line.split("   ")[0] + " | " + line.rsplit("   ", 1)[-1] for line in passes[:6]]
     assert said == [
         "  1  failed | coder; failed: Traceback (most recent call last):",
         "  2  0.7712 | coder; a switch",
@@ -1518,6 +1518,19 @@ def test_each_pass_says_what_became_of_it(tmp_path: Path) -> None:
         "xxxxxxxxxxxxxxxxxxxxxxxxx...)",
         "  6  no experiment | coder",
     ]
+
+
+def test_a_pass_that_made_no_call_keeps_its_row(tmp_path: Path) -> None:
+    db = tmp_path / "memory.db"
+    _start(db, RUN)
+    _record(db, RUN, _experiment(1, 0.7712), _experiment(2, 0.7900))
+    _operating(db, RUN, _harness(), [_row(2, CODER, 1, 100, 10, 1.0)])
+
+    lines = _cost("--memory", str(db)).output.splitlines()
+    passes = lines[lines.index(next(x for x in lines if x.startswith("by experiment"))) + 1 :]
+
+    said = [line.split()[:3] for line in passes[:2]]
+    assert said == [["1", "0.7712", "0"], ["2", "0.7900", "1"]]
 
 
 def test_a_pass_with_no_score_says_its_status_and_an_empty_error_adds_nothing(

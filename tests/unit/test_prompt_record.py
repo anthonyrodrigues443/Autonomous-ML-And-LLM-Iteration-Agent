@@ -10,6 +10,7 @@ import yaml
 
 from iterate.core import codegen
 from iterate.core.critic import REJECTED
+from iterate.core.evals import STAMP
 from iterate.core.prompting import Prompt
 from iterate.deliver import prompt_record
 from iterate.schemas.experiment import Candidate, Experiment, ExperimentResult, Metrics
@@ -607,8 +608,9 @@ def test_a_version_has_no_key_the_reader_does_not_know() -> None:
     dataset, metric = _dataset(truth), "f1_macro"
     tries = (_scored(dataset, _noisy(truth, seed), metric, prompt=True) for seed in range(4))
     result = _run(*tries, best=1, over_budget=(2,))
-    first, _, last = result.history
+    first, dear, last = result.history
     first.candidate.changes["pair"] = {"name": "gemma4:12b"}
+    dear.candidate.changes[STAMP] = "finds clearly fewer with intent = intent 3 than the base"
     last.candidate.changes |= {REJECTED: "a leak", "duplicate_submission": True}
 
     document = _build(

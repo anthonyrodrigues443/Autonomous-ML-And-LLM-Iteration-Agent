@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import contextlib
+import itertools
 import json
 import sqlite3
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import pytest
 
 from evals.readout import UnreadableRunError, read
+from iterate.core.memory import SqliteMemory
+from iterate.core.supervisor import best_of_run
+from iterate.schemas.experiment import Candidate, Experiment, ExperimentResult, Metrics
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -233,7 +238,7 @@ def test_a_database_that_is_not_a_memory_db_raises(tmp_path: Path) -> None:
 # ─── the marks a run's bars leave (v0.8 Day 2) ───────────────────────────────
 
 
-def _marked(score: float, iteration: int, **marks: str) -> dict[str, Any]:
+def _marked(score: float, iteration: int, **marks: Any) -> dict[str, Any]:
     payload = _experiment(score, iteration=iteration)
     payload["candidate"]["changes"].update(marks)
     return payload
@@ -272,6 +277,77 @@ def test_a_score_that_reached_your_number_is_the_best_under_the_baseline(tmp_pat
 
     assert run.best == pytest.approx(0.51)
     assert [row.reached for row in run.experiments] == [True, False, True]
+
+
+_REACHED = {"reached_eval": "finds at least 70 of 100 with y = yes, which the base does not"}
+_TOO_DEAR = {"over_budget": 147.0}
+
+
+@pytest.mark.parametrize(
+    ("tries", "best"),
+    [
+        ([(0.51, {}), (0.46, _REACHED)], 0.46),
+        ([(0.46, _REACHED), (0.51, {})], 0.51),
+        ([(0.46, _REACHED), (0.58, _TOO_DEAR)], 0.46),
+        ([(0.58, _REACHED | _TOO_DEAR)], None),
+    ],
+    ids=["a loss before it", "a gain on it", "too dear after it", "too dear itself"],
+)
+def test_a_number_you_typed_counts_from_the_try_that_reached_it(
+    tmp_path: Path, tries: list[tuple[float, dict[str, Any]]], best: float | None
+) -> None:
+    db = _write_db(
+        tmp_path / "memory.db",
+        baseline=_metrics(0.55),
+        experiments=[_marked(score, n, **marks) for n, (score, marks) in enumerate(tries, 1)],
+    )
+
+    (run,) = read(db)
+
+    assert run.best == best
+
+
+@pytest.mark.parametrize("direction", ["maximize", "minimize"])
+def test_the_best_is_the_try_the_run_kept(
+    tmp_path: Path, direction: Literal["maximize", "minimize"]
+) -> None:
+    """Up to three of these tries in every order, over a baseline of 0.5, beside the winner
+    `best_of_run` finds, which the tests of the loop hold to the loop's own."""
+
+    def scored(value: float) -> ExperimentResult:
+        metrics = Metrics(values={"f1": value}, primary="f1", direction=direction)
+        return ExperimentResult(experiment_id="e", metrics=metrics)
+
+    def tried(value: float, marks: dict[str, Any]) -> Experiment:
+        changes = {"code": "x = 1", **marks}
+        return Experiment(
+            candidate=Candidate(description="a try", changes=changes, rationale="r"),
+            target="tabular-model",
+            hypothesis="h",
+            status="completed",
+            result=scored(value),
+        )
+
+    broke = {"failed_eval": "finds clearly fewer with y = yes than the base"}
+    scores = [
+        *((0.48, {}), (0.52, {}), (0.45, _REACHED), (0.55, _REACHED)),
+        *((0.30, broke), (0.70, broke), (0.25, _TOO_DEAR), (0.75, _TOO_DEAR)),
+    ]
+    with contextlib.closing(SqliteMemory(tmp_path / "memory.db")) as memory:
+        for many in (1, 2, 3):
+            for tries in itertools.permutations(scores, many):
+                run_id = memory.start_run("tabular-model", scored(0.5))
+                for score, marks in tries:
+                    memory.record(run_id, tried(score, marks))
+        runs = memory.earlier_runs("tabular-model")
+        kept = {run.run_id: best_of_run(run.experiments, run.baseline) for run in runs}
+
+    found = {run.run_id: run.best for run in read(tmp_path / "memory.db")}
+
+    assert len(found) == 8 + 8 * 7 + 8 * 7 * 6
+    for run_id, won in kept.items():
+        metrics = won.result.metrics if won is not None and won.result is not None else None
+        assert found[run_id] == (metrics.primary_value if metrics is not None else None)
 
 
 @pytest.mark.parametrize(

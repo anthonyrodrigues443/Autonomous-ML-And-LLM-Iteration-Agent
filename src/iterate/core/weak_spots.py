@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 from pandas.api.types import is_bool_dtype, is_float_dtype, is_numeric_dtype
 
-from iterate.core.groups import Rule, Test, listed
+from iterate.core.groups import Rule, Test, as_numbers, listed
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -75,7 +75,7 @@ Cause = Literal["", "blind", "seldom", "less"]
 class Spot:
     """One group on the training rows. ``here`` and ``elsewhere``: the share of its records
     the first model misses, and of the label's other records. For a number, how far off it
-    is there, and on rows of the same predicted level."""
+    is there, and on the other rows of the same predicted level."""
 
     rule: Rule
     label: str
@@ -140,30 +140,61 @@ def first_answers(dataset: TabularDataset) -> First:
 # ─── Every group one column can name ───────────────────────────────────────
 
 
-def every_group(frame: pd.DataFrame) -> list[tuple[Rule, str]]:
-    """Each value of a column, the rest of a column with many, each quarter of a number and
-    both sides of it, the empty cells: the rule and how a person reads it."""
-    out: list[tuple[Rule, str]] = []
-    for name in frame.columns:
-        cells, column = frame[name], str(name)
+@dataclass(frozen=True)
+class _Column:
+    """What a column is, by the whole table: one label's rows alone can make a number look
+    like an id, and have other common values."""
+
+    name: Any
+    # Its different values, the most common first; none for an id, a free text and a number
+    # that is looked at by its quarters.
+    values: tuple[Any, ...]
+    quarters: bool
+    years: bool
+
+
+def _columns(whole: pd.DataFrame) -> list[_Column]:
+    out = []
+    for name in whole.columns:
+        cells = whole[name]
         if cells.map(type).isin([list, dict, set, tuple]).any():
             continue
+        number = is_numeric_dtype(cells) and not is_bool_dtype(cells)
+        filled, an_id = cells.dropna(), _names_a_row(cells)
+        if number:
+            filled = filled[np.isfinite(filled)]
+        quarters = number and not an_id and filled.nunique() > 10
+        years = number and bool((filled.between(1800, 2100) & (filled % 1 == 0)).all())
+        values: list[Any] = []
+        if not an_id and not quarters:
+            text = filled.astype(str).str.strip()
+            counts = text[text != ""].value_counts()
+            if len(counts) <= 0.5 * len(cells):
+                values = [float(v) for v in counts.index] if number else list(counts.index)
+        out.append(_Column(name, tuple(values), quarters, years))
+    return out
+
+
+def every_group(frame: pd.DataFrame, whole: pd.DataFrame | None = None) -> list[tuple[Rule, str]]:
+    """Each value of a column, the rest of a column with many, each quarter of a number and
+    both sides of it, the empty cells: the rule and how a person reads it. ``whole``: the
+    table that says what a column is and which values are common, where ``frame`` is a part."""
+    return _groups_in(frame, _columns(frame if whole is None else whole))
+
+
+def _groups_in(frame: pd.DataFrame, columns: Sequence[_Column]) -> list[tuple[Rule, str]]:
+    out: list[tuple[Rule, str]] = []
+    for one in columns:
+        cells, column = frame[one.name], str(one.name)
         if cells.isna().any() and cells.notna().any():
             out.append((Rule(((Test(column, "is empty"),),)), f"{column} is empty"))
-        if cells.nunique() < 2 or _names_a_row(cells):
+        if cells.nunique(dropna=False) < 2:
             continue
-        number = is_numeric_dtype(cells) and not is_bool_dtype(cells)
-        if number and cells.nunique() > 10:
-            out += _quarters(column, cells.astype(float))
-            continue
-        text = cells.dropna().astype(str).str.strip()
-        counts = text[text != ""].value_counts()
-        if len(counts) > 0.5 * len(cells):
-            continue
-        values: list[Any] = [float(v) for v in counts.index] if number else list(counts.index)
-        top = values[:MOST_VALUES]
-        out += [(listed(column, [v]), f"{column} is {_plain(v)}") for v in top]
-        if len(values) > MOST_VALUES:
+        if one.quarters:
+            out += _quarters(column, as_numbers(cells), one.years)
+        top = one.values[:MOST_VALUES]
+        out += [(listed(column, [v]), f"{column} is {_plain(v, one.years)}") for v in top]
+        if len(one.values) > MOST_VALUES:
             words = f"{column} is not one of its {MOST_VALUES} most common values"
             out.append((listed(column, top, out=True), words))
     return out
@@ -173,20 +204,31 @@ def _names_a_row(cells: pd.Series) -> bool:
     return cells.nunique(dropna=False) == len(cells) and not is_float_dtype(cells)
 
 
-def _plain(value: Any) -> str:
-    return f"{value:,.6g}" if isinstance(value, float) else str(value)
+def _plain(value: Any, year: bool = False) -> str:
+    """A value as a person writes it: a whole or a large number in full, any other in six
+    figures, a year with no comma."""
+    if not isinstance(value, float):
+        return str(value)
+    in_full = (value.is_integer() or abs(value) >= 1e5) and abs(value) < 1e21
+    text = f"{value:,.0f}" if in_full else f"{value:,.6g}"
+    return text.replace(",", "") if year else text
 
 
-def _quarters(column: str, cells: pd.Series) -> list[tuple[Rule, str]]:
-    cuts = np.unique(np.nanquantile(cells, [0.25, 0.5, 0.75]))
+def _quarters(column: str, cells: pd.Series, years: bool) -> list[tuple[Rule, str]]:
+    finite = cells[np.isfinite(cells)]
+    if finite.empty:
+        return []
+    cuts = np.unique(np.quantile(finite, [0.25, 0.5, 0.75]))
     at = [float(f"{cut:.6g}") for cut in cuts if cut < cells.max()]
     out = []
     for cut in at:
-        out.append((Rule(((Test(column, "<=", (cut,)),),)), f"{column} at most {_plain(cut)}"))
-        out.append((Rule(((Test(column, ">", (cut,)),),)), f"{column} over {_plain(cut)}"))
+        said = _plain(cut, years)
+        out.append((Rule(((Test(column, "<=", (cut,)),),)), f"{column} at most {said}"))
+        out.append((Rule(((Test(column, ">", (cut,)),),)), f"{column} over {said}"))
     for low, high in itertools.pairwise(at):
         band = (Test(column, ">", (low,)), Test(column, "<=", (high,)))
-        out.append((Rule((band,)), f"{column} over {_plain(low)}, at most {_plain(high)}"))
+        words = f"{column} over {_plain(low, years)}, at most {_plain(high, years)}"
+        out.append((Rule((band,)), words))
     return out
 
 
@@ -253,18 +295,34 @@ class _Marks:
                 clear,
             )
 
+    def elsewhere(self, inside: np.ndarray) -> float:
+        """What the records outside a group miss, at the group's own mix of levels."""
+        missed = records = 0.0
+        for rows in self._by_level:
+            its = inside[rows]
+            if its.any() and not its.all():
+                missed += its.sum() * self.missed[rows[~its]].mean()
+                records += its.sum()
+        return float(missed / records if records else self.missed[~inside].mean())
+
     def by_luck(self, groups: list[tuple[Rule, str]], held: np.ndarray, seed: int) -> np.ndarray:
         """How clear the best group looks in each shuffle of the misses, when none is weak."""
         everyone, whole = held.shape[1], held
         records = held.sum(1)
         fair = (records >= max(FEWEST, SMALLEST * everyone)) & (records <= LARGEST * everyone)
         held, records = held[fair], records[fair].astype(float)
-        if not len(held):
+        values = [
+            [whole[np.ix_(at, rows)].astype(np.float32) for rows in self._by_level]
+            for at in _to_join(groups, whole).values()
+        ]
+        if not len(held) and not values:
             return np.zeros(SHUFFLES)
         total, spread = self.expected(held)
+        # A gap is the same in any unit, and in this one the squares of a number fit float32.
+        unit = (float(self.missed.mean()) or 1.0) if self.number else 1.0
+        total, spread = total / unit, spread / unit**2
+        missed = (self.missed / unit).astype(np.float32)
         rng = np.random.default_rng([SEED, seed])
-        missed = self.missed.astype(np.float32)
-        values = [whole[at].astype(np.float32) for at in _to_join(groups, whole).values()]
         best: list[float] = []
         shuffled = np.empty((everyone, 25), np.float32)
         for _ in range(0, SHUFFLES, 25):
@@ -284,9 +342,10 @@ class _Marks:
                     else over / records[part, None] * rest[:, None]
                 )
                 top = np.maximum(top, np.where(gap >= self.lift, clear, 0.0).max(0))
-            # A label's joined values were picked by their misses, so luck gets to pick them too.
-            if not self.number:
-                top = np.maximum(top, _joined_by_luck(values, shuffled, everyone))
+            # Joined values were picked by their misses, so luck gets to pick them too.
+            if values:
+                by_level = [shuffled[rows] for rows in self._by_level]
+                top = np.maximum(top, _joined_by_luck(values, by_level, self))
             best += top.tolist()
         return np.array(best)
 
@@ -301,34 +360,60 @@ def _to_join(groups: list[tuple[Rule, str]], held: np.ndarray) -> dict[str, list
     return {column: at for column, at in values.items() if len(at) > 2}
 
 
-def _joined_by_luck(values: list[np.ndarray], shuffled: np.ndarray, many: int) -> np.ndarray:
-    """What ``_joined`` finds in each shuffle, at its clearest. The values of a column never
-    share a record, so their counts are enough and no rows are read again."""
-    top = np.zeros(shuffled.shape[1])
-    missed = shuffled.sum(0).astype(float)
-    share = missed / many
-    noise = share * (1 - share) * many / (many - 1)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        for held in values:
-            size, got = held.sum(1).astype(float)[:, None], (held @ shuffled).astype(float)
-            gap = (got / size - share) * many / (many - size)
-            order = np.argsort(-gap, axis=0, kind="stable")
-            sizes = np.broadcast_to(size, got.shape)
-            for take in range(2, min(MOST_JOINED, len(held) - 1) + 1):
-                n, m = (np.take_along_axis(a, order[:take], 0) for a in (sizes, got))
-                inside, found = n.sum(0), m.sum(0)
-                rest = many - inside
-                # Each value by itself, against what stays outside.
-                both, mean = n + rest, (m + missed - found) / (n + rest)
-                over = m - n * mean
-                spread = n * rest / both * mean * (1 - mean) * both / (both - 1)
-                alone = (over / n * both / rest >= GAP) & (over / np.sqrt(spread) >= JOINED_CLEAR)
-                over = found - inside * share
-                fair = (inside >= max(FEWEST, SMALLEST * many)) & (inside <= LARGEST * many)
-                fair &= (rest >= FEWEST) & alone.all(0) & (over / inside * many / rest >= GAP)
-                clear = over / np.sqrt(inside * rest / many * noise)
-                top = np.maximum(top, np.where(fair, clear, 0.0))
+def _joined_by_luck(
+    values: list[list[np.ndarray]], shuffled: list[np.ndarray], marks: _Marks
+) -> np.ndarray:
+    """What ``_joined`` finds in each shuffle, at its clearest. ``shuffled``: the misses of each
+    level; ``values``: for each column and level, the records of each value. Two values never
+    share a record, so their sums are enough and no rows are read again."""
+    top = np.zeros(shuffled[0].shape[1])
+    everyone, number, lift = sum(map(len, shuffled)), marks.number, marks.lift
+    squares = [missed**2 for missed in shuffled] if number else shuffled
+    all_of_it = [np.ones((1, len(missed)), missed.dtype) for missed in shuffled]
+    whole = _sums(all_of_it, shuffled, squares)
+    for held in values:
+        sums = _sums(held, shuffled, squares)
+        order = np.argsort(-_weigh_sums(sums, whole, number)[0], axis=0, kind="stable")
+        sums = np.take_along_axis(sums, order[None, None, :MOST_JOINED], axis=2)
+        for many in range(2, min(MOST_JOINED, len(order) - 1) + 1):
+            each, together = sums[:, :, :many], sums[:, :, :many].sum(2, keepdims=True)
+            gap, clear = _weigh_sums(each, each + whole - together, number)
+            alone = ((gap >= lift) & (clear >= JOINED_CLEAR)).all(0)
+            (gap,), (clear,) = _weigh_sums(together, whole, number)
+            records = together[0].sum(0)[0]
+            fair = (records >= max(FEWEST, SMALLEST * everyone)) & (records <= LARGEST * everyone)
+            fair &= (everyone - records >= FEWEST) & alone & (gap >= lift)
+            top = np.maximum(top, np.where(fair, clear, 0.0))
     return top
+
+
+def _sums(
+    held: list[np.ndarray], shuffled: list[np.ndarray], squares: list[np.ndarray]
+) -> np.ndarray:
+    """How many records, their misses and the squares of those: by level, value and shuffle.
+    The square of a miss that is 0 or 1 is the miss."""
+    got = [part @ missed for part, missed in zip(held, shuffled, strict=True)]
+    more = got
+    if squares is not shuffled:
+        more = [part @ square for part, square in zip(held, squares, strict=True)]
+    records = [np.broadcast_to(part.sum(1)[:, None], got[0].shape) for part in held]
+    return np.array([records, got, more], float)
+
+
+def _weigh_sums(
+    inside: np.ndarray, everyone: np.ndarray, number: bool
+) -> tuple[np.ndarray, np.ndarray]:
+    """The gap of each group and how clear it is, as ``weigh`` has them, from such sums."""
+    (records, got, _), (many, missed, squares) = inside, everyone
+    mean = missed / np.maximum(many, 1)
+    noise = (squares - missed * mean) / np.maximum(many - 1, 1)
+    total = (records * mean).sum(0)
+    spread = (records * (many - records) / np.maximum(many, 1) * noise).sum(0)
+    records, got, many = records.sum(0), got.sum(0), many.sum(0)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        gap = got / total - 1 if number else (got - total) / records * many / (many - records)
+        clear = np.where(spread > 0, (got - total) / np.sqrt(spread), 0.0)
+    return np.nan_to_num(gap, nan=-1.0, posinf=-1.0, neginf=-1.0), clear
 
 
 def _joined(
@@ -350,7 +435,8 @@ def _joined(
                 alone.append(one.gap[0] >= marks.lift and one.clear[0] >= JOINED_CLEAR)
             if all(alone):
                 named = [groups[i][0].ways[0][0].values[0] for i in order[:many]]
-                words = f"{column} is {' or '.join(map(_plain, named))}"
+                said = [groups[i][1].removeprefix(f"{column} is ") for i in order[:many]]
+                words = f"{column} is {' or '.join(said)}"
                 out.append(((listed(column, named), words), together))
     return out
 
@@ -363,11 +449,13 @@ class _Look:
     frame: pd.DataFrame
     marks: _Marks
     holdout: pd.DataFrame
+    columns: Sequence[_Column]
     groups: list[tuple[Rule, str]] = field(default_factory=list)
     held: np.ndarray = field(default_factory=lambda: np.zeros((0, 0), dtype=bool))
 
     def __post_init__(self) -> None:
-        self.groups = every_group(self.frame) if len(self.frame) >= 2 * FEWEST else []
+        if len(self.frame) >= 2 * FEWEST:
+            self.groups = _groups_in(self.frame, self.columns)
         if self.groups:
             self.held = np.array([rule.mask(self.frame) for rule, _ in self.groups])
 
@@ -431,7 +519,7 @@ def _weak(look: _Look, bar: float) -> list[tuple[Rule, str, int, int, float, flo
             int(whole.records[i]),
             int(measured[i]),
             float(whole.here[i]),
-            float(whole.level[i]) if marks.number else float(marks.missed[~held[i]].mean()),
+            marks.elsewhere(held[i]),
             float(whole.gap[i]),
             float(whole.clear[i]),
         )
@@ -444,8 +532,9 @@ def find(dataset: TabularDataset, first: First) -> list[Spot]:
     records of each label are looked at by themselves, so a group is a rule and one true
     label: leavers on a yearly contract and stayers on a monthly one are different groups."""
     frame = dataset.train_features.iloc[first.rows].reset_index(drop=True)
+    columns = _columns(dataset.train_features)
     if first.odds is None:
-        looks = [_Look(None, frame, _marks(first), dataset.test_features)]
+        looks = [_Look(None, frame, _marks(first), dataset.test_features, columns)]
     else:
         truth = dataset.test_target.astype(str).to_numpy()
         looks = []
@@ -455,7 +544,7 @@ def find(dataset: TabularDataset, first: First) -> list[Spot]:
                 continue
             held = dataset.test_features[truth == label]
             its = frame.iloc[rows].reset_index(drop=True)
-            looks.append(_Look(label, its, _marks(first, rows), held))
+            looks.append(_Look(label, its, _marks(first, rows), held, columns))
     looks = [look for look in looks if look.groups]
     bar = _luck(looks)
     spots = []
@@ -486,8 +575,9 @@ def _marks(first: First, rows: np.ndarray | None = None) -> _Marks:
     missed = first.missed()
     if rows is not None:
         return _Marks(missed[rows], np.zeros(len(rows), dtype=int), False)
-    level = pd.qcut(pd.Series(first.said), LEVELS, labels=False, duplicates="drop").to_numpy()
-    return _Marks(missed, level, True)
+    # A base that says one number for every row has no tenths: they are all of one level.
+    level = pd.qcut(pd.Series(first.said), LEVELS, labels=False, duplicates="drop").fillna(0)
+    return _Marks(missed, level.to_numpy(), True)
 
 
 def measure(
@@ -505,10 +595,9 @@ def measure(
     if not inside.any() or inside.all():
         return None
     marks = _marks(first, rows)
-    got = marks.weigh(inside[None])
-    elsewhere = got.level[0] if marks.number else marks.missed[~inside].mean()
+    got, elsewhere = marks.weigh(inside[None]), marks.elsewhere(inside)
     many, here, clear = int(inside.sum()), float(got.here[0]), float(got.clear[0])
-    return Spot(rule, label, words, many, int(held.sum()), here, float(elsewhere), clear)
+    return Spot(rule, label, words, many, int(held.sum()), here, elsewhere, clear)
 
 
 # ─── Why a group is weak ───────────────────────────────────────────────────
@@ -616,8 +705,10 @@ def who_paid(
     before: Sequence[Any],
     after: Sequence[Any],
     watched: Sequence[Watched] = (),
+    whole: pd.DataFrame | None = None,
 ) -> list[Paid]:
-    """What a new best found of each label beside the best it replaces."""
+    """What a new best found of each label beside the best it replaces. ``whole``: the training
+    rows, whose common values the pause's groups go by."""
     frame = frame.reset_index(drop=True)
     old, new = np.array(before, dtype=object), np.array(after, dtype=object)
     groups: list[tuple[Rule, str]] | None = None
@@ -640,7 +731,7 @@ def who_paid(
         if won - lost > -FEWEST / 6 or not line.fell:
             out.append(line)
             continue
-        groups = every_group(frame) if groups is None else groups
+        groups = every_group(frame, whole) if groups is None else groups
         best = 0.0
         for rule, words in groups:
             inside = rule.mask(frame) & part

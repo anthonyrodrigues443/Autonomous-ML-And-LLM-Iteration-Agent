@@ -5,7 +5,9 @@ never read."""
 from __future__ import annotations
 
 import itertools
+import math
 from dataclasses import dataclass
+from statistics import NormalDist
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -29,6 +31,9 @@ BINS = 10
 # have to be to be called copies.
 TELLS = 0.05
 ALIKE = 0.8
+# Of tables where no column tells anything, the part that may name one by a normal curve. By
+# luck a strength has a longer tail than that, so it is about 1 in 15.
+LUCK = 0.02
 # How many columns and how many odd things the screen names.
 STRONGEST, ODD = 3, 2
 
@@ -47,7 +52,7 @@ class Study:
     copies: tuple[tuple[str, str], ...]
     empty: tuple[tuple[str, int], ...]
     twice: int
-    # Columns that can tell nothing: one value only, or another on every row.
+    # Columns that can tell nothing: one value on every row, or another on every row.
     single: tuple[str, ...]
     names: tuple[str, ...]
     # Almost every row has an answer of its own, so no line may name one.
@@ -62,7 +67,8 @@ def study(dataset: TabularDataset) -> Study:
     named = labels and not free_text
     shares = y.astype(str).value_counts(normalize=True) if named else pd.Series(dtype=float)
     columns = [c for c in x.columns if not x[c].map(type).isin([list, dict, set, tuple]).any()]
-    single = [c for c in columns if x[c].nunique() < 2]
+    # An empty cell is a value too: a column of "Y" or nothing can tell everything.
+    single = [c for c in columns if x[c].nunique() + x[c].isna().any() < 2]
     names = [
         c
         for c in columns
@@ -72,9 +78,11 @@ def study(dataset: TabularDataset) -> Study:
     rows = np.arange(len(x))
     if len(rows) > MOST_ROWS:
         rows = np.sort(np.random.default_rng(SEED).choice(rows, MOST_ROWS, replace=False))
-    told = {} if free_text else {c: _strength(x[c].iloc[rows], y.iloc[rows], labels) for c in asked}
+    told = {}
+    if not free_text:
+        told = {c: _strength(x[c].iloc[rows], y.iloc[rows], labels, len(asked)) for c in asked}
     tells = sorted(told.items(), key=lambda pair: -pair[1])
-    filled = x.isna().sum()
+    empty = dataset.train_features.isna().sum().sort_values(ascending=False)
     return Study(
         rows=len(x),
         target=str(dataset.target),
@@ -83,24 +91,27 @@ def study(dataset: TabularDataset) -> Study:
         spread=None if labels else tuple(float(y.quantile(q)) for q in (0.5, 0.95, 1.0)),  # type: ignore[arg-type]
         tells=tuple((str(c), v) for c, v in tells if v >= TELLS),
         copies=tuple(_copies(x[asked].iloc[rows])),
-        empty=tuple((str(c), int(n)) for c, n in filled.sort_values(ascending=False).items() if n),
-        twice=int(pd.concat([x[columns].astype(str), y.astype(str)], axis=1).duplicated().sum()),
-        single=tuple(map(str, single)),
+        empty=tuple((str(c), int(n)) for c, n in empty.items() if n),
+        twice=int(pd.concat([x.astype(str), y.astype(str)], axis=1).duplicated().sum()),
+        single=tuple(str(c) for c in single if x[c].notna().any()),
         names=tuple(map(str, names)),
         free_text=free_text,
     )
 
 
 def _binned(cells: pd.Series) -> pd.Series:
-    """The cells as groups: a value each, or bins of a number with many."""
+    """The cells as groups: a value each, or bins of a number with many, and the empty ones."""
     if is_numeric_dtype(cells) and not is_bool_dtype(cells) and cells.nunique() > MOST_VALUES:
-        return pd.qcut(cells, BINS, duplicates="drop").astype(str)
-    return cells.astype(str).str.strip()
+        groups = pd.qcut(cells, BINS, duplicates="drop").astype(str)
+    else:
+        groups = cells.astype(str).str.strip()
+    return groups.where(cells.notna(), "")
 
 
-def _strength(cells: pd.Series, y: pd.Series, labels: bool) -> float:
+def _strength(cells: pd.Series, y: pd.Series, labels: bool, asked: int) -> float:
     """How well the column alone puts the rows in order, by the usual target of its groups
-    in the other folds: 0 as good as chance, 1 perfect. The best label's, on many labels."""
+    in the other folds: 0 as good as chance, 1 perfect. The best label's, on many labels.
+    What luck gives the best of the ``asked`` columns, on any label, counts as nothing."""
     from scipy.stats import rankdata
 
     groups = _binned(cells)
@@ -109,6 +120,7 @@ def _strength(cells: pd.Series, y: pd.Series, labels: bool) -> float:
     wanted = texts.value_counts().index[:MOST_VALUES] if labels else [None]
     if labels and len(wanted) == 2:
         wanted = wanted[1:]
+    sure = NormalDist().inv_cdf(1 - LUCK / (asked * len(wanted)))
     best = 0.0
     for label in wanted:
         truth = (texts == label).astype(float) if labels else y.astype(float)
@@ -123,25 +135,36 @@ def _strength(cells: pd.Series, y: pd.Series, labels: bool) -> float:
             if not many or not rest:
                 continue
             area = (rankdata(guess)[truth == 1].sum() - many * (many + 1) / 2) / (many * rest)
-            best = max(best, 2 * float(area) - 1)
+            told, error = 2 * float(area) - 1, 2 * math.sqrt((len(truth) + 1) / (12 * many * rest))
         elif guess.std() and truth.std():
-            best = max(best, float(np.corrcoef(rankdata(guess), rankdata(truth))[0, 1]))
+            told = float(np.corrcoef(rankdata(guess), rankdata(truth))[0, 1])
+            error = 1 / math.sqrt(len(truth) - 1)
+        else:
+            continue
+        if told > sure * error:
+            best = max(best, told)
     return best
 
 
 def _copies(x: pd.DataFrame) -> list[tuple[str, str]]:
-    """Pairs of columns that say nearly the same, the closest first."""
+    """Pairs of columns that say nearly the same, the closest first. Numbers are compared on
+    the rows that have both, at least half of all, and words with their empty cells."""
     numbers = [c for c in x if is_numeric_dtype(x[c]) and not is_bool_dtype(x[c])]
-    alike = x[numbers].corr(method="spearman").abs() if len(numbers) > 1 else pd.DataFrame()
+    half = math.ceil(len(x) / 2)
+    alike = pd.DataFrame()
+    if len(numbers) > 1:
+        alike = x[numbers].corr(method="spearman", min_periods=half).abs()
     pairs = [
         (float(alike.loc[a, b]), str(a), str(b)) for a, b in itertools.combinations(numbers, 2)
     ]
-    words = [c for c in x if c not in numbers and 1 < x[c].nunique() <= MOST_VALUES]
+    texts = {c: _binned(x[c]) for c in x if c not in numbers and x[c].nunique() <= MOST_VALUES}
+    words = [c for c, cells in texts.items() if cells.nunique() > 1]
     for a, b in itertools.combinations(words, 2):
-        table = pd.crosstab(x[a].astype(str), x[b].astype(str)).to_numpy()
+        table = pd.crosstab(texts[a], texts[b]).to_numpy()
         if table.shape[0] == table.shape[1] and (table > 0).sum() == table.shape[0]:
             pairs.append((1.0, str(a), str(b)))
-    return [(a, b) for v, a, b in sorted(pairs, key=lambda p: -p[0]) if v >= ALIKE]
+    near = [pair for pair in pairs if pair[0] >= ALIKE]
+    return [(a, b) for _, a, b in sorted(near, key=lambda pair: -pair[0])]
 
 
 # ─── In words ──────────────────────────────────────────────────────────────
@@ -155,7 +178,7 @@ def lines(found: Study) -> list[str]:
         said = f"Almost every row of {target} has an answer of its own."
     elif len(found.labels) == 2:
         rare, least = found.labels[-1]
-        said = f"{_of_100(least)} rows have {target} = {rare}."
+        said = f"{_of_100(least).capitalize()} rows have {target} = {rare}."
     elif found.labels:
         (often, share), (rare, least) = found.labels[0], found.labels[-1]
         said = f"{target} has {len(found.labels)} label{'s' * (len(found.labels) > 1)}"
@@ -166,10 +189,11 @@ def lines(found: Study) -> list[str]:
         )
     else:
         assert found.spread is not None
-        middle, high, top = map(_number, found.spread)
+        years = found.spread[0] >= 1800 and found.spread[-1] <= 2100
+        middle, high, top = (f"{v:.0f}" if years else _number(v) for v in found.spread)
         said = (
-            f"{target} is a number: half are under {middle}, 95 of 100 under {high}, the largest"
-            f" is {top}."
+            f"{target} is a number: half are at most {middle}, 95 of 100 at most {high}, the"
+            f" largest is {top}."
         )
     if most := [column for column, _ in found.tells[:STRONGEST]]:
         said += f" {_and(most)} {'tells' if len(most) == 1 else 'tell'} the most about it."
@@ -188,7 +212,8 @@ def _odd(found: Study) -> list[str]:
         some = f", as are some of {rest} more column{'s' * (rest > 1)}" if rest else ""
         out.append(cells + some)
     if found.twice:
-        out.append(f"{found.twice:,} row{'s are' if found.twice > 1 else ' is'} there twice")
+        rows = f"{found.twice:,} row{'s repeat' if found.twice > 1 else ' repeats'}"
+        out.append(f"{rows} an earlier one")
     if found.names:
         out.append(f"{_and(found.names)} {_is(found.names)} different on every row")
     if found.single:
@@ -212,7 +237,7 @@ def _is(names: Sequence[str]) -> str:
 
 def _of_100(share: float) -> str:
     many = 100 * share
-    return "Under 1 of 100" if 0 < many < 0.5 else f"{many:.0f} of 100"
+    return "under 1 of 100" if 0 < many < 0.5 else f"{many:.0f} of 100"
 
 
 def _number(value: float) -> str:

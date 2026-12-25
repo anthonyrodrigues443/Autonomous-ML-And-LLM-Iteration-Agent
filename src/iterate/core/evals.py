@@ -674,8 +674,8 @@ class Judge:
             weak_spots.Watched(number, self.look.rule(g.rule), g.label, g.words or g.rule)
             for number, g in enumerate(self.evals.groups, 1)
         ]
-        held = self.dataset.test_features
-        return weak_spots.who_paid(held, self._truth, list(old), list(new), watched)
+        held, whole = self.dataset.test_features, self.dataset.train_features
+        return weak_spots.who_paid(held, self._truth, list(old), list(new), watched, whole)
 
     def to_drop(self, experiment_id: str) -> str:
         """What to type at the next pause so that a try like this one can win."""

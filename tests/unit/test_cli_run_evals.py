@@ -4,6 +4,7 @@ shows, when it asks, what a no leaves behind, and what a yes sets going."""
 from __future__ import annotations
 
 import dataclasses
+import functools
 import itertools
 import json
 import re
@@ -22,6 +23,7 @@ from rich.cells import cell_len
 
 from iterate import cli as cli_module
 from iterate import userconfig
+from iterate.adapters.data.tabular import dataset_from_frames
 from iterate.adapters.research.papers import Paper
 from iterate.core import evals, profile, weak_spots
 from tests.unit import evals_fixtures as made
@@ -405,6 +407,135 @@ def test_the_screen_loses_no_word(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert max(map(len, narrow.splitlines())) <= 80
 
 
+_LONG = "customer_left_us_within_the_next_thirty_days_after_the_bill_was_sent_out"
+_STAYS = "継続中のお客様"
+
+
+@functools.cache
+def _wide() -> evals.Look:
+    """A target with no space to break at, and labels and a column in letters that take two
+    columns each."""
+    names = {"yes": "解約済みのお客様", "no": _STAYS}
+    sides = [
+        side.assign(y=side["y"].map(names)).rename(columns={"y": _LONG, "plan": "契約の種類"})
+        for side in (made.frame(400), made.frame(200, seed=1))
+    ]
+    return _LOOK_AT(dataset_from_frames(*sides, _LONG))
+
+
+@pytest.mark.parametrize("columns", [40, 55, 80, 100, 200])
+def test_the_screen_loses_no_letter_at_any_width(
+    monkeypatch: pytest.MonkeyPatch, columns: int
+) -> None:
+    look = _wide()
+    settled = evals.read_reply(f"{_LONG} = {_STAYS} must not get worse", evals.by_code(look), look)
+    assert isinstance(settled, evals.Evals)
+    assert settled.groups
+    rows, head = evals.lines(settled, look), "as in your run of Jan 3, with your changes"
+    monkeypatch.setenv("COLUMNS", str(columns))
+
+    with cli_module.console.capture() as shown:
+        cli_module._show_evals(head, rows)
+
+    parts = (part for name, lines in rows for part in (name, *lines))
+    whole = "".join([_HEAD, head, *map("".join, parts)])
+    # A group's words wrap beside its counts, so the letters of a row can change places.
+    assert sorted("".join(shown.get().split())) == sorted("".join(whole.split()))
+    assert max(map(cell_len, shown.get().splitlines())) <= columns
+
+
+def _nth(call: int, home: Any, part: str, error: Exception) -> Callable[..., Any]:
+    """``part`` as it is, but for this call of it."""
+    real, calls = getattr(home, part), itertools.count(1)
+
+    def breaks(*args: Any, **kwargs: Any) -> Any:
+        if next(calls) == call:
+            raise error
+        return real(*args, **kwargs)
+
+    return breaks
+
+
+_CHANGE = "y = no must not get worse"
+_ODD = UnicodeDecodeError("utf-8", b"\xe8", 0, 1, "unexpected end of data")
+
+
+@pytest.mark.parametrize(
+    ("home", "part", "call", "error", "typed"),
+    [
+        (typer, "prompt", 1, _ODD, ""),
+        (evals, "read_reply", 1, ValueError("no such column"), f"{_CHANGE}\n"),
+        (evals, "can_read", 1, ValueError("no such column"), "what can I type\n"),
+        (evals, "lines", 2, ValueError("no such column"), f"{_CHANGE}\n"),
+        (cli_module, "_show_evals", 2, RecursionError("too deep"), f"{_CHANGE}\n"),
+    ],
+    ids=["half a letter", "the reading", "what can be typed", "the new screen", "the drawing"],
+)
+def test_a_line_that_cannot_be_done_changes_nothing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    home: Any,
+    part: str,
+    call: int,
+    error: Exception,
+    typed: str,
+) -> None:
+    """One line says so, the question is asked again, and the yes after it starts the run on
+    what the first screen shows."""
+    monkeypatch.setattr(home, part, _nth(call, home, part, error))
+    _terminal(monkeypatch)
+    asked = _at_each_question(monkeypatch)
+
+    result = _run(
+        *(tmp_path, monkeypatch, _Roles([_submits("said")]), *_yes_and_no(tmp_path)),
+        typed=f"{typed}yes\n",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert len(asked) == 2
+    ((head, _),) = _screens(result.output)
+    assert head == _BY_CODE
+    line = f"I could not do that ({type(error).__name__}: {error}). Nothing changed."
+    assert result.output.count(line) == 1
+    (folder,) = (tmp_path / ".iterate" / "runs").iterdir()
+    kept = json.loads((folder / "evals.json").read_text())
+    assert ([bar["by"] for bar in kept["bars"]], kept["by"]) == (["code"], "code")
+
+
+def test_a_change_after_one_that_failed_is_taken(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    broken = _nth(2, evals, "lines", ValueError("no such column"))
+    monkeypatch.setattr(evals, "lines", broken)
+    _terminal(monkeypatch)
+    typed = f"{_CHANGE}\n{_CHANGE}\nyes\n"
+    models = _Roles([_submits("said")])
+
+    result = _run(tmp_path, monkeypatch, models, *_yes_and_no(tmp_path), typed=typed)
+
+    assert result.exit_code == 0, result.output
+    heads = [head for head, _ in _screens(result.output)]
+    assert heads == [_BY_CODE, f"{_BY_CODE}, with your changes"]
+    (folder,) = (tmp_path / ".iterate" / "runs").iterdir()
+    kept = json.loads((folder / "evals.json").read_text())
+    assert ([bar["by"] for bar in kept["bars"]], kept["by"]) == (["code", "you"], "you")
+
+
+def test_a_terminal_that_goes_away_starts_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gone = OSError(5, "Input/output error")
+    monkeypatch.setattr(typer, "prompt", _nth(1, typer, "prompt", gone))
+    _terminal(monkeypatch)
+    files, models = _yes_and_no(tmp_path), _Roles([_submits("said")])
+    before = _everything(tmp_path)
+
+    result = _run(tmp_path, monkeypatch, models, *files, typed="yes\n")
+
+    assert result.exit_code == 1, result.output
+    assert (_everything(tmp_path), models.tools) == (before, [])
+
+
 @pytest.mark.parametrize(
     ("reads", "shows"), [(False, True), (True, False)], ids=["nobody types", "output to a file"]
 )
@@ -655,8 +786,15 @@ _BROKE = "ValueError: no such column"
             " run\n",
             "accuracy=1.0000",
         ),
+        (
+            evals,
+            "lines",
+            f"the evals could not be worked out ({_BROKE}), so only the main score decides in this"
+            " run\n",
+            "accuracy=1.0000",
+        ),
     ],
-    ids=["the study", "the base's answers", "the groups", "everywhere"],
+    ids=["the study", "the base's answers", "the groups", "everywhere", "the first screen"],
 )
 def test_a_table_the_first_model_cannot_fit_still_starts(
     tmp_path: Path,
@@ -675,14 +813,15 @@ def test_a_table_the_first_model_cannot_fit_still_starts(
     monkeypatch.setattr(home, part, broken)
     _terminal(monkeypatch)
     asked = _at_each_question(monkeypatch)
-    typed = None if part == "look_at" else "yes\n"
+    judged = part not in {"look_at", "lines"}
+    typed = "yes\n" if judged else None
     files = _yes_and_no(tmp_path)
 
     result = _run(tmp_path, monkeypatch, _Roles([_submits("said")]), *files, typed=typed)
 
     assert result.exit_code == 0, result.output
     assert f"\nbest: try 1 ({best}" in result.output
-    assert len(asked) == (part != "look_at")
+    assert len(asked) == judged
     before_the_start = result.output.partition("\nRunning on ")[0]
     assert says in re.sub(r" +\n", "\n", before_the_start)
 

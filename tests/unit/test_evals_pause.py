@@ -254,7 +254,7 @@ _SCREEN = {
     "your data": [
         "27 of 100 rows have Churn = 1. Contract, tenure and OnlineSecurity tell the most about"
         " it.",
-        "8 cells of TotalCharges are empty, and 15 rows are there twice.",
+        "8 cells of TotalCharges are empty, and 15 rows repeat an earlier one.",
     ],
     "main": [
         "f1 of Churn = 1, because that label is rare: a try that finds none of them is still"

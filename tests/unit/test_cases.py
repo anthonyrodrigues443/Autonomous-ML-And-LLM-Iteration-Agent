@@ -16,10 +16,11 @@ import pytest
 from rich.cells import cell_len
 from rich.console import Console
 from rich.table import Table
+from rich.text import Text
 
 from iterate.adapters.data.tabular import dataset_from_frames
 from iterate.core import codegen, groups
-from iterate.core.evals import Bar, Evals, Group, Look, read_reply
+from iterate.core.evals import STAMP, Bar, Evals, Group, Judge, Look, read_reply
 from iterate.core.orchestrator import RunResult
 from iterate.core.weak_spots import Spot
 from iterate.deliver import cases
@@ -76,10 +77,11 @@ def _won(before: Sequence[Any], after: Sequence[Any], evals: Evals, seen: Look) 
 
 
 def _printed(parts: Sequence[Any], width: int) -> list[str]:
+    """The screen, printed as the end of a run prints it."""
     out = io.StringIO()
     screen = Console(file=out, width=width, force_terminal=False)
     for part in parts:
-        screen.print(part)
+        screen.print(part, soft_wrap=isinstance(part, Text) and part.no_wrap)
     return [line.rstrip() for line in out.getvalue().splitlines()]
 
 
@@ -291,6 +293,28 @@ def test_a_small_number_keeps_its_figures_beside_a_try_that_is_far_off() -> None
     assert float(shown["try 1"]) == pytest.approx(1e6)
 
 
+@pytest.mark.parametrize(
+    ("base", "best", "cells"),
+    [
+        pytest.param(221.3, 172.1, ("221", "172", "-49"), id="whole beside whole"),
+        pytest.param(221.3, 221.1, ("221", "221", "-0.2"), id="a small step on a large number"),
+        pytest.param(95.2, 140.64, ("95.2", "141", "+45.4"), id="one under 100"),
+        pytest.param(0.5, 2500.5, ("0.5", "2,500", "+2,500"), id="far from small"),
+        pytest.param(0.0, 0.00001, ("0", "1e-05", "+1e-05"), id="tiny"),
+        pytest.param(0.1 + 0.2, 0.3, ("0.3", "0.3", "+0"), id="the same but for the last bit"),
+        pytest.param(172.0, 172.0, ("172", "172", "+0"), id="the same"),
+    ],
+)
+def test_no_change_of_a_number_reads_as_nothing(
+    base: float, best: float, cells: tuple[str, ...]
+) -> None:
+    found = Cases("y", True, ("base", "1"), "1", (Line("", 300, (base, best)),))
+
+    ((row,),) = _tables(cases.render(found, 100), 100)
+
+    assert tuple(row.cells.values()) == ("300", *cells)
+
+
 # How many rows of churn's holdout the base gets wrong, by label, and then by whether the
 # contract is for a year or more, OnlineSecurity is not No, and the tenure is over 10.
 _MISSED = {"1": (36, 55, 25, 22, 1, 22, 2, 20), "0": (54, 43, 3, 6, 0, 1, 1, 0)}
@@ -332,11 +356,16 @@ def test_the_end_of_a_churn_run_reads_as_planned() -> None:
         tried(dataset, said, "f1 of 1", iteration=i)
         for i, said in enumerate((start, first, second))
     )
+    rules = [groups.read(group.rule, dataset.train_features) for group in watched]
+    spots = tuple(
+        Spot(rule, group.label, group.words, 200, 100, here=0.5, elsewhere=0.1, clear=9.0)
+        for rule, group in zip(rules, watched, strict=True)
+    )
 
     found = _built(
         _finished(base, *tries, best=tries[1]),
         Evals("f1 of 1", (Bar("1"),), watched),
-        Look(dataset),
+        Look(dataset, spots=spots),
     )
 
     parts = cases.render(found, 100)
@@ -436,6 +465,57 @@ def test_a_group_in_wide_letters_wraps_under_its_own_words(width: int) -> None:
     assert _names([group]) == [f"1 {words}"]
     assert len(group.name) > 1
     assert all(re.match(r" {5}\S", more) for more in group.name[1:])
+
+
+@pytest.mark.parametrize("width", [40, 50])
+def test_a_screen_with_no_room_for_a_name_cuts_neither_a_letter_nor_a_digit(width: int) -> None:
+    found = _ten_tries()
+
+    parts = cases.render(found, width)
+
+    assert max(map(cell_len, _printed(parts, 500))) <= width
+    first, *under = _tables(parts, width)
+    letters = [["".join("".join(row.name).split()) for row in rows] for rows in (first, *under)]
+    assert letters[0] == [
+        *("契約=解約済みのお客様(bar)", "1ContractisOneyearorTwoyear"),
+        *("2TechSupportisNointernetserviceorYes(bar)", "3tenureover10", "契約=no"),
+        "4PaymentMethodisElectroniccheck,MailedcheckorCreditcard",
+    ]
+    short = ["契約=解約済みのお客様", "group1", "group2", "group3", "契約=no", "group4"]
+    assert letters[1:] == [short] * len(under)
+    shown = [cell for rows in (first, *under) for row in rows for cell in row.cells.values()]
+    for line in found.lines:
+        assert {f"{count:,.0f}" for count in (line.records, *line.counts)} <= {*shown}
+
+
+def test_two_numbers_too_long_for_one_line_stand_in_tables_of_their_own() -> None:
+    line = Line("", 300, (1658891263.0, 1416612.0, 1580660307.0))
+
+    parts = cases.render(Cases("y", True, ("base", "1", "2"), "2", (line,)), 40)
+
+    assert max(map(cell_len, _printed(parts, 500))) <= 40
+    assert [row.cells for (row,) in _tables(parts, 40)] == [
+        {"rows": "300", "base": "1,658,891,263"},
+        {"try 2, best": "1,580,660,307"},
+        {"try 1": "1,416,612", "best vs base": "-78,230,956"},
+    ]
+
+
+def test_two_labels_that_differ_at_the_end_are_both_whole() -> None:
+    long = "a customer who left within the first year of the contract"
+    lines = tuple(Line(f"{long} {i}", 90, (40.0, 60.0)) for i in ("early", "late"))
+
+    (rows,) = _tables(cases.render(Cases("y", False, ("base", "1"), "1", lines), 60), 60)
+
+    assert _names(rows) == [f"y = {long} early", f"y = {long} late"]
+
+
+def test_the_words_of_a_group_print_as_they_are() -> None:
+    lines = (Line("no", 90, (40.0, 60.0)), Line("no", 40, (9.0, 8.0), 1, "tone is [/id] or [b]"))
+
+    (rows,) = _tables(cases.render(Cases("y", False, ("base", "1"), "1", lines), 100), 100)
+
+    assert _names(rows) == ["y = no", "1 tone is [/id] or [b]"]
 
 
 @pytest.mark.parametrize("count", [12, 13, 40])
@@ -547,6 +627,12 @@ def test_a_label_with_under_30_rows_says_too_few_and_no_line_names_it(
         pytest.param(
             [("yes", 30, 0, "month"), ("yes", 0, 12, "year")], False, id="only a group lost"
         ),
+        pytest.param(
+            [("yes", 30, 0, "month"), ("yes", 0, 3, "year")], True, id="3 of the 63 in a group"
+        ),
+        pytest.param(
+            [("yes", 30, 0, "month"), ("yes", 0, 4, "year")], False, id="4 of the 63 in a group"
+        ),
     ],
 )
 def test_nothing_got_worse_is_said_only_where_it_is_true(moves: list[_Move], stands: bool) -> None:
@@ -556,6 +642,75 @@ def test_nothing_got_worse_is_said_only_where_it_is_true(moves: list[_Move], sta
 
     assert found.changed[0].startswith("Better: ")
     assert (_NOT_WORSE in " ".join(found.changed)) is stands
+
+
+@pytest.mark.parametrize(
+    ("moves", "words"),
+    [
+        pytest.param(
+            [("yes", 30, 0, "month"), ("yes", 0, 12, "year")],
+            [
+                "Better: 18 more of the 182 with y = yes.",
+                "Worse: 12 fewer of the 63 in group 1.",
+                "Not fine with you? At your next run, type: group 1 must not get worse",
+            ],
+            id="under a label that rose",
+        ),
+        pytest.param(
+            [("yes", 13, 0, "month"), ("yes", 0, 12, "year")],
+            [
+                "Worse: 12 fewer of the 63 in group 1.",
+                "Not fine with you? At your next run, type: group 1 must not get worse",
+            ],
+            id="under a label that stayed",
+        ),
+        pytest.param(
+            [("yes", 40, 0, None), ("no", 0, 60, None)],
+            [
+                "Better: 40 more of the 182 with y = yes.",
+                (
+                    "Worse: 60 fewer of the 418 with y = no. 51 of them are in the group plan is"
+                    " month."
+                ),
+                "Not fine with you? At your next run, type: y = no must not get worse",
+            ],
+            id="with its whole label",
+        ),
+    ],
+)
+def test_a_group_that_clearly_fell_is_said_once(moves: list[_Move], words: list[str]) -> None:
+    before = _base()
+    after = _after(before, moves)
+    start, winner = (tried(_seen().dataset, said, "f1 of yes") for said in (before, after))
+    result = _finished(start, winner, best=winner)
+    judge = judged(_EVALS, _seen(), result.baseline)
+
+    found = cases.build(result, judge)
+
+    assert found is not None
+    assert [*found.changed] == words
+    changed = read_reply(words[-1].partition("type: ")[2], _EVALS, _seen())
+    assert isinstance(changed, Evals)
+    assert (judge.evals, judge.broken) == (_EVALS, {})
+    assert STAMP not in winner.candidate.changes
+    assert judged(changed, _seen(), result.baseline).stamp(winner) is not None
+
+
+def test_a_group_with_under_30_rows_is_not_called_worse() -> None:
+    """The try loses all the base finds there, more than luck takes from 30 rows."""
+    dataset, start = _seen().dataset, _base()
+    held, truth = dataset.test_features, dataset.test_target
+    here = ((held["plan"] == "year") & (held["colour"] == "red")).to_numpy()
+    lost = int(((start == "yes") & (truth == "yes") & here).sum())
+    assert lost > 4
+    after = moved(_after(start, [("yes", 30, 0, "month")]), truth, "yes", lost=lost, where=here)
+    group = Group('plan == "year" and colour == "red"', "yes", "plan is year and colour is red")
+
+    found = _won(start, after, Evals("f1 of yes", (), (group,)), Look(dataset))
+
+    (screen,) = _tables(cases.render(found, 100), 100)
+    assert [row.cells["vs base"] for row in screen] == [f"+{30 - lost}", "too few", "+0"]
+    assert [*found.changed] == [f"Better: {30 - lost} more of the 182 with y = yes. {_NOT_WORSE}"]
 
 
 @pytest.mark.parametrize(
@@ -589,6 +744,27 @@ def test_the_offered_line_throws_this_win_out_at_the_next_run(
     assert isinstance(changed, Evals)
     assert judged(_EVALS, _seen(), result.baseline).stamp(winner) is None
     assert judged(changed, _seen(), result.baseline).stamp(winner) is not None
+
+
+@pytest.mark.parametrize("line", ["y = yes must not get worse", "words nobody can read"])
+def test_no_line_is_offered_that_would_not_stop_the_win(
+    line: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(Judge, "to_stop", lambda *_: line)
+    start = _base()
+
+    found = _won(start, _after(start, [("yes", 40, 0, None)]), _EVALS, _seen())
+
+    assert [*found.changed] == [f"Better: 40 more of the 182 with y = yes. {_NOT_WORSE}"]
+
+
+def test_the_words_to_type_stay_in_one_piece() -> None:
+    start = _base()
+    found = _won(start, _after(start, [("no", 0, 30, "year")]), _EVALS, _seen())
+    offer = "Not fine with you? At your next run, type: group 2 must not get worse"
+    assert found.changed[-1] == offer
+
+    assert _printed(cases.render(found, 40), 40)[-1] == offer
 
 
 @pytest.mark.parametrize(
@@ -657,7 +833,11 @@ def test_two_labels_that_differ_in_a_space_do_not_read_the_same() -> None:
     )
 
     (rows,) = _tables(cases.render(found, 100), 100)
-    assert len({*_names(rows)}) == 2
+    assert _names(rows) == ["y = 'no'", "y = 'no·'"]
+    assert [*found.changed][:2] == [
+        "Better: 20 more of the 40 with y = 'no·'.",
+        "Worse: 10 fewer of the 40 with y = 'no'.",
+    ]
     offered = [line.partition("type: ")[2] for line in found.changed if "type: " in line]
     assert all(isinstance(read_reply(line, evals, seen), Evals) for line in offered)
 

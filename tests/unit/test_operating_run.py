@@ -2395,7 +2395,6 @@ def test_what_a_run_writes_is_what_iterate_cost_reads_and_the_end_line_opens_tha
             f"researcher 1 100 10 {usd(1)} 1.0 s",
             "",
             f"by experiment, f1_macro (baseline {found.baseline_score:.4f}) calls cost time",
-            "before the loop 0 $0.00",
             f"1 0.9500 7 {usd(7)} 7.0 s researcher, supervisor, coder 3, summarizer, critic",
             f"2 0.9700 5 {usd(5)} 5.0 s supervisor, coder 2, summarizer, critic",
             "",

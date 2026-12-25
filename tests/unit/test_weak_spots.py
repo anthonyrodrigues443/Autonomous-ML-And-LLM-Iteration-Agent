@@ -18,7 +18,7 @@ from sklearn.metrics import log_loss
 from iterate.adapters.data.tabular import dataset_from_frames
 from iterate.core import codegen, evals
 from iterate.core import weak_spots as ws
-from iterate.core.groups import listed
+from iterate.core.groups import listed, read
 from iterate.targets import model as base_model
 from iterate.targets.model import ModelTarget
 from tests.unit import evals_fixtures as fx
@@ -188,6 +188,7 @@ def test_what_a_column_can_name() -> None:
             "age": np.arange(40) + 20.5,
             "note": [f"note {i % 30}" for i in range(40)],
             "land": ["nl"] * 40,
+            "pool": ["Y"] * 10 + [None] * 30,
         }
     )
     assert [words for _, words in ws.every_group(frame)] == [
@@ -206,6 +207,8 @@ def test_what_a_column_can_name() -> None:
         "age over 49.75",
         "age over 30.25, at most 40",
         "age over 40, at most 49.75",
+        "pool is empty",
+        "pool is Y",
     ]
 
 
@@ -221,6 +224,49 @@ def test_a_large_number_is_written_out() -> None:
         "price at most 3000000",
         "price over 3000000",
     ]
+
+
+@pytest.mark.parametrize(
+    ("cells", "said"),
+    [
+        ([1234567] * 9 + [1234567.8] * 6, ["is 1,234,567", "is 1,234,568"]),
+        ([0.1234567] * 9 + [12345.678] * 6, ["is 0.123457", "is 12,345.7"]),
+        ([1800] * 9 + [2015] * 6 + [2100] * 3, ["is 1800", "is 2015", "is 2100"]),
+        ([1799] * 9 + [2015] * 6, ["is 1,799", "is 2,015"]),
+        ([2101] * 9 + [2015] * 6, ["is 2,101", "is 2,015"]),
+        ([2015.5] * 9 + [2015] * 6, ["is 2,015.5", "is 2,015"]),
+        (
+            [*np.linspace(1e6, 9e6, 21)] * 5,
+            ["at most 3,000,000", "over 3,000,000", "at most 5,000,000", "over 5,000,000"],
+        ),
+        ([*range(2000, 2021)] * 5, ["at most 2005", "over 2005", "at most 2010", "over 2010"]),
+    ],
+    ids=["large", "small", "years", "1799", "2101", "half a year", "quarters", "quarters of years"],
+)
+def test_a_number_is_written_as_a_person_does(cells: list[float], said: list[str]) -> None:
+    words = [words for _, words in ws.every_group(pd.DataFrame({"it": cells}))]
+    assert words[:4] == [f"it {it}" for it in said]
+
+
+@pytest.mark.parametrize("sign", [1, -1])
+def test_an_infinite_cell_is_no_place_to_cut(sign: int) -> None:
+    """What a group says is read back as the rule, and nobody types an infinite number."""
+    numbers = [*range(80), *[sign * np.inf] * 60]
+    frame = pd.DataFrame({"size": numbers, "stars": [1.0, 2.0, sign * np.inf, 2.0] * 35})
+    groups = ws.every_group(frame)
+    assert [words for _, words in groups] == [
+        "size at most 19.75",
+        "size over 19.75",
+        "size at most 39.5",
+        "size over 39.5",
+        "size at most 59.25",
+        "size over 59.25",
+        "size over 19.75, at most 39.5",
+        "size over 39.5, at most 59.25",
+        "stars is 2",
+        "stars is 1",
+    ]
+    assert [read(str(rule), frame) for rule, _ in groups] == [rule for rule, _ in groups]
 
 
 _TOWNS = [f"town {i}" for i in range(480)]
@@ -252,50 +298,108 @@ def test_a_column_is_judged_by_the_whole_table(
     assert _words(ws.find(data, _asked(data, _dealt(np.where(weak, 0.8, 0.2))))) == [words]
 
 
+def test_a_column_is_judged_by_the_rows_nobody_asked_about_too() -> None:
+    """Each size stands on two rows, and of a big table only one of them is asked about."""
+    frame = pd.DataFrame({"size": [*range(600)] * 2, "y": ["yes"] * 600 + ["no"] * 600})
+    data = dataset_from_frames(frame, frame.copy(), "y")
+    first = _asked(data, _dealt(np.where(data.train_features["size"] < 150, 0.8, 0.2)))
+    assert first.odds is not None
+    rows = np.flatnonzero(_is(data))
+    part = ws.First(first.said[rows], first.truth[rows], first.odds.iloc[rows], rows)
+    assert _words(ws.find(data, part)) == ["size at most 149.75"]
+
+
+def test_the_12_most_common_values_are_those_of_the_whole_table() -> None:
+    rare = [f"r{i}" for i in range(20)]
+    whole = pd.DataFrame({"shop": [*_SHOPS * 30, *rare * 2]})
+    for part in (whole, whole[whole["shop"].isin(["s00", *rare])]):
+        (rule, words) = ws.every_group(part, whole)[-1]
+        assert words == "shop is not one of its 12 most common values"
+        assert set(rule.ways[0][0].values) == set(_SHOPS)
+
+
+def test_joined_numbers_are_written_as_each_of_them_is() -> None:
+    def side(rows: int, seed: int) -> pd.DataFrame:
+        rng = np.random.default_rng(seed)
+        made, branch = rng.integers(2014, 2019, rows), rng.integers(1234561, 1234566, rows)
+        return pd.DataFrame({"made": made, "branch": branch})
+
+    data = _mostly_yes(side(1200, 0), side(600, 1))
+    for column, first, words in (
+        ("made", 2015, "made is 2015 or 2016"),
+        ("branch", 1234562, "branch is 1,234,562 or 1,234,563"),
+    ):
+        missed = data.train_features[column].map({first: 0.7, first + 1: 0.6}).fillna(0.2)
+        assert _words(ws.find(data, _asked(data, _dealt(missed)))) == [words]
+
+
 # ─── and what is only luck, or said already ──────────────────────────────────
 
 
 @pytest.mark.parametrize(
-    ("labels", "each", "columns", "values"), [(2, 400, 4, 12), (10, 200, 2, 5)], ids=["two", "ten"]
+    ("labels", "each", "columns", "values", "alike"),
+    [
+        (2, 400, 4, 12, False),
+        (10, 200, 2, 5, False),
+        (2, 300, 12, 12, True),
+        (0, 300, 12, 12, False),
+    ],
+    ids=["two", "ten", "no value on 30 records", "a number"],
 )
-def test_nothing_weak_gives_no_group(labels: int, each: int, columns: int, values: int) -> None:
+def test_nothing_weak_gives_no_group(
+    labels: int, each: int, columns: int, values: int, alike: bool
+) -> None:
     """Misses dealt out at random. Of a hundred groups the worst is three standard errors off in
-    a third of these tables, and that is luck."""
-    rng, rows, named = np.random.default_rng(2), labels * each, 0
+    a third of these tables, and that is luck. ``alike``: each value on as many records."""
+    rng, rows, named = np.random.default_rng(2), (labels or 1) * each, 0
+    names = list("abcdefghijkl")[:values]
+
+    def column() -> np.ndarray:
+        if not alike:
+            return rng.choice(names, rows)
+        return np.array([rng.permutation(np.resize(names, each)) for _ in range(labels)]).T.ravel()
+
     for _ in range(10):
-        frame = pd.DataFrame(
-            {f"c{i}": rng.choice(list("abcdefghijkl")[:values], rows) for i in range(columns)}
-        )
-        frame["y"] = [f"k{i % labels}" for i in range(rows)]
+        frame = pd.DataFrame({f"c{i}": column() for i in range(columns)})
+        frame["y"] = [f"k{i % labels}" for i in range(rows)] if labels else rng.normal(9, 1, rows)
         data = dataset_from_frames(frame, frame.copy(), "y")
-        named += bool(ws.find(data, _asked(data, rng.random(rows) < 0.3)))
+        if labels:
+            first = _asked(data, rng.random(rows) < 0.3)
+        else:
+            truth = data.train_target.to_numpy()
+            first = ws.First(truth + rng.normal(size=rows), truth, None, np.arange(rows))
+        named += bool(ws.find(data, first))
     assert named <= 1
 
 
 def _one_at_a_time(
-    groups: list[tuple[Rule, str]], held: np.ndarray, shuffles: np.ndarray
+    groups: list[tuple[Rule, str]], held: np.ndarray, shuffles: np.ndarray, like: ws._Marks
 ) -> np.ndarray:
     """How clear the best joined group and the best of all are, a shuffle after the other."""
-    everyone = held.shape[1]
+    everyone, lift = held.shape[1], 0.2 if like.number else 0.1
     best = []
-    for missed in shuffles.T.astype(float):
-        marks = ws._Marks(missed, np.zeros(everyone, dtype=int), False)
+    for missed in shuffles.T:
+        marks = ws._Marks(missed, like.level, like.number)
         joined = [rows for _, rows in ws._joined(groups, held, marks)]
         got = marks.weigh(np.array([*held, *joined]))
         big = (got.records >= max(30, everyone / 100)) & (got.records <= everyone / 2)
-        clear = np.where(big & (got.gap >= 0.1), got.clear, 0)
+        clear = np.where(big & (got.gap >= lift), got.clear, 0)
         best.append((clear[len(held) :].max(initial=0), clear.max()))
     return np.array(best).T
 
 
-def test_the_counted_shuffles_are_the_slow_ones(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("number", [False, True], ids=["a label", "a number"])
+def test_the_counted_shuffles_are_the_slow_ones(
+    number: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A number has ten levels here, and one record that is alone in its own."""
     rng = np.random.default_rng(11)
-    dealt: list[np.ndarray] = []
+    dealt: list[tuple[list[list[np.ndarray]], list[np.ndarray]]] = []
     count = ws._joined_by_luck
 
-    def kept(values: list[np.ndarray], shuffled: np.ndarray, many: int) -> np.ndarray:
-        dealt.append(shuffled.copy())
-        return count(values, shuffled, many)
+    def kept(values: Any, shuffled: list[np.ndarray], marks: ws._Marks) -> np.ndarray:
+        dealt.append((values, [part.copy() for part in shuffled]))
+        return count(values, shuffled, marks)
 
     monkeypatch.setattr(ws, "_joined_by_luck", kept)
     monkeypatch.setattr(ws, "SHUFFLES", 25)
@@ -305,16 +409,27 @@ def test_the_counted_shuffles_are_the_slow_ones(monkeypatch: pytest.MonkeyPatch)
         frame = pd.DataFrame({f"c{i}": rng.choice(letters[i:], many) for i in range(4)})
         groups = ws.every_group(frame)
         held = np.array([rule.mask(frame) for rule, _ in groups])
-        missed = (rng.random(many) < share).astype(float)
-        best = ws._Marks(missed, np.zeros(many, dtype=int), False).by_luck(groups, held, 0)
-        (shuffles,) = dealt
+        missed, level = (rng.random(many) < share).astype(float), np.zeros(many, dtype=int)
+        if number:
+            level = np.array([10, *rng.integers(0, 10, many - 1)])
+            missed = rng.gamma(1 + share, 1e25 * (1 + level))
+        marks = ws._Marks(missed, level, number)
+        best = marks.by_luck(groups, held, 0)
+        ((columns, parts),) = dealt
         dealt.clear()
-        assert (np.sort(shuffles, axis=0) == np.sort(missed)[:, None]).all()
+        shuffles, unit = np.empty((many, 25)), missed.mean() if number else 1
+        for rows, part in zip(marks._by_level, parts, strict=True):
+            np.testing.assert_allclose(
+                np.sort(part, axis=0), np.tile(np.sort(missed[rows] / unit)[:, None], 25), rtol=1e-6
+            )
+            shuffles[rows] = part
 
-        joined, every = _one_at_a_time(groups, held, shuffles)
-        columns = [held[at].astype(np.float32) for at in ws._to_join(groups, held).values()]
-        np.testing.assert_allclose(count(columns, shuffles, many), joined, atol=1e-6)
-        np.testing.assert_allclose(best, every, atol=1e-6)
+        joined, every = _one_at_a_time(groups, held, shuffles, marks)
+        exact = [[part.astype(float) for part in column] for column in columns]
+        np.testing.assert_allclose(
+            count(exact, [part.astype(float) for part in parts], marks), joined, atol=1e-6
+        )
+        np.testing.assert_allclose(best, every, atol=1e-4)
         found += np.count_nonzero(joined)
     assert found >= 5
 
@@ -431,11 +546,29 @@ def test_a_number_is_compared_on_its_own_level() -> None:
     assert (spot.label, spot.words) == ("", "seller is new")
     assert (spot.records, spot.holdout) == (new.sum(), new.sum())
     tenth = first.said.argsort().argsort() * 10 // len(off)
-    level = pd.Series(off).groupby(tenth).transform("mean")
-    assert (spot.here, spot.elsewhere) == pytest.approx((off[new].mean(), level[new].mean()))
+    others = pd.Series(off[~new]).groupby(tenth[~new]).mean()
+    assert spot.here == pytest.approx(off[new].mean())
+    assert spot.elsewhere == pytest.approx(others[tenth[new]].mean())
 
     # 15 in 100 further off: past any luck, and too little to name.
     assert ws.find(*_prices(1.15)) == []
+
+
+def test_a_group_with_a_level_to_itself_is_put_beside_the_others() -> None:
+    """The level nobody else is in says nothing, unless there is no other."""
+    missed, level = np.array([9.0, 9, 4, 4, 1, 3, 7]), np.array([0, 0, 1, 1, 1, 1, 2])
+    marks = ws._Marks(missed, level, True)
+    assert marks.elsewhere(level + np.array([0, 0, 0, 0, 5, 5, 5]) < 2) == 2
+    assert marks.elsewhere(level == 0) == pytest.approx((4 + 4 + 1 + 3 + 7) / 5)
+
+
+def test_a_base_that_says_one_number_is_looked_at_too() -> None:
+    data, first = _prices(1.6)
+    off = np.abs(first.said - first.truth)
+    new = (data.train_features["seller"] == "new").to_numpy()
+    spots = ws.find(data, replace(first, said=np.zeros(len(off)), truth=off))
+    (spot,) = (spot for spot in spots if spot.words == "seller is new")
+    assert (spot.here, spot.elsewhere) == pytest.approx((off[new].mean(), off[~new].mean()))
 
 
 # ─── churn, as the pause shows it ────────────────────────────────────────────
@@ -670,6 +803,18 @@ def test_who_paid_names_where_a_right_record_is_lost_most(
     (no, _) = ws.who_paid(frame, truth, before, after, watched)
     assert (no.words, no.number, no.group) == (words, number, group)
     assert no.lost == group[1] - group[2]
+
+
+def test_who_paid_goes_by_the_common_values_of_the_training_rows() -> None:
+    """Shop r0 is common in the holdout only, and a third of the loss is there."""
+    shops = [*_SHOPS * 10, *["r0"] * 40, *[f"r{at}" for at in range(1, 21)] * 4]
+    frame = pd.DataFrame({"shop": shops})
+    truth = np.array(["no"] * len(shops), dtype=object)
+    after = np.where([shop[0] == "r" for shop in shops], "yes", truth)
+    train = pd.DataFrame({"shop": [*_SHOPS * 40, *[f"r{at}" for at in range(21)] * 5]})
+    (paid,) = ws.who_paid(frame, truth, truth, after, whole=train)
+    assert paid.words == "shop is not one of its 12 most common values"
+    assert (paid.group, paid.lost) == ((120, 120, 0), 120)
 
 
 @pytest.mark.parametrize(("labels", "tables"), [(2, 1000), (10, 300)], ids=["two", "ten"])

@@ -5,8 +5,8 @@ from __future__ import annotations
 
 import csv
 import math
-import textwrap
-from dataclasses import dataclass
+import sys
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
@@ -16,15 +16,16 @@ from rich.table import Table
 from rich.text import Text
 
 from iterate.core import weak_spots
-from iterate.core.evals import answers_of
-from iterate.core.weak_spots import FEWEST
+from iterate.core.evals import Evals, answers_of, read_reply
+from iterate.core.weak_spots import FEWEST, Paid
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterable, Sequence
     from pathlib import Path
 
     from iterate.core.evals import Judge
     from iterate.core.orchestrator import RunResult
+    from iterate.schemas.experiment import Experiment
 
 GROUPS_CSV = "leaderboard_by_group.csv"
 # Past this many labels the table shows fewer, and the csv holds them all.
@@ -32,6 +33,7 @@ _ALL_LABELS, _LABELS_SHOWN = 12, 10
 # The names of the rows wrap down to this wide before a try goes to a table of its own.
 _NAMES, _LEAST = 28, 12
 _GAP = 3
+_OFFER = "Not fine with you? At your next run, type: "
 
 
 @dataclass(frozen=True)
@@ -84,7 +86,7 @@ def build(result: RunResult, judge: Judge) -> Cases | None:
         on = group.on if group is not None else ("", label)
         return Line(label, int(rows.sum()), tuple(counts), number, words, on in barred)
 
-    out = []
+    out, inside = [], {}
     for label in [""] if numbers else judge.look.labels:
         part = np.ones(len(held), dtype=bool) if numbers else truth == label
         if not part.any():
@@ -92,19 +94,60 @@ def build(result: RunResult, judge: Judge) -> Cases | None:
         out.append(line(part, label))
         for number, group in enumerate(evals.groups, 1):
             if group.label == label:
-                inside = judge.look.rule(group.rule).mask(held)
-                out.append(line(inside & part, label, number))
+                inside[number] = judge.look.rule(group.rule).mask(held) & part
+                out.append(line(inside[number], label, number))
     best = str(result.best.iteration) if result.best is not None else None
     names = tuple(name for name, _ in tries)
     changed: list[str] = []
-    if best in names and not numbers:
-        paid = judge.paid(tries[0][1], tries[names.index(best)][1])
-        changed = weak_spots.paid_lines(paid, judge.look.target)
-        if changed and not any(p.fell or (p.few and p.after < p.before) for p in paid):
+    if result.best is not None and best in names and not numbers:
+        old, new = tries[0][1], tries[names.index(best)][1]
+        paid = judge.paid(old, new)
+        fell = {p.label for p in paid if p.fell}
+        each = [_paid(n, evals.groups[n - 1].label, old[i], new[i]) for n, i in inside.items()]
+        # A group can lose what the rest of its label makes up for.
+        alone = [p for p in each if p.fell and p.label not in fell]
+        called = _told_apart(p.label for p in paid)
+        paid_as = [replace(p, label=called[p.label]) for p in paid]
+        changed = weak_spots.paid_lines(paid_as, judge.look.target)
+        changed += [
+            f"Worse: {p.before - p.after:,} fewer of the {p.records:,} in group {p.number}."
+            for p in alone
+        ]
+        lost = alone or any(p.fell or (p.few and p.after < p.before) for p in paid)
+        if changed and not lost:
             changed[-1] += " Nothing got clearly worse."
-        if (stop := judge.to_stop(paid, tries[names.index(best)][1])) is not None:
-            changed.append(f"Not fine with you? At your next run, type: {stop}")
+        stop = judge.to_stop([*paid, *alone], new)
+        if stop is not None and _stops(judge, stop, result.best):
+            changed.append(f"{_OFFER}{stop}")
     return Cases(judge.look.target, numbers, names, best, tuple(out), tuple(changed))
+
+
+def _paid(number: int, label: str, old: np.ndarray, new: np.ndarray) -> Paid:
+    """What the winner found of a watched group beside the base, counted as a bar there does."""
+    had, has = old == label, new == label
+    won, lost = int((has & ~had).sum()), int((had & ~has).sum())
+    spread = math.sqrt(max(1.0, won + lost - (won - lost) ** 2 / max(1, len(had))))
+    before, after = int(had.sum()), int(has.sum())
+    return Paid(label, len(had), before, after, (won - lost) / spread, number=number)
+
+
+def _stops(judge: Judge, line: str, winner: Experiment) -> bool:
+    """Whether this line, typed at the pause, would have kept the winner from winning."""
+    evals = read_reply(line, judge.evals, judge.look)
+    if not isinstance(evals, Evals):
+        return False
+    # The judge writes on the try it stamps, and this one has won.
+    candidate = winner.candidate.model_copy(update={"changes": {}})
+    again = winner.model_copy(update={"candidate": candidate})
+    return replace(judge, evals=evals, broken={}).stamp(again) is not None
+
+
+def _told_apart(labels: Iterable[str]) -> dict[str, str]:
+    """The labels as the leaderboard above the table names them, none of them cut."""
+    from iterate.deliver import leaderboard
+
+    each = list(labels)
+    return leaderboard.apart(each, sys.maxsize, each)
 
 
 class _Column(NamedTuple):
@@ -121,36 +164,48 @@ class _Column(NamedTuple):
 def render(cases: Cases, width: int) -> list[Any]:
     """Every try on every row. The tries that do not fit beside the names stand in tables
     under it, so no number is ever cut."""
-    lines = _shown(cases)
-    names, short = [_name(cases, x) for x in lines], [_short(cases, x) for x in lines]
+    lines, called = _shown(cases), _told_apart(line.label for line in cases.lines)
+    short = [_short(cases, line, called[line.label]) for line in lines]
+    names = [_name(line, name) for line, name in zip(lines, short, strict=True)]
     head = "off by, on average" if cases.numbers else "rows each try got right"
     columns = _columns(cases, lines)
     # The names wrap before a try goes to the next table, and wrap more before the winner does.
-    longest = max(map(cell_len, [head, *names]))
+    longest = max(map(cell_len, [head, *("".join(name) for name in names)]))
     wide = max(min(longest, _NAMES), min(longest, width - sum(c.size for c in columns)))
     kept = sum(c.size for c in columns[: 2 if cases.best is None else 4])
     wide = max(min(wide, width - kept), _LEAST)
     many = _fitting(columns, width - wide)
     out: list[Any] = [_table(head, names, columns[:many], wide)]
     base, rest = columns[1], columns[many:]
-    wide = min(_NAMES, max(map(cell_len, short)))
+    longest = min(_NAMES, max(map(cell_len, short)))
     while rest:
-        many = _fitting(rest, width - wide - base.size)
-        out += ["", _table("", short, [*([base] if base not in rest else []), *rest[:many]], wide)]
+        if rest[0].at == math.inf:
+            # The best try stands in the table before, and another one comes beside its change.
+            rest = [rest[0]._replace(head="best vs base"), *rest[1:]]
+        beside = base not in rest and _LEAST + base.size + rest[0].size <= width
+        room = width - base.size if beside else width
+        wide = max(min(longest, room - rest[0].size), _LEAST)
+        many = _fitting(rest, room - wide)
+        shown = [base, *rest[:many]] if beside else rest[:many]
+        out += ["", _table("", [("", name) for name in short], shown, wide)]
         rest = rest[many:]
     if len(lines) < len(cases.lines):
         every, some = (sum(not line.group for line in which) for which in (cases.lines, lines))
         note = f"{some} of {every} labels: those with a bar or a group, then the ones the base"
         out.append(Text(f"{note} finds least of. All are in {GROUPS_CSV}", "dim"))
     if cases.changed:
-        out += ["", *map(Text, cases.changed)]
+        out.append("")
+    for line in cases.changed:
+        # The words to type stay in one piece: the terminal wraps them.
+        whole = line.startswith(_OFFER)
+        out.append(Text(line, no_wrap=whole, overflow="ignore" if whole else None))
     return out
 
 
 def _columns(cases: Cases, lines: Sequence[Line]) -> list[_Column]:
     """In the order a narrow screen lets go of them, the last one first."""
     tries = [
-        _Column(i, f"try {name}" if i else name, [_count(cases, x, x.counts[i]) for x in lines])
+        _Column(i, f"try {name}" if i else name, [_count(cases, x.counts[i]) for x in lines])
         for i, name in enumerate(cases.tries)
     ]
     first = [_Column(-1, "rows", [f"{line.records:,}" for line in lines]), tries.pop(0)]
@@ -183,51 +238,49 @@ def _shown(cases: Cases) -> list[Line]:
     return [line for line in cases.lines if line.label in keep]
 
 
-def _name(cases: Cases, line: Line) -> str:
-    name = f"  {line.group}  {line.words}" if line.group else _short(cases, line)
-    return f"{name}  (bar)" if line.bar else name
+def _name(line: Line, short: str) -> tuple[str, str]:
+    """What stands before the words, which wrap beside it, and the words."""
+    lead, words = (f"  {line.group}  ", line.words) if line.group else ("", short)
+    return lead, f"{words}  (bar)" if line.bar else words
 
 
-def _short(cases: Cases, line: Line) -> str:
+def _short(cases: Cases, line: Line, label: str) -> str:
     if line.group:
         return f"  group {line.group}"
-    return "all rows" if cases.numbers else f"{cases.target} = {line.label}"
+    return "all rows" if cases.numbers else f"{cases.target} = {label}"
 
 
-def _whole(cases: Cases, line: Line) -> bool:
-    return not cases.numbers or max(map(abs, line.counts)) >= 100
-
-
-def _count(cases: Cases, line: Line, count: float) -> str:
-    return f"{count:,.0f}" if _whole(cases, line) else f"{count:.4g}"
+def _count(cases: Cases, count: float) -> str:
+    return f"{count:,.0f}" if not cases.numbers or count >= 100 else f"{count:.4g}"
 
 
 def _change(cases: Cases, line: Line, at: int) -> str:
-    change = line.counts[at] - line.counts[0]
-    if not cases.numbers and line.records < FEWEST:
-        return "too few"
-    return f"{change:+,.0f}" if _whole(cases, line) else f"{change:+.3g}"
+    start, count = line.counts[0], line.counts[at]
+    if not cases.numbers:
+        return "too few" if line.records < FEWEST else f"{count - start:+,.0f}"
+    change = 0.0 if math.isclose(start, count) else count - start
+    # Whole where both numbers beside it are, unless it would then read as 0.
+    whole = abs(change) >= (1 if min(start, count) >= 100 else 100)
+    return f"{change:+,.0f}" if whole else f"{change:+.3g}"
 
 
-def _table(head: str, names: Sequence[str], columns: Sequence[_Column], wide: int) -> Table:
+def _table(
+    head: str, names: Sequence[tuple[str, str]], columns: Sequence[_Column], wide: int
+) -> Table:
     table = Table(box=box.SIMPLE_HEAD, padding=(0, _GAP - 1, 0, 0), pad_edge=False, show_edge=False)
     table.add_column(head, width=wide, overflow="fold")
     columns = sorted(columns, key=lambda column: column.at)
     for column in columns:
         table.add_column(column.head, justify="right", no_wrap=True)
-    for i, name in enumerate(names):
-        table.add_row(Text(_wrapped(name, wide)), *(column.cells[i] for column in columns))
+    for i, (lead, words) in enumerate(names):
+        name: Table | Text = Text(words)
+        if lead:
+            name = Table.grid(padding=0)
+            name.add_column(width=cell_len(lead))
+            name.add_column(overflow="fold")
+            name.add_row(lead, Text(words))
+        table.add_row(name, *(column.cells[i] for column in columns))
     return table
-
-
-def _wrapped(name: str, wide: int) -> str:
-    """A long group goes on under its own words, not under its number."""
-    if cell_len(name) <= wide:
-        return name
-    lead = len(name) - len(name.lstrip()) + 3 if name.startswith(" ") else 0
-    head, rest = name[:lead], name[lead:]
-    under = f"\n{' ' * lead}"
-    return head + under.join(textwrap.wrap(rest, max(6, wide - lead), break_on_hyphens=False))
 
 
 def write(cases: Cases, folder: Path) -> Path:
