@@ -30,9 +30,10 @@ def test_a_group_counts_when_the_base_misses_more_of_it_on_the_holdout() -> None
     got = replay_evals.weak_on_the_holdout(fx.table())
 
     assert (got.hits, got.of) == (2, 2)
+    watched = evals.by_code(evals.look_at(fx.table())).groups
+    assert (watched[0].label, watched[0].words) == ("yes", "plan is year")
     assert [said.partition(":")[0] for said in got.said] == [
-        "y = yes, plan is year",
-        "y = no, plan is year",
+        f"y = {group.label}, {group.words}" for group in watched
     ]
 
 
@@ -99,9 +100,10 @@ def test_only_better_models_are_counted_and_the_bar_throws_out_those_that_find_f
 ) -> None:
     dataset = fx.table()
     truth = dataset.test_target.to_numpy()
-    # It finds 124 of the 182 and calls 30 more "yes": an f1 of 0.738.
+    # With scikit-learn 1.8 it finds 124 of the 182 and calls 30 more "yes": an f1 of 0.738.
     base = evals.answers_of(fx.base(dataset, "accuracy"))
     assert base is not None
+    finds = int(((base == "yes") & (truth == "yes")).sum())
 
     def odds(*, lost: int, wrong: int) -> np.ndarray:
         found = fx.moved(base, truth, "yes", lost=lost) == "yes"
@@ -120,7 +122,9 @@ def test_only_better_models_are_counted_and_the_bar_throws_out_those_that_find_f
 
     cuts = len(replay_evals.CUTS)
     assert (got.hits, got.of) == (cuts, 2 * cuts)
-    assert got.said[0] == "fewer at 0.5: finds 110 of the 182 with y = yes, the base 124"
+    assert got.said[0] == (
+        f"fewer at 0.5: finds {finds - 14} of the 182 with y = yes, the base {finds}"
+    )
 
 
 @pytest.mark.parametrize(

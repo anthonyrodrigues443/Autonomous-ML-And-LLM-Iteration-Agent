@@ -680,7 +680,8 @@ class Judge:
     def to_drop(self, experiment_id: str) -> str:
         """What to type at the next pause so that a try like this one can win."""
         bars = [self.evals.named(v.bar, self.look.target) for v in self.broken[experiment_id]]
-        return ", then ".join(f"drop the bar on {bar}" for bar in bars)
+        line = ", then ".join(f"drop the bar on {bar}" for bar in bars)
+        return line if _works(line, self.evals, self.look) else "drop all bars"
 
     def to_stop(self, paid: list[Paid], said: np.ndarray | None = None) -> str | None:
         """What to type at the next pause so that a win like this one is none, for the label
@@ -1084,23 +1085,33 @@ def read_reply(
     return refused
 
 
+def _works(line: str, evals: Evals, look: Look) -> bool:
+    """Whether the pause takes this line as a change. It takes none with a label that another
+    label differs from in its spaces alone, and no bar on one that no training row has."""
+    return isinstance(read_reply(line, evals, look), Evals)
+
+
 def can_read(evals: Evals, look: Look) -> str:
     """The line back for words code cannot read, with this run's own names in it. Each of them
     works as it stands."""
     number = len(evals.groups)
-    say = ["yes", "no", example(evals, look, only="group"), example(evals, look, only="label")]
+    # Counted first: a column of free text has a label for almost every row.
     big = [label for label in look.labels if look.records(("", label)) >= FEWEST]
-    if number and not look.numbers:
-        say.append(_ask_for(f"group {number}"))
-    elif big:
-        say.append(_ask_for(f"{look.target} = {big[0]}"))
-    if number:
-        say.append(f"drop group {number}")
-    if evals.bars:
-        say.append(f"drop the bar on {evals.named(evals.bars[0], look.target)}")
+    whole = [f"group {number}"] if number else [f"{look.target} = {label}" for label in big]
     first, second = ("rmse", "mae") if look.numbers else ("f1_macro", "accuracy")
-    say.append(f"main is {second if evals.main == first else first}")
-    return f"I could not read that. I can read: {', '.join(filter(None, say))}, start over."
+    kinds: tuple[Sequence[str | None], ...] = (
+        [example(evals, look, only="group")],
+        [example(evals, look, only="label")],
+        [_ask_for(who) for who in whole],
+        [f"drop group {number}"],
+        [f"drop the bar on {evals.named(bar, look.target)}" for bar in evals.bars],
+        [f"main is {second if evals.main == first else first}"],
+    )
+    one_of_each = (
+        next((line for line in kind if line and _works(line, evals, look)), None) for kind in kinds
+    )
+    say = ", ".join(filter(None, ("yes", "no", *one_of_each)))
+    return f"I could not read that. I can read: {say}, start over."
 
 
 def example(
@@ -1120,10 +1131,12 @@ def example(
     ]
     if found and only != "label":
         return f"group {max(found)[1]} must not get worse"
-    whole = [label for label in look.labels if free(("", label))]
-    if whole and only != "group":
-        return f"{look.target} = {whole[0]} must not get worse"
-    return None
+    if only == "group":
+        return None
+    whole = (
+        f"{look.target} = {label} must not get worse" for label in look.labels if free(("", label))
+    )
+    return next((line for line in whole if _works(line, evals, look)), None)
 
 
 def _change(typed: str, evals: Evals, look: Look) -> Evals | str | None:
@@ -1135,8 +1148,8 @@ def _change(typed: str, evals: Evals, look: Look) -> Evals | str | None:
         return now
     if typed.lower() in _DROP_BARS:
         if typed.lower() == "drop the bar" and len(evals.bars) > 1:
-            on_each = [f"drop the bar on {evals.named(b, look.target)}" for b in evals.bars]
-            say = ", ".join((*on_each, "drop all bars"))
+            on_each = (f"drop the bar on {evals.named(b, look.target)}" for b in evals.bars)
+            say = ", ".join((*(x for x in on_each if _works(x, evals, look)), "drop all bars"))
             return f"There are {len(evals.bars)} bars. Type one of these: {say}"
         return _without(evals, lambda bar: True, ("", ""))
     if (off := _DROP_BAR.fullmatch(typed)) is not None:

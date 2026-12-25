@@ -1060,12 +1060,13 @@ def _breaks(error: Exception) -> Callable[..., Any]:
             "how each try did on the groups could not be worked out",
         ),
         (cases, "render", _BROKEN, [], "the table of the groups could not be shown"),
-        (leaderboard, "write", _BROKEN, _BOARDS, "the leaderboard files were not written"),
+        (leaderboard, "write", _BROKEN, _BOARDS[:2], "the leaderboard files were not written"),
+        (cases, "write", _FULL, [_BOARDS[2]], f"{_BOARDS[2]} was not written"),
         (evals.Evals, "write", _BROKEN, ["evals.json"], "evals.json was not written"),
     ],
     ids=[
         *("a full disk", "the notebook saved", "the groups counted", "the groups drawn"),
-        *("the tables written", "the evals written"),
+        *("the tables written", "the groups written", "the evals written"),
     ],
 )
 def test_a_step_that_fails_at_the_end_costs_nothing_else(
@@ -1089,7 +1090,7 @@ def test_a_step_that_fails_at_the_end_costs_nothing_else(
     assert [line for line in lines if line.startswith("2 try 2 ← best ")]
     first = ran.folder / "leaderboard.csv", "every score of every try"
     if step == "write" and home is leaderboard:
-        first = ran.folder / "evals.json", "how every try was judged"
+        first = ran.folder / _BOARDS[2], "how each try did on the groups"
     where = [line for line in lines if line.endswith(f": {first[0]}")]
     assert where == [f"{first[1]}: {first[0]}"]
 

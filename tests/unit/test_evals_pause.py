@@ -673,6 +673,39 @@ def test_an_offered_line_works_on_an_odd_name(
     assert offers in f"{evals.can_read(shown, seen)} {evals.lines(shown, seen)}"
 
 
+def test_no_bar_is_offered_on_a_label_no_training_row_has() -> None:
+    """Only "new" has the 30 holdout rows a bar needs."""
+    seen = _counted(("a", "b") * 60, ("a", "b") * 10 + ("new",) * 40)
+    now = evals.by_code(seen)
+    assert evals.example(now, seen) is None
+    offers = "yes, no, main is accuracy, start over"
+    assert evals.can_read(now, seen) == f"I could not read that. I can read: {offers}."
+
+
+def test_no_line_is_offered_on_two_labels_that_differ_in_a_space() -> None:
+    """Typed as the screen writes it, either name could be the other label's."""
+    rows = pd.DataFrame({"a": range(300), "y": ["no", "no ", "yes"] * 100})
+    seen = evals.Look(dataset_from_frames(rows, rows.copy(), "y"))
+    now = evals.by_code(seen)
+    assert evals.read_reply("y = no must not get worse", now, seen) is None
+    assert evals.example(now, seen) == "y = yes must not get worse"
+    offers = (
+        "yes, no, y = yes must not get worse, find at least 1 in 10 of y = yes, main is accuracy,"
+        " start over"
+    )
+    assert evals.can_read(now, seen) == f"I could not read that. I can read: {offers}."
+
+    held = replace(now, bars=tuple(evals.Bar(label) for label in ("no", "no ", "yes")))
+    offers = (
+        "yes, no, find at least 1 in 10 of y = yes, drop the bar on y = yes, main is accuracy,"
+        " start over"
+    )
+    assert evals.can_read(held, seen) == f"I could not read that. I can read: {offers}."
+    assert evals.read_reply("drop the bar", held, seen) == (
+        "There are 3 bars. Type one of these: drop the bar on y = yes, drop all bars"
+    )
+
+
 # ─── a yes, a no and a number ────────────────────────────────────────────────
 
 

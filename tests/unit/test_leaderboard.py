@@ -1244,6 +1244,26 @@ def test_important_stands_between_main_and_measured(
         assert {x: float(written[name][x]) for x in recalls} == pytest.approx(recalls)
 
 
+@pytest.mark.parametrize(
+    ("first", "words"),
+    [
+        ("leaderboard.csv", "every score of every try"),
+        ("leaderboard_by_group.csv", "how each try did on the groups"),
+        ("evals.json", "how every try was judged"),
+    ],
+)
+def test_the_files_line_says_what_its_first_file_holds(
+    tmp_path: Path, first: str, words: str
+) -> None:
+    """A file that could not be written is not in the list."""
+    dataset = _dataset(["yes", "no"] * 20)
+    board = _board(_run(_scored(dataset, ["yes", "no"] * 20, "accuracy")), dataset, "accuracy")
+    board.files = [tmp_path / first, tmp_path / "last.csv"]
+    assert str(leaderboard.render(board, 100)[-1]) == (
+        f"{words}: {tmp_path / first}\nbeside it: last.csv"
+    )
+
+
 def test_a_thrown_out_try_says_why(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     dataset, metric = churn(), "f1 of 1"
     truth = dataset.test_target

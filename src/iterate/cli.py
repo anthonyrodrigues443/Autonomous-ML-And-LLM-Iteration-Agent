@@ -12087,14 +12087,18 @@ def _board_of(result: RunResult, dataset: Any, metric: str, *, prompt: bool) -> 
 
 
 def _write_leaderboard(board: Leaderboard, run_dir: Path, judge: Judge | None = None) -> None:
-    from iterate.deliver import leaderboard
+    from iterate.deliver import cases, leaderboard
 
     def tables() -> list[Path]:
         run_dir.mkdir(parents=True, exist_ok=True)
         return leaderboard.write(board, run_dir)
 
-    if (files := _written([], "the leaderboard files were", tables)) is not None:
-        board.files = files
+    board.files = _written([], "the leaderboard files were", tables) or []
+    groups = board.cases
+    if groups is not None and (
+        file := _written([], f"{cases.GROUPS_CSV} was", cases.write, groups, run_dir)
+    ):
+        board.files.append(file)
     if judge is not None and (kept := _written([], "evals.json was", judge.evals.write, run_dir)):
         board.files.append(kept)
 

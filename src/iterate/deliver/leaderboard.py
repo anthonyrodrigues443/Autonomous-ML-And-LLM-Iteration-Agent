@@ -554,8 +554,10 @@ def render(board: Board, width: int) -> list[Any]:
             logging.getLogger(__name__).debug("leaderboard: no table of groups", exc_info=True)
             out += [Text(f"the table of the groups could not be shown: {exc}", "dim"), ""]
     if board.files:
-        scores = board.files[0].name == SCORES_CSV
-        what = "every score of every try" if scores else "how every try was judged"
+        what = {
+            SCORES_CSV: "every score of every try",
+            cases.GROUPS_CSV: "how each try did on the groups",
+        }.get(board.files[0].name, "how every try was judged")
         where = f"{what}: {board.files[0]}"
         if names := [file.name for file in board.files[1:]]:
             beside = " and ".join(filter(None, [", ".join(names[:-1]), names[-1]]))
@@ -565,8 +567,7 @@ def render(board: Board, width: int) -> list[Any]:
 
 
 def write(board: Board, folder: Path) -> list[Path]:
-    """leaderboard.csv, leaderboard_by_label.csv where there are labels to list, and
-    leaderboard_by_group.csv where the run watched groups."""
+    """leaderboard.csv, and leaderboard_by_label.csv where there are labels to list."""
     rows = [*board.rows, *([board.final] if board.final is not None else [])]
     names, only_base = measured(board)
     # The whole holdout can hold a label the loop's rows had none of, so its scores differ.
@@ -587,6 +588,4 @@ def write(board: Board, folder: Path) -> list[Path]:
             with (folder / file).open("w", newline="", encoding="utf-8") as handle:
                 csv.writer(handle).writerows(lines)
             out.append(folder / file)
-    if board.cases is not None:
-        out.append(cases.write(board.cases, folder))
     return out

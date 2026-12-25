@@ -1211,6 +1211,22 @@ def test_two_broken_bars_are_both_told() -> None:
     )
 
 
+def test_the_line_that_lets_a_try_win_is_one_the_pause_can_read() -> None:
+    """Typed as the screen writes it, "y = no " could be the other label."""
+    seen = _counted({"no": 300, "no ": 100, "yes": 100}, {"no": 120, "no ": 60, "yes": 60})
+    truth, bars = seen.dataset.test_target, [evals.Bar(label) for label in ("yes", "no ")]
+    offered = []
+    for label in ("yes", "no "):
+        judge = _judge(seen, truth, *bars)
+        worse = _try(seen, moved(truth, truth, label, lost=30))
+        assert judge.stamp(worse) is not None
+        offered.append(judge.to_drop(worse.id))
+    assert offered == ["drop the bar on y = yes", "drop all bars"]
+    dropped = evals.read_reply(offered[1], judge.evals, seen)
+    assert isinstance(dropped, evals.Evals)
+    assert dropped.bars == ()
+
+
 def test_a_count_over_a_thousand_is_written_with_its_comma() -> None:
     bar = evals.Bar("0", by="you")
     verdict = evals.Verdict(bar, 796, 1035, 1027, "Churn", "the base")
