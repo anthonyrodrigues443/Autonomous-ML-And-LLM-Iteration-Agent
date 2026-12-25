@@ -1445,6 +1445,7 @@ def test_a_holdout_too_small_for_your_groups_says_so(db: Path) -> None:
 
 
 def test_a_bar_on_a_group_waits_for_a_run_that_can_ask_the_base(db: Path) -> None:
+    [_, other] = evals.by_code(look()).groups
     _run(db, look(), "find at least 1 in 10 of group 1", "find at least 60% of y = yes")
     broken = replace(_few_yes(), first=None, spots=(), trouble="ValueError: no such column")
     then = _run(db, broken)
@@ -1453,7 +1454,7 @@ def test_a_bar_on_a_group_waits_for_a_run_that_can_ask_the_base(db: Path) -> Non
     assert set(dict(evals.lines(then.evals, then.look))["left out"]) == {
         f"The bar on y = yes: {_FEW}",
         f"The bar on y = yes where plan is year: {cannot}",
-        f"The group y = no where plan is year: {cannot}",
+        f"The group {other.who('y')}: {cannot}",
         _KEPT,
     }
     assert len(_run(db, look()).evals.bars) == 2
