@@ -120,7 +120,7 @@ def _in_year(seen: evals.Look) -> np.ndarray:
     return (seen.dataset.test_features["plan"] == "year").to_numpy()
 
 
-def _screen(evals_: evals.Evals, seen: evals.Look) -> dict[str, list[str]]:
+def _screen(evals_: evals.Evals, seen: evals.Look) -> dict[str, list[Any]]:
     return dict(evals.lines(evals_, seen))
 
 
@@ -568,11 +568,11 @@ def test_the_screen_of_churn() -> None:
             [
                 "The base does worst on these. They decide nothing until you give one a bar.",
                 "of 100 with Churn = 1 it gets wrong",
-                "  1  Contract is One year or Two year              99 (elsewhere 41)",
-                "  2  OnlineSecurity is No internet service or Yes  82 (elsewhere 38)",
-                "  3  tenure over 10                                66 (elsewhere 30)",
+                ("  1  ", "Contract is One year or Two year", "  99 (elsewhere 41)"),
+                ("  2  ", "OnlineSecurity is No internet service or Yes", "  82 (elsewhere 38)"),
+                ("  3  ", "tenure over 10", "  66 (elsewhere 30)"),
                 "of 100 with Churn = 0 it gets wrong",
-                "  4  Contract is Month-to-month                    24 (elsewhere 1)",
+                ("  4  ", "Contract is Month-to-month", "  24 (elsewhere 1)"),
             ],
         ),
     ]
@@ -764,17 +764,17 @@ def test_the_groups_stand_under_their_label() -> None:
     head, *rows = [
         "The base does worst on these. They decide nothing until you give one a bar.",
         "of 100 with y = yes it gets wrong",
-        "  1  a over 50     87 (elsewhere 40)",
-        "  2  a at most 9  100 (elsewhere 43)",
+        ("  1  ", "a over 50", "   87 (elsewhere 40)"),
+        ("  2  ", "a at most 9", "  100 (elsewhere 43)"),
         "of 100 with y = no it gets wrong",
-        "  3  a under 30    24 (elsewhere 1)",
+        ("  3  ", "a under 30", "   24 (elsewhere 1)"),
     ]
     assert _screen(evals.by_code(seen), seen)["groups"] == [head, *rows]
     held = _typed(seen, None, "group 3 must not get worse")
     assert _screen(held, seen)["groups"] == [
         "The base does worst on these. Only one with a bar can throw a try out.",
         *rows[:-1],
-        f"{rows[-1]}  has a bar",
+        ("  3  ", "a under 30", "   24 (elsewhere 1)  has a bar"),
     ]
 
 
@@ -1059,9 +1059,8 @@ def test_a_bar_on_a_number(unit: float, off: str, usual: str) -> None:
     seen = evals.Look(dataset_from_frames(rows, rows.copy(), "y"))
     seen = _weak(seen, (YEAR, "", "plan is year", 259 * unit, 216 * unit))
     held = replace(evals.by_code(seen), bars=(OFF_IN_YEAR,))
-    assert _screen(held, seen)["groups"][-1] == (
-        f"  1  plan is year  {off} (elsewhere {usual})  has a bar"
-    )
+    counts = f"  {off} (elsewhere {usual})  has a bar"
+    assert _screen(held, seen)["groups"][-1] == ("  1  ", "plan is year", counts)
 
     year, truth = np.flatnonzero(_in_year(seen)), seen.dataset.test_target.to_numpy()
     side = np.where(np.arange(50) % 2, 1, -1)

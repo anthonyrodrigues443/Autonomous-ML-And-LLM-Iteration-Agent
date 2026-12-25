@@ -59,7 +59,7 @@ if TYPE_CHECKING:
     from iterate.core.call_settings import AskedSettings, CallSettings, ModelRules, Thinks
     from iterate.core.candidates import Candidate as ModelCandidate
     from iterate.core.candidates import Found
-    from iterate.core.evals import Judge
+    from iterate.core.evals import Judge, Row
     from iterate.core.interactive import RunController
     from iterate.core.linker import Linker
     from iterate.core.memory import Memory, RunRecord
@@ -11379,8 +11379,11 @@ def _ask_for_the_evals(
     return ev.Judge(evals, look, kept_for=kept_for)
 
 
-def _show_evals(head: str, rows: Sequence[tuple[str, Sequence[str]]]) -> None:
+def _show_evals(head: str, rows: Sequence[tuple[str, Sequence[str | Row]]]) -> None:
+    from rich.cells import cell_len
     from rich.table import Table
+
+    from iterate.core.evals import Row
 
     console.print()
     console.print(
@@ -11388,11 +11391,21 @@ def _show_evals(head: str, rows: Sequence[tuple[str, Sequence[str]]]) -> None:
     )
     console.print()
     for name, lines in rows:
+        groups = [line for line in lines if isinstance(line, Row)]
+        words = max((cell_len(group.words) for group in groups), default=0)
+        beside = max((cell_len(group.number + group.counts) for group in groups), default=0)
+        words = min(words, max(console.width - 12 - beside, 12))
         for number, line in enumerate(lines):
             table = Table.grid(padding=0)
             table.add_column(width=12)
-            table.add_column(ratio=1)
-            table.add_row(Text(name if not number else ""), Text(line))
+            if isinstance(line, Row):
+                table.add_column()
+                table.add_column(width=words, overflow="fold")
+                table.add_column(overflow="fold")
+            else:
+                table.add_column(ratio=1, overflow="fold")
+            cells = line if isinstance(line, Row) else (line,)
+            table.add_row(name if not number else "", *map(Text, cells))
             console.print(table)
 
 

@@ -18,6 +18,7 @@ import numpy as np
 import pandas as pd
 import pytest
 import typer
+from rich.cells import cell_len
 
 from iterate import cli as cli_module
 from iterate import userconfig
@@ -345,6 +346,39 @@ def test_a_change_shows_the_whole_screen_again(
     assert over == first
     assert result.output.count("\nI could not read that. I can read: yes, no, ") == 1
     assert len(asked) == 4
+
+
+@pytest.mark.parametrize("columns", [30, 40, 60, 80, 130])
+def test_a_group_wraps_beside_its_counts(monkeypatch: pytest.MonkeyPatch, columns: int) -> None:
+    """From 60 columns on the counts stand whole on the group's first line, each under those
+    of the group above."""
+    groups = [
+        evals.Row("  1  ", "OnlineSecurity is No internet service or Yes", "  100 (elsewhere 38)"),
+        evals.Row(
+            "  2  ",
+            "契約 is 一年ごとのお客様の契約 or 二年ごとのお客様の契約",
+            "   24 (elsewhere 1)  has a bar",
+        ),
+        evals.Row("  3  ", "months_with_us_since_the_first_bill over 1", "    7 (elsewhere 1)"),
+    ]
+    monkeypatch.setenv("COLUMNS", str(columns))
+
+    with cli_module.console.capture() as shown:
+        cli_module._show_evals("worked out by code", [("groups", ["The base does", *groups])])
+
+    screen = shown.get()
+    whole = "".join([_HEAD, "worked out by code", "groups", "The base does", *map("".join, groups)])
+    assert sorted("".join(screen.split())) == sorted("".join(whole.split()))
+    lines = screen.splitlines()
+    assert max(map(cell_len, lines)) <= columns
+    if columns < 60:
+        return
+    firsts = [line.rstrip() for line in lines if line[12:].startswith(("  1", "  2", "  3"))]
+    before = [line.removesuffix(row.counts) for line, row in zip(firsts, groups, strict=True)]
+    widest = max(cell_len(row.words) for row in groups)
+    room = columns - 12 - len(groups[1].number + groups[1].counts)
+    assert {cell_len(line) for line in before} == {12 + 5 + min(widest, room)}
+    assert (len(lines) == 4 + len(groups)) == (columns == 130)
 
 
 def test_the_screen_loses_no_word(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

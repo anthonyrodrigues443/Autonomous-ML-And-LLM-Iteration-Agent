@@ -13,7 +13,7 @@ import shlex
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from functools import cached_property
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 import numpy as np
 import pandas as pd
@@ -811,7 +811,16 @@ def _went_on(exc: Exception, so: str) -> None:
 # ─── In words ──────────────────────────────────────────────────────────────
 
 
-def lines(evals: Evals, look: Look) -> list[tuple[str, list[str]]]:
+class Row(NamedTuple):
+    """A watched group on the screen. Its words can wrap beside what stands before and after
+    them."""
+
+    number: str
+    words: str
+    counts: str
+
+
+def lines(evals: Evals, look: Look) -> list[tuple[str, Sequence[str | Row]]]:
     """What the pause shows, a head and its lines. Every number is from the training rows but
     the count of a label with too few holdout rows."""
     main = [_main(evals, look)]
@@ -945,7 +954,7 @@ def _no_bar(evals: Evals, look: Look) -> str:
     return f"No bar, {AS_ASKED}{end}"
 
 
-def _groups(evals: Evals, look: Look) -> list[str]:
+def _groups(evals: Evals, look: Look) -> list[str | Row]:
     """The watched groups under the label they are about, numbered as the table at the end
     numbers them."""
     if look.free_text:
@@ -975,7 +984,7 @@ def _groups(evals: Evals, look: Look) -> list[str]:
         so = "Only one with a bar can throw a try out."
     elif one:
         so = "It decides nothing until you give it a bar."
-    out = [f"The base does worst on {'this one' if one else 'these'}. {so}"]
+    out: list[str | Row] = [f"The base does worst on {'this one' if one else 'these'}. {so}"]
     spots = [spot for group in evals.groups if (spot := look.spot(group.on)) is not None]
     said = [
         (_near(spot.here), _near(spot.elsewhere))
@@ -983,10 +992,8 @@ def _groups(evals: Evals, look: Look) -> list[str]:
         else (f"{100 * spot.here:.0f}", f"{100 * spot.elsewhere:.0f}")
         for spot in spots
     ]
-    wide = max(len(group.words) for group in evals.groups)
     far = max((len(here) for here, _ in said), default=0)
     under = None
-    # On a screen of 80 columns 68 are free, all of which the longest group of churn takes.
     for number, (group, (here, elsewhere)) in enumerate(zip(evals.groups, said, strict=True), 1):
         if group.label != under:
             under = group.label
@@ -995,8 +1002,9 @@ def _groups(evals: Evals, look: Look) -> list[str]:
                 if look.numbers
                 else f"of 100 with {look.target} = {under} it gets wrong"
             )
+        counts = f"  {here:>{far}} (elsewhere {elsewhere})"
         bar = "  has a bar" if group.on in barred else ""
-        out.append(f"  {number}  {group.words:{wide}}  {here:>{far}} (elsewhere {elsewhere}){bar}")
+        out.append(Row(f"  {number}  ", group.words, f"{counts}{bar}"))
     return out
 
 

@@ -234,10 +234,16 @@ _CHURN = evals.Evals(
 
 _OF_1 = "of 100 with Churn = 1 it gets wrong"
 _OF_0 = "of 100 with Churn = 0 it gets wrong"
-_ONE = "  1  Contract is One year or Two year              99 (elsewhere 41)"
-_TWO = "  2  OnlineSecurity is Yes or No internet service  78 (elsewhere 40)"
-_THIRD = "  3  tenure over 10                                65 (elsewhere 31)"
-_FOUR = "  4  Contract is Month-to-month                    25 (elsewhere 1)"
+_ONE = evals.Row("  1  ", "Contract is One year or Two year", "  99 (elsewhere 41)")
+_TWO = evals.Row("  2  ", "OnlineSecurity is Yes or No internet service", "  78 (elsewhere 40)")
+_THIRD = evals.Row("  3  ", "tenure over 10", "  65 (elsewhere 31)")
+_FOUR = evals.Row("  4  ", "Contract is Month-to-month", "  25 (elsewhere 1)")
+
+
+def _barred(row: evals.Row) -> evals.Row:
+    return row._replace(counts=f"{row.counts}  has a bar")
+
+
 _NO_BAR_THERE = "The base does worst on these. They decide nothing until you give one a bar."
 _A_BAR_THERE = "The base does worst on these. Only one with a bar can throw a try out."
 _OWN_LINE = (
@@ -264,7 +270,7 @@ _WITH_4 = {
         "Group 4 has a bar, as you asked. A try that finds clearly fewer there than the base is"
         " thrown out.",
     ],
-    "groups": [_A_BAR_THERE, _OF_1, _ONE, _TWO, _THIRD, _OF_0, f"{_FOUR}  has a bar"],
+    "groups": [_A_BAR_THERE, _OF_1, _ONE, _TWO, _THIRD, _OF_0, _barred(_FOUR)],
 }
 _REACHES = " If the base misses it, a try that reaches it wins, even with a lower main score."
 
@@ -280,14 +286,14 @@ def _churn(**changes: Any) -> evals.Evals:
 
 
 def _types(
-    *ways: str, gives: Any, reads: dict[str, list[str]] | None = None, before: str = ""
+    *ways: str, gives: Any, reads: dict[str, list[Any]] | None = None, before: str = ""
 ) -> list[Any]:
     """A case for each way to type a line. ``reads``: the parts of the screen it changes."""
     return [pytest.param(line, before, gives, reads or {}, id=line) for line in ways]
 
 
 @functools.cache
-def _screen(now: evals.Evals) -> list[tuple[str, list[str]]]:
+def _screen(now: evals.Evals) -> list[tuple[str, list[Any]]]:
     return evals.lines(now, _leavers())
 
 
@@ -340,7 +346,7 @@ def _screen(now: evals.Evals) -> list[tuple[str, list[str]]]:
                 "groups": [
                     _A_BAR_THERE,
                     _OF_1,
-                    f"{_ONE}  has a bar",
+                    _barred(_ONE),
                     _TWO,
                     _THIRD,
                     _OF_0,
@@ -382,7 +388,7 @@ def _screen(now: evals.Evals) -> list[tuple[str, list[str]]]:
                     _ONE,
                     _TWO,
                     _OF_0,
-                    "  3  Contract is Month-to-month                    25 (elsewhere 1)",
+                    _FOUR._replace(number="  3  "),
                 ]
             },
         ),
@@ -561,7 +567,7 @@ def _screen(now: evals.Evals) -> list[tuple[str, list[str]]]:
     ],
 )
 def test_what_you_can_type(
-    typed: str, before: str, gives: evals.Evals | str | None, reads: dict[str, list[str]]
+    typed: str, before: str, gives: evals.Evals | str | None, reads: dict[str, list[Any]]
 ) -> None:
     shown = _after(_leavers(), before)
     said = evals.read_reply(typed, shown, _leavers(), fresh=_CHURN)
