@@ -345,6 +345,11 @@ def test_a_refusal_is_never_an_error_of_python(text: str) -> None:
         read(text, TABLE)
 
 
+def test_a_backslash_that_escapes_nothing_is_one_of_the_value() -> None:
+    frame = pd.DataFrame({"folder": ["C:\\data", "C:"]})
+    assert read('folder == "C:\\data"', frame).mask(frame).tolist() == [True, False]
+
+
 @pytest.mark.parametrize(
     ("text", "holds"),
     [
@@ -364,7 +369,10 @@ def test_a_rule_can_have_8_conditions_and_500_letters(
     text: str, holds: Callable[[Any], bool]
 ) -> None:
     held = [holds(row) for row in TABLE.itertuples(index=False)]
-    assert read(text, TABLE).mask(TABLE).tolist() == held
+    rule = read(text, TABLE)
+    assert rule.mask(TABLE).tolist() == held
+    # Brackets print as more conditions than were typed.
+    assert read(str(rule), TABLE, saved=True) == rule
 
 
 @pytest.mark.parametrize(

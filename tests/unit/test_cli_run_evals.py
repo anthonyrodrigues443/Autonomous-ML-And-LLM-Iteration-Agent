@@ -668,8 +668,8 @@ def test_a_table_the_first_model_cannot_fit_still_starts(
             _AB,
             _AZ,
             _NOBODY_LEARNS_Z,
-            "f1_macro, the average of f1 over both labels, because y = b has no holdout row, so it"
-            " has no f1 of its own.",
+            "f1_macro, the average of f1 over both labels, because y = b has too few holdout rows"
+            " for an f1 of its own.",
         ),
     ],
     ids=["two of three labels held out", "a held out label nobody can learn"],

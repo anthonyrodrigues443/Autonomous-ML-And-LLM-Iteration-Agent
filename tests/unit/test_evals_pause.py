@@ -23,7 +23,7 @@ from typer.testing import CliRunner
 
 from iterate import cli as cli_module
 from iterate.adapters.data.tabular import dataset_from_frames, load_csv, train_fingerprint
-from iterate.core import evals, memory, weak_spots
+from iterate.core import evals, groups, memory, weak_spots
 from iterate.schemas.experiment import ExperimentResult
 from tests.unit.evals_fixtures import base, churn, frame, judged, look, moved, sides, tried
 
@@ -234,10 +234,10 @@ _CHURN = evals.Evals(
 
 _OF_1 = "of 100 with Churn = 1 it gets wrong"
 _OF_0 = "of 100 with Churn = 0 it gets wrong"
-_ONE = "  1  Contract is One year or Two year               99  (elsewhere 41)"
-_TWO = "  2  OnlineSecurity is Yes or No internet service   78  (elsewhere 40)"
-_THIRD = "  3  tenure over 10                                 65  (elsewhere 31)"
-_FOUR = "  4  Contract is Month-to-month                     25  (elsewhere 1)"
+_ONE = "  1  Contract is One year or Two year              99 (elsewhere 41)"
+_TWO = "  2  OnlineSecurity is Yes or No internet service  78 (elsewhere 40)"
+_THIRD = "  3  tenure over 10                                65 (elsewhere 31)"
+_FOUR = "  4  Contract is Month-to-month                    25 (elsewhere 1)"
 _NO_BAR_THERE = "The base does worst on these. They decide nothing until you give one a bar."
 _A_BAR_THERE = "The base does worst on these. Only one with a bar can throw a try out."
 _OWN_LINE = (
@@ -382,7 +382,7 @@ def _screen(now: evals.Evals) -> list[tuple[str, list[str]]]:
                     _ONE,
                     _TWO,
                     _OF_0,
-                    "  3  Contract is Month-to-month                     25  (elsewhere 1)",
+                    "  3  Contract is Month-to-month                    25 (elsewhere 1)",
                 ]
             },
         ),
@@ -412,6 +412,33 @@ def _screen(now: evals.Evals) -> list[tuple[str, list[str]]]:
             "drop  the bar on  Group 4.",
             before="group 4 must not get worse",
             gives=_churn(),
+        ),
+        *_types(
+            "drop the bar on group 4, then drop the bar on Churn = 1",
+            "Drop the bar on Churn = 1,then Drop the bar on group 4.",
+            before="group 4 must not get worse",
+            gives=_churn(bars=()),
+            reads={
+                "important": [
+                    "No bar, as you asked, so only the main score decides. To add one, type:"
+                    " group 4 must not get worse"
+                ]
+            },
+        ),
+        *_types(
+            "drop the bar on Churn = 1, then drop the bar on group 3",
+            "drop the bar on group 3, then drop the bar on Churn = 1",
+            before="group 4 must not get worse",
+            gives="There is no bar on it.",
+            reads=_WITH_4,
+        ),
+        *_types(
+            "drop the bar on group 4, then drop the bar on Churn",
+            # The group after it has another number on the next screen.
+            "drop group 4, then drop the bar on Churn = 1",
+            before="group 4 must not get worse",
+            gives=None,
+            reads=_WITH_4,
         ),
         *_types(
             "drop the bar ",
@@ -447,6 +474,8 @@ def _screen(now: evals.Evals) -> list[tuple[str, list[str]]]:
             "judge by accuracy",
             "Score by accuracy",
             "judge by accuracy.",
+            "main is Accuracy!",
+            "--metric=accuracy",
             gives=_churn(main="accuracy", why="as you asked"),
             reads={
                 "main": [
@@ -463,7 +492,15 @@ def _screen(now: evals.Evals) -> list[tuple[str, list[str]]]:
         *_types(
             "main is f1 of 0",
             '--metric "f1 of 0"',
+            "--metric f1 of 0",
+            "--metric='f1 of 0'",
             "main is F1 of 0",
+            "main is f1  OF 0.",
+            "main is f1 of Churn = 0",
+            "main is f1 of churn=0.",
+            'main is f1 of "0"',
+            'main is "f1 of 0"',
+            'main is "F1 of Churn = 0"',
             gives=_churn(main="f1 of 0", why="as you asked"),
             reads={
                 "main": [
@@ -596,22 +633,38 @@ def test_every_line_it_offers_works_as_it_stands(seen: Seen, before: str, offers
 
 
 @pytest.mark.parametrize(
-    ("label", "target", "offers"),
+    ("label", "other", "target", "offers"),
     [
-        ("New York", "city", "main is f1 of New York"),
-        ("New  York", "city", "main is f1 of New  York"),
-        ('"6"', "size", 'main is f1 of "6"'),
-        ("no", "main", "main = no must not get worse"),
+        ("New York", "zero", "city", "main is f1 of New York"),
+        ("New  York", "zero", "city", "main is f1 of New  York"),
+        ('"6"', "6", "size", 'main is f1 of "6"'),
+        ("no", "zero", "main", "main = no must not get worse"),
+        ("1 of 10", "10", "size", "main is f1 of 1 of 10"),
+        ("Inc.", "zero", "firm", "main is f1 of Inc."),
     ],
-    ids=["a space in a label", "two spaces in it", "a label in quotes", "a column called main"],
+    ids=[
+        "a space in a label",
+        "two spaces in it",
+        "a label in quotes",
+        "a column called main",
+        "an of in a label",
+        "a full stop at its end",
+    ],
 )
-def test_an_offered_line_works_on_an_odd_name(label: str, target: str, offers: str) -> None:
-    rows = pd.DataFrame({"a": range(120), target: [label, "zero"] * 60})
+def test_an_offered_line_works_on_an_odd_name(
+    label: str, other: str, target: str, offers: str
+) -> None:
+    rows = pd.DataFrame({"a": range(120), target: [label, other] * 60})
     seen = evals.Look(dataset_from_frames(rows, rows.copy(), target))
-    now = _after(seen, "main is f1")
-    assert offers in f"{evals.can_read(now, seen)} {evals.lines(now, seen)}"
+    now = _after(seen, f"main is f1 of {other}")
     said = evals.read_reply(offers, now, seen)
     assert isinstance(said, evals.Evals), said
+    if offers.startswith("main is"):
+        assert said.main == offers.removeprefix("main is ")
+    else:
+        assert said.bars == (*now.bars, evals.Bar(label, by="you"))
+    shown = _after(seen, "main is f1")
+    assert offers in f"{evals.can_read(shown, seen)} {evals.lines(shown, seen)}"
 
 
 # ─── a yes, a no and a number ────────────────────────────────────────────────
@@ -679,7 +732,11 @@ def test_only_a_yes_starts_the_run(
     [
         ("drop group 2", "group 2 must not get worse", {"bars": (_OWN, _bar(_OLD))}),
         ("drop group 2", "find at least 1 in 2 of group 3", {"bars": (_OWN, _bar(_MONTHLY, 0.5))}),
-        ("drop group 2", "drop group 2", {"groups": (_YEARS, _MONTHLY)}),
+        (
+            "drop group 2",
+            "drop group 2",
+            {"groups": (_YEARS, _MONTHLY), "off": (_SAFE.on, _OLD.on)},
+        ),
         ("", "group 9 must not get worse", "There is no group 9 on this screen, only 1 to 4."),
         ("", "find at least 9% of group 9", "There is no group 9 on this screen, only 1 to 4."),
         ("", "drop the bar on group 0", "There is no group 0 on this screen, only 1 to 4."),
@@ -796,8 +853,8 @@ def test_a_bar_that_cannot_be_says_why(seen: Seen, typed: str, says: str) -> Non
         ("y = YES must not get worse", None),
         ("find at least 9% of y = no.", {"bars": (evals.Bar("no.", "", 0.09, "you"),)}),
         ("find at least 9% of y = no", {"bars": (evals.Bar("no", "", 0.09, "you"),)}),
-        ("main is f1 of no.", {"main": "f1 of no.", "why": "as you asked"}),
-        ("main is f1 of no", {"main": "f1 of no", "why": "as you asked"}),
+        ("main is f1 of no.", {"main": "f1 of no.", "why": "as you asked", "main_by": "you"}),
+        ("main is f1 of no", {"main": "f1 of no", "why": "as you asked", "main_by": "you"}),
     ],
     ids=[
         "Yes",
@@ -820,8 +877,35 @@ def test_a_label_is_the_one_the_screen_writes(typed: str, gives: dict[str, Any] 
 def test_a_label_that_no_training_row_has_gets_no_bar() -> None:
     """No model learns it, so no try can find fewer of it than the base."""
     seen = evals.look_at(sides(["no", "no", "yes"] * 60, ["no", "no", "other"] * 40))
-    said = evals.read_reply("y = other must not get worse", _after(seen), seen)
-    assert not isinstance(said, evals.Evals)
+    for typed in ("y = other must not get worse", "find at least 9% of y = other"):
+        said = evals.read_reply(typed, _after(seen), seen)
+        assert said == "No training row has y = other, so no try can learn it."
+
+
+def test_two_labels_a_space_apart_are_each_reached() -> None:
+    seen = _counted(("New York", "New  York", "Rome") * 60, ("New York", "New  York", "Rome") * 40)
+    now = _after(seen)
+    for label in ("New York", "New  York"):
+        main = evals.read_reply(f"main is f1 of {label}", now, seen)
+        bar = evals.read_reply(f"y = {label} must not get worse", now, seen)
+        assert isinstance(main, evals.Evals)
+        assert isinstance(bar, evals.Evals)
+        assert (main.main, bar.bars) == (f"f1 of {label}", (evals.Bar(label, by="you"),))
+    assert evals.read_reply("y = new york must not get worse", now, seen) is None
+    for typed in ("main is f1 of rome", "main is f1 of y = ROME"):
+        main = evals.read_reply(typed, now, seen)
+        assert isinstance(main, evals.Evals)
+        assert main.main == "f1 of Rome"
+
+
+def test_a_column_called_main_is_no_main_score() -> None:
+    rows = pd.DataFrame({"a": range(120), "main": ["no", "yes"] * 60})
+    seen = evals.Look(dataset_from_frames(rows, rows.copy(), "main"))
+    now = _after(seen)
+    assert evals.read_reply("main = maybe must not get worse", now, seen) is None
+    judge = evals.Judge(now, seen)
+    assert judge.for_the_pause("main = no must not get worse")
+    assert not judge.for_the_pause("main = maybe must not get worse")
 
 
 # ─── another main score ──────────────────────────────────────────────────────
@@ -868,6 +952,7 @@ _CANNOT = "That cannot be the main score: "
             f"{_CANNOT}the holdout holds no 'c', so it cannot be scored",
         ),
         (_two, "main is sharper", f"{_CANNOT}'sharper' is not a known metric"),
+        (_two, "Main is Sharper.", f"{_CANNOT}'Sharper' is not a known metric"),
     ],
     ids=[
         "main is",
@@ -882,6 +967,7 @@ _CANNOT = "That cannot be the main score: "
         "a label that is not there",
         "a label the holdout has not",
         "no score",
+        "no score, with a full stop",
     ],
 )
 def test_a_main_score_typed_at_the_pause(
@@ -926,7 +1012,10 @@ def test_a_score_the_base_cannot_get_is_refused(seen: Seen, metric: str) -> None
     with pytest.raises(ValueError, match=r"\w"):
         base(asked.dataset, metric)
     said = evals.read_reply(f"main is {metric}", _after(asked), asked)
-    assert str(said).startswith(_CANNOT)
+    assert str(said).startswith(f"{_CANNOT}{metric} cannot score ")
+    refused = _pause(asked, "yes", metric=metric)
+    assert (refused.judge, refused.exit_code) == (None, 2)
+    assert f"--metric: {metric} cannot score " in refused.output
 
 
 _YES, _NO = evals.Bar("yes"), evals.Bar("no", by="you")
@@ -1176,6 +1265,21 @@ def test_codes_own_bar_goes_by_the_main_score_on_a_later_run_too(
     assert _unordered(third) == _unordered(_after(big(), ", then ".join((typed, *then))))
 
 
+def test_codes_left_out_bar_goes_with_the_score_it_was_for(db: Path) -> None:
+    _run(db, look(), "y = no must not get worse")
+    shown = _run(db, _few_yes())
+    now = evals.read_reply("main is accuracy", shown.evals, shown.look)
+    assert isinstance(now, evals.Evals)
+    left = [dict(evals.lines(each, shown.look))["left out"] for each in (shown.evals, now)]
+    group = f"The group y = yes where plan is year: {_FEW_IN_YEAR}"
+    assert left == [[group, f"The bar on y = yes: {_FEW}", _KEPT], [group, _KEPT]]
+
+
+def test_a_bar_you_type_again_is_on_again() -> None:
+    now = _after(_two(), "drop the bar on y = yes, then y = yes must not get worse")
+    assert (now.bars, now.kept()["taken_off"]) == ((_YOUR_YES,), [])
+
+
 def test_the_screen_is_the_same_again_after_a_small_holdout(db: Path) -> None:
     """In its order too: a person knows the groups by their numbers."""
     first = _run(db, look(), "y = no must not get worse")
@@ -1187,9 +1291,133 @@ def test_the_screen_is_the_same_again_after_a_small_holdout(db: Path) -> None:
 def test_a_reason_about_one_holdout_is_not_given_on_another(db: Path) -> None:
     """Code took f1_macro because of the few rows of the first one."""
     first = _run(db, _few_yes(), "y = no must not get worse")
-    assert "because y = yes has only 20 holdout rows" in str(evals.lines(first.evals, first.look))
+    assert "because y = yes has too few holdout rows" in str(evals.lines(first.evals, first.look))
     then = _run(db, look())
-    assert "only 20 holdout rows" not in str(evals.lines(then.evals, then.look))
+    assert "too few holdout rows" not in str(evals.lines(then.evals, then.look))
+
+
+def test_a_main_score_of_yours_stands_and_codes_is_picked_anew(db: Path) -> None:
+    assert evals.by_code(_two()).main_by == "code"
+    assert evals.by_code(_two(), "accuracy").main_by == "you"
+    first = _run(db, _three(), "main is accuracy")
+    assert (first.evals.main, first.evals.main_by) == ("accuracy", "you")
+    then = _run(db, _three_without_c()).evals
+    assert (then.main, then.why, then.main_by) == ("accuracy", "as you asked", "you")
+
+
+def _watching(*spots: tuple[str, str]) -> evals.Look:
+    """The file of ``_two()`` where the base does worst on these rows, the surest first: a rule
+    and a label."""
+    seen = _two()
+
+    def spot(text: str, label: str) -> weak_spots.Spot:
+        rule = groups.read(text, seen.dataset.train_features)
+        return weak_spots.Spot(rule, label, f"it is {text}", 90, 40, 0.6, 0.3, 9.0)
+
+    return replace(seen, spots=tuple(spot(*each) for each in spots))
+
+
+def _over(label: str, *numbers: int) -> list[tuple[str, str]]:
+    return [(f"a > {n}", label) for n in numbers]
+
+
+def _watched(judge: evals.Judge) -> list[int]:
+    return [int(group.rule.removeprefix("a > ")) for group in judge.evals.groups]
+
+
+@pytest.mark.parametrize(
+    ("typed", "there", "left"),
+    [
+        # Code's own there are 1, 3 and 4 of yes and 91 of no. Yours takes the last one's place.
+        (("group 3 must not get worse",), [1, 3, 2, 91], [0, 90]),
+        (("group 3 must not get worse", "drop group 2"), [3, 4, 2, 91], [0, 90]),
+        (("group 3 must not get worse", "drop group 1"), [1, 3, 2, 91], [90]),
+        (("drop group 2",), [3, 4, 91], [0, 90]),
+        (("group 1 must not get worse",), [1, 3, 4, 91], [0, 90]),
+    ],
+    ids=["a bar", "a bar and one dropped", "one dropped that is not there", "one dropped", "gone"],
+)
+def test_another_holdout_shows_codes_own_groups_beside_the_ones_you_barred(
+    db: Path, typed: tuple[str, ...], there: list[int], left: list[int]
+) -> None:
+    big = _watching(*_over("yes", 0, 1), *_over("no", 90), *_over("yes", 2))
+    small = _watching(*_over("yes", 1), *_over("no", 91), *_over("yes", 3, 4, 2))
+    first = _run(db, big, *typed)
+    then = _run(db, small)
+    assert _watched(then) == there
+    aside = then.evals.aside
+    assert aside is not None
+    assert [group.rule for group in aside.groups] == [f"a > {n}" for n in left]
+    here = {bar.group for bar in first.evals.bars if bar.group == "a > 2"}
+    assert {bar.group for bar in then.evals.bars if bar.group} == here
+    again = _run(db, big)
+    assert (_watched(again), again.evals.bars) == (_watched(first), first.evals.bars)
+
+
+@pytest.mark.parametrize(
+    ("spots", "there"),
+    [
+        ((("yes", 1), ("no", 91), ("yes", 3), ("no", 92), ("yes", 2)), [1, 2, 91, 92]),
+        ((("yes", 2), ("no", 91), ("no", 92), ("no", 93), ("yes", 1)), [2, 1, 91, 92]),
+    ],
+    ids=["yours comes last", "yours comes first"],
+)
+def test_a_group_you_barred_is_one_of_its_label(
+    db: Path, spots: tuple[tuple[str, int], ...], there: list[int]
+) -> None:
+    """Two of each label are watched, and yours is one of the two."""
+    _run(db, _watching(*_over("yes", 2)), "group 1 must not get worse")
+    seen = _watching(*(each for label, n in spots for each in _over(label, n)))
+    assert _watched(_run(db, seen)) == there
+
+
+def test_all_the_groups_you_barred_are_watched_however_many(db: Path) -> None:
+    first, more = _over("yes", 0, 1, 2, 3), _over("no", 10, 11, 12, 13)
+    each = [f"group {n} must not get worse" for n in range(1, 5)]
+    _run(db, _watching(*first), *each)
+    assert _watched(_run(db, _watching(*more, *first))) == [0, 1, 2, 3]
+    _run(db, _watching(*more), *each)
+    both = _run(db, _watching(*_over("yes", 7), *first, *more))
+    assert _watched(both) == [0, 1, 2, 3, 10, 11, 12, 13]
+    assert {bar.group for bar in both.evals.bars if bar.group} == {rule for rule, _ in first + more}
+
+
+def test_a_group_left_out_once_is_watched_again_beside_its_bar(db: Path) -> None:
+    """Also on a holdout where code finds no group of its own."""
+    first = _run(db, look(), "find at least 1 in 10 of group 1")
+    _run(db, _few_yes())
+    then = _run(db, replace(look(), spots=())).evals
+    (bar,) = (bar for bar in first.evals.bars if bar.group)
+    assert bar in then.bars
+    assert [group.on for group in then.groups] == [bar.on]
+
+
+def test_a_holdout_too_small_for_your_groups_says_so(db: Path) -> None:
+    def shown(*typed: str) -> list[str]:
+        _run(db, _watching(*_over("yes", 0)), "start over", *typed)
+        then = _run(db, _watching())
+        return dict(evals.lines(then.evals, then.look))["groups"]
+
+    few = ["None: this holdout has too few rows for those of your earlier run."]
+    assert shown("y = no must not get worse") == few
+    # What you dropped has too few rows here too, so your word is not why none is shown.
+    nothing = ["None: the base is not clearly worse on any kind of row it could check."]
+    assert shown("drop group 1") == nothing
+
+
+def test_a_bar_on_a_group_waits_for_a_run_that_can_ask_the_base(db: Path) -> None:
+    _run(db, look(), "find at least 1 in 10 of group 1", "find at least 60% of y = yes")
+    broken = replace(_few_yes(), first=None, spots=(), trouble="ValueError: no such column")
+    then = _run(db, broken)
+    assert not then.evals.bars
+    cannot = "the base could not be asked about them (ValueError: no such column)."
+    assert set(dict(evals.lines(then.evals, then.look))["left out"]) == {
+        f"The bar on y = yes: {_FEW}",
+        f"The bar on y = yes where plan is year: {cannot}",
+        f"The group y = no where plan is year: {cannot}",
+        _KEPT,
+    }
+    assert len(_run(db, look()).evals.bars) == 2
 
 
 def _rated(

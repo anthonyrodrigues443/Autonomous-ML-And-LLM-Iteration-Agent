@@ -4,6 +4,7 @@ holds every try to them by its kept answers; no model is asked."""
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import math
@@ -32,7 +33,7 @@ from iterate.core.setup import check_label, is_free_text, to_pick, to_type, vali
 from iterate.core.weak_spots import FEWEST
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
     from pathlib import Path
 
     from iterate.adapters.data.tabular import TabularDataset
@@ -129,6 +130,11 @@ class Evals:
     # What an earlier run kept and this holdout cannot measure: held to nothing now, and
     # kept for the next run. Its ``main`` is empty where the main score is not part of it.
     aside: Evals | None = None
+    # Who picked the main score. Code picks its own anew in every run.
+    main_by: By = "code"
+    # What the user took off of what code writes, so that no later run puts it back: a group,
+    # the bar on a label, or every bar, which is ("", "").
+    off: tuple[On, ...] = ()
 
     def number(self, on: On) -> int:
         """The group's number on every screen, 0 for one that is not watched."""
@@ -154,6 +160,8 @@ class Evals:
             ],
             "groups": [{"rule": g.rule, "label": g.label, "words": g.words} for g in self.groups],
             "by": self.by,
+            "main_by": self.main_by,
+            "taken_off": [{"group": rule, "label": label} for rule, label in self.off],
         }
         if self.aside is not None:
             left = self.aside.kept()
@@ -165,6 +173,7 @@ class Evals:
         """As an earlier run kept them, with what it left out in its place again."""
         left = kept.get("left_out") or {"main": "", "bars": [], "groups": []}
         scored = left if left["main"] else kept
+        main_by: By = "you" if left["main"] else kept["main_by"]
         return cls(
             scored["main"],
             tuple(
@@ -176,6 +185,8 @@ class Evals:
             ),
             kept["by"],
             scored["why"],
+            main_by=main_by,
+            off=tuple((each["group"], each["label"]) for each in kept["taken_off"]),
         )
 
     def write(self, folder: Path) -> Path:
@@ -198,7 +209,9 @@ class Look:
     study: profile.Study | None = None
     first: First | None = None
     spots: tuple[Spot, ...] = ()
-    # Why the base could not be asked, where it could not.
+    # Why there is no study, and why no group was looked for: the base could not be asked,
+    # or with its answers in ``first`` the search itself failed.
+    unstudied: str = ""
     trouble: str = ""
 
     @property
@@ -230,11 +243,12 @@ class Look:
 
     @cached_property
     def held(self) -> dict[str, int]:
-        """How many holdout rows have each label."""
+        """How many holdout rows have each label that a training row has too. No try can learn
+        another one."""
         if self.nameless:
             return {}
         counts = self.dataset.test_target.astype(str).value_counts()
-        return {str(label): int(many) for label, many in counts.items()}
+        return {str(x): int(many) for x, many in counts.items() if x in self.shares.index}
 
     @cached_property
     def few(self) -> tuple[str, ...]:
@@ -245,8 +259,14 @@ class Look:
 
     @cached_property
     def rare(self) -> str | None:
-        """The least common label a bar can count, where it holds well under an even share."""
-        return None if self.nameless else _rare(self.shares.drop(list(self.few)))
+        """The least common label a bar can count, where it holds well under an even share of
+        the labels that are no rarer."""
+        enough = [] if self.nameless else [x for x in self.shares.index if x not in self.few]
+        if not enough:
+            return None
+        least = self.shares[enough].idxmin()
+        no_rarer = self.shares[self.shares >= self.shares[least]]
+        return None if _rare(no_rarer) is None else str(least)
 
     @cached_property
     def labels(self) -> tuple[str, ...]:
@@ -265,7 +285,7 @@ class Look:
 
     @cached_property
     def _found(self) -> dict[On, Spot]:
-        return {(str(spot.rule), spot.label): spot for spot in self.spots}
+        return {_on(spot): spot for spot in self.spots}
 
     def spot(self, on: On) -> Spot | None:
         return self._found.get(on)
@@ -308,16 +328,22 @@ def look_at(dataset: TabularDataset, average: str | None = None) -> Look:
     look = Look(dataset, average)
     try:
         look = replace(look, study=profile.study(dataset))
-    except Exception:
+    except Exception as exc:
         log.debug("evals: the training rows were not studied", exc_info=True)
+        look = replace(look, unstudied=f"{type(exc).__name__}: {exc}")
     if look.free_text:
         return look
     try:
         first = weak_spots.first_answers(dataset)
-        return replace(look, first=first, spots=tuple(weak_spots.find(dataset, first)))
+        look = replace(look, first=first)
+        return replace(look, spots=tuple(weak_spots.find(dataset, first)))
     except Exception as exc:
         log.debug("evals: no group was looked for", exc_info=True)
         return replace(look, trouble=f"{type(exc).__name__}: {exc}")
+
+
+def _on(spot: Spot) -> On:
+    return str(spot.rule), spot.label
 
 
 def _rare(shares: pd.Series) -> str | None:
@@ -332,13 +358,15 @@ def _rare(shares: pd.Series) -> str | None:
 
 def by_code(look: Look, metric: str | None = None) -> Evals:
     """The evals of a run no model helped with. ``metric``: the main score as typed."""
+    by: By = "you"
     if metric is not None:
         main, why = main_score(metric, look)
     elif look.average is not None and not look.numbers:
         main, why = main_score("f1", look, typed=f"--average {look.average}")
     else:
-        main, why = _pick(look)
-    return Evals(main, _own_bars(main, look), _to_watch(look), why=why)
+        (main, why), by = _pick(look), "code"
+    watched = _to_watch(look, look.spots)
+    return Evals(main, _own_bars(main, look), watched, why=why, main_by=by)
 
 
 def main_score(metric: str, look: Look, *, typed: str = "") -> tuple[str, str]:
@@ -372,14 +400,15 @@ def _pick(look: Look) -> tuple[str, str]:
         return "mae", _why_mae(look.dataset.train_target)
     if look.free_text:
         return "f1_macro", "so every answer counts the same"
-    shares, few, rare = look.shares, look.few, look.rare
-    if len(shares) - len(few) == 2 and rare is not None and shares[rare] < A_THIRD:
+    shares, few = look.shares, look.few
+    counted = shares.drop(list(few))
+    rare = _rare(counted)
+    if len(counted) == 2 and rare is not None and shares[rare] < A_THIRD:
         why = "because that label is rare: a try that finds none of them is still right"
         return f"f1 of {rare}", f"{why} {100 * shares.iloc[0]:.0f} of 100 times"
     if len(shares) == 2 and few:
-        so = "has no holdout row, so it has no f1 of its own"
-        if many := look.held.get(few[-1], 0):
-            so = f"has only {many} holdout rows, so its own f1 would move by luck"
+        # No count: the reason is kept, and no agent may read one of the holdout.
+        so = "has too few holdout rows for an f1 of its own"
         return "f1_macro", f"because {look.target} = {few[-1]} {so}"
     if few or (rare is not None and len(shares) > 2):
         return "f1_macro", "so a rare label counts as much as a common one"
@@ -396,67 +425,84 @@ def _why_mae(target: Any) -> str:
     return "because it reads in the unit of your column"
 
 
-def _own_bars(main: str, look: Look) -> tuple[Bar, ...]:
-    """Code's bar on the rare label. A main score that is this very share already picks by it,
-    and one that reads probabilities has no cut between yes and no for a bar to count at."""
+def _own_bars(main: str, look: Look, off: Iterable[On] = ()) -> tuple[Bar, ...]:
+    """Code's bar on the rare label, unless the user took it off. A main score that is this
+    very share already picks by it, and one that reads probabilities has no cut between yes
+    and no for a bar to count at."""
     if look.rare is None or main == f"recall of {look.rare}":
         return ()
-    return () if split_name(main)[0] in PROBA_METRICS else (Bar(look.rare),)
+    if split_name(main)[0] in PROBA_METRICS or {("", ""), ("", look.rare)} & {*off}:
+        return ()
+    return (Bar(look.rare),)
 
 
-def _to_watch(look: Look) -> tuple[Group, ...]:
+def _to_watch(look: Look, spots: Sequence[Spot], barred: Collection[On] = ()) -> tuple[Group, ...]:
     """The surest groups, one of each label before a second of any: a win on one label is
-    often paid for by the other. They stand by label."""
+    often paid for by the other. One in ``barred`` comes before all. They stand by label."""
     seen: Counter[str] = Counter()
     turn = []
-    for at, spot in enumerate(look.spots):
-        seen[spot.label] += 1
-        turn.append((seen[spot.label], at))
-    picked = [look.spots[at] for at in sorted(at for _, at in sorted(turn)[:MOST_GROUPS])]
+    for own, at in sorted((_on(spot) not in barred, at) for at, spot in enumerate(spots)):
+        seen[spots[at].label] += 1
+        turn.append((own, seen[spots[at].label], at))
+    many = max(MOST_GROUPS, len(barred))
+    picked = [spots[at] for at in sorted(at for *_, at in sorted(turn)[:many])]
     if look.labels:
         picked.sort(key=lambda spot: look.labels.index(spot.label))
     return tuple(Group(str(spot.rule), spot.label, spot.words) for spot in picked)
 
 
 def again(saved: Evals, fresh: Evals, look: Look, *, typed: bool) -> tuple[Evals, Look]:
-    """An earlier run's evals on this run's holdout. What it cannot measure is left out now
-    and kept for the next run. ``typed``: this command names the main score, which stands."""
+    """What code writes for this run, with what the user typed at the pause of an earlier one.
+    What this holdout cannot measure is left out now and kept for the next run. ``typed``:
+    this command names the main score, which stands."""
     if saved.by == "code":
         return fresh, look
-    cannot = ""
-    if not typed:
+    main, why, main_by, cannot = fresh.main, fresh.why, fresh.main_by, ""
+    if saved.main_by == "you" and not typed:
         try:
             main_score(saved.main, look)
+            main, why, main_by = saved.main, saved.why, "you"
         except ValueError:
             cannot = saved.main
-    aside = Evals(cannot, why=saved.why if cannot else "")
-    if (typed or cannot) and saved.main != fresh.main:
-        saved = _with_main(saved, fresh.main, fresh.why, look)
     more = []
     if look.first is not None:
-        for group in saved.groups:
-            if look.spot(group.on) is None:
-                rule = groups.read(group.rule, look.dataset.train_features)
-                more.append(
-                    weak_spots.measure(look.dataset, look.first, rule, group.label, group.words)
-                )
+        more = [
+            weak_spots.measure(look.dataset, look.first, look.rule(g.rule), g.label, g.words)
+            for g in saved.groups
+            if look.spot(g.on) is None
+        ]
     look = replace(look, spots=(*look.spots, *filter(None, more)))
 
     def fits(on: On) -> bool:
         return look.records(on) >= FEWEST
 
-    aside = replace(
-        aside,
-        bars=tuple(bar for bar in saved.bars if not fits(bar.on)),
-        groups=tuple(group for group in saved.groups if not fits(group.on)),
+    yours = tuple(bar for bar in saved.bars if bar.by == "you" and fits(bar.on))
+    barred = {bar.on for bar in yours}
+    shown = barred | {group.on for group in fresh.groups}.difference(saved.off)
+    aside = Evals(
+        cannot,
+        tuple(bar for bar in saved.bars if not fits(bar.on)),
+        tuple(group for group in saved.groups if not fits(group.on)),
+        why=saved.why if cannot else "",
     )
-    evals = replace(
-        saved,
-        bars=tuple(bar for bar in saved.bars if fits(bar.on)),
-        groups=tuple(group for group in saved.groups if fits(group.on)),
-        aside=aside if cannot or aside.bars or aside.groups else None,
+    evals = Evals(
+        main,
+        (*(b for b in _own_bars(main, look, saved.off) if b.on not in barred), *yours),
+        _to_watch(look, [spot for spot in look.spots if _on(spot) in shown], barred),
+        "you",
+        why,
+        _some(aside),
+        main_by,
+        saved.off,
     )
     return evals, look
+
+
+def _some(aside: Evals | None) -> Evals | None:
+    """None where nothing is left in it."""
+    if aside is None or not (aside.main or aside.bars or aside.groups):
+        return None
+    return aside
 
 
 # ─── Judging a try ─────────────────────────────────────────────────────────
@@ -655,10 +701,12 @@ class Judge:
 
     def for_the_pause(self, typed: str) -> bool:
         """Whether a line typed while the run goes is one that only the pause takes."""
-        text = _one_line(typed).strip(" .!")
-        if (main := _SCORE.fullmatch(text)) is not None:
-            return split_name(main["score"].strip("\"' "))[0] in REGISTRY
-        return text.lower() == "start over" or _change(text, self.evals, self.look) is not None
+        for text in _readings(typed):
+            if text.lower() == "start over" or _change(text, self.evals, self.look) is not None:
+                return True
+            if split_name(_main_named(text, self.look) or "")[0] in REGISTRY:
+                return True
+        return False
 
     def _broken(self, bar: Bar, said: np.ndarray) -> Verdict | None:
         assert self._base is not None
@@ -719,6 +767,7 @@ def begin(judge: Judge | None, baseline: ExperimentResult, memory: Any, run_id: 
         for line in judge.start(baseline):
             log.info("evals: %s", line)
     except Exception as exc:
+        judge._base = None
         _went_on(exc, "no bar holds a try in this run")
     keep = getattr(memory, "keep_evals", None)
     if keep is None:
@@ -775,8 +824,11 @@ def lines(evals: Evals, look: Look) -> list[tuple[str, list[str]]]:
             f"Too few holdout rows for a bar or a group: {some}{more}. {FEWEST} are needed."
         )
     important = [_bar(bar, evals, look) for bar in evals.bars] or [_no_bar(evals, look)]
+    data = [] if look.study is None else profile.lines(look.study)
+    if look.unstudied:
+        data = [f"No summary of it could be made: {look.unstudied}"]
     return [
-        *([("your data", profile.lines(look.study))] if look.study is not None else []),
+        *([("your data", data)] if data else []),
         ("main", main),
         ("important", important),
         ("measured", [f"{_measured(evals.main, look)}. They decide nothing."]),
@@ -879,7 +931,8 @@ def _no_bar(evals: Evals, look: Look) -> str:
         return f"No bar, because no label is rare{end}"
     name = split_name(evals.main)[0]
     if name in PROBA_METRICS:
-        does = "scores the probabilities" if direction(name) == "minimize" else "ranks the rows"
+        ranks = name.startswith(("roc_auc", "average_precision"))
+        does = "ranks the rows" if ranks else "scores the probabilities"
         rare = f"{look.target} = {look.rare}"
         low = look.at_the_floor(("", look.rare))
         return (
@@ -897,11 +950,16 @@ def _groups(evals: Evals, look: Look) -> list[str]:
     numbers them."""
     if look.free_text:
         return ["None, for the same reason."]
-    if look.trouble:
-        return [f"None could be looked for, because the base could not be asked: {look.trouble}"]
     if not evals.groups:
-        if look.spots:
+        if look.trouble and look.first is None:
+            so = "the base could not be asked"
+            return [f"None could be looked for, because {so}: {look.trouble}"]
+        if look.trouble:
+            return [f"None could be found, because the search failed: {look.trouble}"]
+        if any(rule and look.records((rule, x)) >= FEWEST for rule, x in evals.off):
             return [f"None, {AS_ASKED}."]
+        if evals.aside is not None and evals.aside.groups:
+            return ["None: this holdout has too few rows for those of your earlier run."]
         most = look.dataset.n_test if look.numbers else max(look.held.values(), default=0)
         if most < 2 * FEWEST:
             same = "" if look.numbers else " with the same label"
@@ -918,11 +976,18 @@ def _groups(evals: Evals, look: Look) -> list[str]:
     elif one:
         so = "It decides nothing until you give it a bar."
     out = [f"The base does worst on {'this one' if one else 'these'}. {so}"]
+    spots = [spot for group in evals.groups if (spot := look.spot(group.on)) is not None]
+    said = [
+        (_near(spot.here), _near(spot.elsewhere))
+        if look.numbers
+        else (f"{100 * spot.here:.0f}", f"{100 * spot.elsewhere:.0f}")
+        for spot in spots
+    ]
     wide = max(len(group.words) for group in evals.groups)
+    far = max((len(here) for here, _ in said), default=0)
     under = None
-    for number, group in enumerate(evals.groups, 1):
-        spot = look.spot(group.on)
-        assert spot is not None
+    # On a screen of 80 columns 68 are free, all of which the longest group of churn takes.
+    for number, (group, (here, elsewhere)) in enumerate(zip(evals.groups, said, strict=True), 1):
         if group.label != under:
             under = group.label
             out.append(
@@ -930,11 +995,8 @@ def _groups(evals: Evals, look: Look) -> list[str]:
                 if look.numbers
                 else f"of 100 with {look.target} = {under} it gets wrong"
             )
-        here, elsewhere = f"{100 * spot.here:.0f}", f"{100 * spot.elsewhere:.0f}"
-        if look.numbers:
-            here, elsewhere = _near(spot.here), _near(spot.elsewhere)
         bar = "  has a bar" if group.on in barred else ""
-        out.append(f"  {number}  {group.words:{wide}}  {here:>3}  (elsewhere {elsewhere}){bar}")
+        out.append(f"  {number}  {group.words:{wide}}  {here:>{far}} (elsewhere {elsewhere}){bar}")
     return out
 
 
@@ -945,8 +1007,10 @@ def _left_out(aside: Evals, look: Look) -> list[str]:
     what = {group.on: f"The group {group.who(look.target)}" for group in aside.groups}
     what |= {bar.on: f"The bar on {bar.who(look.target)}" for bar in aside.bars}
     for on, words in what.items():
-        few = f"this holdout has {look.records(on):,} such rows and {FEWEST} are needed"
-        out.append(f"{words}: {look.trouble or few}.")
+        why = f"this holdout has {look.records(on):,} such rows and {FEWEST} are needed"
+        if on[0] and look.trouble and look.first is None:
+            why = f"the base could not be asked about them ({look.trouble})"
+        out.append(f"{words}: {why}.")
     return [*out, "Kept for your next run on these training rows."]
 
 
@@ -963,24 +1027,26 @@ _LEAST = re.compile(
 )
 _DROP = re.compile(r"drop\s+(?P<who>group\s+\d+)", re.I)
 _DROP_BAR = re.compile(r"drop\s+the\s+bar\s+on\s+(?P<who>.+)", re.I)
+_THEN = re.compile(r",\s*then\s+(?=drop\s+the\s+bar\s+on\s)", re.I)
 _DROP_BARS = {"drop all bars", "drop the bars", "drop bars", "drop the bar"}
 _SCORE = re.compile(
     r"(?:(?P<use>use)\s+|(?:the\s+)?main(?:\s+score)?(?:\s+is\s+|\s*[:=]\s*)"
     r"|(?:score|judge)\s+by\s+)(?P<score>.+)",
     re.I,
 )
+_FLAG = re.compile(r"--metric(?:\s*=\s*|\s+)(?P<score>.+)")
 
 
-def _one_line(said: str) -> str:
-    """The words with single spaces. A flag a refusal offers reads as the line it stands for."""
-    text = " ".join(said.split())
-    if text.startswith("--metric"):
-        try:
-            _, metric = shlex.split(text)
-        except ValueError:
-            return text
-        return f"main is {metric}"
-    return text
+def _readings(said: str) -> Iterator[str]:
+    """The words as they were typed, with single spaces, and without the full stop at their
+    end, in this order: a label can hold any of it. A flag reads as the line it stands for."""
+    one_line = " ".join(said.split())
+    for text in dict.fromkeys((said.strip(), one_line, one_line.strip(" .!"))):
+        if (flag := _FLAG.fullmatch(text)) is not None:
+            with contextlib.suppress(ValueError):
+                yield f"main is {' '.join(shlex.split(flag['score']))}"
+        else:
+            yield text
 
 
 def read_reply(
@@ -989,9 +1055,8 @@ def read_reply(
     """True to start, False to stop, the evals as changed, a line to say back, or None for
     words code cannot read. The numbers are those of the screen the person saw. ``fresh``:
     what code wrote, for a start over."""
-    raw = _one_line(said)
-    # A label can end in a full stop, so the words are read as they are first.
-    for typed in dict.fromkeys((raw, raw.strip(" .!"))):
+    refused = None
+    for typed in _readings(said):
         text = typed.lower()
         if text in _YES:
             return True
@@ -999,16 +1064,16 @@ def read_reply(
             return False
         if text == "start over" and fresh is not None:
             return fresh
-        if (new := _SCORE.fullmatch(typed)) is not None:
-            metric = new["score"].strip("\"' ")
-            if not new["use"] or split_name(metric)[0] in REGISTRY:
-                try:
-                    return _with_main(evals, *main_score(metric, look), look)
-                except ValueError as exc:
-                    return f"That cannot be the main score: {exc}"
-        if (answer := _change(typed, evals, look)) is not None:
+        answer = _change(typed, evals, look)
+        if answer is None and (metric := _main_named(typed, look)) is not None:
+            try:
+                answer = _with_main(evals, *main_score(metric, look), look)
+            except ValueError as exc:
+                answer = f"That cannot be the main score: {exc}"
+        if isinstance(answer, Evals):
             return answer
-    return None
+        refused = answer or refused
+    return refused
 
 
 def can_read(evals: Evals, look: Look) -> str:
@@ -1055,30 +1120,31 @@ def example(
 
 def _change(typed: str, evals: Evals, look: Look) -> Evals | str | None:
     """The evals with one bar or group changed, or a line that says why not."""
+    if len(each := _THEN.split(typed)) > 1 and all(map(_DROP_BAR.fullmatch, each)):
+        now: Evals | str | None = evals
+        for part in each:
+            now = _change(part, now, look) if isinstance(now, Evals) else now
+        return now
     if typed.lower() in _DROP_BARS:
         if typed.lower() == "drop the bar" and len(evals.bars) > 1:
-            each = ", ".join(f"drop the bar on {evals.named(b, look.target)}" for b in evals.bars)
-            return f"There are {len(evals.bars)} bars. Type one of these: {each}, drop all bars"
-        aside = None if evals.aside is None else replace(evals.aside, bars=())
-        return replace(evals, bars=(), by="you", aside=aside)
+            on_each = [f"drop the bar on {evals.named(b, look.target)}" for b in evals.bars]
+            say = ", ".join((*on_each, "drop all bars"))
+            return f"There are {len(evals.bars)} bars. Type one of these: {say}"
+        return _without(evals, lambda bar: True, ("", ""))
     if (off := _DROP_BAR.fullmatch(typed)) is not None:
         on = _whom(off["who"], evals, look)
         if not isinstance(on, tuple):
             return on
-        left = tuple(bar for bar in evals.bars if bar.on != on)
-        if left == evals.bars:
+        aside = () if evals.aside is None else evals.aside.bars
+        if all(bar.on != on for bar in (*evals.bars, *aside)):
             return "There is no bar on it."
-        return replace(evals, bars=left, by="you")
+        return _without(evals, lambda bar: bar.on == on, None if on[0] else on)
     if (gone := _DROP.fullmatch(typed)) is not None:
         on = _whom(gone["who"], evals, look)
         if not isinstance(on, tuple):
             return on
-        return replace(
-            evals,
-            groups=tuple(group for group in evals.groups if group.on != on),
-            bars=tuple(bar for bar in evals.bars if bar.on != on),
-            by="you",
-        )
+        watched = tuple(group for group in evals.groups if group.on != on)
+        return replace(_without(evals, lambda bar: bar.on == on, on), groups=watched)
     floor = None
     if (asked := _LEAST.fullmatch(typed)) is not None:
         part, whole = float(asked["part"]), float(asked["whole"] or 100)
@@ -1091,9 +1157,23 @@ def _change(typed: str, evals: Evals, look: Look) -> Evals | str | None:
     return _with_bar(on, floor, evals, look) if isinstance(on, tuple) else on
 
 
+def _without(evals: Evals, gone: Callable[[Bar], bool], off: On | None) -> Evals:
+    """The evals without these bars, those kept for the next run among them. ``off``: what
+    code does not put back."""
+
+    def left(bars: tuple[Bar, ...]) -> tuple[Bar, ...]:
+        return tuple(bar for bar in bars if not gone(bar))
+
+    aside = evals.aside and _some(replace(evals.aside, bars=left(evals.aside.bars)))
+    taken = evals.off if off is None or off in evals.off else (*evals.off, off)
+    return replace(evals, bars=left(evals.bars), by="you", aside=aside, off=taken)
+
+
 def _with_bar(on: On, floor: float | None, evals: Evals, look: Look) -> Evals | str:
     rule, label = on
     who = f"group {evals.number(on)}" if rule else f"{look.target} = {label}"
+    if label and label not in look.shares.index:
+        return f"No training row has {who}, so no try can learn it."
     if floor is not None and not label:
         return f"That is for labels. For a number, type: {who} must not get worse"
     records = look.records(on)
@@ -1108,34 +1188,78 @@ def _with_bar(on: On, floor: float | None, evals: Evals, look: Look) -> Evals | 
         )
     words = next((group.words for group in evals.groups if group.on == on), "")
     bar = Bar(label, rule, floor, by="you", words=words)
-    return replace(evals, bars=(*(b for b in evals.bars if b.on != on), bar), by="you")
+    bars = (*(b for b in evals.bars if b.on != on), bar)
+    return replace(evals, bars=bars, by="you", off=tuple(x for x in evals.off if x != on))
 
 
 def _with_main(evals: Evals, main: str, why: str, look: Look) -> Evals:
-    """Another main score, with the bar code sets beside that one, unless the person took
-    code's own bar off before."""
-    yours = tuple(bar for bar in evals.bars if bar.by == "you")
-    dropped = bool(_own_bars(evals.main, look)) and len(yours) == len(evals.bars)
+    """Another main score, with the bar code sets beside that one."""
+
+    def typed(bars: tuple[Bar, ...]) -> tuple[Bar, ...]:
+        return tuple(bar for bar in bars if bar.by == "you")
+
+    yours = typed(evals.bars)
     theirs = {bar.on for bar in yours}
-    code = () if dropped else tuple(b for b in _own_bars(main, look) if b.on not in theirs)
-    aside = None if evals.aside is None else replace(evals.aside, main="")
-    return replace(evals, main=main, bars=(*code, *yours), by="you", why=why, aside=aside)
+    code = (bar for bar in _own_bars(main, look, evals.off) if bar.on not in theirs)
+    aside = evals.aside and _some(
+        replace(evals.aside, main="", why="", bars=typed(evals.aside.bars))
+    )
+    return replace(
+        evals, main=main, bars=(*code, *yours), by="you", why=why, aside=aside, main_by="you"
+    )
+
+
+def _main_named(typed: str, look: Look) -> str | None:
+    """The main score a line asks for, None where it asks for none."""
+    new = _SCORE.fullmatch(typed)
+    # A column can be called main, and "main = no must not get worse" asks for a bar.
+    if new is None or _HOLD.fullmatch(typed) is not None:
+        return None
+    metric = _score_named(new["score"], look)
+    return metric if not new["use"] or split_name(metric)[0] in REGISTRY else None
+
+
+def _score_named(said: str, look: Look) -> str:
+    """The score these words name, as its name is written. A person can type F1, or f1 of
+    Churn = 1 as the screen has it, or put the name or the label in quote marks."""
+    bare = said.strip("\"' ")
+    for words in (said.strip(), bare):
+        name, *about = re.split(r"\s+of\s+", words, maxsplit=1, flags=re.I)
+        if (name := name.lower()) not in REGISTRY:
+            continue
+        for label in (form for typed in about for form in (typed, typed.strip("\"' "))):
+            known = _label_named(f"{look.target} = {label}", look) or _label_named(label, look)
+            if known is not None:
+                return f"{name} of {known}"
+        return " of ".join((name, *about))
+    return bare
 
 
 def _whom(said: str, evals: Evals, look: Look) -> On | str | None:
-    """The watched group of that number, or every record of a label written as the screen
-    writes it. A line back for a group that is not there."""
+    """The watched group of that number, or every record of a label. A line back for a group
+    that is not there."""
     if (group := _GROUP.fullmatch(said.strip())) is not None:
         number, many = int(group[1]), len(evals.groups)
         if 1 <= number <= many:
             return evals.groups[number - 1].on
         there = f", only {'1' if many == 1 else f'1 to {many}'}" if many else ""
         return f"There is no group {number} on this screen{there}."
+    label = _label_named(said, look)
+    return None if label is None else ("", label)
+
+
+def _label_named(said: str, look: Look) -> str | None:
+    """The label these words name as the screen writes it, "Churn = 1". Other spaces and then
+    other capitals are read too, where only one label comes that near."""
+
+    def one_line(words: str) -> str:
+        return " ".join(words.split())
 
     def loose(words: str) -> str:
-        return re.sub(r"\s*=\s*", "=", " ".join(words.split())).lower()
+        return re.sub(r"\s*=\s*", "=", one_line(words)).lower()
 
-    screen = {label: " ".join(f"{look.target} = {label}".split()) for label in look.labels}
-    exact = [label for label, words in screen.items() if words == said.strip()]
-    near = exact or [label for label, words in screen.items() if loose(words) == loose(said)]
-    return ("", near[0]) if len(near) == 1 else None
+    for form in (str.strip, one_line, loose):
+        same = [x for x in look.labels if form(f"{look.target} = {x}") == form(said)]
+        if same:
+            return same[0] if len(same) == 1 else None
+    return None

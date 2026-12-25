@@ -280,6 +280,8 @@ def check_label(
     0 for all of them. ``table``: a model fitted on columns, which can answer a label the
     holdout has no row of. ``prompt``: a run that compares labels as text, where 5 sorts
     after 10."""
+    if table and metric is not None and (beyond := _beyond(metric, dataset, average)):
+        raise ValueError(f"{metric} cannot score {beyond}")
     if dataset.task != "classification":
         return
     metric = metric or default_setup(dataset).metric
@@ -382,17 +384,29 @@ def offered_for_images(dataset: TabularDataset) -> list[str]:
     return sorted(names)
 
 
+def _beyond(metric: str, dataset: TabularDataset, average: str | None) -> str:
+    """The labels no answer at all can get this score on, or "" where one can."""
+    if dataset.task == "regression":
+        low = _lowest_label(dataset)
+        inside = _LABEL_RANGE.get(metric)
+        out = low is not None and inside is not None and not inside(low)
+        return f"labels as low as {low:g}" if out else ""
+    many = len(_classes(dataset.train_target))
+    # By the name it will be scored under: past two classes jaccard is jaccard_macro.
+    name = split_name(full_name(metric, dataset.test_target, average))[0]
+    if split_name(metric)[1] is not None or name in _scores_classes(many <= 2):
+        return ""
+    return f"a {many}-class label"
+
+
 def refuse_labels(
     dataset: TabularDataset, *, metric: str | None, average: str | None
 ) -> str | None:
     """Why these labels cannot be scored as asked, or None. Every check is on the labels
     themselves, so it answers before an image is copied or a model is built."""
     if dataset.task == "regression":
-        low = _lowest_label(dataset)
-        inside = _LABEL_RANGE.get(metric or "")
-        if low is None or inside is None or inside(low):
-            return None
-        return f"--metric {metric} cannot score labels as low as {low:g}"
+        beyond = _beyond(metric or "", dataset, average)
+        return f"--metric {metric} cannot score {beyond}" if beyond else None
     train, holdout = _classes(dataset.train_target), _classes(dataset.test_target)
     if len(holdout) <= 2 < len(train):
         return (
@@ -405,14 +419,10 @@ def refuse_labels(
         return f"--average: {exc}"
     if metric is None:
         return None
-    # By the name it will be scored under: past two classes jaccard is jaccard_macro.
-    name = split_name(full_name(metric, dataset.test_target, average))[0]
-    if split_name(metric)[1] is None and name not in _scores_classes(len(train) <= 2):
-        return (
-            f"--metric {metric} cannot score a {len(train)}-class label; choose one of "
-            + ", ".join(offered_for_images(dataset))
-        )
-    if name in PROBA_METRICS and train != holdout:
+    if beyond := _beyond(metric, dataset, average):
+        offered = ", ".join(offered_for_images(dataset))
+        return f"--metric {metric} cannot score {beyond}; choose one of {offered}"
+    if split_name(metric)[0] in PROBA_METRICS and train != holdout:
         apart = (
             f"the holdout has no image of {len(train - holdout)} training class(es)"
             if train - holdout

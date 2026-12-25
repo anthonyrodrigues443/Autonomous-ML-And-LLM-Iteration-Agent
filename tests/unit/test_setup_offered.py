@@ -123,6 +123,32 @@ def test_an_explicit_number_metric_is_refused_only_where_scikit_learn_refuses_it
     assert setup.refuse_labels(below, metric="rmse", average=None) is None
 
 
+@pytest.mark.parametrize(
+    ("train", "metric", "beyond"),
+    [
+        (["a", "b"] * 9, "f1_samples", "a 2-class label"),
+        (["a", "b", "c"] * 9, "brier", "a 3-class label"),
+        ([0.0, 10.0, 20.0] * 9, "mean_gamma_deviance", "labels as low as 0"),
+        ([-2.0, 10.0, 20.0] * 9, "mean_squared_log_error", "labels as low as -2"),
+        (["a", "b"] * 9, "brier", None),
+        (["a", "b", "c"] * 9, "jaccard", None),
+        (["a", "b", "c"] * 9, "jaccard of b", None),
+        ([0.0, 10.0, 20.0] * 9, "mean_poisson_deviance", None),
+    ],
+)
+def test_a_table_too_is_refused_a_score_no_answer_can_get(
+    train: list[Any], metric: str, beyond: str | None
+) -> None:
+    """Its run would end at the base, with no try made."""
+    task = "classification" if isinstance(train[0], str) else "regression"
+    data = _data(train, train, task=task)
+    if beyond is None:
+        setup.check_label(metric, data, table=True)
+        return
+    with pytest.raises(ValueError, match=f"^{metric} cannot score {beyond}$"):
+        setup.check_label(metric, data, table=True)
+
+
 def test_only_an_image_run_chooses_its_metric_with_no_papers() -> None:
     """A failed search must not decide how an image run is measured; a table or prompt
     run keeps main's deterministic default rather than taking an ungrounded pick."""

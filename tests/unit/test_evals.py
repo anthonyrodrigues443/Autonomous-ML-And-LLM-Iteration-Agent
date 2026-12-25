@@ -224,20 +224,33 @@ LOWEST = "The lowest wins."
         (
             {"no": 700, "yes": 300},
             ENOUGH | {"yes": 29},
-            "f1_macro, the average of f1 over both labels, because y = yes has only 29 holdout"
-            " rows, so its own f1 would move by luck.",
+            "f1_macro, the average of f1 over both labels, because y = yes has too few holdout"
+            " rows for an f1 of its own.",
         ),
         (
             {"no": 700, "yes": 300},
             {"no": 70, "other": 30},
-            "f1_macro, the average of f1 over both labels, because y = yes has no holdout row, so"
-            " it has no f1 of its own.",
+            "f1_macro, the average of f1 over both labels, because y = yes has too few holdout"
+            " rows for an f1 of its own.",
         ),
         (
             {"a": 500, "b": 300, "c": 200},
             FOUR,
             "f1_macro, the average of f1 over the labels, so a rare label counts as much as a"
             " common one.",
+        ),
+        # With a out, c holds .19 of the .40 left, which is no rare share of two labels.
+        (
+            {"a": 600, "b": 210, "c": 190},
+            {"a": 29, "b": 60, "c": 60},
+            "f1_macro, the average of f1 over the labels, so a rare label counts as much as a"
+            " common one.",
+        ),
+        (
+            {"a": 500, "b": 400, "c": 100},
+            {"a": 29, "b": 60, "c": 60},
+            "f1 of y = c, because that label is rare: a try that finds none of them is still"
+            " right 50 of 100 times.",
         ),
         (
             dict.fromkeys("abcd", 250),
@@ -445,6 +458,8 @@ UNEVEN = {"a": 500, "b": 200, "c": 180, "d": 120}
         ({"a": 263, "b": 262, "c": 262, "d": 213}, FOUR, None, None),
         (UNEVEN, FOUR, None, "d"),
         (UNEVEN, FOUR | {"d": 29}, None, "c"),
+        ({"a": 600, "b": 200, "c": 200}, FOUR | {"b": 29}, None, "c"),
+        ({"a": 600, "b": 210, "c": 190}, FOUR | {"a": 29}, None, "c"),
         (NUMBERS, NUMBERS, None, None),
         (*RARE, "f1", "yes"),
         (*RARE, "f1 of no", "yes"),
@@ -553,11 +568,11 @@ def test_the_screen_of_churn() -> None:
             [
                 "The base does worst on these. They decide nothing until you give one a bar.",
                 "of 100 with Churn = 1 it gets wrong",
-                "  1  Contract is One year or Two year               99  (elsewhere 41)",
-                "  2  OnlineSecurity is No internet service or Yes   82  (elsewhere 38)",
-                "  3  tenure over 10                                 66  (elsewhere 30)",
+                "  1  Contract is One year or Two year              99 (elsewhere 41)",
+                "  2  OnlineSecurity is No internet service or Yes  82 (elsewhere 38)",
+                "  3  tenure over 10                                66 (elsewhere 30)",
                 "of 100 with Churn = 0 it gets wrong",
-                "  4  Contract is Month-to-month                     24  (elsewhere 1)",
+                "  4  Contract is Month-to-month                    24 (elsewhere 1)",
             ],
         ),
     ]
@@ -749,10 +764,10 @@ def test_the_groups_stand_under_their_label() -> None:
     head, *rows = [
         "The base does worst on these. They decide nothing until you give one a bar.",
         "of 100 with y = yes it gets wrong",
-        "  1  a over 50     87  (elsewhere 40)",
-        "  2  a at most 9  100  (elsewhere 43)",
+        "  1  a over 50     87 (elsewhere 40)",
+        "  2  a at most 9  100 (elsewhere 43)",
         "of 100 with y = no it gets wrong",
-        "  3  a under 30    24  (elsewhere 1)",
+        "  3  a under 30    24 (elsewhere 1)",
     ]
     assert _screen(evals.by_code(seen), seen)["groups"] == [head, *rows]
     held = _typed(seen, None, "group 3 must not get worse")
@@ -806,15 +821,32 @@ def test_a_base_that_cannot_be_asked_says_what_stopped_it() -> None:
     assert len(line) > len(said)
 
 
-def test_a_study_that_fails_leaves_the_rest_of_the_screen(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_study_that_fails_is_said_and_leaves_the_rest_of_the_screen(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     def broken(dataset: Any) -> None:
         raise ValueError("no study")
 
     whole = evals.lines(evals.by_code(look()), look())
     monkeypatch.setattr(evals.profile, "study", broken)
     seen = evals.look_at(look().dataset)
+    failed = ("your data", ["No summary of it could be made: ValueError: no study"])
     assert whole[0][0] == "your data"
-    assert evals.lines(evals.by_code(seen), seen) == whole[1:]
+    assert evals.lines(evals.by_code(seen), seen) == [failed, *whole[1:]]
+
+
+def test_a_search_for_groups_that_fails_keeps_what_the_base_said(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def broken(*args: Any) -> None:
+        raise ValueError("no search")
+
+    monkeypatch.setattr(evals.weak_spots, "find", broken)
+    seen = evals.look_at(look().dataset)
+    screen, whole = (_screen(evals.by_code(each), each) for each in (seen, look()))
+    failed = ["None could be found, because the search failed: ValueError: no search"]
+    assert screen == whole | {"groups": failed}
+    assert seen.finds(("", "yes")) == look().finds(("", "yes")) is not None
 
 
 # ─── holding a try to a bar ──────────────────────────────────────────────────
@@ -1028,7 +1060,7 @@ def test_a_bar_on_a_number(unit: float, off: str, usual: str) -> None:
     seen = _weak(seen, (YEAR, "", "plan is year", 259 * unit, 216 * unit))
     held = replace(evals.by_code(seen), bars=(OFF_IN_YEAR,))
     assert _screen(held, seen)["groups"][-1] == (
-        f"  1  plan is year  {off}  (elsewhere {usual})  has a bar"
+        f"  1  plan is year  {off} (elsewhere {usual})  has a bar"
     )
 
     year, truth = np.flatnonzero(_in_year(seen)), seen.dataset.test_target.to_numpy()
@@ -1196,7 +1228,8 @@ def test_the_evals_are_written_and_read_back_whole(tmp_path: Path) -> None:
         evals.Bar('a "café" = 1', by="you"),
     )
     watched = (evals.Group(YEAR, "yes", "plan is year"), evals.Group("x > 3", "no", "x over 3"))
-    whole = evals.Evals("f1 of yes", bars, watched, "you", "as you asked")
+    off = ((YEAR, "no"), ("", "yes"), ("", ""))
+    whole = evals.Evals("f1 of yes", bars, watched, "you", "as you asked", main_by="you", off=off)
     path = whole.write(tmp_path)
     assert path == tmp_path / "evals.json"
     text = path.read_text("utf-8")
@@ -1204,10 +1237,11 @@ def test_the_evals_are_written_and_read_back_whole(tmp_path: Path) -> None:
     assert evals.Evals.read(json.loads(text)) == whole
 
     left = evals.Evals(whole.main, bars[1:], watched[1:], why=whole.why)
-    part = evals.Evals("f1_macro", bars[:1], watched[:1], "you", "because", left)
+    part = evals.Evals("f1_macro", bars[:1], watched[:1], "you", "because", left, off=off)
     assert evals.Evals.read(json.loads(json.dumps(part.kept()))) == whole
     same_main = replace(part, aside=replace(left, main="", why=""))
-    assert evals.Evals.read(same_main.kept()) == replace(whole, main="f1_macro", why="because")
+    codes = replace(whole, main="f1_macro", why="because", main_by="code")
+    assert evals.Evals.read(same_main.kept()) == codes
 
 
 def test_the_kept_evals_hold_no_holdout_count() -> None:
