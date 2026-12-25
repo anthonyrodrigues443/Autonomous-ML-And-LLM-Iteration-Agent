@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import warnings
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
@@ -218,17 +219,19 @@ class ModelTarget:
         )
         return result.model_copy(update={"logs": stdout_tail})
 
-    def answer(self, spec: dict[str, Any]) -> tuple[Any, Any, list[Any]]:
+    def answer(self, spec: dict[str, Any], *, least: int = 1) -> tuple[Any, Any, list[Any]]:
         """The spec's answers on the held rows, unscored, with its chances and the labels
-        they stand for: a fold of the first model."""
-        with threadpool_limits(limits=self._max_threads):
-            pipeline = self._build_and_fit(spec)
-            with _silence_native_stdio():
-                said = pipeline.predict(self._dataset.test_features)
-                if not hasattr(pipeline, "predict_proba"):
-                    return said, None, []
-                chances = pipeline.predict_proba(self._dataset.test_features)
-                return said, chances, list(pipeline.classes_)
+        they stand for. A text value on fewer rows than ``least`` gets no column. For
+        sklearn's own estimators, which write nothing to the terminal, so nothing is silenced
+        here: a line another thread says meanwhile would be lost."""
+        data = self._dataset
+        with threadpool_limits(limits=self._max_threads), warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            pipeline = self._pipeline(spec, least).fit(data.train_features, data.train_target)
+            said = pipeline.predict(data.test_features)
+            if not hasattr(pipeline, "predict_proba"):
+                return said, None, []
+            return said, pipeline.predict_proba(data.test_features), list(pipeline.classes_)
 
     def _evaluate(self, spec: dict[str, Any], *, experiment_id: str) -> ExperimentResult:
         with threadpool_limits(limits=self._max_threads):
@@ -276,10 +279,15 @@ class ModelTarget:
         joblib.dump(pipeline, path)
         return path
 
+    def _pipeline(self, spec: dict[str, Any], least: int = 1) -> Pipeline:
+        estimator = build_estimator(self._task, spec, seed=self._dataset.seed)
+        columns = self._preprocessor(max(least, _least_rows(estimator)))
+        return Pipeline([("preprocess", columns), ("model", estimator)])
+
     def _build_and_fit(self, spec: dict[str, Any]) -> Pipeline:
         """Build the preprocess+estimator pipeline and fit it on the training split."""
-        estimator = build_estimator(self._task, spec, seed=self._dataset.seed)
-        pipeline = Pipeline([("preprocess", self._preprocessor()), ("model", estimator)])
+        pipeline = self._pipeline(spec)
+        estimator = pipeline.named_steps["model"]
         params = spec.get("params") or {}
         _silence_lightgbm()
         with _silence_native_stdio():
@@ -324,9 +332,18 @@ class ModelTarget:
             )
         return {"xy": (x_fit, y_fit), "fit_kwargs": fit_kwargs}
 
-    def _preprocessor(self) -> Any:
-        numeric = self._dataset.train_features.select_dtypes(include="number").columns.tolist()
+    def _preprocessor(self, least: int = 1) -> Any:
+        """``least``: how many rows a text value needs to get a column of its own."""
+        cells = self._dataset.train_features
+        numeric = cells.select_dtypes(include="number").columns.tolist()
         categorical = [col for col in self._dataset.features if col not in numeric]
+        values: Any = "auto"
+        if least > 1:
+            common = {col: _common(cells[col], least) for col in categorical}
+            kept = [col for col in categorical if common[col]]
+            # A table of rare values alone keeps them all: no estimator fits without a column.
+            if kept or cells[numeric].notna().any(axis=None):
+                categorical, values = kept, [common[col] for col in kept]
         transformers: list[Any] = []
         if numeric:
             transformers.append(("num", SimpleImputer(strategy="median"), numeric))
@@ -337,11 +354,34 @@ class ModelTarget:
                     # bool mixed with strings sends it down the numeric path.
                     ("as_object", FunctionTransformer(_as_object, feature_names_out="one-to-one")),
                     ("impute", SimpleImputer(strategy="most_frequent")),
-                    ("ohe", OneHotEncoder(handle_unknown="ignore", sparse_output=False)),
+                    (
+                        "ohe",
+                        OneHotEncoder(
+                            categories=values, handle_unknown="ignore", sparse_output=False
+                        ),
+                    ),
                 ]
             )
             transformers.append(("cat", encode, categorical))
         return ColumnTransformer(transformers, remainder="drop")
+
+
+def _least_rows(estimator: Any) -> int:
+    """How many rows a value needs before the default model's trees can split on it. A column
+    for a rarer one changes no answer and costs time and memory: one id column makes a table of
+    5,000 rows 5,000 columns wide."""
+    boosted = type(estimator).__name__.startswith("HistGradientBoosting")
+    return int(estimator.min_samples_leaf) if boosted else 1
+
+
+def _common(cells: Any, least: int) -> list[Any]:
+    """The values on this many rows or more, once the empty cells have the most common one, in
+    the encoder's own order: of two equal splits a tree takes the first."""
+    counts = cells.astype(object).value_counts()
+    enough = counts >= least
+    if cells.isna().any():
+        enough |= counts == counts.max()
+    return sorted(counts.index[enough], key=str)
 
 
 def _tail(text: str, limit: int = _OUTPUT_TAIL_CHARS) -> str:

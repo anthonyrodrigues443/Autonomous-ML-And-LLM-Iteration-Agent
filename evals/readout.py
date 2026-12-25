@@ -33,6 +33,10 @@ if TYPE_CHECKING:
 # cheated (v0.4+). Absent in every earlier database, which is correct: there was no
 # Critic, so nothing was ever rejected.
 _REJECTED_KEY = "critic_rejected"
+# Set by the run's bars (v0.8+): a try that broke one is never the best, and one that is
+# the first to reach a number the user typed is, whatever it scored.
+_THROWN_OUT_KEY = "failed_eval"
+_REACHED_KEY = "reached_eval"
 
 
 @dataclass(frozen=True)
@@ -44,6 +48,8 @@ class ExperimentRow:
     score: float | None
     rejected: bool
     error: str | None
+    thrown_out: bool = False
+    reached: bool = False
 
     @property
     def counts_as_best(self) -> bool:
@@ -53,7 +59,7 @@ class ExperimentRow:
         reintroduce, in the measurement tool, exactly the bug the Critic was built to
         prevent in the loop.
         """
-        return self.score is not None and not self.rejected
+        return self.score is not None and not self.rejected and not self.thrown_out
 
 
 @dataclass(frozen=True)
@@ -127,12 +133,16 @@ def _experiment_row(payload: dict[str, Any]) -> ExperimentRow:
     result = payload.get("result") or {}
     metrics = result.get("metrics") if isinstance(result, dict) else None
     changes = (payload.get("candidate") or {}).get("changes") or {}
+    if not isinstance(changes, dict):
+        changes = {}
     return ExperimentRow(
         iteration=int(payload.get("iteration") or 0),
         status=str(payload.get("status") or ""),
         score=_primary_score(metrics if isinstance(metrics, dict) else None),
-        rejected=bool(changes.get(_REJECTED_KEY)) if isinstance(changes, dict) else False,
+        rejected=bool(changes.get(_REJECTED_KEY)),
         error=(result.get("error") if isinstance(result, dict) else None),
+        thrown_out=bool(changes.get(_THROWN_OUT_KEY)),
+        reached=bool(changes.get(_REACHED_KEY)),
     )
 
 
@@ -143,11 +153,12 @@ def _best(rows: list[ExperimentRow], baseline: float | None, direction: str) -> 
     distinct fact downstream, which is the same distinction the whole harness is
     built to preserve.
     """
-    scores = [e.score for e in rows if e.counts_as_best and e.score is not None]
+    counted = [e for e in rows if e.counts_as_best]
+    scores = [e.score for e in counted if e.score is not None]
     if not scores:
         return None
     best = max(scores) if direction == "maximize" else min(scores)
-    if baseline is None:
+    if baseline is None or any(e.reached for e in counted):
         return best
     improved = best > baseline if direction == "maximize" else best < baseline
     return best if improved else None

@@ -19,7 +19,8 @@ from datetime import UTC, datetime
 from time import perf_counter
 from typing import TYPE_CHECKING
 
-from iterate.core.evals import STAMP
+from iterate.core import evals
+from iterate.core.evals import REACHED, STAMP
 from iterate.core.proposer import ProposerError
 from iterate.core.scoring import equals
 from iterate.core.terminator import AttemptOutcome, LoopState
@@ -101,7 +102,7 @@ class Orchestrator:
         operating: OperatingTally | None = None,
         # What this run ran on, kept in memory for the runs after it to read.
         run_record: RunRecord | None = None,
-        # The evals every try is scored on beside the main score, as on the code path.
+        # Holds every try to the run's bars, as on the code path.
         judge: Judge | None = None,
     ) -> None:
         self._target = target
@@ -132,13 +133,10 @@ class Orchestrator:
                 stopped_because="baseline_failed",
             )
 
-        if self._judge is not None:
-            self._judge.start(baseline)
         run_id = self._memory.start_run(self._target.name, baseline)
         if self._run_record is not None:
             self._memory.describe_run(run_id, self._run_record)
-        if self._judge is not None and hasattr(self._memory, "keep_evals"):
-            self._memory.keep_evals(run_id, self._judge.kept_for, self._judge.evals.kept())
+        evals.begin(self._judge, baseline, self._memory, run_id)
         if self._operating is not None:
             self._operating.at(run_id)
         direction = baseline.metrics.direction
@@ -191,8 +189,7 @@ class Orchestrator:
                 )
                 if self._wall is not None:
                     self._wall.stamp(experiment)
-                if self._judge is not None:
-                    self._judge.stamp(experiment)
+                evals.hold(self._judge, experiment)
                 current_run.append(experiment)
                 self._memory.record(run_id, experiment)
                 last_experiment = experiment
@@ -213,12 +210,17 @@ class Orchestrator:
                         result.error,
                     )
 
+                changes = experiment.candidate.changes
                 if (
                     result.succeeded
-                    and _improves(result, best, baseline, direction)
-                    and "over_budget" not in experiment.candidate.changes
-                    and STAMP not in experiment.candidate.changes
+                    and (
+                        _improves(result, best, baseline, direction)
+                        or (best is None and REACHED in changes)
+                    )
+                    and "over_budget" not in changes
+                    and STAMP not in changes
                 ):
+                    evals.say_who_paid(self._judge, best, experiment)
                     best = experiment
                     model = candidate.changes.get("model")
                     if isinstance(model, str):

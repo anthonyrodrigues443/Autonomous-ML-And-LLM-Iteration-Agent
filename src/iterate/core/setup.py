@@ -161,7 +161,7 @@ def is_free_text(dataset: TabularDataset) -> bool:
     return target_kind(dataset) == "free_text"
 
 
-def _to_pick(dataset: TabularDataset) -> list[str]:
+def to_pick(dataset: TabularDataset) -> list[str]:
     """The labels a message may offer, in the order they sort: both sides hold them, so
     they can be learned and scored."""
     if is_free_text(dataset):
@@ -181,7 +181,7 @@ def _sides_differ(dataset: TabularDataset) -> str:
     )
 
 
-def _to_type(metric: str) -> str:
+def to_type(metric: str) -> str:
     """The flag that picks this score, as a shell reads it back: between double quotes it
     changes a "$5" and stops at a quote."""
     return (
@@ -194,8 +194,8 @@ def check_average(average: str | None, dataset: TabularDataset) -> None:
     here = dataset.test_target.nunique()
     if average != "binary" or dataset.task != "classification" or here <= 2:
         return
-    both = _to_pick(dataset)
-    one = f", or score one label, as in {_to_type(f'f1 of {both[-1]}')}" if both else ""
+    both = to_pick(dataset)
+    one = f", or score one label, as in {to_type(f'f1 of {both[-1]}')}" if both else ""
     raise ValueError(f"binary needs two labels and the holdout holds {here}; leave it out{one}")
 
 
@@ -230,6 +230,42 @@ def with_label(metric: str, dataset: TabularDataset) -> str:
     return f"{name} of {label}"
 
 
+def check_labels(dataset: TabularDataset) -> None:
+    """A ValueError where a table can be learned or scored on no score at all: one side holds
+    one label only, or the holdout holds none that the training rows have."""
+    if dataset.task != "classification":
+        return
+    _refuse_one_holdout_label(dataset)
+    seen = _texts(dataset.train_target)
+    if len(seen) == 1:
+        raise ValueError(
+            f"every training row is {_only(dataset, seen)}, so there is nothing to learn; the "
+            "training rows need another label too"
+        )
+    if not is_free_text(dataset) and not seen & _texts(dataset.test_target):
+        raise ValueError(
+            "no training row has a label the holdout has, so nothing learned from them can be "
+            "scored"
+        )
+
+
+def _only(dataset: TabularDataset, one: set[str]) -> str:
+    return "of one label" if is_free_text(dataset) else repr(next(iter(one)))
+
+
+def _refuse_one_holdout_label(dataset: TabularDataset) -> None:
+    held = _texts(dataset.test_target)
+    if len(held) > 1:
+        return
+    so = (
+        "so no score can tell a good model from one that always says it; the holdout needs "
+        "rows of another label too"
+    )
+    if not held & _texts(dataset.train_target):
+        so = "which no training row has, so it cannot be learned"
+    raise ValueError(f"every holdout row is {_only(dataset, held)}, {so}")
+
+
 def check_label(
     metric: str | None,
     dataset: TabularDataset,
@@ -248,34 +284,28 @@ def check_label(
         return
     metric = metric or default_setup(dataset).metric
     name, picked = split_name(metric)
-    both = _to_pick(dataset)
+    both = to_pick(dataset)
     truth = dataset.test_target.astype(str) if prompt else dataset.test_target
     seen = _texts(dataset.train_target)
-    if table and truth.nunique() == 1 and (picked is None or picked in _texts(truth)):
-        (only,) = _texts(truth)
-        held = "of one label" if is_free_text(dataset) else repr(only)
-        so = (
-            "so no score can tell a good model from one that always says it; the holdout needs "
-            "rows of another label too"
-        )
-        if only not in seen:
-            so = "which no training row has, so it cannot be learned"
-        raise ValueError(f"every holdout row is {held}, {so}")
-    if table and picked is None and truth.nunique() <= 2 < len(seen):
-        one = f", or score one label, as in {_to_type(f'f1 of {both[-1]}')}" if both else ""
+    if table and (picked is None or picked in _texts(truth)):
+        _refuse_one_holdout_label(dataset)
+    label = split_name(full_name(metric, truth, average, free_text=is_free_text(dataset)))[1]
+    # An average or a score about no label reads every answer, so it needs no third label.
+    as_two = label is not None or name in PROBA_METRICS
+    if table and picked is None and as_two and truth.nunique() <= 2 < len(seen):
+        one = f", or score one label, as in {to_type(f'f1 of {both[-1]}')}" if both else ""
         raise ValueError(
             f"the holdout holds {len(seen & _texts(truth))} of the {len(seen)} training labels, "
             f"so it would be scored as two; add holdout rows of the missing ones{one}"
         )
     if table and name in PROBA_METRICS and (why := _sides_differ(dataset)):
         raise ValueError(f"{name} {why}")
-    label = split_name(full_name(metric, truth, average, free_text=is_free_text(dataset)))[1]
     if label is None:
         return
     whose = pick = ""
     if picked is None:
         whose = f", the label {name} scores when none is picked"
-        pick = f". Pick one: {_to_type(f'{name} of {both[0]}')}" if both else ""
+        pick = f". Pick one: {to_type(f'{name} of {both[0]}')}" if both else ""
     if label not in seen:
         raise ValueError(f"no training rows hold {label!r}{whose}, so it cannot be learned{pick}")
     if label not in _texts(truth):
@@ -313,7 +343,7 @@ def whose_number(metric: str, dataset: TabularDataset, *, picked: bool, rows: in
         )
         if picked:
             return f"{line}, from --metric"
-        say = f". For the other label: {_to_type(f'{name} of {others[0]}')}" if others else ""
+        say = f". For the other label: {to_type(f'{name} of {others[0]}')}" if others else ""
         return f"{line}, the label that sorts last{say}"
     base, _, how = metric.rpartition("_")
     if base in ONE_LABEL and how in AVERAGES:
@@ -321,7 +351,7 @@ def whose_number(metric: str, dataset: TabularDataset, *, picked: bool, rows: in
         about = f"{n} label{'s' * (n != 1)}"
         if n < dataset.test_target.nunique():
             about += f" of the {len(labels):,} holdout rows the loop scores"
-        say = f". For one label: {_to_type(f'{base} of {others[-1]}')}" if others else ""
+        say = f". For one label: {to_type(f'{base} of {others[-1]}')}" if others else ""
         return f"{metric}: the {how} average over the {about}{say}"
     return ""
 
@@ -460,12 +490,15 @@ __all__ = [
     "RunSetup",
     "check_average",
     "check_label",
+    "check_labels",
     "default_setup",
     "is_free_text",
     "offered_for_images",
     "refuse_labels",
     "resolve",
     "target_task",
+    "to_pick",
+    "to_type",
     "validate",
     "whose_number",
     "with_label",

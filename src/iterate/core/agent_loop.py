@@ -23,10 +23,11 @@ from time import perf_counter
 from typing import TYPE_CHECKING, Any
 
 from iterate.adapters.compute.local import run_in_process
+from iterate.core import evals
 from iterate.core import vision_levers as vl
 from iterate.core.critic import stamp as stamp_verdict
 from iterate.core.critic import was_rejected
-from iterate.core.evals import STAMP
+from iterate.core.evals import REACHED, STAMP
 from iterate.core.orchestrator import RunResult
 from iterate.core.researcher import credited
 from iterate.core.scoring import equals
@@ -200,8 +201,8 @@ def run_supervised(
     operating: OperatingTally | None = None,
     # What this run ran on, kept in memory for the runs after it to read.
     run_record: RunRecord | None = None,
-    # The evals every try is scored on beside the main score. One that lost an important
-    # score is stamped and can never become the best, whatever it scored.
+    # Holds every try to the run's bars. One that breaks a bar can never become the best,
+    # whatever it scored.
     judge: Judge | None = None,
 ) -> RunResult:
     """Run the Supervisor + Coder loop until the terminator, the user or the serving
@@ -232,13 +233,10 @@ def run_supervised(
         stopped_because = (tuning_stop() if tuning_stop else None) or "baseline_failed"
         return RunResult(baseline=baseline, history=[], best=None, stopped_because=stopped_because)
 
-    if judge is not None:
-        judge.start(baseline)
     run_id = memory.start_run(target.name, baseline)
     if run_record is not None:
         memory.describe_run(run_id, run_record)
-    if judge is not None and hasattr(memory, "keep_evals"):
-        memory.keep_evals(run_id, judge.kept_for, judge.evals.kept())
+    evals.begin(judge, baseline, memory, run_id)
     earlier = memory.earlier_runs(target.name, exclude=run_id)
     earlier_index = earlier_runs_index(earlier, run_record, target.name) if earlier else ""
     earlier_read = ""
@@ -270,6 +268,7 @@ def run_supervised(
             data_summary=data_summary,
             wall=wall,
             tuning=tuning_top_up,
+            judge=judge,
         )
 
         def _snapshot() -> RunResult:
@@ -526,7 +525,7 @@ def run_supervised(
                         if switcher is not None:
                             switcher.mark_session(experiment)
                         _hold_against_the_wall(experiment, wall, iteration, briefed_budget)
-                        _hold_against_the_evals(experiment, judge, iteration)
+                        evals.hold(judge, experiment)
                         if summarizer is not None:
                             experiment = _digest(summarizer, experiment, iteration)
                         experiment = _sanitize_unmeasured_digest(experiment, decision.brief)
@@ -557,9 +556,8 @@ def run_supervised(
                             on_experiment=on_experiment,
                             operating=operating,
                         )
-                        if judge is not None and best is experiment:
-                            for line in judge.who_paid(before, experiment):
-                                log.info("agent loop: %s", line)
+                        if best is experiment:
+                            evals.say_who_paid(judge, before, experiment)
             if switcher is not None and planned is None:
                 switcher.after_session(
                     last_experiment,
@@ -663,8 +661,9 @@ def _settle(
     ``cost_usd`` set to what the harness's calls in this iteration cost, recorded in
     memory (under ``filed_as`` where the run asked another pair's model), weighed against
     the best, said, and handed to the hook. ``won`` is a switch's own verdict; None weighs
-    a session: it beats the best, the Critic did not reject it, the wall did not stamp it
-    and it is no prompt fallback. Returns the best and the outcome."""
+    a session: it beats the best, or is the first to reach a number the user typed, the
+    Critic did not reject it, neither the wall nor a bar stopped it and it is no prompt
+    fallback. Returns the best and the outcome."""
     if operating is not None and experiment.result is not None:
         experiment.result = experiment.result.model_copy(
             update={"cost_usd": operating.usd(iteration)}
@@ -687,13 +686,17 @@ def _settle(
         )
     else:
         log.info("agent loop: iteration %d %r -> failed (%s)", iteration, title, result.error)
+    changes = experiment.candidate.changes
     if won is None:
         won = (
             result.succeeded
-            and _improves(result, best, baseline, baseline.metrics.direction, paired)
+            and (
+                _improves(result, best, baseline, baseline.metrics.direction, paired)
+                or (best is None and REACHED in changes)
+            )
             and not was_rejected(experiment)
-            and "over_budget" not in experiment.candidate.changes
-            and STAMP not in experiment.candidate.changes
+            and "over_budget" not in changes
+            and STAMP not in changes
             and not prompt_floor(experiment)
         )
     outcome: AttemptOutcome = "improved" if won else "no_improvement"
@@ -707,6 +710,7 @@ def _settle(
             metric=(result.metrics.primary if result.metrics is not None else None),
             error=result.error,
             is_best=(best is experiment),
+            thrown_out=STAMP in changes,
         )
     if on_experiment is not None:
         try:
@@ -795,7 +799,7 @@ def _stamped(
     judge: Judge | None = None,
 ) -> bool:
     _hold_against_the_wall(experiment, wall, iteration, budget)
-    _hold_against_the_evals(experiment, judge, iteration)
+    evals.hold(judge, experiment)
     changes = experiment.candidate.changes
     return "over_budget" in changes or STAMP in changes
 
@@ -809,6 +813,7 @@ def _make_interpreter(
     data_summary: str,
     wall: Wall | None = None,
     tuning: TuningTopUp | None = None,
+    judge: Judge | None = None,
 ) -> Callable[[list[str], bool], None]:
     """The plain-English message interpreter the controller calls at boundaries.
 
@@ -829,6 +834,12 @@ def _make_interpreter(
                 # Only the user moves the wall, and this is how: the new budget holds
                 # from the next brief on, and nothing already recorded is re-judged.
                 controller.reply(moved)
+                continue
+            if judge is not None and judge.for_the_pause(text):
+                controller.reply(
+                    "This does not change how tries are judged. Type it at the pause of the next "
+                    "run."
+                )
                 continue
             kind = "steer_now"
             if callable(route):
@@ -1090,20 +1101,6 @@ def _hold_against_the_wall(
             priced.host,
             money(budget) if budget is not None else "the wall's",
         )
-
-
-def _hold_against_the_evals(experiment: Experiment, judge: Judge | None, iteration: int) -> None:
-    """Score the finished experiment on the evals, and stamp one that lost an important
-    score. A judge that breaks stamps nothing: the main score still decides."""
-    if judge is None:
-        return
-    try:
-        why = judge.stamp(experiment)
-    except Exception:
-        log.warning("agent loop: iteration %d was not held against the evals", iteration, exc_info=True)
-        return
-    if why is not None:
-        log.info("agent loop: iteration %d is thrown out: it %s", iteration, why)
 
 
 def _sanitize_unmeasured_digest(experiment: Experiment, brief: str) -> Experiment:

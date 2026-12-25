@@ -687,7 +687,7 @@ class Switcher:
                     row.why = (
                         f"it serves over the serving budget there (about ${over:,.0f} a month)"
                         if over
-                        else f"it is {changes.get(STAMP)}"
+                        else f"it {changes.get(STAMP)}"
                     )
                 elif not _wins(sign * new, sign * bar, cheaper):
                     row.why = "it did not beat the best on the holdout, so no second pass"

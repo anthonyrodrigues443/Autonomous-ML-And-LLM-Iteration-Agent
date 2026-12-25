@@ -19,7 +19,7 @@ from pandas.api.types import is_bool_dtype, is_float_dtype, is_numeric_dtype
 from iterate.core.groups import Rule, Test, listed
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Sequence
+    from collections.abc import Sequence
 
     from iterate.adapters.data.tabular import TabularDataset
 
@@ -32,6 +32,8 @@ FOREST = {
     "model": "sklearn.ensemble.RandomForestClassifier",
     "params": {"n_estimators": 200, "min_samples_leaf": 3, "n_jobs": -1, "random_state": SEED},
 }
+# A text value on fewer rows gets no column of its own, as in the baseline.
+LEAST_ROWS = 20
 # First answers past this many rows times labels come from a sample of the training rows.
 MOST_CELLS = 600_000
 
@@ -117,7 +119,8 @@ def first_answers(dataset: TabularDataset) -> First:
             test_target=y.iloc[held],
         )
         target = ModelTarget(fold, metric="accuracy" if labels else "rmse")
-        answers, chances, seen = target.answer(FOREST if len(classes) > MOST_BOOSTED else {})
+        model = FOREST if len(classes) > MOST_BOOSTED else {}
+        answers, chances, seen = target.answer(model, least=LEAST_ROWS)
         said[held] = answers
         for column, label in enumerate(seen):
             odds[held, classes.index(label)] = chances[:, column]
@@ -441,10 +444,8 @@ def find(dataset: TabularDataset, first: First) -> list[Spot]:
     records of each label are looked at by themselves, so a group is a rule and one true
     label: leavers on a yearly contract and stayers on a monthly one are different groups."""
     frame = dataset.train_features.iloc[first.rows].reset_index(drop=True)
-    missed = first.missed()
     if first.odds is None:
-        level = pd.qcut(pd.Series(first.said), LEVELS, labels=False, duplicates="drop").to_numpy()
-        looks = [_Look(None, frame, _Marks(missed, level, True), dataset.test_features)]
+        looks = [_Look(None, frame, _marks(first), dataset.test_features)]
     else:
         truth = dataset.test_target.astype(str).to_numpy()
         looks = []
@@ -452,9 +453,9 @@ def find(dataset: TabularDataset, first: First) -> list[Spot]:
             rows = np.flatnonzero(first.truth == label)
             if len(rows) < 2 * FEWEST:
                 continue
-            marks = _Marks(missed[rows], np.zeros(len(rows), dtype=int), False)
             held = dataset.test_features[truth == label]
-            looks.append(_Look(label, frame.iloc[rows].reset_index(drop=True), marks, held))
+            its = frame.iloc[rows].reset_index(drop=True)
+            looks.append(_Look(label, its, _marks(first, rows), held))
     looks = [look for look in looks if look.groups]
     bar = _luck(looks)
     spots = []
@@ -478,6 +479,36 @@ def find(dataset: TabularDataset, first: First) -> list[Spot]:
             )
             spots.append((gap * (1 - 2 / max(clear, 2.01)), spot))
     return [spot for _, spot in sorted(spots, key=lambda pair: -pair[0])]
+
+
+def _marks(first: First, rows: np.ndarray | None = None) -> _Marks:
+    """The misses of a number on all rows, or of one label on its own ``rows``."""
+    missed = first.missed()
+    if rows is not None:
+        return _Marks(missed[rows], np.zeros(len(rows), dtype=int), False)
+    level = pd.qcut(pd.Series(first.said), LEVELS, labels=False, duplicates="drop").to_numpy()
+    return _Marks(missed, level, True)
+
+
+def measure(
+    dataset: TabularDataset, first: First, rule: Rule, label: str, words: str
+) -> Spot | None:
+    """One group by its rule, weighed as ``find`` weighs them; None where it holds none of the
+    training records looked at, or all of them."""
+    inside = rule.mask(dataset.train_features.iloc[first.rows])
+    held = rule.mask(dataset.test_features)
+    rows = None
+    if first.odds is not None:
+        rows = np.flatnonzero(first.truth == label)
+        inside = inside[rows]
+        held = held & (dataset.test_target.astype(str).to_numpy() == label)
+    if not inside.any() or inside.all():
+        return None
+    marks = _marks(first, rows)
+    got = marks.weigh(inside[None])
+    elsewhere = got.level[0] if marks.number else marks.missed[~inside].mean()
+    many, here, clear = int(inside.sum()), float(got.here[0]), float(got.clear[0])
+    return Spot(rule, label, words, many, int(held.sum()), here, float(elsewhere), clear)
 
 
 # ─── Why a group is weak ───────────────────────────────────────────────────
@@ -546,12 +577,17 @@ class Paid:
     sure: float = 2.0
 
     @property
+    def few(self) -> bool:
+        """Whether there are too few records to call any change clear."""
+        return self.records < FEWEST
+
+    @property
     def fell(self) -> bool:
-        return self.after < self.before and self.clear < -self.sure
+        return not self.few and self.after < self.before and self.clear < -self.sure
 
     @property
     def rose(self) -> bool:
-        return self.after > self.before and self.clear > self.sure
+        return not self.few and self.after > self.before and self.clear > self.sure
 
 
 @dataclass(frozen=True)
@@ -663,39 +699,25 @@ def _by_number(
     return line
 
 
-def paid_lines(paid: list[Paid], target: str, name: str, whose: str) -> list[str]:
-    """Who paid for a new best, empty when nobody clearly did."""
-    won, lost = [p for p in paid if p.rose], [p for p in paid if p.fell]
-    if not lost:
-        return []
+def paid_lines(
+    paid: list[Paid], target: str, than: str = "", *, spelled: bool = False
+) -> list[str]:
+    """What clearly got better and what clearly got worse, a line each. ``than``: " than try 2".
+    ``spelled``: a listed group in words too, where the table that lists it is not at hand."""
     out = []
-    if won:
+    if better := [p for p in paid if p.rose]:
         more = "; ".join(
-            f"{target} = {p.label}, {p.after - p.before:,} more of the {p.records:,} right"
-            for p in won
+            f"{p.after - p.before:,} more of the {p.records:,} with {target} = {p.label}"
+            for p in better
         )
-        out.append(f"{name} beside {whose}: {more}.")
-    for p in lost:
-        line = f"Who paid: {target} = {p.label}, {p.before - p.after:,} fewer of the"
-        line += f" {p.records:,} right."
+        out.append(f"Better{than}: {more}.")
+    for p in (p for p in paid if p.fell):
+        fewer = p.before - p.after
+        line = f"Worse{than}: {fewer:,} fewer of the {p.records:,} with {target} = {p.label}."
         if p.words:
-            all_of_it = p.lost >= p.before - p.after
-            line += " All of them are in " if all_of_it else f" {p.lost:,} of them are in "
-            line += f"group {p.number} ({p.words})." if p.number else f"the group {p.words}."
+            where = f"the group {p.words}"
+            if p.number:
+                where = f"group {p.number}" + (f" ({p.words})" if spelled else "")
+            line += f" {'All' if p.lost >= fewer else f'{p.lost:,}'} of them are in {where}."
         out.append(line)
     return out
-
-
-def to_stop_it(
-    paid: list[Paid], target: str, *, held: Collection[tuple[str, str]] = ()
-) -> str | None:
-    """The line to type at the next pause so that a win of this kind is none, for the label
-    that lost most. ``held``: the (rule, label) pairs that have a bar already."""
-    lost = [p for p in paid if p.fell]
-    if not lost:
-        return None
-    most = max(lost, key=lambda p: p.before - p.after)
-    if (str(most.rule) if most.number else "", most.label) in held:
-        return None
-    who = f"group {most.number}" if most.number else f"{target} = {most.label}"
-    return f"Not fine with you? Start again and type: {who} must not get worse"

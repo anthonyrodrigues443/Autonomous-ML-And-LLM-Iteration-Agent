@@ -27,12 +27,14 @@ from iterate.core.scoring import (
     task_for_metric,
 )
 from iterate.core.setup import is_free_text
+from iterate.deliver import cases
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
     from pathlib import Path
 
     from iterate.adapters.data.tabular import TabularDataset
+    from iterate.core.evals import Judge
     from iterate.core.orchestrator import RunResult
     from iterate.schemas.experiment import ExperimentResult
 
@@ -93,8 +95,8 @@ class Board:
     important: tuple[str, ...] = ()
     # Why each try that broke a bar was thrown out, by iter.
     thrown: dict[str, str] = field(default_factory=dict)
-    # What to type at the next pause so that such a try can win, by iter.
-    to_drop: dict[str, str] = field(default_factory=dict)
+    # How every try did on the groups the run watches.
+    cases: cases.Cases | None = None
 
     @property
     def best(self) -> Row | None:
@@ -187,6 +189,24 @@ def build(
         if labelled and dataset is not None:
             _score_labels(row, scored, dataset, prompt=prompt)
     return board
+
+
+def add_evals(board: Board, result: RunResult, judge: Judge) -> None:
+    """How the run judged its tries: the scores with a bar, why a try was thrown out, and
+    every try on the groups."""
+    for bar in judge.evals.bars:
+        if bar.label and not bar.group:
+            name = f"recall of {bar.label}"
+            board.important += (name,)
+            for row in board.rows:
+                if bar.label in row.by_label:
+                    row.values.setdefault(name, row.by_label[bar.label]["recall"])
+    board.thrown = {
+        str(exp.iteration): "; ".join(verdict.why for verdict in judge.broken[exp.id])
+        for exp in result.history
+        if exp.id in judge.broken
+    }
+    board.cases = cases.build(result, judge)
 
 
 def _score_labels(
@@ -525,16 +545,21 @@ def render(board: Board, width: int) -> list[Any]:
         out += [""] if out[-1] != "" else []
         out += [Text("f1 by label, weakest first", "bold"), "", table, ""]
         out += [Text(note, "dim")] if note else []
+    if board.cases is not None:
+        out += [""] if out[-1] != "" else []
+        out += [*cases.render(board.cases, width), ""]
     if board.files:
         where = f"every score of every try: {board.files[0]}"
-        if beside := " and ".join(file.name for file in board.files[1:]):
+        if names := [file.name for file in board.files[1:]]:
+            beside = " and ".join(filter(None, [", ".join(names[:-1]), names[-1]]))
             where += f"\nbeside it: {beside}"
         out.append(Text(where, "dim", no_wrap=True, overflow="ignore"))
     return out
 
 
 def write(board: Board, folder: Path) -> list[Path]:
-    """leaderboard.csv, and leaderboard_by_label.csv where there are labels to list."""
+    """leaderboard.csv, leaderboard_by_label.csv where there are labels to list, and
+    leaderboard_by_group.csv where the run watched groups."""
     rows = [*board.rows, *([board.final] if board.final is not None else [])]
     names, only_base = measured(board)
     # The whole holdout can hold a label the loop's rows had none of, so its scores differ.
@@ -555,4 +580,6 @@ def write(board: Board, folder: Path) -> list[Path]:
             with (folder / file).open("w", newline="", encoding="utf-8") as handle:
                 csv.writer(handle).writerows(lines)
             out.append(folder / file)
+    if board.cases is not None:
+        out.append(cases.write(board.cases, folder))
     return out

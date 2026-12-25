@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any
 
 from iterate.core import codegen, ledger
 from iterate.core import vision_levers as vl
-from iterate.core.evals import STAMP
+from iterate.core.evals import REACHED, STAMP
 from iterate.core.scoring import direction, equals, metric_guidance, threshold_free
 from iterate.prompts import PROMPTS
 from iterate.schemas.llm import Message, ToolSpec
@@ -739,6 +739,12 @@ _QA_CELL_OUTPUT_CHARS = 300
 _QA_RENDER_CHARS = 5000
 
 
+def _thrown_out(exp: Experiment) -> str:
+    if (broke := exp.candidate.changes.get(STAMP)) is None:
+        return ""
+    return f" [thrown out, it {broke}: a real score, but never the winner]"
+
+
 def _experiment_index(history: list[Experiment]) -> str:
     """One line per recorded experiment — code-composed, so the Q&A turn starts
     from facts (real scores, real flags), not recall."""
@@ -754,6 +760,7 @@ def _experiment_index(history: list[Experiment]) -> str:
         if exp.candidate.changes.get("lever_unmeasured"):
             flags.append("lever unmeasured")
         note = f" ({', '.join(flags)})" if flags else ""
+        note += _thrown_out(exp)
         lines.append(f"iter {exp.iteration}: {exp.candidate.description!r} -> {shown}{note}")
     return "\n".join(lines)
 
@@ -1187,12 +1194,14 @@ def _best_holdout(
 ) -> tuple[float, str] | None:
     """(best holdout score, direction) across the run, or None if nothing scored. The
     loop's own best when it is given: a prompt pass that left records out has a score
-    over fewer records, which the loop weighed on the records both got answers for."""
+    over fewer records, which the loop weighed on the records both got answers for. A try
+    that broke a bar is no best to weigh another by."""
     if best is not None and (score := _holdout_score(best)) is not None:
         assert best.result is not None
         assert best.result.metrics is not None
         return score, best.result.metrics.direction
-    scores = [s for s in (_holdout_score(e) for e in history) if s is not None]
+    kept = [e for e in history if STAMP not in e.candidate.changes]
+    scores = [s for s in map(_holdout_score, kept) if s is not None]
     if not scores:
         return None
     metrics = next(
@@ -1239,25 +1248,30 @@ def _dead_ends(history: list[Experiment], best: Experiment | None = None) -> str
     executed_ok = _executed_ok_corpus(history)
     settled = _best_holdout(history, best)
     for exp in history:
-        if exp.digest is None:
+        broke = exp.candidate.changes.get(STAMP)
+        if exp.digest is None and not broke:
             continue
-        entries = list(exp.digest.what_hurt)
+        entries = list(exp.digest.what_hurt) if exp.digest is not None else []
+        helped = list(exp.digest.what_helped) if exp.digest is not None else []
         # Settled results: a "helped" claim from an experiment that LOST on the
         # holdout is a val-vs-holdout mirage, and it invited a re-commission in a
         # live run (a GB swap sold as 0.6593 that had stamped 0.6180). It enters
         # the same do-NOT-retry channel, labeled with the real stamp.
-        score = _holdout_score(exp)
-        if settled is not None and score is not None and exp is not best:
+        score, reason = _holdout_score(exp), ""
+        if broke:
+            # Lost whatever it scored, so its idea is named even where no digest has it.
+            reason, helped = f"thrown out, it {broke}", helped or [exp.candidate.description]
+        elif settled is not None and score is not None and exp is not best:
             best_score, sense = settled
-            lost = score > best_score if sense == "minimize" else score < best_score
-            if lost:
-                # cut the CLAIM, never the settled reason — a capped cut applied to
-                # the whole entry shipped "settled: its;" mid-sentence in a brief
-                entries.extend(
-                    _word_cut(helped.strip(), _DEAD_END_ITEM_CHARS)
-                    + f" — settled: its holdout was {score:.4f}, not the best"
-                    for helped in exp.digest.what_helped
-                )
+            if score > best_score if sense == "minimize" else score < best_score:
+                reason = f"its holdout was {score:.4f}, not the best"
+        if reason:
+            # cut the CLAIM, never the settled reason — a capped cut applied to
+            # the whole entry shipped "settled: its;" mid-sentence in a brief
+            entries.extend(
+                f"{_word_cut(claim.strip(), _DEAD_END_ITEM_CHARS)} — settled: {reason}"
+                for claim in helped
+            )
         for hurt in entries:
             # settled entries are pre-cut with their suffix protected; cap the rest
             text = (
@@ -1604,13 +1618,13 @@ def _recommissions_a_measured_lost_technique(
     both the move and a prior experiment's HYPOTHESIS (its brief) — hypothesis, not
     code, because every session's code contains the carried pipeline's markers.
     Only strictly-losing priors count: re-refining the winning technique stays
-    legitimate, so a marker the best's own submission holds is skipped."""
-    if carried is None or carried.result is None or carried.result.metrics is None:
+    legitimate, so a marker the best's own submission holds is skipped. A try that broke
+    a bar lost whatever it scored, also while nothing has beaten the baseline."""
+    best = _holdout_score(carried) if carried is not None else None
+    if best is None and not any(STAMP in exp.candidate.changes for exp in history):
         return None
-    best = carried.result.metrics.primary_value
-    minimize = carried.result.metrics.direction == "minimize"
     move = _technique_mentions(brief)
-    best_code = carried.candidate.changes.get("code")
+    best_code = carried.candidate.changes.get("code") if carried is not None else None
     held = _held_by_best(best_code) if isinstance(best_code, str) else ""
     for markers in _LEVER_MARKERS.values():
         for marker in markers:
@@ -1633,8 +1647,14 @@ def _recommissions_a_measured_lost_technique(
                     else ""
                 )
                 if marker in _technique_mentions(exp.hypothesis or "") or marker in submitted:
+                    if broke := exp.candidate.changes.get(STAMP):
+                        return (
+                            f"'{marker}' was already measured this run and thrown out: it {broke}; "
+                            "pick a different technique"
+                        )
                     score = exp.result.metrics.primary_value
-                    if (score > best) if minimize else (score < best):
+                    minimize = exp.result.metrics.direction == "minimize"
+                    if best is not None and ((score > best) if minimize else (score < best)):
                         return (
                             f"'{marker}' was already measured this run (holdout "
                             f"{score:.4f}, did not beat {best:.4f}); pick a different "
@@ -1815,9 +1835,7 @@ def _prompt_dead_lever_reason(
             if switch.get("outcome") == "switched" and score is not None:
                 high = score
             continue
-        if score is None or changes.get("critic_rejected") or changes.get("over_budget"):
-            continue
-        if changes.get(STAMP):
+        if score is None or any(map(changes.get, ("critic_rejected", "over_budget", STAMP))):
             continue
         new, bar = changes.get(COMPARED_ON_COMMON) or (score, high)
         if (new < bar) if minimize else (new > bar):
@@ -1948,8 +1966,8 @@ def _format_history(history: list[Experiment], metric: str, family: str = "tabul
                     f" [over the serving budget at ${float(over):,.0f} a month: a real "
                     "score, but never the winner]"
                 )
-            elif failed := exp.candidate.changes.get(STAMP):
-                outcome += f" [thrown out, it {failed}: a real score, but never the winner]"
+            elif out := _thrown_out(exp):
+                outcome += out
             elif _was_floor_banked(exp):
                 # The score came from the harness's fallback submit, not the lever —
                 # the supervisor must not credit the lever for it.
@@ -1965,6 +1983,8 @@ def _format_history(history: list[Experiment], metric: str, family: str = "tabul
                 outcome += (
                     " [commissioned lever never executed — the score is the carried pipeline's]"
                 )
+            if reached := exp.candidate.changes.get(REACHED):
+                outcome += f" [it {reached}]"
         elif result is not None and result.error:
             outcome = f"FAILED ({result.error.splitlines()[0][:60]})"
         else:
@@ -2081,6 +2101,7 @@ def _technique_table(history: list[Experiment], metric: str) -> str:
             changes.get("duplicate_submission")
             or changes.get("lever_unmeasured")
             or changes.get("critic_rejected")
+            or changes.get(STAMP)
             or _was_floor_banked(exp)
         ):
             # A stamped experiment's score belongs to the incumbent (or the harness
@@ -2112,18 +2133,17 @@ def best_of_run(
 ) -> Experiment | None:
     """The best of ONE run, on that run's own metric and data, replayed in order as its
     loop chose it: a switch the run took, or a scored try it could keep (never one the
-    Critic rejected or the serving budget stamped, nor a prompt fallback) that beat the
-    best so far, else ``baseline``, on the records both got answers for where the loop
-    stamped that pairing. None when nothing did."""
+    Critic rejected, the serving budget stamped or a bar threw out, nor a prompt fallback)
+    that beat the best so far, else ``baseline``, on the records both got answers for where
+    the loop stamped that pairing, or was the first to reach a number the user typed. None
+    when nothing did."""
     best: Experiment | None = None
     for exp in experiments:
         changes = exp.candidate.changes
         new = _holdout_score(exp)
         if new is None or changes.get("critic_rejected") or "over_budget" in changes:
             continue
-        if STAMP in changes:
-            continue
-        if prompt_floor(exp):
+        if STAMP in changes or prompt_floor(exp):
             continue
         if isinstance(switch := changes.get("switch"), dict):
             if switch.get("outcome") == "switched":
@@ -2139,7 +2159,8 @@ def best_of_run(
         assert exp.result is not None
         assert exp.result.metrics is not None
         lower = exp.result.metrics.direction == "minimize"
-        if new == new and bar == bar and (new < bar if lower else new > bar):
+        won = new == new and bar == bar and (new < bar if lower else new > bar)
+        if won or (best is None and REACHED in changes):
             best = exp
     return best
 
@@ -2247,14 +2268,20 @@ def _earlier_outcome(run: EarlierRun, metric: str) -> str:
         )
     if run.baseline.metrics is not None:
         base = equals(metric, run.baseline.metrics.primary_value, " ")
-        return f"nothing beat its baseline, {base} on that run's data"
+        return f"{_nothing_won(run)}, {base} on that run's data"
     return "nothing scored"
+
+
+def _nothing_won(run: EarlierRun) -> str:
+    if any(STAMP in exp.candidate.changes for exp in run.experiments):
+        return "no try that broke no bar beat its baseline"
+    return "nothing beat its baseline"
 
 
 def _earlier_winner(run: EarlierRun, metric: str, family: str) -> str:
     won = _earlier_won(run)
     if won is None:
-        return "what won: nothing beat its baseline"
+        return f"what won: {_nothing_won(run)}"
     return (
         f"what won: '{won.candidate.description.strip()}', "
         f"{_earlier_score(won, metric)}{_winning_recipe(won, family)}"

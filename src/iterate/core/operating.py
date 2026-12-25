@@ -774,6 +774,7 @@ class ExperimentFact:
     model: str
     cost_usd: float | None
     rejected: bool = False
+    thrown_out: bool = False
     switch: bool = False
 
 
@@ -1022,6 +1023,7 @@ def _experiment_fact(payload: dict[str, Any]) -> ExperimentFact:
         model=model,
         cost_usd=_float(result.get("cost_usd")),
         rejected=bool(changes.get("critic_rejected")),
+        thrown_out=bool(changes.get("failed_eval")),
         switch=isinstance(changes.get("switch"), dict),
     )
 
