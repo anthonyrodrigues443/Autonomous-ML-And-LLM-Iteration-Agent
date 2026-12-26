@@ -412,6 +412,7 @@ def test_the_careful_line_agrees_with_scikit_learn(rows: dict[str, int]) -> None
     for main, scorer in asked.items():
         best = max(float(scorer(model, blank, truth)) for model in same)
         said = _screen(evals.Evals(main, why=evals.AS_ASKED), seen)["main"][1:]
+        said = [line for line in said if "a few sure rows" not in line]
         assert said == ([CAREFUL.format(best)] if best > 0.5 else []), main
 
 
@@ -671,7 +672,7 @@ def test_the_screen_of_churn() -> None:
         (
             "important",
             [
-                "Churn = 1 has a bar, because a better f1 can hide a loss there. A try that finds"
+                "Code put a bar on Churn = 1, because a better f1 can hide a loss there. A try that finds"
                 " clearly fewer than the base is thrown out."
             ],
         ),
@@ -682,7 +683,7 @@ def test_the_screen_of_churn() -> None:
         (
             "groups",
             [
-                "The base does worst on these. They decide nothing until you give one a bar.",
+                "The base gets these wrong more often than the rest. They decide nothing until you give one a bar.",
                 "of 100 with Churn = 1 it gets wrong",
                 ("  1  ", "tenure over 10", "  66 (elsewhere 30)"),
                 ("  2  ", "OnlineSecurity is No internet service or Yes", "  82 (elsewhere 38)"),
@@ -706,19 +707,19 @@ ONLY_MAIN = "so only the main score decides."
             look,
             None,
             [],
-            f"y = yes has a bar, because a better f1 can hide a loss there. {NO_WORSE}",
+            f"Code put a bar on y = yes, because a better f1 can hide a loss there. {NO_WORSE}",
         ),
         (
             look,
             "accuracy",
             [],
-            f"y = yes has a bar, because a better accuracy can hide a loss there. {NO_WORSE}",
+            f"Code put a bar on y = yes, because a better accuracy can hide a loss there. {NO_WORSE}",
         ),
         (
             _quiet,
             None,
             [],
-            f"y = yes has a bar, because a better f1_macro can hide a loss there. {NO_WORSE} But"
+            f"Code put a bar on y = yes, because a better f1_macro can hide a loss there. {NO_WORSE} But"
             " the base finds {finds} of 100, so this can hardly stop a try. You can ask for a"
             " number, such as: find at least 1 in 10 of y = yes",
         ),
@@ -896,7 +897,7 @@ def test_the_groups_stand_under_their_label() -> None:
         ("a < 30", "no", "a under 30", 0.236, 0.009),
     )
     head, *rows = [
-        "The base does worst on these. They decide nothing until you give one a bar.",
+        "The base gets these wrong more often than the rest. They decide nothing until you give one a bar.",
         "of 100 with y = yes it gets wrong",
         ("  1  ", "a at most 9", "  100 (elsewhere 43)"),
         ("  2  ", "a over 50", "   87 (elsewhere 40)"),
@@ -906,7 +907,7 @@ def test_the_groups_stand_under_their_label() -> None:
     assert _screen(evals.by_code(seen), seen)["groups"] == [head, *rows]
     held = _typed(seen, None, "group 3 must not get worse")
     assert _screen(held, seen)["groups"] == [
-        "The base does worst on these. Only one with a bar can throw a try out.",
+        "The base gets these wrong more often than the rest. Only one with a bar can throw a try out.",
         *rows[:-1],
         ("  3  ", "a under 30", "   24 (elsewhere 1)  has a bar"),
     ]
@@ -914,7 +915,10 @@ def test_the_groups_stand_under_their_label() -> None:
 
 def test_one_group_is_spoken_of_as_one() -> None:
     first, second, _ = _screen(evals.by_code(_prices()), _prices())["groups"]
-    assert first == "The base does worst on this one. It decides nothing until you give it a bar."
+    assert first == (
+        "The base is further off on this one than on the rest. It decides nothing until you give"
+        " it a bar."
+    )
     assert second == "off by, on average, beside other rows with about the same prediction"
 
 
@@ -1397,7 +1401,7 @@ def test_the_evals_are_written_and_read_back_whole(tmp_path: Path) -> None:
     assert "café" in text
     assert evals.Evals.read(json.loads(text)) == whole
 
-    left = evals.Evals(whole.main, bars[1:], watched[1:], why=whole.why)
+    left = evals.Evals(whole.main, bars[1:], watched[1:], why=whole.why, main_by="you")
     part = evals.Evals("f1_macro", bars[:1], watched[:1], "you", "because", left, off=off)
     assert evals.Evals.read(json.loads(json.dumps(part.kept()))) == whole
     same_main = replace(part, aside=replace(left, main="", why=""))

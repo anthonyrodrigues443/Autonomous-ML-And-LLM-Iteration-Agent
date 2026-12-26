@@ -347,7 +347,8 @@ def test_a_change_shows_the_whole_screen_again(
         [*first[1][:measured], mine, *first[1][measured:]],
     )
     assert over == first
-    assert result.output.count("\nI could not read that. I can read: yes, no, ") == 1
+    assert result.output.count("\nI could not read that: no column 'the'; the columns are ") == 1
+    assert result.output.count(". I can read: yes, no, ") == 1
     assert len(asked) == 4
 
 
@@ -398,7 +399,7 @@ def test_the_screen_loses_no_word(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         )
     )
 
-    assert "important   y = [yes] has a bar, because" in wide
+    assert "important   Code put a bar on y = [yes], because" in wide
     assert "I can read: yes, no, " in wide
     assert "y = [no] must not get worse" in wide
     assert narrow.split() == wide.split()

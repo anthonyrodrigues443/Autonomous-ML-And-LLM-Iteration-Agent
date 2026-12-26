@@ -835,7 +835,7 @@ def _make_interpreter(
                 # from the next brief on, and nothing already recorded is re-judged.
                 controller.reply(moved)
                 continue
-            if judge is not None and judge.for_the_pause(text):
+            if judge is not None and judge.read(text) is not None:
                 controller.reply(
                     "This does not change how tries are judged. Type it at the pause of the next "
                     "run."

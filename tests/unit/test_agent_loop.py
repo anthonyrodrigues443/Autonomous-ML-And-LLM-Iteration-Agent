@@ -2290,7 +2290,7 @@ def test_a_typed_line_the_judge_cannot_read_is_still_delivered(
     def boom(*_: object) -> bool:
         raise RuntimeError("boom")
 
-    monkeypatch.setattr(Judge, "for_the_pause", boom)
+    monkeypatch.setattr(Judge, "read", boom)
     ctrl = RunController()
     ctrl.submit_line("prefer smaller models")
 

@@ -25,13 +25,21 @@ from iterate import cli as cli_module
 from iterate.adapters.data.tabular import dataset_from_frames, load_csv, train_fingerprint
 from iterate.core import evals, groups, memory, weak_spots
 from iterate.schemas.experiment import ExperimentResult
-from tests.unit.evals_fixtures import base, churn, frame, judged, look, moved, sides, tried
+from tests.unit.evals_fixtures import (
+    base,
+    beside,
+    frame,
+    judged,
+    leavers,
+    look,
+    moved,
+    sides,
+    tried,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
     from pathlib import Path
-
-    from iterate.adapters.data.tabular import TabularDataset
 
     Seen = Callable[[], evals.Look]
 
@@ -69,30 +77,6 @@ def _few_yes() -> evals.Look:
     return evals.look_at(dataset_from_frames(frame(1200), pd.concat(few), "y"))
 
 
-def _beside(dataset: TabularDataset, says: np.ndarray) -> evals.Look:
-    """What code sees beside a base that gives the rarer label this often on each training row."""
-    # The real base gives other answers with another version of scikit-learn.
-    truth = dataset.train_target.astype(str).to_numpy(dtype=object)
-    common, rare = pd.Series(truth).value_counts().index
-    draws = np.random.default_rng(0).random(len(truth))
-    said = np.where(draws < says, rare, common).astype(object)
-    odds = pd.DataFrame({common: 1 - says, rare: says})
-    first = weak_spots.First(said, truth, odds, np.arange(len(truth)))
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(weak_spots, "first_answers", lambda dataset: first)
-        return evals.look_at(dataset)
-
-
-@functools.cache
-def _leavers() -> evals.Look:
-    """Churn, beside a base that misses most who leave a long contract, and some of the others."""
-    rows, leaves = churn().train_features, churn().train_target.astype(str) == "1"
-    monthly = rows["Contract"] == "Month-to-month"
-    secure, old = rows["OnlineSecurity"] != "No", rows["tenure"] > 10
-    finds = np.select([~monthly, secure, old], [0.01, 0.3, 0.5], 0.8)
-    return _beside(churn(), np.where(leaves, finds, np.where(monthly, 0.24, 0.01)))
-
-
 @functools.cache
 def _untold() -> evals.Look:
     """No column tells the label, and the base finds almost none of the rare one."""
@@ -102,7 +86,7 @@ def _untold() -> evals.Look:
         x, yes = rng.normal(size=many), rng.random(many) < 0.15
         return pd.DataFrame({"x": x, "y": np.where(yes, "yes", "no")})
 
-    return _beside(dataset_from_frames(rows(400, 0), rows(300, 1), "y"), np.full(400, 0.02))
+    return beside(dataset_from_frames(rows(400, 0), rows(300, 1), "y"), np.full(400, 0.02))
 
 
 @functools.cache
@@ -244,11 +228,12 @@ def _barred(row: evals.Row) -> evals.Row:
     return row._replace(counts=f"{row.counts}  has a bar")
 
 
-_NO_BAR_THERE = "The base does worst on these. They decide nothing until you give one a bar."
-_A_BAR_THERE = "The base does worst on these. Only one with a bar can throw a try out."
+_WEAK = "The base gets these wrong more often than the rest."
+_NO_BAR_THERE = f"{_WEAK} They decide nothing until you give one a bar."
+_A_BAR_THERE = f"{_WEAK} Only one with a bar can throw a try out."
 _OWN_LINE = (
-    "Churn = 1 has a bar, because a better f1 can hide a loss there. A try that finds clearly"
-    " fewer than the base is thrown out."
+    "Code put a bar on Churn = 1, because a better f1 can hide a loss there. A try that finds"
+    " clearly fewer than the base is thrown out."
 )
 _SCREEN = {
     "your data": [
@@ -294,7 +279,7 @@ def _types(
 
 @functools.cache
 def _screen(now: evals.Evals) -> list[tuple[str, list[Any]]]:
-    return evals.lines(now, _leavers())
+    return evals.lines(now, leavers())
 
 
 @pytest.mark.parametrize(
@@ -470,8 +455,8 @@ def _screen(now: evals.Evals) -> list[tuple[str, list[Any]]]:
             reads={
                 "main": ["f1_macro, the average of f1 over both labels, as you asked."],
                 "important": [
-                    "Churn = 1 has a bar, because a better f1_macro can hide a loss there. A try"
-                    " that finds clearly fewer than the base is thrown out."
+                    "Code put a bar on Churn = 1, because a better f1_macro can hide a loss there."
+                    " A try that finds clearly fewer than the base is thrown out."
                 ],
             },
         ),
@@ -489,8 +474,8 @@ def _screen(now: evals.Evals) -> list[tuple[str, list[Any]]]:
                     "Careful: a model that gives every row the same answer gets 0.73 on it.",
                 ],
                 "important": [
-                    "Churn = 1 has a bar, because a better accuracy can hide a loss there. A try"
-                    " that finds clearly fewer than the base is thrown out."
+                    "Code put a bar on Churn = 1, because a better accuracy can hide a loss there."
+                    " A try that finds clearly fewer than the base is thrown out."
                 ],
                 "measured": ["f1, precision and recall of every label. They decide nothing."],
             },
@@ -545,7 +530,6 @@ def _screen(now: evals.Evals) -> list[tuple[str, list[Any]]]:
             "4 must not get worse",
             "Churn must not get worse",
             "Churn = 5 must not get worse",
-            "Contract = Month-to-month must not get worse",
             "yes but group 4 must not get worse",
             "find at least 0% of Churn = 1",
             "find at least 101% of Churn = 1",
@@ -556,7 +540,6 @@ def _screen(now: evals.Evals) -> list[tuple[str, list[Any]]]:
             "find 70% of Churn = 1",
             "drop 3",
             "drop groups 2 and 3",
-            "drop all groups",
             "drop Churn = 1",
             "drop the bar on Churn",
             "use a random forest",
@@ -569,8 +552,8 @@ def _screen(now: evals.Evals) -> list[tuple[str, list[Any]]]:
 def test_what_you_can_type(
     typed: str, before: str, gives: evals.Evals | str | None, reads: dict[str, list[Any]]
 ) -> None:
-    shown = _after(_leavers(), before)
-    said = evals.read_reply(typed, shown, _leavers(), fresh=_CHURN)
+    shown = _after(leavers(), before)
+    said = evals.read_reply(typed, shown, leavers(), fresh=_CHURN)
     assert _parts(said) == _parts(gives)
     now = said if isinstance(said, evals.Evals) else shown
     assert _screen(now) == list((_SCREEN | reads).items())
@@ -580,28 +563,31 @@ def test_what_you_can_type(
     ("seen", "before", "offers"),
     [
         (
-            _leavers,
+            leavers,
             "",
             "yes, no, group 4 must not get worse, Churn = 0 must not get worse, find at least 1 in"
-            " 10 of group 4, drop group 4, drop the bar on Churn = 1, main is f1_macro, start over",
+            " 10 of group 4, drop group 4, drop the bar on Churn = 1, main is f1_macro, to say 0"
+            " where Churn = 1 is worse, start over",
         ),
         (
-            _leavers,
+            leavers,
             "group 4 must not get worse, then main is f1_macro",
             "yes, no, group 1 must not get worse, Churn = 0 must not get worse, find at least 1 in"
-            " 10 of group 4, drop group 4, drop the bar on Churn = 1, main is accuracy, start over",
+            " 10 of group 4, drop group 4, drop the bar on Churn = 1, main is accuracy, to say 0"
+            " where Churn = 1 is worse, start over",
         ),
         (
-            _leavers,
+            leavers,
             "drop group 4, then drop group 2, then drop group 1, then drop all bars",
             "yes, no, Churn = 1 must not get worse, find at least 1 in 10 of group 1, drop group"
-            " 1, main is f1_macro, start over",
+            " 1, watch Churn = 1 where OnlineSecurity is Yes or No internet service, main is"
+            " f1_macro, to say 0 where Churn = 1 is worse, start over",
         ),
         (
             _untold,
             "drop all bars",
             "yes, no, y = no must not get worse, find at least 1 in 10 of y = yes, main is"
-            " accuracy, start over",
+            " accuracy, to say no where y = yes is worse, start over",
         ),
         (
             _few_yes,
@@ -614,7 +600,12 @@ def test_what_you_can_type(
             "",
             "yes, no, group 1 must not get worse, drop group 1, main is rmse, start over",
         ),
-        (_prices, "main is rmse, then drop group 1", "yes, no, main is mae, start over"),
+        (
+            _prices,
+            "main is rmse, then drop group 1",
+            "yes, no, watch the rows where product is not one of its 12 most common values, main"
+            " is mae, start over",
+        ),
         (_texts, "", "yes, no, main is accuracy, start over"),
     ],
     ids=[
@@ -712,8 +703,7 @@ def test_no_line_is_offered_on_two_labels_that_differ_in_a_space() -> None:
 @pytest.mark.parametrize(
     ("said", "answer"),
     [
-        *((word, True) for word in ("yes", "y", "ok", "start", "go", "looks good")),
-        *((word, True) for word in ("YES", " Yes. ", "ok!", "Looks  good.", "yes!!!!!!!")),
+        *((word, True) for word in ("yes", "y", "start", "YES", " Yes. ", "Start!", "yes!!!!!!!")),
         *((word, False) for word in ("no", "n", "stop", "quit", "exit", "No.", "  STOP ")),
         *((word, None) for word in ("", "  ", ".", "ye", "yes to all", "not yet", "no way")),
         *((word, None) for word in ("go away", "start again", "1", "true", "maybe", "worse")),
@@ -721,6 +711,11 @@ def test_no_line_is_offered_on_two_labels_that_differ_in_a_space() -> None:
 )
 def test_these_words_are_a_yes_or_a_no(said: str, answer: bool | None) -> None:
     assert evals.read_reply(said, _after(_two()), _two()) is answer
+
+
+@pytest.mark.parametrize("said", ["ok", "Okay.", "go", "looks good", "Looks  fine!", "sure"])
+def test_a_word_that_can_be_about_the_screen_starts_no_run(said: str) -> None:
+    assert evals.read_reply(said, _after(_two()), _two()) == "To start, type: yes"
 
 
 _SIX = (
@@ -766,6 +761,38 @@ def test_only_a_yes_starts_the_run(
         assert pause.judge.evals == _after(look(), changes)
 
 
+def test_undo_goes_back_one_change_at_a_time() -> None:
+    """A start over is a change too, and with nothing left to take back it says so."""
+    typed = ("drop group 1", "undo", "undo", "main is accuracy", "start over", "undo", "undo")
+    pause = _pause(leavers(), *typed, "yes")
+    first = "worked out by code in 1 s from 5,634 training rows"
+    yours = f"{first}, with your changes"
+    assert _heads(pause.output) == [first, yours, first, yours, first, yours, first]
+    assert pause.output.count("There is nothing to undo.") == 1
+    assert pause.judge is not None
+    assert pause.judge.evals == _CHURN
+
+
+def test_undo_goes_back_to_an_earlier_runs_evals(db: Path) -> None:
+    kept = _run(db, look(), "drop group 1").evals
+    pause = _pause(look(), "start over", "undo", "yes", db=db)
+    was, fresh, back = _heads(pause.output)
+    assert was.startswith("as in your run of ")
+    assert (fresh, back) == ("worked out by code in 1 s from 1,200 training rows", was)
+    assert pause.judge is not None
+    assert pause.judge.evals == kept
+
+
+def test_a_use_with_no_model_to_weigh_it_gets_the_two_lines_that_work() -> None:
+    pause = _pause(leavers(), "I use it to visit everyone it marks", "yes")
+    assert (
+        "No model can weigh that here. Type one of these: to say 0 where Churn = 1 is worse, to"
+        " say 1 where Churn = 0 is worse"
+    ) in pause.output
+    assert pause.judge is not None
+    assert pause.judge.evals == _CHURN
+
+
 @pytest.mark.parametrize(
     ("before", "typed", "gives"),
     [
@@ -806,8 +833,8 @@ def test_only_a_yes_starts_the_run(
 def test_a_number_means_the_screen_you_saw(
     before: str, typed: str, gives: dict[str, Any] | str
 ) -> None:
-    now = _after(_leavers(), before)
-    said = evals.read_reply(typed, now, _leavers())
+    now = _after(leavers(), before)
+    said = evals.read_reply(typed, now, leavers())
     assert said == (gives if isinstance(gives, str) else replace(now, **gives))
 
 
@@ -815,7 +842,7 @@ def test_a_number_means_the_screen_you_saw(
     ("seen", "typed", "says", "offers", "enough", "where"),
     [
         (
-            _leavers,
+            leavers,
             "group 3 must not get worse",
             "The base finds 1 of 100 there, so it can hardly get worse. You can ask for a number,"
             " such as: find at least 1 in 10 of group 3. Then a try needs 5 of the 45.",
@@ -988,8 +1015,8 @@ def test_a_column_called_main_is_no_main_score() -> None:
     now = _after(seen)
     assert evals.read_reply("main = maybe must not get worse", now, seen) is None
     judge = evals.Judge(now, seen)
-    assert judge.for_the_pause("main = no must not get worse")
-    assert not judge.for_the_pause("main = maybe must not get worse")
+    assert isinstance(judge.read("main = no must not get worse"), evals.Evals)
+    assert judge.read("main = maybe must not get worse") is None
 
 
 # ─── another main score ──────────────────────────────────────────────────────
@@ -1693,40 +1720,3 @@ def test_a_bar_on_a_group_of_long_names_holds() -> None:
     far_off = tried(seen.dataset, truth + 1000, "mae")
     evals.hold(judge, far_off)
     assert evals.STAMP in far_off.candidate.changes
-
-
-# ─── while the run goes ──────────────────────────────────────────────────────
-
-
-@pytest.mark.parametrize(
-    ("typed", "for_the_pause"),
-    [
-        ("group 4 must not get worse", True),
-        ("group 9 must not get worse", True),
-        ("Churn = 0 must not get worse.", True),
-        ("find at least 70% of Churn = 1", True),
-        ("drop group 3", True),
-        ("drop the bar on group 3", True),
-        ("Drop all bars.", True),
-        ("main is f1_macro.", True),
-        ("use accuracy", True),
-        ("judge by f1 of 0", True),
-        ('--metric "f1 of 0"', True),
-        ("Start over", True),
-        ("why did group 4 get worse?", False),
-        ("is main the best?", False),
-        ("main is the best?", False),
-        ("what is the main score", False),
-        ("use a random forest", False),
-        ("drop the learning rate", False),
-        ("find more of Churn = 1", False),
-        ("start over with a forest", False),
-        ("yes", False),
-        ("no", False),
-        ("stop", False),
-    ],
-)
-def test_a_line_only_the_pause_takes_is_told_from_a_question(
-    typed: str, for_the_pause: bool
-) -> None:
-    assert evals.Judge(_CHURN, _leavers()).for_the_pause(typed) is for_the_pause

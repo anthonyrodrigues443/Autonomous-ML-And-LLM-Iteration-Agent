@@ -169,12 +169,26 @@ def _columns(whole: pd.DataFrame) -> list[_Column]:
         if number:
             filled = filled[np.isfinite(filled)]
         quarters = number and not an_id and filled.nunique() > 10
-        years = number and bool((filled.between(1800, 2100) & (filled % 1 == 0)).all())
+        years = number and _years(filled)
         values = [] if an_id or quarters else by_count(cells)
         if len(values) > 0.5 * len(cells):
             values = []
         out.append(_Column(name, tuple(values), quarters, years))
     return out
+
+
+def _years(filled: pd.Series) -> bool:
+    return bool((filled.between(1800, 2100) & (filled % 1 == 0)).all())
+
+
+def said(rule: Rule, frame: pd.DataFrame) -> str:
+    """The rule as a screen says it, for a rule that was not found here."""
+    years = set()
+    for column in {test.column for way in rule.ways for test in way}:
+        cells = frame[column].dropna()
+        if is_numeric_dtype(cells) and not is_bool_dtype(cells) and _years(cells):
+            years.add(column)
+    return in_words(rule, years)
 
 
 def every_group(frame: pd.DataFrame, whole: pd.DataFrame | None = None) -> list[tuple[Rule, str]]:

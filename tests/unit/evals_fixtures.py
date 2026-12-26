@@ -8,9 +8,10 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from iterate.adapters.data.tabular import dataset_from_frames, load_csv
-from iterate.core import codegen, evals
+from iterate.core import codegen, evals, weak_spots
 from iterate.schemas.experiment import Candidate, Experiment
 from iterate.targets.model import ModelTarget
 
@@ -32,6 +33,30 @@ def churn() -> TabularDataset:
 def churn_look() -> evals.Look:
     """What code sees on churn, the table of the README's screens. Two seconds, once."""
     return evals.look_at(churn())
+
+
+def beside(dataset: TabularDataset, says: np.ndarray) -> evals.Look:
+    """What code sees beside a base that gives the rarer label this often on each training row."""
+    # The real base gives other answers with another version of scikit-learn.
+    truth = dataset.train_target.astype(str).to_numpy(dtype=object)
+    common, rare = pd.Series(truth).value_counts().index
+    draws = np.random.default_rng(0).random(len(truth))
+    said = np.where(draws < says, rare, common).astype(object)
+    odds = pd.DataFrame({common: 1 - says, rare: says})
+    first = weak_spots.First(said, truth, odds, np.arange(len(truth)))
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(weak_spots, "first_answers", lambda dataset: first)
+        return evals.look_at(dataset)
+
+
+@functools.cache
+def leavers() -> evals.Look:
+    """Churn, beside a base that misses most who leave a long contract, and some of the others."""
+    rows, leaves = churn().train_features, churn().train_target.astype(str) == "1"
+    monthly = rows["Contract"] == "Month-to-month"
+    secure, old = rows["OnlineSecurity"] != "No", rows["tenure"] > 10
+    finds = np.select([~monthly, secure, old], [0.01, 0.3, 0.5], 0.8)
+    return beside(churn(), np.where(leaves, finds, np.where(monthly, 0.24, 0.01)))
 
 
 def frame(rows: int, *, share: float = 0.3, seed: int = 0) -> pd.DataFrame:

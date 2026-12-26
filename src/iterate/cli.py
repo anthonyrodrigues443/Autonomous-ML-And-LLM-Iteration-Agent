@@ -11424,7 +11424,7 @@ def _first_evals(
     if memory is not None and (kept := saved_evals(memory, kept_for)) is not None:
         try:
             saved = ev.Evals.read(kept[1])
-            evals, look = ev.again(saved, fresh, look)
+            evals = ev.again(saved, fresh, look)
         except Exception as exc:
             _dim(
                 f"the evals of your last run here could not be read ({exc}), so code wrote new ones"
@@ -11442,7 +11442,10 @@ def _ask_for_the_evals(judge: Judge, fresh: Evals, heads: tuple[str, str]) -> No
     read, or whose screen cannot be drawn, changes nothing and is asked for again."""
     from iterate.core import evals as ev
 
-    head, by_code = heads
+    first, by_code = heads
+    # The evals, the head they started under and the head the screen has.
+    now = (judge.evals, first, first)
+    before: list[tuple[Evals, str, str]] = []
     console.print()
     while True:
         try:
@@ -11453,17 +11456,26 @@ def _ask_for_the_evals(judge: Judge, fresh: Evals, heads: tuple[str, str]) -> No
             _not_done(exc)
             continue
         try:
-            answer = ev.read_reply(said, judge.evals, judge.look, fresh=fresh)
+            last = before[-1] if before else None
+            answer = ev.read_reply(
+                said, now[0], judge.look, fresh=fresh, before=None if last is None else last[0]
+            )
             if answer is None:
-                answer = ev.can_read(judge.evals, judge.look)
+                answer = ev.can_read(now[0], judge.look, said, undo=bool(before))
+            if isinstance(answer, ev.Ask):
+                answer = ev.unasked(judge.look)
             if isinstance(answer, str):
                 console.print(answer, highlight=False, markup=False)
             elif isinstance(answer, ev.Evals):
-                again = by_code if answer is fresh else head
-                changes = ", with your changes" * (answer is not fresh)
-                _show_evals(f"{again}{changes}", ev.lines(answer, judge.look))
+                then, back = (answer, now[1], f"{now[1]}, with your changes"), [*before, now]
+                # A start over can give the very evals an undo would.
+                if last is not None and said.strip(" .!").lower() == "undo":
+                    then, back = last, before[:-1]
+                elif answer is fresh:
+                    then = (answer, by_code, by_code)
+                _show_evals(then[2], ev.lines(answer, judge.look))
                 console.print()
-                judge.evals, head = answer, again
+                now, before, judge.evals = then, back, answer
         except Exception as exc:
             _not_done(exc)
             continue

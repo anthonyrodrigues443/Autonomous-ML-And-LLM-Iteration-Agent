@@ -1,0 +1,466 @@
+"""The evals changed while the run goes: what a typed line makes of them, every finished try
+judged again by the new ones, the words of what moved, and the lines offered at a new best and
+at a try thrown out. The loop around it has its tests in test_agent_loop."""
+
+from __future__ import annotations
+
+import copy
+import logging
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any
+
+import pytest
+
+from iterate.core import evals
+from iterate.core.supervisor import best_of_run
+from tests.unit.evals_fixtures import base, judged, leavers, look, moved, tried
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    import numpy as np
+
+    from iterate.schemas.experiment import Experiment, ExperimentResult
+
+pytestmark = pytest.mark.unit
+
+_F1 = "f1 of yes"
+
+
+# ─── what a typed line makes of them ─────────────────────────────────────────
+
+
+def _judge(typed: str = "") -> evals.Judge:
+    now = evals.by_code(leavers())
+    for line in filter(None, typed.split(", then ")):
+        changed = evals.read_reply(line, now, leavers())
+        assert isinstance(changed, evals.Evals)
+        now = changed
+    return evals.Judge(now, leavers())
+
+
+@pytest.mark.parametrize(
+    "typed",
+    [
+        "group 4 must not get worse",
+        "Group 4 must not get worse.",
+        "Churn = 0 must not get worse",
+        "find at least 70% of Churn = 1",
+        "drop the bar on Churn = 1",
+        "drop all bars",
+        "watch SeniorCitizen is 1",
+        "Churn = 0 where SeniorCitizen is 1 must not get worse",
+    ],
+)
+def test_a_bar_or_one_more_group_is_taken_as_at_the_pause(typed: str) -> None:
+    judge = _judge()
+    now = judge.read(typed)
+    assert isinstance(now, evals.Evals)
+    assert now == evals.read_reply(typed, judge.evals, leavers())
+    assert now.groups[:4] == judge.evals.groups
+
+
+_LATER = "Type that at the pause of your next run."
+_SCORE = f"The main score stays while a run goes, for every try was picked by it. {_LATER}"
+_NUMBERS = f"The groups keep their numbers while a run goes. {_LATER}"
+
+
+@pytest.mark.parametrize(
+    ("before", "typed", "says"),
+    [
+        ("", "main is accuracy", _SCORE),
+        ("", "use f1_macro.", _SCORE),
+        ("", '--metric "f1 of 0"', _SCORE),
+        ("", "main is rmse", _SCORE),
+        ("", "to say 1 where Churn = 0 is worse", _SCORE),
+        ("", "both are as bad", _SCORE),
+        ("", "I use it to visit everyone it marks", _SCORE),
+        ("", "Start over", _SCORE),
+        ("", "1 means they left", f"What a label means helps to pick the main score. {_SCORE}"),
+        ("", "drop group 3", _NUMBERS),
+        ("", "drop all groups", _NUMBERS),
+        ("", "only watch group 1", _NUMBERS),
+        ("", "undo", "There is nothing to undo."),
+        ("", "group 9 must not get worse", "There is no group 9 on this screen, only 1 to 4."),
+        ("", "watch group 2", "It is on already: group 2."),
+        ("", "drop the bar on group 3", "There is no bar on it."),
+        (
+            "group 4 must not get worse",
+            "drop the bar",
+            "There are 2 bars. Type one of these: drop the bar on Churn = 1, drop the bar on group"
+            " 4, drop all bars",
+        ),
+        ("group 4 must not get worse", "group 4 must not get worse", "That is on already."),
+        (
+            "group 4 must not get worse, then find at least 1 in 2 of Churn = 1",
+            "group 4 must not get worse",
+            "That is on already.",
+        ),
+        ("drop all bars", "drop all bars", "That is on already."),
+    ],
+)
+def test_a_line_about_the_evals_that_changes_none_is_answered(
+    before: str, typed: str, says: str
+) -> None:
+    assert _judge(before).read(typed) == says
+
+
+@pytest.mark.parametrize(
+    "typed",
+    [
+        "why did group 4 get worse?",
+        "is main the best?",
+        "main is the best?",
+        "what is the main score",
+        "use a random forest",
+        "drop the learning rate",
+        "watch the learning rate",
+        "watch out for the monthly customers",
+        "find more of Churn = 1",
+        "start over with a forest",
+        "1 means they left?",
+        "customers with a monthly contract must not get worse",
+        "budget $50",
+        "yes",
+        "no",
+        "stop",
+        "ok",
+        "",
+    ],
+)
+def test_any_other_words_go_on_to_the_supervisor(typed: str) -> None:
+    assert _judge().read(typed) is None
+
+
+# ─── every finished try, judged again ────────────────────────────────────────
+
+
+def _base_said() -> np.ndarray:
+    said = evals.answers_of(base(look().dataset, "accuracy"))
+    assert said is not None
+    return said
+
+
+def _tries(*more: Any) -> list[Experiment]:
+    """Four tries: 1 wins 45 "yes" and loses 12 of the "no" on a yearly plan, 2 loses 40
+    "yes", 3 wins 20 "yes" and gives nothing up, 4 kept no answers."""
+    dataset, truth = look().dataset, look().dataset.test_target
+    year = (dataset.test_features["plan"] == "year").to_numpy()
+    said = _base_said()
+    paid = moved(moved(said, truth, "yes", won=45), truth, "no", lost=12, where=year)
+    each = [paid, moved(said, truth, "yes", lost=40), moved(said, truth, "yes", won=20)]
+    out = [tried(dataset, answers, _F1, iteration=n) for n, answers in enumerate(each, 1)]
+    without = tried(dataset, said, _F1, iteration=4)
+    assert without.result is not None
+    silent = without.result.model_copy(update={"artifacts": {}})
+    return [*out, without.model_copy(update={"result": silent}), *more]
+
+
+def _start(answers: Sequence[Any]) -> ExperimentResult:
+    result = tried(look().dataset, answers, _F1).result
+    assert result is not None
+    return result
+
+
+def _run(*typed: str) -> tuple[evals.Judge, list[Experiment], ExperimentResult]:
+    """A run whose four tries were held to code's own evals, with these lines typed since."""
+    start = _start(_base_said())
+    judge = judged(evals.by_code(look()), look(), start)
+    tries = _tries()
+    for one in tries:
+        evals.hold(judge, one)
+    for line in typed:
+        _type(judge, tries, line)
+    return judge, tries, start
+
+
+def _type(judge: evals.Judge, tries: list[Experiment], line: str) -> list[int]:
+    """The line taken as the loop takes it. The tries whose marks moved."""
+    now = judge.read(line)
+    assert isinstance(now, evals.Evals), now
+    return [one.iteration for one in judge.take(*_again(judge, now, tries))]
+
+
+def _again(judge: evals.Judge, now: evals.Evals, tries: list[Experiment]) -> tuple[Any, ...]:
+    new, copies = judge.again(now, tries)
+    return new, tries, copies
+
+
+def _marks(tries: Sequence[Experiment]) -> list[str]:
+    kinds = {evals.STAMP: "out", evals.REACHED: "reached"}
+    each = [[word for key, word in kinds.items() if key in one.candidate.changes] for one in tries]
+    return [" ".join(words) for words in each]
+
+
+_NO_WORSE = "group 2 must not get worse"
+
+
+def test_the_groups_of_this_file() -> None:
+    now = evals.by_code(look())
+    assert [(g.words, g.label) for g in now.groups] == [
+        ("plan is year", "yes"),
+        ("plan is year", "no"),
+    ]
+
+
+def test_a_bar_judges_the_finished_tries_too() -> None:
+    judge, tries, start = _run()
+    assert _marks(tries) == ["", "out", "", ""]
+    assert best_of_run(tries, start) is tries[0]
+
+    assert _type(judge, tries, _NO_WORSE) == [1]
+
+    assert _marks(tries) == ["out", "out", "", ""]
+    assert best_of_run(tries, start) is tries[2]
+    assert set(judge.broken) == {tries[0].id, tries[1].id}
+    assert tries[0].candidate.changes[evals.STAMP] == (
+        "finds clearly fewer with y = no where plan is year than the base"
+    )
+
+
+def test_what_would_move_is_worked_out_on_copies() -> None:
+    judge, tries, _ = _run()
+    before = copy.deepcopy((judge.evals, judge.broken, [one.candidate.changes for one in tries]))
+    now = judge.read(_NO_WORSE)
+    assert isinstance(now, evals.Evals)
+
+    new, copies = judge.again(now, tries)
+
+    assert (_marks(copies), set(new.broken)) == (["out", "out", "", ""], {tries[0].id, tries[1].id})
+    assert (judge.evals, judge.broken, [one.candidate.changes for one in tries]) == before
+    assert (judge.before, judge.changed) == ([], [])
+
+
+@pytest.mark.parametrize("other_start", [False, True])
+@pytest.mark.parametrize(
+    "lines",
+    [
+        [_NO_WORSE],
+        ["drop all bars"],
+        ["find at least 9 in 10 of y = yes"],
+        ["find at least 1 in 10 of y = yes"],
+        [_NO_WORSE, "drop the bar on y = yes"],
+        ["y = no must not get worse", "drop all bars", "y = no where z over 0 must not get worse"],
+    ],
+    ids=lambda lines: ", then ".join(lines),
+)
+def test_the_marks_are_those_of_a_run_that_had_these_evals_all_along(
+    lines: list[str], other_start: bool
+) -> None:
+    truth = look().dataset.test_target
+    start = _start(moved(_base_said(), truth, "yes", won=30) if other_start else _base_said())
+    code = evals.by_code(look())
+    # With no bar at first the first model has not been asked when the line comes.
+    for first in (code, replace(code, bars=())):
+        judge = evals.Judge(first, look(), other_start=other_start)
+        judge.start(start)
+        tries = _tries()
+        for one in tries:
+            evals.hold(judge, one)
+        for line in lines:
+            now = judge.read(line)
+            if isinstance(now, evals.Evals):
+                judge.take(*_again(judge, now, tries))
+
+        fresh = evals.Judge(judge.evals, look(), other_start=other_start)
+        fresh.start(start)
+        others = _tries()
+        for one in others:
+            evals.hold(fresh, one)
+        assert [one.candidate.changes for one in tries] == [o.candidate.changes for o in others]
+        assert [judge.broken.get(one.id) for one in tries] == [
+            fresh.broken.get(o.id) for o in others
+        ]
+        # A try that ends after the change is held to the new evals too.
+        late, too = _tries()[0], _tries()[0]
+        evals.hold(judge, late)
+        evals.hold(fresh, too)
+        assert late.candidate.changes == too.candidate.changes
+
+
+def test_undo_takes_the_last_change_back() -> None:
+    judge, tries, _ = _run()
+    first = judge.evals
+    assert _type(judge, tries, _NO_WORSE) == [1]
+    second = judge.evals
+    assert _type(judge, tries, "drop the bar on y = yes") == [2]
+    assert (_marks(tries), judge.said_of_changes) == (
+        ["out", "", "", ""],
+        "You changed the bars after try 4. Every try here was judged again by the new ones.",
+    )
+
+    assert _type(judge, tries, "undo") == [2]
+    assert (judge.evals, _marks(tries)) == (second, ["out", "out", "", ""])
+    assert _type(judge, tries, "Undo.") == [1]
+    assert (judge.evals, _marks(tries)) == (first, ["", "out", "", ""])
+    assert (judge.read("undo"), judge.said_of_changes) == ("There is nothing to undo.", "")
+
+
+def test_the_table_says_when_the_bars_changed() -> None:
+    judge, tries, _ = _run()
+    assert judge.said_of_changes == ""
+    _type(judge, [], _NO_WORSE)
+    assert judge.said_of_changes.startswith("You changed the bars before the first try. ")
+    _type(judge, tries[:2], "drop all bars")
+    _type(judge, tries[:2], "y = no must not get worse")
+    _type(judge, tries, "drop all bars")
+    assert judge.said_of_changes.startswith(
+        "You changed the bars before the first try and after try 2 and after try 4. "
+    )
+
+
+def test_a_change_leaves_the_other_marks_of_a_try() -> None:
+    judge, tries, _ = _run()
+    tries[0].candidate.changes["critic_rejected"] = "it reads the answers"
+    kept = dict(tries[0].candidate.changes)
+    _type(judge, tries, _NO_WORSE)
+    stamped = tries[0].candidate.changes.pop(evals.STAMP)
+    assert (tries[0].candidate.changes, bool(stamped)) == (kept, True)
+
+
+# ─── the words of what moved ─────────────────────────────────────────────────
+
+
+def _moves(typed: str, *before: str, would: bool = False, rejected: int = 0) -> str:
+    judge, tries, start = _run(*before)
+    if rejected:
+        tries[rejected - 1].candidate.changes["critic_rejected"] = "a leak"
+    now = judge.read(typed)
+    assert isinstance(now, evals.Evals)
+    _, copies = judge.again(now, tries)
+    best = best_of_run(tries, start), best_of_run(copies, start)
+    return evals.what_moves(tries, copies, best, "the base", would=would)
+
+
+@pytest.mark.parametrize(
+    ("typed", "before", "says", "would"),
+    [
+        (
+            _NO_WORSE,
+            [],
+            "Try 1 is thrown out, and try 3 is the best now.",
+            "Try 1 would be thrown out, and try 3 would be the best now.",
+        ),
+        (
+            "find at least 99% of y = yes",
+            [],
+            "Tries 1 and 3 are thrown out, and the base is the best again.",
+            "Tries 1 and 3 would be thrown out, and the base would be the best again.",
+        ),
+        (
+            "drop all bars",
+            [_NO_WORSE],
+            "Tries 1 and 2 count again, and try 1 is the best now.",
+            "Tries 1 and 2 would count again, and try 1 would be the best now.",
+        ),
+        (
+            "drop the bar on y = yes",
+            [],
+            "Try 2 counts again, and try 1 stays the best.",
+            "Try 2 would count again, and try 1 would stay the best.",
+        ),
+        (
+            "y = yes where z over 0 must not get worse",
+            [],
+            "Try 1 stays the best.",
+            "Try 1 would stay the best.",
+        ),
+        (
+            _NO_WORSE,
+            ["drop the bar on y = yes"],
+            "Try 1 is thrown out, and try 3 is the best now.",
+            "Try 1 would be thrown out, and try 3 would be the best now.",
+        ),
+    ],
+)
+def test_what_moved_is_said(typed: str, before: list[str], says: str, would: str) -> None:
+    assert _moves(typed, *before) == says
+    assert _moves(typed, *before, would=True) == would
+
+
+def test_a_try_that_could_not_win_anyway_is_not_named() -> None:
+    assert _moves(_NO_WORSE, rejected=1) == "Try 3 stays the best."
+
+
+def test_before_the_first_try_nothing_moves() -> None:
+    assert evals.what_moves([], [], (None, None), "the base") == (
+        "No try has finished yet, so nothing moves."
+    )
+
+
+def test_many_tries_are_listed() -> None:
+    dataset, said = look().dataset, _base_said()
+    tries = [tried(dataset, said, _F1, iteration=n) for n in (2, 4, 7)]
+    judged_ = [one.model_copy(deep=True) for one in tries]
+    for one in judged_:
+        one.candidate.changes[evals.STAMP] = "finds fewer"
+    assert evals.what_moves(tries, judged_, (None, None), "the start") == (
+        "Tries 2, 4 and 7 are thrown out, and the start stays the best."
+    )
+
+
+# ─── what is offered while a line can be typed ───────────────────────────────
+
+
+def _said(caplog: pytest.LogCaptureFixture) -> list[str]:
+    lines = [record.getMessage() for record in caplog.records]
+    caplog.clear()
+    return lines
+
+
+def test_a_new_best_names_the_line_that_takes_the_win_back(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    judge, tries, start = _run()
+    caplog.set_level(logging.INFO)
+    evals.say_who_paid(judge, None, tries[0])
+    without = _said(caplog)
+    evals.say_who_paid(judge, None, tries[0], can_type=True)
+    assert _said(caplog) == [*without, f"evals: Not fine with you? Type: {_NO_WORSE}"]
+    assert without
+
+    _type(judge, tries, _NO_WORSE)
+    assert best_of_run(tries, start) is not tries[0]
+    # It is on now, and a try that gives nothing up has nothing to offer.
+    assert judge.offer(None, tries[0]) is None
+    evals.say_who_paid(judge, None, tries[2], can_type=True)
+    assert not any("Not fine with you" in line for line in _said(caplog))
+
+
+def test_a_line_that_would_not_stop_the_win_is_not_offered(monkeypatch: pytest.MonkeyPatch) -> None:
+    judge, tries, _ = _run()
+    monkeypatch.setattr(evals.Judge, "to_stop", lambda *_: "y = yes must not get worse")
+    assert judge.offer(None, tries[0]) is None
+    monkeypatch.setattr(evals.Judge, "to_stop", lambda *_: "no line at all")
+    assert judge.offer(None, tries[0]) is None
+
+
+def test_a_thrown_out_try_names_the_line_that_lets_it_win(caplog: pytest.LogCaptureFixture) -> None:
+    judge, tries, start = _run(_NO_WORSE)
+    caplog.set_level(logging.INFO)
+    evals.say_how_to_let_in(judge, tries[0])
+    assert _said(caplog) == ["evals: To let it win, type: drop the bar on group 2"]
+    evals.say_how_to_let_in(judge, tries[2])
+    evals.say_how_to_let_in(None, tries[0])
+    assert _said(caplog) == []
+    _type(judge, tries, "drop the bar on group 2")
+    assert best_of_run(tries, start) is tries[0]
+
+
+def test_an_offer_that_fails_costs_no_run(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    judge, tries, _ = _run(_NO_WORSE)
+
+    def boom(*_: Any) -> str:
+        raise KeyError("gone")
+
+    monkeypatch.setattr(evals.Judge, "to_drop", boom)
+    monkeypatch.setattr(evals.Judge, "offer", boom)
+    evals.say_how_to_let_in(judge, tries[0])
+    evals.say_who_paid(judge, None, tries[0], can_type=True)
+    said = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert said == [
+        "evals: how to let iteration 1 win is not known (KeyError: 'gone')",
+        "evals: what iteration 1 gives up is not known (KeyError: 'gone')",
+    ]
