@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 from pandas.api.types import is_bool_dtype, is_float_dtype, is_numeric_dtype
 
-from iterate.core.groups import Rule, Test, as_numbers, listed
+from iterate.core.groups import Rule, Test, as_numbers, by_count, in_words, listed
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -49,6 +49,11 @@ MOST_VALUES = 12
 MOST_JOINED, JOINED_FEWEST, JOINED_CLEAR = 3, 20, 2.0
 LINES = 5
 LEVELS = 10
+# The ends of a number are looked at where its quarters show nothing: 1 diamond in 20 is over
+# 1.7 carats, and no quarter says so.
+ENDS = (0.05, 0.1, 0.9, 0.95)
+# A second column has to be this clear, since no shuffle says what luck finds there.
+CLEAR_INSIDE = 4.0
 _BLOCK = 256
 
 
@@ -165,12 +170,9 @@ def _columns(whole: pd.DataFrame) -> list[_Column]:
             filled = filled[np.isfinite(filled)]
         quarters = number and not an_id and filled.nunique() > 10
         years = number and bool((filled.between(1800, 2100) & (filled % 1 == 0)).all())
-        values: list[Any] = []
-        if not an_id and not quarters:
-            text = filled.astype(str).str.strip()
-            counts = text[text != ""].value_counts()
-            if len(counts) <= 0.5 * len(cells):
-                values = [float(v) for v in counts.index] if number else list(counts.index)
+        values = [] if an_id or quarters else by_count(cells)
+        if len(values) > 0.5 * len(cells):
+            values = []
         out.append(_Column(name, tuple(values), quarters, years))
     return out
 
@@ -186,15 +188,16 @@ def _groups_in(frame: pd.DataFrame, columns: Sequence[_Column]) -> list[tuple[Ru
     out: list[tuple[Rule, str]] = []
     for one in columns:
         cells, column = frame[one.name], str(one.name)
+        rules = []
         if cells.isna().any() and cells.notna().any():
-            out.append((Rule(((Test(column, "is empty"),),)), f"{column} is empty"))
-        if cells.nunique(dropna=False) < 2:
-            continue
-        if one.quarters:
-            out += _quarters(column, as_numbers(cells), one.years)
+            rules.append(_all_of(Test(column, "is empty")))
         top = one.values[:MOST_VALUES]
-        out += [(listed(column, [v]), f"{column} is {_plain(v, one.years)}") for v in top]
-        if len(one.values) > MOST_VALUES:
+        if cells.nunique(dropna=False) > 1:
+            if one.quarters:
+                rules += _quarters(column, as_numbers(cells))
+            rules += [listed(column, [value]) for value in top]
+        out += [(rule, in_words(rule, {column} if one.years else ())) for rule in rules]
+        if cells.nunique(dropna=False) > 1 and len(one.values) > MOST_VALUES:
             words = f"{column} is not one of its {MOST_VALUES} most common values"
             out.append((listed(column, top, out=True), words))
     return out
@@ -204,31 +207,39 @@ def _names_a_row(cells: pd.Series) -> bool:
     return cells.nunique(dropna=False) == len(cells) and not is_float_dtype(cells)
 
 
-def _plain(value: Any, year: bool = False) -> str:
-    """A value as a person writes it: a whole or a large number in full, any other in six
-    figures, a year with no comma."""
-    if not isinstance(value, float):
-        return str(value)
-    in_full = (value.is_integer() or abs(value) >= 1e5) and abs(value) < 1e21
-    text = f"{value:,.0f}" if in_full else f"{value:,.6g}"
-    return text.replace(",", "") if year else text
+def _all_of(*tests: Test) -> Rule:
+    return Rule((tests,))
 
 
-def _quarters(column: str, cells: pd.Series, years: bool) -> list[tuple[Rule, str]]:
+def _cuts(cells: pd.Series, parts: Sequence[float]) -> list[float]:
+    """Where these parts of a number end, in the figures a person reads."""
     finite = cells[np.isfinite(cells)]
     if finite.empty:
         return []
-    cuts = np.unique(np.quantile(finite, [0.25, 0.5, 0.75]))
-    at = [float(f"{cut:.6g}") for cut in cuts if cut < cells.max()]
-    out = []
-    for cut in at:
-        said = _plain(cut, years)
-        out.append((Rule(((Test(column, "<=", (cut,)),),)), f"{column} at most {said}"))
-        out.append((Rule(((Test(column, ">", (cut,)),),)), f"{column} over {said}"))
+    cuts = np.unique(np.quantile(finite, parts))
+    return [float(f"{cut:.6g}") for cut in cuts if cut < cells.max()]
+
+
+def _quarters(column: str, cells: pd.Series) -> list[Rule]:
+    at = _cuts(cells, [0.25, 0.5, 0.75])
+    out = [_all_of(Test(column, op, (cut,))) for cut in at for op in ("<=", ">")]
     for low, high in itertools.pairwise(at):
-        band = (Test(column, ">", (low,)), Test(column, "<=", (high,)))
-        words = f"{column} over {_plain(low, years)}, at most {_plain(high, years)}"
-        out.append((Rule((band,)), words))
+        out.append(_all_of(Test(column, ">", (low,)), Test(column, "<=", (high,))))
+    return out
+
+
+def _ends_in(frame: pd.DataFrame, columns: Sequence[_Column]) -> list[tuple[Rule, str]]:
+    """The lowest and the highest twentieth and tenth of each number."""
+    out = []
+    for one in columns:
+        cells, column = frame[one.name], str(one.name)
+        if not one.quarters or cells.nunique(dropna=False) < 2:
+            continue
+        numbers = as_numbers(cells)
+        for op, parts in (("<=", ENDS[:2]), (">", ENDS[2:])):
+            for cut in _cuts(numbers, parts):
+                rule = _all_of(Test(column, op, (cut,)))
+                out.append((rule, in_words(rule, {column} if one.years else ())))
     return out
 
 
@@ -452,10 +463,14 @@ class _Look:
     columns: Sequence[_Column]
     groups: list[tuple[Rule, str]] = field(default_factory=list)
     held: np.ndarray = field(default_factory=lambda: np.zeros((0, 0), dtype=bool))
+    # How many of the groups, the last ones, are the end of a number.
+    ends: int = 0
 
     def __post_init__(self) -> None:
         if len(self.frame) >= 2 * FEWEST:
-            self.groups = _groups_in(self.frame, self.columns)
+            ends = _ends_in(self.frame, self.columns)
+            self.groups = [*_groups_in(self.frame, self.columns), *ends]
+            self.ends = len(ends)
         if self.groups:
             self.held = np.array([rule.mask(self.frame) for rule, _ in self.groups])
 
@@ -471,16 +486,17 @@ def _weak(look: _Look, bar: float) -> list[tuple[Rule, str, int, int, float, flo
     """The weak groups, each looked for only among the records no earlier one holds."""
     marks, holdout, groups, held = look.marks, look.holdout, look.groups, look.held
     everyone = len(look.frame)
+    an_end = np.arange(len(groups)) >= len(groups) - look.ends
     if joined := _joined(groups, held, marks):
         groups = [*groups, *(group for group, _ in joined)]
         held = np.vstack([held, *(rows[None] for _, rows in joined)])
-    shortest: dict[bytes, int] = {}
+        an_end = np.append(an_end, np.zeros(len(joined), dtype=bool))
+    shortest: dict[bytes, tuple[bool, int, int]] = {}
     for i, (_, words) in enumerate(groups):
-        same = held[i].tobytes()
-        if same not in shortest or len(words) < len(groups[shortest[same]][1]):
-            shortest[same] = i
-    keep = sorted(shortest.values())
-    groups, held = [groups[i] for i in keep], held[keep]
+        same, one = held[i].tobytes(), (bool(an_end[i]), len(words), i)
+        shortest[same] = min(shortest.get(same, one), one)
+    keep = sorted(i for *_, i in shortest.values())
+    groups, held, an_end = [groups[i] for i in keep], held[keep], an_end[keep]
     measured = np.array([int(rule.mask(holdout).sum()) for rule, _ in groups])
     whole = marks.weigh(held)
     fair = (
@@ -507,6 +523,9 @@ def _weak(look: _Look, bar: float) -> list[tuple[Rule, str, int, int, float, flo
         )
         if not ok.any():
             break
+        # An end taken before a quarter leaves most of what is weak around it in no group.
+        if not an_end[ok].all():
+            ok &= ~an_end
         # The gap that is left after two standard errors, so a sure one goes first.
         sure = now.gap * (1 - 2.0 / np.where(now.clear > 0, now.clear, 1.0))
         i = int(np.argmax(np.where(ok, sure, -np.inf)))
@@ -598,6 +617,43 @@ def measure(
     got, elsewhere = marks.weigh(inside[None]), marks.elsewhere(inside)
     many, here, clear = int(inside.sum()), float(got.here[0]), float(got.clear[0])
     return Spot(rule, label, words, many, int(held.sum()), here, elsewhere, clear)
+
+
+def worst_part(dataset: TabularDataset, first: First, spot: Spot) -> Spot | None:
+    """The part of a weak group, by a value or a quarter of another column, that the first
+    model is clearly worse on than on the rest of the group. None where no part is."""
+    frame = dataset.train_features.iloc[first.rows].reset_index(drop=True)
+    inside, held, rows = spot.rule.mask(frame), spot.rule.mask(dataset.test_features), None
+    if first.odds is not None:
+        rows = np.flatnonzero(first.truth == spot.label)
+        frame, inside = frame.iloc[rows], inside[rows]
+        held &= dataset.test_target.astype(str).to_numpy() == spot.label
+    its = np.flatnonzero(inside)
+    part, holdout = frame.iloc[its].reset_index(drop=True), dataset.test_features[held]
+    used = {test.column for way in spot.rule.ways for test in way}
+    parts = [
+        (rule, words)
+        for rule, words in every_group(part, dataset.train_features)
+        if rule.ways[0][0].column not in used
+    ]
+    if not parts:
+        return None
+    marks = _marks(first, rows).of(its)
+    got = marks.weigh(np.array([rule.mask(part) for rule, _ in parts]))
+    measured = np.array([rule.mask(holdout).sum() for rule, _ in parts])
+    ok = (
+        (got.records >= FEWEST)
+        & (len(its) - got.records >= FEWEST)
+        & (measured >= FEWEST)
+        & (got.gap >= marks.lift)
+        & (got.clear >= CLEAR_INSIDE)
+    )
+    if not ok.any():
+        return None
+    sure = got.gap * (1 - 2.0 / np.where(got.clear > 0, got.clear, 1.0))
+    rule, words = parts[int(np.argmax(np.where(ok, sure, -np.inf)))]
+    both = Rule(tuple(a + b for a in spot.rule.ways for b in rule.ways))
+    return measure(dataset, first, both, spot.label, f"{spot.words} and {words}")
 
 
 # ─── Why a group is weak ───────────────────────────────────────────────────
@@ -741,7 +797,7 @@ def who_paid(
             many = int(inside.sum())
             # Only a record that was right can be lost, so the shares are of those.
             right, rest = int((had & inside).sum()), int((had & ~inside).sum())
-            if many > 0.8 * len(its) or min(right, rest) < FEWEST:
+            if many > LARGEST * len(its) or min(right, rest) < FEWEST:
                 continue
             left = int((had & ~has & inside).sum())
             here, there = left / right, (int((had & ~has).sum()) - left) / rest

@@ -449,9 +449,9 @@ def test_a_leak_is_told_with_no_way_to_let_it_win(
         " found a leak in it."
     ]
     assert _THROWN_OUT not in ran.files
-    why = "finds 110 of the 168 with y = no where plan is year, the base 140"
-    mark = f"thrown out: {why}, not kept: the Critic found a leak"
+    mark = "not kept: the Critic found a leak"
     assert _rows(ran.files["leaderboard.csv"], "mark", "error")[2] == (mark, "")
+    assert "thrown out: " not in ran.output
 
 
 # ─── the last lines of a run made by hand ────────────────────────────────────

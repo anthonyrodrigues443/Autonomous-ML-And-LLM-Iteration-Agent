@@ -228,15 +228,15 @@ _OWN = evals.Bar("1")
 _CHURN = evals.Evals(
     "f1 of 1",
     (_OWN,),
-    (_YEARS, _SAFE, _OLD, _MONTHLY),
+    (_OLD, _SAFE, _YEARS, _MONTHLY),
     why="because that label is rare: a try that finds none of them is still right 73 of 100 times",
 )
 
 _OF_1 = "of 100 with Churn = 1 it gets wrong"
 _OF_0 = "of 100 with Churn = 0 it gets wrong"
-_ONE = evals.Row("  1  ", "Contract is One year or Two year", "  99 (elsewhere 41)")
+_ONE = evals.Row("  1  ", "tenure over 10", "  65 (elsewhere 31)")
 _TWO = evals.Row("  2  ", "OnlineSecurity is Yes or No internet service", "  78 (elsewhere 40)")
-_THIRD = evals.Row("  3  ", "tenure over 10", "  65 (elsewhere 31)")
+_THIRD = evals.Row("  3  ", "Contract is One year or Two year", "  99 (elsewhere 41)")
 _FOUR = evals.Row("  4  ", "Contract is Month-to-month", "  25 (elsewhere 1)")
 
 
@@ -332,23 +332,23 @@ def _screen(now: evals.Evals) -> list[tuple[str, list[Any]]]:
             },
         ),
         *_types(
-            "find at least 1 in 10 of group 1",
-            "Find at least 10% of group 1.",
-            "find at least 10 of 100 in Group 1",
-            "find  at  least  1  out  of  10  with  group  1",
+            "find at least 1 in 10 of group 3",
+            "Find at least 10% of group 3.",
+            "find at least 10 of 100 in Group 3",
+            "find  at  least  1  out  of  10  with  group  3",
             gives=_churn(bars=(_OWN, _bar(_YEARS, 0.1))),
             reads={
                 "important": [
                     _OWN_LINE,
-                    "Group 1 has a bar, as you asked: a try must find at least 10 of 100 there."
+                    "Group 3 has a bar, as you asked: a try must find at least 10 of 100 there."
                     f" The base finds 1 of 100.{_REACHES}",
                 ],
                 "groups": [
                     _A_BAR_THERE,
                     _OF_1,
-                    _barred(_ONE),
+                    _ONE,
                     _TWO,
-                    _THIRD,
+                    _barred(_THIRD),
                     _OF_0,
                     _FOUR,
                 ],
@@ -380,7 +380,7 @@ def _screen(now: evals.Evals) -> list[tuple[str, list[Any]]]:
         *_types(
             "drop group 3",
             "Drop  Group  3.",
-            gives=_churn(groups=(_YEARS, _SAFE, _MONTHLY)),
+            gives=_churn(groups=(_OLD, _SAFE, _MONTHLY)),
             reads={
                 "groups": [
                     _NO_BAR_THERE,
@@ -395,7 +395,7 @@ def _screen(now: evals.Evals) -> list[tuple[str, list[Any]]]:
         *_types(
             "drop group 4",
             before="group 4 must not get worse",
-            gives=_churn(groups=(_YEARS, _SAFE, _OLD)),
+            gives=_churn(groups=(_OLD, _SAFE, _YEARS)),
             reads={"groups": [_NO_BAR_THERE, _OF_1, _ONE, _TWO, _THIRD]},
         ),
         *_types(
@@ -588,12 +588,12 @@ def test_what_you_can_type(
         (
             _leavers,
             "group 4 must not get worse, then main is f1_macro",
-            "yes, no, group 3 must not get worse, Churn = 0 must not get worse, find at least 1 in"
+            "yes, no, group 1 must not get worse, Churn = 0 must not get worse, find at least 1 in"
             " 10 of group 4, drop group 4, drop the bar on Churn = 1, main is accuracy, start over",
         ),
         (
             _leavers,
-            "drop group 4, then drop group 3, then drop group 2, then drop all bars",
+            "drop group 4, then drop group 2, then drop group 1, then drop all bars",
             "yes, no, Churn = 1 must not get worse, find at least 1 in 10 of group 1, drop group"
             " 1, main is f1_macro, start over",
         ),
@@ -601,7 +601,7 @@ def test_what_you_can_type(
             _untold,
             "drop all bars",
             "yes, no, y = no must not get worse, find at least 1 in 10 of y = yes, main is"
-            " f1_macro, start over",
+            " accuracy, start over",
         ),
         (
             _few_yes,
@@ -769,12 +769,12 @@ def test_only_a_yes_starts_the_run(
 @pytest.mark.parametrize(
     ("before", "typed", "gives"),
     [
-        ("drop group 2", "group 2 must not get worse", {"bars": (_OWN, _bar(_OLD))}),
+        ("drop group 1", "group 1 must not get worse", {"bars": (_OWN, _bar(_SAFE))}),
         ("drop group 2", "find at least 1 in 2 of group 3", {"bars": (_OWN, _bar(_MONTHLY, 0.5))}),
         (
             "drop group 2",
             "drop group 2",
-            {"groups": (_YEARS, _MONTHLY), "off": (_SAFE.on, _OLD.on)},
+            {"groups": (_OLD, _MONTHLY), "off": (_SAFE.on, _YEARS.on)},
         ),
         ("", "group 9 must not get worse", "There is no group 9 on this screen, only 1 to 4."),
         ("", "find at least 9% of group 9", "There is no group 9 on this screen, only 1 to 4."),
@@ -792,7 +792,7 @@ def test_only_a_yes_starts_the_run(
         ),
     ],
     ids=[
-        "a bar on the new 2",
+        "a bar on the new 1",
         "a number of yours on the new 3",
         "the new 2 dropped",
         "9 of 4",
@@ -816,10 +816,10 @@ def test_a_number_means_the_screen_you_saw(
     [
         (
             _leavers,
-            "group 1 must not get worse",
+            "group 3 must not get worse",
             "The base finds 1 of 100 there, so it can hardly get worse. You can ask for a number,"
-            " such as: find at least 1 in 10 of group 1. Then a try needs 5 of the 45.",
-            "find at least 1 in 10 of group 1",
+            " such as: find at least 1 in 10 of group 3. Then a try needs 5 of the 45.",
+            "find at least 1 in 10 of group 3",
             5,
             ("Contract", ["One year", "Two year"]),
         ),

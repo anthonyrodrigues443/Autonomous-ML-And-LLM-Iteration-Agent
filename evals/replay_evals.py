@@ -222,15 +222,18 @@ def _a_cause(cells: pd.Series, rng: np.random.Generator) -> Callable[[pd.Series]
 
 def thrown_out(dataset: TabularDataset) -> Count:
     """The ordinary models that beat the base on the main score code picks, the f1 of its rare
-    label, and how many of them the bar code adds throws out."""
+    label, and how many of them the bar code adds throws out. None are counted where code picks
+    another score."""
     from sklearn.metrics import f1_score
 
     look = evals.look_at(dataset)
     written = evals.by_code(look)
+    label = written.main.partition("f1 of ")[2]
+    if not label:
+        return Count(0, 0, (f"the main score is {written.main}",))
     said, *_ = ModelTarget(dataset, metric="accuracy").answer({})
     judge = evals.Judge(written, look)
     judge.start(_as_result([str(a) for a in said]))
-    label = written.main.partition(" of ")[2]
     truth = dataset.test_target.astype(str).tolist()
     to_beat = f1_score(truth, [str(a) for a in said], pos_label=label)
     other = next(one for one in look.labels if one != label)

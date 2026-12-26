@@ -668,10 +668,8 @@ def test_nothing_got_worse_is_said_only_where_it_is_true(moves: list[_Move], sta
             [("yes", 40, 0, None), ("no", 0, 60, None)],
             [
                 "Better: 40 more of the 182 with y = yes.",
-                (
-                    "Worse: 60 fewer of the 418 with y = no. 51 of them are in the group plan is"
-                    " month."
-                ),
+                # 51 of them are where plan is month, as most of the 418 are.
+                "Worse: 60 fewer of the 418 with y = no.",
                 "Not fine with you? At your next run, type: y = no must not get worse",
             ],
             id="with its whole label",

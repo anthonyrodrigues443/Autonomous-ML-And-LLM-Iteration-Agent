@@ -99,6 +99,42 @@ _PICKS: dict[str, Callable[[Any], bool]] = {
     "plan is not One year": lambda r: r.plan in ("month", "Two year"),
     "months == missing": lambda r: not _known(r.months),
     "plan != empty": lambda r: _text(r.plan) != "",
+    # In the words a screen has for it.
+    "plan is One year or Two year": lambda r: r.plan in ("One year", "Two year"),
+    "plan is not One year or Two year": lambda r: r.plan == "month",
+    "plan is month, or One year": lambda r: r.plan in ("month", "One year"),
+    "plan is month or months over 60": lambda r: r.plan == "month" or r.months > 60,
+    "plan is month or One year and months over 60": lambda r: (
+        r.plan in ("month", "One year") and r.months > 60
+    ),
+    "months over 10": lambda r: r.months > 10,
+    "months is over 10": lambda r: r.months > 10,
+    "months is above 10": lambda r: r.months > 10,
+    "months more  than 10": lambda r: r.months > 10,
+    "months greater than 10": lambda r: r.months > 10,
+    "months under 10": lambda r: r.months < 10,
+    "months below 10": lambda r: r.months < 10,
+    "months is less than 10": lambda r: r.months < 10,
+    "months fewer than 10": lambda r: r.months < 10,
+    "months at least 10": lambda r: r.months >= 10,
+    "months at most 10": lambda r: r.months <= 10,
+    "months Up To 10": lambda r: r.months <= 10,
+    "months over 9, at most 56": lambda r: 9 < r.months <= 56,
+    "months over 9 and at most 56": lambda r: 9 < r.months <= 56,
+    "months at least 9, but under 56": lambda r: 9 <= r.months < 56,
+    "months > 9, <= 56": lambda r: 9 < r.months <= 56,
+    "months over 9, at most 60 and plan is month": lambda r: (
+        9 < r.months <= 60 and r.plan == "month"
+    ),
+    "months over 9 and plan is month": lambda r: r.months > 9 and r.plan == "month",
+    "ram over 2, at most 8": lambda r: _text(r.ram) in ("4GB", "8GB"),
+    "length(note) over 7, under 12": lambda r: 7 < len(_text(r.note)) < 12,
+    "plan is one of its 2 most common values": lambda r: r.plan in ("month", "One year"),
+    "plan is not one of its 1 most common values": lambda r: r.plan in ("One year", "Two year"),
+    "months is not one of its 1 most common values": lambda r: _known(r.months) and r.months != 10,
+    "plan is not one of its 1 most common values and months under 10": lambda r: (
+        r.plan in ("One year", "Two year") and r.months < 10
+    ),
 }
 
 
@@ -304,6 +340,99 @@ def test_a_rule_reads_back_as_written(odd: str, many: int, out: bool) -> None:
     assert read(saved, frame).mask(frame).tolist() == held, saved
 
 
+def _drawn(values: list[Any], rows: int = 300) -> pd.Series:
+    return pd.Series([values[row * 7 % len(values)] for row in range(rows)], dtype=object)
+
+
+@functools.cache
+def _spoken() -> pd.DataFrame:
+    """Values and names that hold a rule's own words, and numbers a screen writes shorter or with
+    a comma."""
+    rng, rows = np.random.default_rng(0), 300
+    return pd.DataFrame(
+        {
+            "pay": _drawn(["Bank transfer (automatic)", "Mailed check", "Bank transfer"]),
+            "taste": _drawn(["salt and pepper or not", "salt", "pepper", "salt and pepper"]),
+            "colours": _drawn(["red, green", "red", "green", "blue"]),
+            "age band": _drawn(["over 50", "under 18", "18 to 50", "up to 5"]),
+            "reply": _drawn(["Yes", "yes", "No", "No internet service", None]),
+            "folder": _drawn(["C:\\new\\data", "C:\\new", "at least 3", '15" (wide)', "it's"]),
+            "is over": _drawn(["a", "b", "c or d", "d"]),
+            "hours over 40": rng.normal(size=rows),
+            "hours": rng.integers(0, 60, rows),
+            "built": rng.integers(1900, 2020, rows),
+            "price": rng.lognormal(10, 2, rows),
+            "big": rng.integers(10**12, 10**13, rows).astype(float),
+            "share": _drawn([1 / 3, 2 / 3, 0.5]).astype(float),
+            "job": [f"job {row % 30:02d}" for row in range(rows)],
+        }
+    )
+
+
+@functools.cache
+def _named() -> list[tuple[Rule, str]]:
+    columns = weak_spots._columns(_spoken())
+    return [*weak_spots.every_group(_spoken()), *weak_spots._ends_in(_spoken(), columns)]
+
+
+def test_the_words_of_every_group_read_back_as_its_rule() -> None:
+    said = {words: rule for rule, words in _named()}
+    assert {
+        "pay is Bank transfer (automatic)",
+        "taste is salt and pepper or not",
+        "job is not one of its 12 most common values",
+        "reply is empty",
+        "share is 0.333333",
+    } <= set(said)
+    assert any(words.startswith("built over 19") for words in said)
+    assert any(words.count(",") > 5 and "at most" in words for words in said)
+    assert {words: read(words, _spoken()) for words in said} == said
+
+
+def test_the_words_of_more_than_one_group_read_back_as_their_rule() -> None:
+    rng, frame = random.Random(1), _spoken()
+    each = [rule.ways[0] for rule, _ in _named()]
+    for _ in range(500):
+        ways = tuple(
+            tuple(test for way in rng.choices(each, k=rng.randint(1, 2)) for test in way)
+            for _ in range(rng.randint(1, 2))
+        )
+        words = groups.in_words(Rule(ways), {"built"})
+        again = read(words, frame)
+        assert np.array_equal(again.mask(frame), Rule(ways).mask(frame)), words
+
+
+@pytest.mark.parametrize(
+    ("text", "words"),
+    [
+        ('plan in ["One year", "Two year"]', "plan is One year or Two year"),
+        ('plan != "month" and months >= 10', "plan is not month and months at least 10"),
+        ("months > 9 and months <= 56", "months over 9, at most 56"),
+        ("months > 9 and plan is empty", "months over 9 and plan is empty"),
+        ("months < 1200 or months > 1200.5", "months under 1,200 or months over 1,200.5"),
+        ('note has word "not"', "note has word not"),
+        ("length(note) > 3 and length(note) < 9", "length(note) over 3, under 9"),
+        ("length(note) > 3 and months > 9", "length(note) over 3 and months over 9"),
+    ],
+)
+def test_a_rule_is_said_in_a_screens_words(text: str, words: str) -> None:
+    rule = read(text, TABLE)
+    assert groups.in_words(rule) == words
+    assert read(words, TABLE) == rule
+
+
+def test_a_number_shown_short_is_the_one_the_column_holds() -> None:
+    frame = pd.DataFrame({"share": [1 / 3, 0.5, 2 / 3, 0.123456789]})
+    assert read("share is 0.333333", frame).mask(frame).tolist() == [True, False, False, False]
+    assert read("share is not 0.123457", frame).mask(frame).tolist() == [True, True, True, False]
+    # In full it is that number and no other: a rule that was saved stays what it was.
+    rounded = pd.DataFrame({"share": [0.333333, 0.5]})
+    saved = str(read("share is 0.333333", frame))
+    assert not read(saved, rounded, saved=True).mask(rounded).any()
+    # A number the column does not hold is not the one beside it.
+    assert not read("share is 0.33333", frame).mask(frame).any()
+
+
 @pytest.mark.parametrize("letters", [10, 60])
 def test_every_rule_code_writes_can_be_read_back(letters: int) -> None:
     """The longest one names the 12 most common values of a column."""
@@ -370,6 +499,15 @@ _REFUSED = {
     'months contains "1"': "months is a number, so it holds no words; use < or >",
     "length(note) contains 1": "length(note) is a number, so it holds no words; use < or >",
     "plan > 5": "plan holds words, so it has no order; use == or length(plan)",
+    "plan over 5": "plan holds words, so it has no order; use == or length(plan)",
+    "months over": "months > what? Write a number, or a value in quotes",
+    "months over ten": "months > needs a number, not 'ten'",
+    "months over 9, at most": "months <= what? Write a number, or a value in quotes",
+    "plan is month or weekly": "plan has no value 'weekly'; it has month, One year, Two year",
+    "plan is month or weekly > 5": f"no column 'weekly'; {_KNOWN}",
+    "plan is one of its 0 most common values": (
+        "plan has no value 'one of its 0 most common values'; it has month, One year, Two year"
+    ),
     "plan == monthly": "plan has no value 'monthly'; it has month, One year, Two year",
     "ram == 32GB": "ram has no value '32GB'; it has 8GB, 16GB, 2GB, 4GB",
     "plan in month": 'write the values in brackets, as in plan in ["a", "b"]',
@@ -398,6 +536,11 @@ def test_a_refusal_says_what_to_write(text: str) -> None:
 def test_a_refusal_is_never_an_error_of_python(text: str) -> None:
     with contextlib.suppress(RuleError):
         read(text, TABLE)
+
+
+def test_an_empty_column_has_no_common_value() -> None:
+    with pytest.raises(RuleError, match=r"^gone holds no value at all$"):
+        read("gone is one of its 3 most common values", pd.DataFrame({"gone": [None, " "]}))
 
 
 def test_a_backslash_that_escapes_nothing_is_one_of_the_value() -> None:
@@ -435,13 +578,14 @@ def test_a_rule_can_have_8_conditions_and_500_letters(
     [
         (" and ".join(["months > 5"] * 9), "too many conditions; use at most 8"),
         (" or ".join(["months > 5"] * 9), "too many conditions; use at most 8"),
+        ("months over 5" + ", at most 60" * 8, "too many conditions; use at most 8"),
         (
             "months > 5".ljust(501),
             'a rule is at most 500 letters; write one such as Contract == "One year" and'
             " tenure > 55",
         ),
     ],
-    ids=["9 and", "9 or", "501 letters"],
+    ids=["9 and", "9 or", "9 of one column", "501 letters"],
 )
 def test_a_longer_rule_is_refused_in_words(text: str, why: str) -> None:
     with pytest.raises(RuleError) as refused:
@@ -458,7 +602,10 @@ _WORDS = (["plan", "note", '"ram"'], ["contains", "has word"], ["year", '"a.b"',
 _VALUES = (["plan", "`plan`"], ["==", "!=", "=", "is", "is not"], ["month", '"One year"', "empty"])
 _LISTS = (["plan"], ["in", "not in"], ['["month", "One year"]', "(month, Two year)"])
 _CELLS = (["plan", "months", "note"], ["is empty", "is not empty"], [""])
-_KINDS = [_NUMBERS, _WORDS, _VALUES, _LISTS, _CELLS]
+_SPOKEN = (["months", "ram"], ["over", "is under", "at most"], ["10", "1,200, at least 5", "9, <"])
+_COMMON = (["plan", "months"], ["is", "is not"], ["one of its 2 most common values"])
+_SEVERAL = (["plan"], ["is", "is not"], ["month or One year", "Two year, month", "month or"])
+_KINDS = [_NUMBERS, _WORDS, _VALUES, _LISTS, _CELLS, _SPOKEN, _COMMON, _SEVERAL]
 _SYMBOLS = [*"()[]\"'`,\\&|{}$*.-=<>\n\t\0", "%s", "\u00e9", "\u8fd4", "\u202e", "\U0001f642"]
 _PIECES = [*(piece for kind in _KINDS for pieces in kind for piece in pieces), *_SYMBOLS]
 

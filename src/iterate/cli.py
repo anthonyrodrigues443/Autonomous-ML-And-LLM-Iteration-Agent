@@ -12136,10 +12136,10 @@ def _tried(exp: Experiment, best: Experiment | None) -> tuple[str, str]:
         marks.append(f"over the serving budget: ${float(over):,.0f} a month")
     if isinstance(switch := exp.candidate.changes.get("switch"), dict):
         marks.append(str(switch.get("outcome") or "stayed"))
-    if exp.candidate.changes.get("failed_eval"):
-        marks.append("thrown out")
     if exp.candidate.changes.get("critic_rejected"):
         marks.append("not kept: the Critic found a leak")
+    elif exp.candidate.changes.get("failed_eval"):
+        marks.append("thrown out")
     if prompt_floor(exp):
         marks.append("fallback: no prompt was submitted")
     return title, ", ".join(marks)

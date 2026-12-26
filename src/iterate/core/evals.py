@@ -71,6 +71,8 @@ FAR_OUT = 0.15
 # this many rows at most, with the same share of each label: the screen is drawn again after
 # every change.
 EASY, EASY_ROWS = 0.5, 10_000
+# The base has to beat one answer for every row by this much, or the score is not used.
+AS_GOOD = 0.05
 AS_ASKED = "as you asked"
 
 By = Literal["code", "you"]
@@ -411,6 +413,8 @@ def _pick(look: Look) -> tuple[str, str]:
     counted = shares.drop(list(few))
     rare = _rare(counted)
     if len(counted) == 2 and rare is not None and shares[rare] < A_THIRD:
+        if one_answer_wins(f"f1 of {rare}", look):
+            return "f1_macro", f"because on f1 of {rare} {_as_good(rare)}"
         why = "because that label is rare: a try that finds none of them is still right"
         return f"f1 of {rare}", f"{why} {profile.of_100(shares.iloc[0])} times"
     if len(shares) == 2 and few:
@@ -422,6 +426,30 @@ def _pick(look: Look) -> tuple[str, str]:
     if rare is not None:
         return "f1_macro", "so both labels count the same"
     return "f1_macro", "because no label is rare and each counts the same"
+
+
+def one_answer_wins(main: str, look: Look) -> bool:
+    """Whether a try that gives every row one label would do about as well as the base on this
+    score, f1 or precision of that label. Precision of a label the base hardly ever says is
+    such a score too: a try that says it three times could win."""
+    name, label = split_name(main)
+    if look.first is None or label is None:
+        return False
+    its, said = look.first.truth == label, look.first.said == label
+    if not its.any():
+        return True
+    right, share = int((its & said).sum()), float(its.mean())
+    if name == "precision":
+        if said.mean() * look.dataset.n_test < FEWEST:
+            return True
+        base, one_answer = right / int(said.sum()), share
+    else:
+        base, one_answer = 2 * right / int(its.sum() + said.sum()), 2 * share / (1 + share)
+    return base - one_answer < AS_GOOD
+
+
+def _as_good(label: str) -> str:
+    return f"a try that says {label} for every row would do about as well as the base"
 
 
 def _why_mae(target: Any) -> str:
@@ -444,8 +472,10 @@ def _own_bars(main: str, look: Look, off: Iterable[On] = ()) -> tuple[Bar, ...]:
 
 
 def _to_watch(look: Look, spots: Sequence[Spot], barred: Collection[On] = ()) -> tuple[Group, ...]:
-    """The surest groups, one of each label before a second of any: a win on one label is
-    often paid for by the other. One in ``barred`` comes before all. They stand by label."""
+    """The groups with the most mistakes, one of each label before a second of any: a win on
+    one label is often paid for by the other. One in ``barred`` comes before all. They stand by
+    label, the most mistakes first."""
+    spots = sorted(spots, key=lambda spot: -_too_many(spot))
     seen: Counter[str] = Counter()
     turn = []
     for own, at in sorted((_on(spot) not in barred, at) for at, spot in enumerate(spots)):
@@ -456,6 +486,11 @@ def _to_watch(look: Look, spots: Sequence[Spot], barred: Collection[On] = ()) ->
     if look.labels:
         picked.sort(key=lambda spot: look.labels.index(spot.label))
     return tuple(Group(str(spot.rule), spot.label, spot.words) for spot in picked)
+
+
+def _too_many(spot: Spot) -> float:
+    """The mistakes the base makes in a group over those it makes on as many rows elsewhere."""
+    return spot.records * (spot.here - spot.elsewhere)
 
 
 def again(saved: Evals, fresh: Evals, look: Look) -> tuple[Evals, Look]:

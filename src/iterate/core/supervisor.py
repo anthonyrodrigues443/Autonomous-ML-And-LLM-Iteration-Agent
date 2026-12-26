@@ -624,7 +624,9 @@ class Supervisor:
         ]
         if data_summary.strip():
             parts.append("Dataset profile (established facts):\n" + data_summary.strip())
-        parts.append("Experiment index (finished experiments):\n" + _experiment_index(history))
+        parts.append(
+            "Experiment index (finished experiments):\n" + _experiment_index(history, baseline)
+        )
         if live_session:
             parts.append(
                 "Experiment RUNNING RIGHT NOW (unfinished, not in the index — its cells so far):\n"
@@ -749,12 +751,30 @@ def _thrown_out(exp: Experiment, *, earlier: bool = False) -> str:
     return f" [thrown out, it {broke}: a real score, but {lost}]"
 
 
-def _experiment_index(history: list[Experiment]) -> str:
+def _rejected(exp: Experiment) -> str:
+    """The mark of a score the Critic rejected, or ""."""
+    if not (reason := exp.candidate.changes.get("critic_rejected")):
+        return ""
+    return f" [REJECTED, {reason} — this number is not a result]"
+
+
+def _too_dear(exp: Experiment) -> str:
+    """The mark of a real score the user cannot afford to serve, or "". Worded for the run that
+    recorded it and for a later run reading it back from memory."""
+    if not (over := exp.candidate.changes.get("over_budget")):
+        return ""
+    return (
+        f" [over the serving budget at ${float(over):,.0f} a month: a real "
+        "score, but never the winner]"
+    )
+
+
+def _experiment_index(history: list[Experiment], baseline: ExperimentResult | None = None) -> str:
     """One line per recorded experiment — code-composed, so the Q&A turn starts
     from facts (real scores, real flags), not recall."""
     if not history:
         return "(no experiments recorded yet)"
-    lines = []
+    lines, best = [], best_of_run(history, baseline)
     for exp in history:
         score = _holdout_score(exp)
         shown = f"{score:.4f}" if score is not None else "FAILED"
@@ -763,13 +783,17 @@ def _experiment_index(history: list[Experiment]) -> str:
             flags.append("duplicate submission")
         if exp.candidate.changes.get("lever_unmeasured"):
             flags.append("lever unmeasured")
+        if exp is best:
+            flags.append("the best so far")
         note = f" ({', '.join(flags)})" if flags else ""
-        note += _thrown_out(exp)
+        note += (_rejected(exp) or _too_dear(exp)) + _thrown_out(exp)
         if reached := exp.candidate.changes.get(REACHED):
             lost = any(map(exp.candidate.changes.get, ("critic_rejected", "over_budget", STAMP)))
             wins = "" if lost else ", so it beats the baseline whatever it scores"
             note += f" [it {reached}{wins}]"
         lines.append(f"iter {exp.iteration}: {exp.candidate.description!r} -> {shown}{note}")
+    if best is None:
+        lines.append("None of them is kept as better than the baseline so far.")
     return "\n".join(lines)
 
 
@@ -1256,7 +1280,9 @@ def _dead_ends(history: list[Experiment], best: Experiment | None = None) -> str
     executed_ok = _executed_ok_corpus(history)
     settled = _best_holdout(history, best)
     for exp in history:
-        broke = exp.candidate.changes.get(STAMP)
+        # A leak is the reason before any bar: nothing about that score is real.
+        leaked = exp.candidate.changes.get("critic_rejected")
+        broke = None if leaked else exp.candidate.changes.get(STAMP)
         if exp.digest is None and not broke:
             continue
         entries = list(exp.digest.what_hurt) if exp.digest is not None else []
@@ -1978,22 +2004,17 @@ def _format_history(
         result = exp.result
         if result is not None and result.succeeded and result.metrics is not None:
             outcome = equals(metric, result.metrics.primary_value)
-            if reason := exp.candidate.changes.get("critic_rejected"):
+            if leaked := _rejected(exp):
                 # NOT optional context. Without this the supervisor reads a leaked
                 # 0.81 as the run's high-water mark and pushes that direction, so
                 # omitting it would leave the scoreboard actively lying. Same
                 # reasoning as the floor and duplicate markers below.
-                outcome += f" [REJECTED, {reason} — this number is not a result]"
+                outcome += leaked
             elif flagged := exp.candidate.changes.get("critic_flagged"):
                 outcome += f" [{flagged}]"
-            elif over := exp.candidate.changes.get("over_budget"):
-                # A real score the user could not afford to serve: the loop never banked
-                # it, and the supervisor must not build on it as the best. Worded for the
-                # run that recorded it and for a later run reading it back from memory.
-                outcome += (
-                    f" [over the serving budget at ${float(over):,.0f} a month: a real "
-                    "score, but never the winner]"
-                )
+            elif over := _too_dear(exp):
+                # The loop never banked it, and the supervisor must not build on it as the best.
+                outcome += over
             elif _was_floor_banked(exp):
                 # The score came from the harness's fallback submit, not the lever —
                 # the supervisor must not credit the lever for it.
