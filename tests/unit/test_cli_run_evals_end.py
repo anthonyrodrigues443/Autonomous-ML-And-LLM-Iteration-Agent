@@ -416,7 +416,8 @@ def test_the_last_line_names_what_was_thrown_out(
 def test_a_thrown_out_try_below_the_winner_is_not_named(tmp_path: Path) -> None:
     ran = _play(tmp_path / "run", "shy", "better")
 
-    marks = [("base", ""), ("1", "thrown out"), ("2", "best")]
+    why = "finds 110 of the 182 with y = yes, the base 124"
+    marks = [("base", ""), ("1", f"thrown out: {why}"), ("2", "best")]
     assert _rows(ran.files["leaderboard.csv"], "iter", "mark") == marks
     assert ran.last == _won(2, "better")
     assert _THROWN_OUT not in ran.files
@@ -448,8 +449,9 @@ def test_a_leak_is_told_with_no_way_to_let_it_win(
         " found a leak in it."
     ]
     assert _THROWN_OUT not in ran.files
-    mark = "thrown out, not kept: the Critic found a leak"
-    assert _rows(ran.files["leaderboard.csv"], "mark")[2] == (mark,)
+    why = "finds 110 of the 168 with y = no where plan is year, the base 140"
+    mark = f"thrown out: {why}, not kept: the Critic found a leak"
+    assert _rows(ran.files["leaderboard.csv"], "mark", "error")[2] == (mark, "")
 
 
 # ─── the last lines of a run made by hand ────────────────────────────────────
@@ -994,7 +996,7 @@ def test_every_end_of_a_run_says_the_same(
     why = f"finds {bold} of the {rows[3].records} with y = no where plan is year, the base {base}"
     assert _rows(ran.files["leaderboard.csv"], "iter", "mark", "error") == [
         ("base", "", ""),
-        ("1", "thrown out", why),
+        ("1", f"thrown out: {why}", ""),
         ("2", "best", ""),
     ]
     assert list(csv.reader(ran.files["leaderboard_by_group.csv"].splitlines())) == [
@@ -1346,7 +1348,8 @@ def test_no_model_reads_the_evals_before_day_4(tmp_path: Path) -> None:
         assert _STUDY in ran.output
         assert ran.last[0] == _won(1, "better")[0]
         marks = [("base", ""), ("1", "best"), ("2", "thrown out"), ("3", "")]
-        assert _rows(ran.files["leaderboard.csv"], "iter", "mark") == marks
+        said = _rows(ran.files["leaderboard.csv"], "iter", "mark")
+        assert [(name, mark.split(":")[0]) for name, mark in said] == marks
     assert _ANSWER.encode() in (tmp_path / "with" / "first" / "m.db").read_bytes()
 
     told = f"thrown out, it finds clearly fewer with y = no where {_WORDS} 2 than the base"

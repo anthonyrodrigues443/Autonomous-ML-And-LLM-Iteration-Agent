@@ -45,6 +45,11 @@ _OP = re.compile(
 _THOUSANDS = re.compile(r"[-+]?\d{1,3}(?:,\d{3})+(?:\.\d+)?(?![\d,])")
 _QUOTED = re.compile(r'"((?:[^"\\]|\\.)*)"|\'([^\']*)\'')
 _BARE = re.compile(r"[^\s\"'()\[\],]+(?:\s+(?!(?:and|or)\b|&|\|)[^\s\"'()\[\],]+)*", re.I)
+# What follows a column in a rule as it is written, where a name of one word stands bare.
+_WRITTEN = re.compile(
+    r'\)| (?:(?:[=!<>]=|[<>]|contains|has word) ["\d-]|(?:not )?in \['
+    r"|is (?:not )?empty(?= and | or |\)|$))"
+)
 _AND = re.compile(r"\s*(?:and\b|&&?)\s*", re.I)
 _OR = re.compile(r"\s*(?:or\b|\|\|?)\s*", re.I)
 _SAME = {"=": "==", "is": "==", "is not": "!=", "has the word": "has word"}
@@ -245,6 +250,9 @@ def _column(text: str, frame: pd.DataFrame) -> tuple[str, str]:
     quote = text[:1] if text[:1] in "`\"'" else ""
     body = text[1:] if quote else text
     names = [str(c) for c in frame.columns]
+    bare = re.match(r"\w+", text)
+    if bare is not None and bare[0] in names and _WRITTEN.match(text, bare.end()):
+        return bare[0], text[bare.end() :]
     # Of two names that differ in their capitals alone, the one as it is written.
     for name in sorted(names, key=lambda n: (-len(n), body[: len(n)] != n)):
         rest = body[len(name) :]

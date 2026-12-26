@@ -711,14 +711,15 @@ def who_paid(
     rows, whose common values the pause's groups go by."""
     frame = frame.reset_index(drop=True)
     old, new = np.array(before, dtype=object), np.array(after, dtype=object)
-    groups: list[tuple[Rule, str]] | None = None
-    out = []
+    out: list[Paid] = []
+    # Each label that fell: its place in ``out``, its rows, and which were right before and after.
+    fell: list[tuple[int, np.ndarray, np.ndarray, np.ndarray]] = []
     labels = sorted(set(truth))
     sure = sure_of(len(labels))
     for label in labels:
-        part = truth == label
-        had, has = (old == label) & part, (new == label) & part
-        lost, won, records = int((had & ~has).sum()), int((~had & has).sum()), int(part.sum())
+        its = np.flatnonzero(truth == label)
+        had, has = old[its] == label, new[its] == label
+        lost, won, records = int((had & ~has).sum()), int((~had & has).sum()), len(its)
         spread = max(1.0, won + lost - (won - lost) ** 2 / records)
         line = Paid(
             str(label),
@@ -728,43 +729,47 @@ def who_paid(
             (won - lost) / math.sqrt(spread),
             sure=sure,
         )
-        if won - lost > -FEWEST / 6 or not line.fell:
-            out.append(line)
-            continue
-        groups = every_group(frame, whole) if groups is None else groups
-        best = 0.0
-        for rule, words in groups:
-            inside = rule.mask(frame) & part
+        if won - lost <= -FEWEST / 6 and line.fell:
+            fell.append((len(out), its, had, has))
+        out.append(line)
+    best = [0.0] * len(out)
+    # The slow part is finding a group's rows, so it is done once for all labels.
+    for rule, words in every_group(frame, whole) if fell else ():
+        rows = rule.mask(frame)
+        for at, its, had, has in fell:
+            inside = rows[its]
             many = int(inside.sum())
             # Only a record that was right can be lost, so the shares are of those.
             right, rest = int((had & inside).sum()), int((had & ~inside).sum())
-            if many > 0.8 * records or min(right, rest) < FEWEST:
+            if many > 0.8 * len(its) or min(right, rest) < FEWEST:
                 continue
             left = int((had & ~has & inside).sum())
-            here, there = left / right, (lost - left) / rest
+            here, there = left / right, (int((had & ~has).sum()) - left) / rest
             error = math.sqrt(
                 max(here * (1 - here), 0.01) / right + max(there * (1 - there), 0.01) / rest
             )
             gone = left - int((~had & has & inside).sum())
             if (here - there) / error < CLEAR or here - there < 0.05 or gone <= 0:
                 continue
-            if gone * (here - there) > best:
-                best = gone * (here - there)
-                line = replace(
-                    line,
+            if gone * (here - there) > best[at]:
+                best[at] = gone * (here - there)
+                out[at] = replace(
+                    out[at],
                     words=words,
                     rule=rule,
                     group=(many, right, int((has & inside).sum())),
                     lost=gone,
                 )
-        out.append(_by_number(line, frame, part, had, has, watched) if line.lost else line)
+    for at, its, had, has in fell:
+        if out[at].lost:
+            out[at] = _by_number(out[at], frame, its, had, has, watched)
     return out
 
 
 def _by_number(
     line: Paid,
     frame: pd.DataFrame,
-    part: np.ndarray,
+    its: np.ndarray,
     had: np.ndarray,
     has: np.ndarray,
     watched: Sequence[Watched],
@@ -774,7 +779,7 @@ def _by_number(
     for one in watched:
         if one.label != line.label:
             continue
-        inside = one.rule.mask(frame) & part
+        inside = one.rule.mask(frame)[its]
         before, after = int((had & inside).sum()), int((has & inside).sum())
         if before - after < enough:
             continue

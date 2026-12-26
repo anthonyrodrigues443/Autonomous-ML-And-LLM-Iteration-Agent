@@ -225,7 +225,8 @@ class ModelTarget:
         sklearn's own estimators, which write nothing to the terminal, so nothing is silenced
         here: a line another thread says meanwhile would be lost."""
         data = self._dataset
-        with threadpool_limits(limits=self._max_threads), warnings.catch_warnings():
+        # Recorded, for the threads of a forest can lose the filter to one another.
+        with threadpool_limits(limits=self._max_threads), warnings.catch_warnings(record=True):
             warnings.simplefilter("ignore")
             pipeline = self._pipeline(spec, least).fit(data.train_features, data.train_target)
             said = pipeline.predict(data.test_features)
@@ -281,7 +282,7 @@ class ModelTarget:
 
     def _pipeline(self, spec: dict[str, Any], least: int = 1) -> Pipeline:
         estimator = build_estimator(self._task, spec, seed=self._dataset.seed)
-        columns = self._preprocessor(max(least, _least_rows(estimator)))
+        columns = self._preprocessor(max(least, _least_rows(estimator, spec.get("params") or {})))
         return Pipeline([("preprocess", columns), ("model", estimator)])
 
     def _build_and_fit(self, spec: dict[str, Any]) -> Pipeline:
@@ -366,22 +367,27 @@ class ModelTarget:
         return ColumnTransformer(transformers, remainder="drop")
 
 
-def _least_rows(estimator: Any) -> int:
+# Settings that go by how many columns there are, or by their places.
+_BY_COLUMN = {"max_features", "interaction_cst", "monotonic_cst", "categorical_features"}
+
+
+def _least_rows(estimator: Any, params: dict[str, Any]) -> int:
     """How many rows a value needs before the default model's trees can split on it. A column
     for a rarer one changes no answer and costs time and memory: one id column makes a table of
     5,000 rows 5,000 columns wide."""
     boosted = type(estimator).__name__.startswith("HistGradientBoosting")
-    return int(estimator.min_samples_leaf) if boosted else 1
+    return int(estimator.min_samples_leaf) if boosted and _BY_COLUMN.isdisjoint(params) else 1
 
 
 def _common(cells: Any, least: int) -> list[Any]:
-    """The values on this many rows or more, once the empty cells have the most common one, in
+    """The values on this many rows or more, each empty cell counted as the value it gets, in
     the encoder's own order: of two equal splits a tree takes the first."""
-    counts = cells.astype(object).value_counts()
-    enough = counts >= least
-    if cells.isna().any():
-        enough |= counts == counts.max()
-    return sorted(counts.index[enough], key=str)
+    texts = _as_object(cells)
+    counts, empty = texts.value_counts(), int(cells.isna().sum())
+    if empty:
+        filled = SimpleImputer(strategy="most_frequent").fit(texts.to_frame()).statistics_
+        counts += empty * (counts.index == filled[0])
+    return sorted(counts.index[counts >= least], key=str)
 
 
 def _tail(text: str, limit: int = _OUTPUT_TAIL_CHARS) -> str:

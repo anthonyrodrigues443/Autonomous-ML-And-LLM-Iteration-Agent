@@ -75,7 +75,8 @@ def study(dataset: TabularDataset) -> Study:
         if x[c].nunique(dropna=False) == len(x) and not is_float_dtype(x[c]) and c not in single
     ]
     asked = [c for c in columns if c not in single and c not in names]
-    rows = np.arange(len(x))
+    # A number that is missing orders no row. A missing label is one of the labels.
+    rows = np.arange(len(x)) if labels else np.flatnonzero(y.notna())
     if len(rows) > MOST_ROWS:
         rows = np.sort(np.random.default_rng(SEED).choice(rows, MOST_ROWS, replace=False))
     told = {}
@@ -136,7 +137,7 @@ def _strength(cells: pd.Series, y: pd.Series, labels: bool, asked: int) -> float
                 continue
             area = (rankdata(guess)[truth == 1].sum() - many * (many + 1) / 2) / (many * rest)
             told, error = 2 * float(area) - 1, 2 * math.sqrt((len(truth) + 1) / (12 * many * rest))
-        elif guess.std() and truth.std():
+        elif len(truth) > 2 and guess.std() and truth.std():
             told = float(np.corrcoef(rankdata(guess), rankdata(truth))[0, 1])
             error = 1 / math.sqrt(len(truth) - 1)
         else:
@@ -151,20 +152,25 @@ def _copies(x: pd.DataFrame) -> list[tuple[str, str]]:
     the rows that have both, at least half of all, and words with their empty cells."""
     numbers = [c for c in x if is_numeric_dtype(x[c]) and not is_bool_dtype(x[c])]
     half = math.ceil(len(x) / 2)
-    alike = pd.DataFrame()
+    pairs = []
     if len(numbers) > 1:
-        alike = x[numbers].corr(method="spearman", min_periods=half).abs()
-    pairs = [
-        (float(alike.loc[a, b]), str(a), str(b)) for a, b in itertools.combinations(numbers, 2)
-    ]
-    texts = {c: _binned(x[c]) for c in x if c not in numbers and x[c].nunique() <= MOST_VALUES}
-    words = [c for c, cells in texts.items() if cells.nunique() > 1]
-    for a, b in itertools.combinations(words, 2):
-        table = pd.crosstab(texts[a], texts[b]).to_numpy()
-        if table.shape[0] == table.shape[1] and (table > 0).sum() == table.shape[0]:
-            pairs.append((1.0, str(a), str(b)))
-    near = [pair for pair in pairs if pair[0] >= ALIKE]
-    return [(a, b) for _, a, b in sorted(near, key=lambda pair: -pair[0])]
+        # Spearman's, with each column ranked once: ranked again for every pair, a wide table
+        # with empty cells takes minutes. Rounded, for a last digit must not order the pairs.
+        alike = x[numbers].rank().corr(min_periods=half).abs().round(9).to_numpy()
+        for a, b in np.argwhere(np.triu(alike >= ALIKE, 1)):
+            pairs.append((float(alike[a, b]), str(numbers[a]), str(numbers[b])))
+    # A value counts by when it first shows up, so words that go one to one read the same. The
+    # pairs themselves are too many to compare on a wide table.
+    said: dict[bytes, list[str]] = {}
+    known = set(numbers)
+    for c in x:
+        if c not in known and x[c].nunique() <= MOST_VALUES:
+            codes, values = pd.factorize(_binned(x[c]))
+            if len(values) > 1:
+                said.setdefault(codes.astype(np.int8).tobytes(), []).append(str(c))
+    for same in said.values():
+        pairs += [(1.0, a, b) for a, b in itertools.combinations(same, 2)]
+    return [(a, b) for _, a, b in sorted(pairs, key=lambda pair: -pair[0])]
 
 
 # ─── In words ──────────────────────────────────────────────────────────────
@@ -178,14 +184,14 @@ def lines(found: Study) -> list[str]:
         said = f"Almost every row of {target} has an answer of its own."
     elif len(found.labels) == 2:
         rare, least = found.labels[-1]
-        said = f"{_of_100(least).capitalize()} rows have {target} = {rare}."
+        said = f"{of_100(least).capitalize()} rows have {target} = {rare}."
     elif found.labels:
         (often, share), (rare, least) = found.labels[0], found.labels[-1]
         said = f"{target} has {len(found.labels)} label{'s' * (len(found.labels) > 1)}"
         said += (
             ", each about as common."
             if least > 0.8 * share
-            else f", from {often} ({_of_100(share)} rows) to {rare} ({_of_100(least)})."
+            else f", from {often} ({of_100(share)} rows) to {rare} ({of_100(least)})."
         )
     else:
         assert found.spread is not None
@@ -235,9 +241,12 @@ def _is(names: Sequence[str]) -> str:
     return "is" if len(names) == 1 else "are"
 
 
-def _of_100(share: float) -> str:
+def of_100(share: float) -> str:
+    """A share as a person says it. None and all are said of none and all only."""
     many = 100 * share
-    return "under 1 of 100" if 0 < many < 0.5 else f"{many:.0f} of 100"
+    if 0 < many <= 0.5:
+        return "under 1 of 100"
+    return "over 99 of 100" if 99.5 <= many < 100 else f"{many:.0f} of 100"
 
 
 def _number(value: float) -> str:

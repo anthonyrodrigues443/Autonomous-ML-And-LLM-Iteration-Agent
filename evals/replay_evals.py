@@ -340,11 +340,11 @@ def _ordinary_models(dataset: TabularDataset, label: str) -> Sequence[tuple[str,
         *((scaled, KNeighborsClassifier(near)) for near in (5, 15, 35)),
     ]
     train, held = _as_text(dataset.train_features), _as_text(dataset.test_features)
-    truth = dataset.train_target.astype(str)
+    # As 0 and 1: scikit-learn 1.9 balances no labels that are texts of numbers.
+    truth = (dataset.train_target.astype(str) == label).astype(int)
 
     def odds(before: Any, model: Any) -> np.ndarray:
-        fitted = make_pipeline(before, model).fit(train, truth)
-        return np.asarray(fitted.predict_proba(held)[:, list(fitted.classes_).index(label)])
+        return np.asarray(make_pipeline(before, model).fit(train, truth).predict_proba(held)[:, 1])
 
     return [(type(model).__name__, odds(before, model)) for before, model in pool]
 

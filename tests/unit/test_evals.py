@@ -211,6 +211,12 @@ LOWEST = "The lowest wins."
             " right 70 of 100 times.",
         ),
         (
+            {"no": 1990, "yes": 10},
+            ENOUGH,
+            "f1 of y = yes, because that label is rare: a try that finds none of them is still"
+            " right over 99 of 100 times.",
+        ),
+        (
             {"no": 600, "yes": 400},
             ENOUGH,
             "f1_macro, the average of f1 over both labels, so both labels count the same.",
@@ -411,6 +417,15 @@ def test_the_careful_line_counts_every_label_of_a_big_file() -> None:
     assert said == [CAREFUL.format(1)]
 
 
+@pytest.mark.parametrize(
+    ("rare", "gets"), [(12, "0.99"), (9, "over 0.99"), (1, "over 0.99")], ids=str
+)
+def test_a_near_perfect_answer_for_every_row_is_not_called_perfect(rare: int, gets: str) -> None:
+    seen = _counted({"no": 2000 - rare, "yes": rare}, ENOUGH)
+    said = _screen(evals.by_code(seen, "accuracy"), seen)["main"][1:]
+    assert said == [CAREFUL.format(0).replace("0.00", gets)]
+
+
 def test_labels_too_small_to_count_are_named() -> None:
     three = _counted({"a": 640, "b": 300, "c": 60}, {"a": 128, "b": 60, "c": 12})
     head = "Too few holdout rows for a bar or a group"
@@ -603,7 +618,7 @@ ONLY_MAIN = "so only the main score decides."
             None,
             [],
             f"y = yes has a bar, because a better f1 can hide a loss there. {NO_WORSE} But the"
-            " base finds only {finds} of 100, so this can hardly stop a try. You can ask for a"
+            " base finds {finds} of 100, so this can hardly stop a try. You can ask for a"
             " number, such as: find at least 1 in 10 of y = yes",
         ),
         (

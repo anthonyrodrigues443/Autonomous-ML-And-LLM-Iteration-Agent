@@ -14,7 +14,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from iterate.core import weak_spots
+from iterate.core import groups, weak_spots
 from iterate.core.groups import Rule, RuleError, as_numbers, listed, read
 
 if TYPE_CHECKING:
@@ -118,6 +118,24 @@ def test_every_operator_picks_the_rows_it_says(text: str) -> None:
 def test_a_column_is_found_as_it_is_typed(text: str) -> None:
     frame = pd.DataFrame({"monthly": [50, 10], "monthly charges": [10, 50]})
     assert read(text, frame).mask(frame).tolist() == [False, True]
+
+
+@pytest.mark.parametrize(
+    ("text", "test"),
+    [
+        ("age is empty", groups.Test("age", "is empty")),
+        ("age is empty and total > 5", groups.Test("age", "is empty")),
+        ("(age is empty) and total > 5", groups.Test("age", "is empty")),
+        ("age is empty == 4", groups.Test("age is empty", "==", (4.0,))),
+        ("age is empty is not empty", groups.Test("age is empty", "is not empty")),
+        ("age in years > 4", groups.Test("age in years", ">", (4.0,))),
+        ("age in [4]", groups.Test("age", "in", (4.0,))),
+        ("AGE > 4", groups.Test("age", ">", (4.0,))),
+    ],
+)
+def test_of_two_columns_the_one_the_words_mean_is_read(text: str, test: groups.Test) -> None:
+    frame = pd.DataFrame({name: [4.0, 5.0] for name in ("age", "age is empty", "age in years")})
+    assert read(text, frame.assign(total=[1, 9])).ways[0][0] == test
 
 
 # What the writer meant. None: no rule can mean it, so it has to be refused.
@@ -294,6 +312,40 @@ def test_every_rule_code_writes_can_be_read_back(letters: int) -> None:
     for rule in written:
         again = read(str(rule), frame, saved=True)
         assert again.mask(frame).tolist() == rule.mask(frame).tolist(), str(rule)
+
+
+@pytest.mark.parametrize(
+    "twin",
+    [
+        *("age ", "age)", "age is empty", "age is not empty", "age <= 22", "age in"),
+        *("age not in", 'age contains "4"', 'age has word "4"'),
+    ],
+)
+def test_a_rule_reads_back_beside_a_column_named_like_it(twin: str) -> None:
+    """The other column is named after a rule, or as the first one with a sign more."""
+    words = pd.DataFrame({twin: ["4", "5", None], "age": ["4 b", None, "5"]})
+    numbers = pd.DataFrame({twin: [4.0, 5.0, None], "age": [5.0, None, 40.0]})
+
+    def tests(column: str) -> list[tuple[pd.DataFrame, groups.Test]]:
+        return [
+            *(
+                (numbers, groups.Test(column, op, (22.0,)))
+                for op in ("<", "<=", ">", ">=", "==", "!=")
+            ),
+            *((numbers, groups.Test(column, op, (-5.0, 40.0))) for op in ("in", "not in")),
+            *((words, groups.Test(column, op, ("4",))) for op in ("contains", "has word")),
+            *((words, groups.Test(column, op, (2.0,), "length")) for op in ("<", ">=")),
+            *(
+                (frame, groups.Test(column, op))
+                for frame in (words, numbers)
+                for op in ("is empty", "is not empty")
+            ),
+        ]
+
+    for frame, test in (*tests("age"), *tests(twin)):
+        other = groups.Test("age", "is empty")
+        for ways in (((test,),), ((test, other),), ((other,), (test,)), ((other, test), (test,))):
+            assert read(str(Rule(ways)), frame, saved=True) == Rule(ways), str(Rule(ways))
 
 
 # ─── A text that is no rule ─────────────────────────────────────────────────

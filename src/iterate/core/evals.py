@@ -130,8 +130,9 @@ class Evals:
     # What an earlier run kept and this holdout cannot measure: held to nothing now, and
     # kept for the next run. Its ``main`` is empty where the main score is not part of it.
     aside: Evals | None = None
-    # Who picked the main score. Code picks its own anew in every run.
-    main_by: By = "code"
+    # Who picked the main score: "you" is a line typed at a pause. Code and the command pick
+    # it anew in every run.
+    main_by: By | Literal["command"] = "code"
     # What the user took off of what code writes, so that no later run puts it back: a group,
     # the bar on a label, or every bar, which is ("", "").
     off: tuple[On, ...] = ()
@@ -358,7 +359,7 @@ def _rare(shares: pd.Series) -> str | None:
 
 def by_code(look: Look, metric: str | None = None) -> Evals:
     """The evals of a run no model helped with. ``metric``: the main score as typed."""
-    by: By = "you"
+    by: Literal["code", "command"] = "command"
     if metric is not None:
         main, why = main_score(metric, look)
     elif look.average is not None and not look.numbers:
@@ -405,7 +406,7 @@ def _pick(look: Look) -> tuple[str, str]:
     rare = _rare(counted)
     if len(counted) == 2 and rare is not None and shares[rare] < A_THIRD:
         why = "because that label is rare: a try that finds none of them is still right"
-        return f"f1 of {rare}", f"{why} {100 * shares.iloc[0]:.0f} of 100 times"
+        return f"f1 of {rare}", f"{why} {profile.of_100(shares.iloc[0])} times"
     if len(shares) == 2 and few:
         # No count: the reason is kept, and no agent may read one of the holdout.
         so = "has too few holdout rows for an f1 of its own"
@@ -451,19 +452,20 @@ def _to_watch(look: Look, spots: Sequence[Spot], barred: Collection[On] = ()) ->
     return tuple(Group(str(spot.rule), spot.label, spot.words) for spot in picked)
 
 
-def again(saved: Evals, fresh: Evals, look: Look, *, typed: bool) -> tuple[Evals, Look]:
+def again(saved: Evals, fresh: Evals, look: Look) -> tuple[Evals, Look]:
     """What code writes for this run, with what the user typed at the pause of an earlier one.
-    What this holdout cannot measure is left out now and kept for the next run. ``typed``:
-    this command names the main score, which stands."""
+    What this holdout cannot measure is left out now and kept for the next run."""
     if saved.by == "code":
         return fresh, look
     main, why, main_by, cannot = fresh.main, fresh.why, fresh.main_by, ""
-    if saved.main_by == "you" and not typed:
+    if saved.main_by == "you":
         try:
             main_score(saved.main, look)
             main, why, main_by = saved.main, saved.why, "you"
         except ValueError:
             cannot = saved.main
+        if fresh.main_by == "command" and main != fresh.main:
+            why = f"as you asked at the pause of that run, in place of {fresh.main}"
     more = []
     if look.first is not None:
         more = [
@@ -877,7 +879,8 @@ def _careful(main: str, look: Look) -> str | None:
         best = max(best, named(got, main, truth).get(main, 0.0))
     if best <= EASY:
         return None
-    return f"Careful: a model that gives every row the same answer gets {best:.2f} on it."
+    gets = "over 0.99" if 0.995 <= best < 1 else f"{best:.2f}"
+    return f"Careful: a model that gives every row the same answer gets {gets} on it."
 
 
 def _measured(main: str, look: Look) -> str:
@@ -900,7 +903,7 @@ def _bar(bar: Bar, evals: Evals, look: Look) -> str:
             " thrown out."
         )
     found = look.finds(bar.on)
-    finds = "" if found is None else _in_100(round(found, 2))
+    finds = "" if found is None else profile.of_100(found)
     if bar.floor is not None:
         base = f" The base finds {finds}." if finds else ""
         if found is None or found < bar.floor:
@@ -914,7 +917,7 @@ def _bar(bar: Bar, evals: Evals, look: Look) -> str:
     line = f"{head}, {why}. A try that finds clearly fewer{there} than the base is thrown out."
     if look.at_the_floor(bar.on):
         line += (
-            f" But the base finds only {finds}, so this can hardly stop a try. You can ask for a"
+            f" But the base finds {finds}, so this can hardly stop a try. You can ask for a"
             f" number, such as: {_ask_for(who)}"
         )
     return line
@@ -1050,7 +1053,11 @@ def _readings(said: str) -> Iterator[str]:
     """The words as they were typed, with single spaces, and without the full stop at their
     end, in this order: a label can hold any of it. A flag reads as the line it stands for."""
     one_line = " ".join(said.split())
-    for text in dict.fromkeys((said.strip(), one_line, one_line.strip(" .!"))):
+    forms = [said.strip(), one_line]
+    # One sign at a time, for "a.." is "a." with a full stop, not "a".
+    while len(forms) < 6 and forms[-1].endswith((".", "!")):
+        forms.append(forms[-1][:-1].rstrip())
+    for text in dict.fromkeys((*forms, one_line.strip(" .!"))):
         if (flag := _FLAG.fullmatch(text)) is not None:
             with contextlib.suppress(ValueError):
                 yield f"main is {' '.join(shlex.split(flag['score']))}"
@@ -1064,6 +1071,8 @@ def read_reply(
     """True to start, False to stop, the evals as changed, a line to say back, or None for
     words code cannot read. The numbers are those of the screen the person saw. ``fresh``:
     what code wrote, for a start over."""
+    # Words that name a label or a group which is there get their answer. Read on, they could
+    # name another one: "a." without its full stop is "a".
     refused = None
     for typed in _readings(said):
         text = typed.lower()
@@ -1073,15 +1082,15 @@ def read_reply(
             return False
         if text == "start over" and fresh is not None:
             return fresh
-        answer = _change(typed, evals, look)
-        if answer is None and (metric := _main_named(typed, look)) is not None:
-            try:
-                answer = _with_main(evals, *main_score(metric, look), look)
-            except ValueError as exc:
-                answer = f"That cannot be the main score: {exc}"
-        if isinstance(answer, Evals):
+        if (answer := _change(typed, evals, look)) is not None:
             return answer
-        refused = answer or refused
+        if (metric := _main_named(typed, look)) is not None:
+            try:
+                return _with_main(evals, *main_score(metric, look), look)
+            except ValueError as exc:
+                refused = f"That cannot be the main score: {exc}"
+                if split_name(metric)[1] in look.labels:
+                    return refused
     return refused
 
 
@@ -1197,7 +1206,7 @@ def _with_bar(on: On, floor: float | None, evals: Evals, look: Look) -> Evals | 
     if records < FEWEST:
         return f"The holdout has {records:,} rows with {who}, and a bar needs {FEWEST}."
     if floor is None and look.at_the_floor(on):
-        finds = _in_100(round(look.finds(on) or 0, 2))
+        finds = profile.of_100(look.finds(on) or 0)
         return (
             f"The base finds {finds} there, so it can hardly get worse. You can ask for a number,"
             f" such as: {_ask_for(who)}. Then a try needs {math.ceil(records / 10)} of the"

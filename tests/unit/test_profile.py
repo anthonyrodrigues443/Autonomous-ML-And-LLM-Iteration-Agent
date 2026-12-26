@@ -6,6 +6,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import re
+import time
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -13,7 +14,7 @@ import pandas as pd
 import pytest
 from sklearn.metrics import roc_auc_score
 
-from iterate.adapters.data.tabular import dataset_from_frames
+from iterate.adapters.data.tabular import dataset_from_frames, split_frame
 from iterate.core import profile
 from iterate.core.profile import Study, lines, study
 from tests.unit.evals_fixtures import churn, frame, table
@@ -40,6 +41,24 @@ def _rows(y: Sequence[Any], **columns: Any) -> TabularDataset:
 
 
 # ─── Churn ──────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("share", "said"),
+    [
+        (0, "0 of 100"),
+        (0.0001, "under 1 of 100"),
+        (0.005, "under 1 of 100"),
+        (0.006, "1 of 100"),
+        (0.51, "51 of 100"),
+        (0.994, "99 of 100"),
+        (0.995, "over 99 of 100"),
+        (0.9999, "over 99 of 100"),
+        (1, "100 of 100"),
+    ],
+)
+def test_none_and_all_are_said_of_none_and_all_only(share: float, said: str) -> None:
+    assert profile.of_100(share) == said
 
 
 @functools.cache
@@ -118,6 +137,7 @@ _EARLY = ROWS / 2 > _AT
         pytest.param(_U, np.exp(9 * _U), True, id="numbers in one order"),
         pytest.param(_U, -(_U**3), True, id="numbers the other way round"),
         pytest.param(_U, _U**2, False, id="numbers in another order"),
+        pytest.param(_AT % 3, 2 * (_AT % 3), True, id="numbers of three values, named once"),
         pytest.param(_A, _B, True, id="words one to one"),
         pytest.param(_A == "red", np.where(_A == "red", "Y", "N"), True, id="true and Y"),
         pytest.param(_A, np.where(_AT == 7, "r", _B), False, id="words but for one row"),
@@ -142,6 +162,9 @@ _EARLY = ROWS / 2 > _AT
         pytest.param(
             np.where(_EARLY, _A, None), np.where(_EARLY, _B, None), True, id="words empty together"
         ),
+        pytest.param(
+            np.where(_EARLY, "Y", None), np.where(_EARLY, "on", "off"), True, id="Y or nothing"
+        ),
     ],
 )
 def test_near_copies_are_named(one: Any, other: Any, same: bool) -> None:
@@ -149,6 +172,44 @@ def test_near_copies_are_named(one: Any, other: Any, same: bool) -> None:
     assert found.copies == ((("one", "other"),) if same else ())
     said = " ".join(lines(dataclasses.replace(found, empty=(), twice=0)))
     assert ("one and other say nearly the same." in said) is same
+
+
+def test_the_closest_copies_come_first() -> None:
+    near = _U + np.where(_AT % 2, 0.2, -0.2)
+    columns = {"n": _U, "near": near, "a": _A, "w": _12, "b": _B, "v": _12, "c": _A}
+    assert profile._copies(pd.DataFrame(columns)) == [
+        ("a", "b"),
+        ("a", "c"),
+        ("b", "c"),
+        ("w", "v"),
+        ("n", "near"),
+    ]
+
+
+def test_exact_copies_come_in_the_order_of_the_columns() -> None:
+    """Of two exact copies one can agree in 0.9999999999999999 of the other."""
+    for seed in range(60):
+        rng = np.random.default_rng(seed)
+        one, two = rng.normal(size=(2, 40))
+        one[rng.random(40) < 0.2] = np.nan
+        columns = {"one": one, "less": -one, "two": two, "cubed": two**3}
+        assert profile._copies(pd.DataFrame(columns)) == [("one", "less"), ("two", "cubed")], seed
+
+
+@pytest.mark.parametrize("kind", ["words", "numbers with empty cells"])
+def test_the_copies_in_a_wide_table_are_found_at_once(kind: str) -> None:
+    """400 columns are 79,800 pairs. One at a time they take minutes."""
+    rng = np.random.default_rng(0)
+    if kind == "words":
+        wide = pd.DataFrame(rng.choice(["yes", "no", "maybe"], (300, 400))).add_prefix("q")
+        wide["again"] = wide["q7"].map({"yes": "b", "no": "c", "maybe": "a"})
+    else:
+        wide = pd.DataFrame(rng.normal(size=(5000, 400))).add_prefix("q")
+        wide["again"] = np.exp(-wide["q7"])
+        wide = wide.mask(rng.random(wide.shape) < 0.05)
+    began = time.process_time()
+    assert profile._copies(wide) == [("q7", "again")]
+    assert time.process_time() - began < 20
 
 
 def test_columns_that_say_one_thing_where_they_are_read_are_no_copies() -> None:
@@ -168,6 +229,23 @@ def test_a_column_of_noise_is_not_said_to_tell(labels: int, each: int) -> None:
         y = [f"k{at % labels}" for at in range(rows)] if labels else rng.normal(size=rows)
         named += lines(study(_rows(y, **columns)))[0].endswith("the most about it.")
     assert named <= 4
+
+
+def test_a_missing_number_hides_no_column() -> None:
+    """What the columns tell is read on the rows that have a number to tell."""
+    y = np.where(_AT % 9 == 4, np.nan, X)
+    rows = pd.DataFrame({"x": X, "twice": 2 * X, "z": _AT % 7, "y": y})
+    found = study(split_frame(rows, "y"))
+    assert [column for column, _ in found.tells] == ["x", "twice"]
+    assert found.copies == (("x", "twice"),)
+    assert lines(found)[0].endswith(" x and twice tell the most about it.")
+
+
+@pytest.mark.filterwarnings("ignore::RuntimeWarning")
+@pytest.mark.parametrize("known", range(5))
+def test_a_few_numbers_among_missing_ones_are_told_by_no_column(known: int) -> None:
+    y = pd.Series(np.where(known > _AT, X, np.nan))
+    assert study(dataclasses.replace(_rows(X, x=X, w=_12), train_target=y)).tells == ()
 
 
 # ─── Which rows are read ────────────────────────────────────────────────────

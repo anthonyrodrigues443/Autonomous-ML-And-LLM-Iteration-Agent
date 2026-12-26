@@ -6,6 +6,7 @@ from __future__ import annotations
 import functools
 import json
 import os
+import warnings
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
@@ -18,7 +19,7 @@ from sklearn.metrics import log_loss
 from iterate.adapters.data.tabular import dataset_from_frames
 from iterate.core import codegen, evals
 from iterate.core import weak_spots as ws
-from iterate.core.groups import listed, read
+from iterate.core.groups import Rule, listed, read
 from iterate.targets import model as base_model
 from iterate.targets.model import ModelTarget
 from tests.unit import evals_fixtures as fx
@@ -27,7 +28,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     from iterate.adapters.data.tabular import TabularDataset
-    from iterate.core.groups import Rule
 
 pytestmark = pytest.mark.unit
 
@@ -766,7 +766,9 @@ def _swapped(lost_there: int) -> tuple[pd.DataFrame, np.ndarray, np.ndarray, np.
     seats = np.where(np.isin(np.arange(len(frame)), many), "many", "few")
     truth, other = frame["y"].to_numpy(dtype=object), np.where(no, "yes", "no").astype(object)
     before, after = (np.where(frame[side], truth, other) for side in ("before", "after"))
-    return frame[["plan", "area"]].assign(seats=seats), truth, before, after
+    mixed = np.random.default_rng(0).permutation(len(frame))
+    rows = frame[["plan", "area"]].assign(seats=seats).iloc[mixed]
+    return rows, truth[mixed], before[mixed], after[mixed]
 
 
 @pytest.mark.parametrize(
@@ -792,6 +794,7 @@ def test_who_paid_names_where_a_right_record_is_lost_most(
     assert no.rule is not None
     assert np.array_equal(no.rule.mask(frame), frame["plan"] == "year")
     assert (yes.words, yes.rule) == ("", None)
+    assert ws.who_paid(frame[["seats", "plan", "area"]], truth, before, after) == [no, yes]
     (no, _) = ws.who_paid(frame[["area"]], truth, before, after)
     assert (no.fell, no.words) == (True, "")
 
@@ -803,6 +806,25 @@ def test_who_paid_names_where_a_right_record_is_lost_most(
     (no, _) = ws.who_paid(frame, truth, before, after, watched)
     assert (no.words, no.number, no.group) == (words, number, group)
     assert no.lost == group[1] - group[2]
+
+
+def test_who_paid_finds_the_rows_of_a_group_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not once a label: on a big holdout with many labels that takes minutes."""
+    asked: list[Rule] = []
+    mask = Rule.mask
+    monkeypatch.setattr(Rule, "mask", lambda rule, rows: asked.append(rule) or mask(rule, rows))
+    each, labels = 200, [f"k{at}" for at in range(5)]
+    truth = np.repeat(np.array(labels, dtype=object), each)
+    kind = np.tile(np.arange(each) % 5, 5)
+    frame = pd.DataFrame({"kind": [f"n{at}" for at in kind]})
+    # Each label but the last loses the records of one kind, and each another.
+    lost = (np.char.replace(truth.astype(str), "k", "").astype(int) == kind) & (truth != "k4")
+    paid = ws.who_paid(frame, truth, truth, np.where(lost, "k4", truth))
+    assert [(line.label, line.words, line.lost) for line in paid] == [
+        *((f"k{at}", f"kind is n{at}", 40) for at in range(4)),
+        ("k4", "", 0),
+    ]
+    assert len(asked) == len({str(rule) for rule in asked}) == 5
 
 
 def test_who_paid_goes_by_the_common_values_of_the_training_rows() -> None:
@@ -907,7 +929,7 @@ def test_a_rare_text_value_gets_no_column_and_changes_no_answer(
     target = ModelTarget(data, metric=metric)
     said, chances, _ = target.answer({})
     with monkeypatch.context() as patch:
-        patch.setattr(base_model, "_least_rows", lambda estimator: 1)
+        patch.setattr(base_model, "_least_rows", lambda *args: 1)
         assert len(_columns(data, metric)) == 3 + 2 + 300
         every, all_chances, _ = target.answer({})
     assert np.array_equal(said, every)
@@ -920,8 +942,15 @@ def test_a_rare_text_value_gets_no_column_and_changes_no_answer(
     [
         {"params": {"min_samples_leaf": 19}},
         {"model": "sklearn.ensemble.RandomForestClassifier"},
+        {"params": {"max_features": 0.5}},
+        {"params": {"interaction_cst": "no_interactions"}},
+        {"params": {"monotonic_cst": None}},
+        {"params": {"categorical_features": None}},
     ],
-    ids=["a smaller leaf", "another model"],
+    ids=[
+        *("a smaller leaf", "another model", "columns drawn at random"),
+        *("columns that go together", "columns that only rise", "columns of labels"),
+    ],
 )
 def test_a_model_that_can_split_on_a_rare_value_keeps_its_column(spec: dict[str, Any]) -> None:
     assert "kind_on 19" in _columns(_kinds("f1_macro"), "f1_macro", spec)
@@ -939,8 +968,9 @@ def test_a_table_of_rare_values_alone_still_fits(beside: dict[str, float]) -> No
     assert set(ws.first_answers(data).said) == {"a"}
 
 
+@pytest.mark.parametrize("empty", [False, True], ids=["every id filled", "one empty"])
 def test_an_id_past_ten_labels_does_not_make_a_column_a_row(
-    monkeypatch: pytest.MonkeyPatch,
+    empty: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     given: list[int] = []
     build = base_model.build_estimator
@@ -953,7 +983,8 @@ def test_an_id_past_ten_labels_does_not_make_a_column_a_row(
 
     monkeypatch.setattr(base_model, "build_estimator", small)
     labels = [f"k{i % 11:02}" for i in range(660)]
-    frame = pd.DataFrame({"id": [f"id {i}" for i in range(660)], "x": range(660), "y": labels})
+    ids = [None if empty and i == 5 else f"id {i}" for i in range(660)]
+    frame = pd.DataFrame({"id": ids, "x": range(660), "y": labels})
     frame["city"] = ["a", "b", "c"] * 220
     ws.first_answers(dataset_from_frames(frame, frame.copy(), "y"))
     assert given == [4] * 5
@@ -971,6 +1002,34 @@ def test_an_empty_cell_takes_the_most_common_value() -> None:
     assert said.tolist() == data.test_target.tolist()
 
 
+@pytest.mark.parametrize(("empty", "kept"), [(13, []), (14, ["plan_basic"]), (40, ["plan_basic"])])
+def test_an_empty_cell_counts_for_the_value_it_gets(empty: int, kept: list[str]) -> None:
+    """A leaf holds 20 rows. ``basic`` stands on 6 of its own and every other plan on 5."""
+    plans = ["basic"] * 6 + [None] * empty + [f"plan {i}" for i in range(28)] * 5
+    frame = pd.DataFrame({"plan": plans, "side": ["a", "b"] * 73 + ["a"] * empty})
+    data = dataset_from_frames(frame.assign(y=frame["side"]), frame.assign(y=frame["side"]), "y")
+    assert _columns(data, "accuracy") == [*kept, "side_a", "side_b"]
+
+
+@pytest.mark.parametrize("empty", [0, 1, 5])
+def test_an_id_with_an_empty_cell_gets_no_column_either(empty: int) -> None:
+    """Each id stands on one row, so an empty cell can get any of them."""
+    ids = [None] * empty + [f"id {i:03}" for i in range(200 - empty)]
+    frame = pd.DataFrame({"id": ids, "side": ["a", "b"] * 100, "y": ["a", "b"] * 100})
+    data = dataset_from_frames(frame, frame.copy(), "y")
+    assert _columns(data, "accuracy") == ["side_a", "side_b"]
+
+
+@pytest.mark.filterwarnings("ignore:Skipping features")
+def test_a_text_that_no_training_row_has_still_fits() -> None:
+    """An empty column of a table in memory is one of words where it is typed as one."""
+    train = pd.DataFrame({"note": pd.Series([None] * 60, dtype=object), "side": ["a", "b"] * 30})
+    held = pd.DataFrame({"note": ["late", None] * 6, "side": ["a", "b"] * 6})
+    data = dataset_from_frames(train.assign(y=train["side"]), held.assign(y=held["side"]), "y")
+    said, _, _ = ModelTarget(data, metric="accuracy").answer({}, least=20)
+    assert said.tolist() == data.test_target.tolist()
+
+
 @pytest.mark.parametrize("metric", ["log_loss", "rmse"])
 def test_answer_says_what_the_baseline_says(metric: str) -> None:
     data = _prices(1.6)[0] if metric == "rmse" else fx.table()
@@ -984,6 +1043,31 @@ def test_answer_says_what_the_baseline_says(metric: str) -> None:
     assert labels == ["no", "yes"]
     assert result.metrics is not None
     assert log_loss(data.test_target, chances) == pytest.approx(result.metrics.primary_value)
+
+
+def test_a_warning_past_a_lost_filter_is_not_shown(
+    monkeypatch: pytest.MonkeyPatch, recwarn: pytest.WarningsRecorder
+) -> None:
+    """The threads of a forest put back one another's filters, and none can be left."""
+    build = base_model.build_estimator
+
+    def threads(task: Any, spec: dict[str, Any], *, seed: int) -> Any:
+        estimator = build(task, spec, seed=seed)
+        fit = estimator.fit
+
+        def lose_it(x: Any, y: Any) -> Any:
+            warnings.resetwarnings()
+            warnings.warn("use delayed with Parallel", stacklevel=1)
+            return fit(x, y)
+
+        estimator.fit = lose_it
+        return estimator
+
+    monkeypatch.setattr(base_model, "build_estimator", threads)
+    before = list(warnings.filters)
+    ModelTarget(_kinds("f1_macro"), metric="f1_macro").answer({})
+    assert [str(each.message) for each in recwarn] == []
+    assert list(warnings.filters) == before
 
 
 def test_a_line_said_while_the_base_is_asked_is_not_lost(

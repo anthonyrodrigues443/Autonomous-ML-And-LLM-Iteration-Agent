@@ -1893,6 +1893,14 @@ def run(
             f"--metric: {metric} scores numbers, and {target!r} has "
             f"{describe_target(dataset.train_target)}"
         )
+    a_table = task is None and found is None
+    empty = int(dataset.train_target.isna().sum() + dataset.test_target.isna().sum())
+    if a_table and empty:
+        raise typer.BadParameter(
+            f"{target!r} is empty in {empty:,} of the {dataset.n_train + dataset.n_test:,} rows, "
+            "and no model can learn from such a row or be scored on it; take them out and start "
+            "again"
+        )
     free_text = run_setup_mod.is_free_text(dataset)
     picked = metric is not None and " of " in metric
     try:
@@ -1908,7 +1916,6 @@ def run(
             )
         if metric is not None:
             metric = run_setup_mod.with_label(metric, dataset)
-        a_table = task is None and found is None
         if a_table and metric is None and average is None:
             # Code picks the score, so a table is refused only where none would work.
             run_setup_mod.check_labels(dataset)
@@ -11350,7 +11357,7 @@ def _first_evals(
     if memory is not None and (kept := saved_evals(memory, kept_for)) is not None:
         try:
             saved = ev.Evals.read(kept[1])
-            evals, look = ev.again(saved, fresh, look, typed=metric is not None)
+            evals, look = ev.again(saved, fresh, look)
         except Exception as exc:
             _dim(
                 f"the evals of your last run here could not be read ({exc}), so code wrote new ones"

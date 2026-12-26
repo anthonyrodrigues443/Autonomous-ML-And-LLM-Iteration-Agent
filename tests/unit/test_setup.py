@@ -577,12 +577,23 @@ def test_average_binary_needs_two_labels(start: Callable[..., Any]) -> None:
     check_average("macro", _sides(train, held))
 
 
+@pytest.mark.parametrize("average", [None, "binary"])
+@pytest.mark.parametrize("metric", ["f1", "precision", "recall", "jaccard", "average_precision"])
+def test_a_score_of_one_label_says_that_the_holdout_lacks_one(
+    metric: str, average: str | None
+) -> None:
+    """Not that the score cannot take three labels: named with a label, each of them does."""
+    lacks = _sides(["a", "b", "c"] * 9, ["a", "b"] * 3)
+    with pytest.raises(ValueError, match="the holdout holds 2 of the 3 training labels"):
+        check_label(metric, lacks, average=average, table=True)
+
+
 def test_a_table_with_two_of_three_labels_in_its_holdout_needs_a_score_that_works(
     start: Callable[..., Any],
 ) -> None:
     """A score that would count two labels is refused, and one that reads every row starts."""
     train, held = ["a", "b", "c"] * 9, ["a", "b"] * 3
-    for metric in (["--metric", "f1"], ["--metric", "roc_auc"]):
+    for metric in (["--metric", name] for name in ("f1", "roc_auc", "jaccard")):
         refused = start(train, held, *metric)
         assert refused.exit_code == 2, metric
         assert (

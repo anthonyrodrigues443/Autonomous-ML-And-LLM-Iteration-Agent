@@ -208,13 +208,17 @@ def _tables(screen: str) -> list[dict[str, dict[str, str]]]:
     return out
 
 
+_TITLES = ("what was tried", "what was", "what", "was", "tried")
+
+
 def _scores(screen: str) -> dict[str, dict[str, str]]:
     """{iter: {score: number}}, from as many tables as the width made of them."""
     out: dict[str, dict[str, str]] = {}
     for table in _tables(screen):
         for name, row in table.items():
             if "iter" in row:
-                kept = {k: v for k, v in row.items() if k not in ("iter", "what was tried")}
+                # On a narrow screen the head of the titles is folded too.
+                kept = {k: v for k, v in row.items() if k not in ("iter", *_TITLES)}
                 out.setdefault(name, {}).update(kept)
     return out
 
@@ -408,7 +412,7 @@ def test_no_number_is_lost_at_any_width(
     folder.mkdir(parents=True)
     board.files = leaderboard.write(board, folder)
 
-    for width in range(55, 201, 10 if kind == "wide letters" else 1):
+    for width in range(40, 201, 10 if kind == "wide letters" else 1):
         screen = _screen(monkeypatch, result, board, width)
         shown = _scores(screen)
         assert list(shown) == list(cells), width
@@ -424,7 +428,10 @@ def test_no_number_is_lost_at_any_width(
         assert not {"base", best} & set(out), width
         by_label = _by_label(screen)
         assert len(by_label) == {"three labels": 3, "many labels": 10}.get(kind, 0), width
-        for label, row in by_label.items():
+        for named, row in by_label.items():
+            # A narrow screen writes topic_d as to…c_d.
+            (label,) = (x for x in labels if (x[:2], x[-1]) == (named[:2], named[-1]))
+            assert named == label or width < 41, width
             kept = {name: f"{f1[name][label]:.4f}" for name in f1 if name not in out}
             kept[f"best {best}"] = kept.pop(best)
             change = f"{f1[best][label] - f1['base'][label]:+.4f}"
@@ -443,8 +450,10 @@ def test_a_large_main_score_is_written_short_only_where_it_has_no_room(
     whole = {"base": [f"{was:,.1f}"], "1": [f"{now:,.1f}", f"{now - was:+,.1f}"]}
     short = {"base": [f"{was:.4e}"], "1": [f"{now:.4e}", f"{now - was:+.4e}"]}
 
-    for width in (55, 60, 80, 100, 200):
-        shown = _scores(_screen(monkeypatch, result, board, width))
+    for width in (40, 55, 60, 80, 100, 200):
+        screen = _screen(monkeypatch, result, board, width)
+        assert "  baseline  " in screen, width
+        shown = _scores(screen)
         assert list(shown) == ["base", "1"], width
         # "what was tried", the iter column, the gaps, and the two numbers.
         fits = 14 + 6 + sum(len(cell) + 2 for cell in whole["1"]) <= width
@@ -458,15 +467,35 @@ def test_a_large_main_score_is_written_short_only_where_it_has_no_room(
         assert not any("e+" in cell or "…" in cell for cell in others), width
 
 
-def test_a_score_no_shorter_with_an_exponent_keeps_its_digits(
+def test_a_score_with_no_room_in_a_table_of_its_own_is_written_short(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    truth = ["calm", "cross"] * 30
-    result = _run(*(_scored(_dataset(truth), _noisy(truth, i), "f1 of cross") for i in (0, 1)))
-    board = _board(result, _dataset(truth), "f1 of cross")
-    screen = _screen(monkeypatch, result, board, 36)
-    assert f"{result.baseline.metrics.primary_value:.4f}" in screen  # type: ignore[union-attr]
-    assert "e-01" not in screen
+    """The mse of numbers this large has 37 digits."""
+    truth = [1e18 * i for i in range(60)]
+    dataset, answers = _dataset(truth), [_noisy(truth, seed) for seed in (1, 2)]
+    result = _run(*(_scored(dataset, given, "r2") for given in answers), "it broke", best=1)
+    board = _board(result, dataset, "r2")
+    mse = [_of_numbers(truth, given)["mse"] for given in answers]
+    needs = len("iter") + 2 + max(len(f"{score:,.1f}") for score in mse)
+    for width, form in ((40, ".4e"), (needs - 1, ".4e"), (needs, ",.1f")):
+        shown = _scores(_screen(monkeypatch, result, board, width))
+        assert "mse" not in shown.pop("2"), width
+        assert [row["mse"] for row in shown.values()] == [format(v, form) for v in mse], width
+
+
+def test_a_pair_with_no_room_in_a_table_of_its_own_stands_in_two(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    labels = ("ラベル1・とても長い名前", "ラベル2・とても長い名前")
+    truth = [*labels] * 10
+    result = _run(*(_scored(_dataset(truth), _noisy(truth, i), "accuracy") for i in (0, 1)), best=1)
+    board = _board(result, _dataset(truth), "accuracy")
+    for width, together in ((40, False), (41, False), (42, True)):
+        tables = _tables(_screen(monkeypatch, result, board, width))
+        assert all({"base", "1"} == set(table) for table in tables[:-1]), width
+        heads = [[head.split()[0] for head in table["base"]] for table in tables]
+        pairs = [names for names in heads if {"precision", "recall"} <= set(names)]
+        assert bool(pairs) == together, width
 
 
 @pytest.mark.parametrize(
@@ -760,7 +789,14 @@ def test_two_labels_never_read_the_same_on_the_screen(
 
     truth = [*labels, "thanks"] * 10
     result = _run(*(_scored(_dataset(truth), _noisy(truth, i), "f1_macro") for i in (0, 1)))
-    rows = _by_label(_screen(monkeypatch, result, _board(result, _dataset(truth), "f1_macro")))
+    board = _board(result, _dataset(truth), "f1_macro")
+    narrow = _by_label(_screen(monkeypatch, result, board, 40))
+    assert [row["records"] for row in narrow.values()] == ["10"] * 3
+    for width in (30, 40):
+        found = leaderboard.by_label(board, width)
+        assert found is not None
+        assert len({str(name) for name in found[0].columns[0].cells}) == 3, width
+    rows = _by_label(_screen(monkeypatch, result, board))
     f1 = _f1(truth, _noisy(truth, 0))
     assert {name: row["base"] for name, row in rows.items()} == {
         name: f"{f1[label]:.4f}"
@@ -1308,11 +1344,12 @@ def test_a_thrown_out_try_says_why(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert board.files == [tmp_path / name for name in files]
     assert sorted(path.name for path in tmp_path.iterdir()) == sorted(files)
     assert f"beside it: {files[1]}, {files[2]} and {files[3]}" in screen.splitlines()
-    assert [(row["iter"], row["mark"], row["error"]) for row in _csv(tmp_path / files[0])] == [
+    scores = _csv(tmp_path / files[0])
+    assert [(row["iter"], row["mark"], row["error"]) for row in scores] == [
         ("base", "", ""),
-        ("1", "thrown out", why),
+        ("1", f"thrown out: {why}", ""),
         ("2", "best", ""),
-        ("3", "thrown out", more),
+        ("3", f"thrown out: {more}", ""),
     ]
 
 

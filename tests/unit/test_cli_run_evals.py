@@ -23,7 +23,7 @@ from rich.cells import cell_len
 
 from iterate import cli as cli_module
 from iterate import userconfig
-from iterate.adapters.data.tabular import dataset_from_frames
+from iterate.adapters.data.tabular import dataset_from_frames, load_csv
 from iterate.adapters.research.papers import Paper
 from iterate.core import evals, profile, weak_spots
 from tests.unit import evals_fixtures as made
@@ -729,6 +729,63 @@ def test_a_table_nothing_can_score_is_refused_as_on_day_1(
     assert f"Invalid value: --metric: {why}" in _plain(result.output)
     assert (len(looked), asked) == (looks, [])
     assert (_everything(tmp_path), models.tools) == (before, [])
+
+
+@pytest.mark.parametrize("flags", [(), ("--metric", "rmse"), ("--spec",)], ids=str)
+@pytest.mark.parametrize("held_out", [False, True], ids=["to learn from", "held out"])
+def test_a_table_with_a_number_missing_is_refused_before_the_question(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, held_out: bool, flags: tuple[str, ...]
+) -> None:
+    """The base cannot learn from such a row or be scored on it, so no yes could start it."""
+    _terminal(monkeypatch)
+    asked = _at_each_question(monkeypatch)
+    table = pd.DataFrame({"x": range(200), "y": [x * 1.5 for x in range(200)]})
+    table.to_csv(tmp_path / "all.csv", index=False)
+    split = load_csv(tmp_path / "all.csv", "y")
+    empty = (split.test_target if held_out else split.train_target).index[:3]
+    table.loc[empty, "y"] = None
+    table.to_csv(tmp_path / "all.csv", index=False)
+    before = _everything(tmp_path)
+
+    models = _Roles([_submits("x")])
+    result = _run(
+        tmp_path, monkeypatch, models, "--data", "all.csv", "--target", "y", *flags, typed="yes\n"
+    )
+
+    assert result.exit_code == 2, result.output
+    assert (
+        "Invalid value: 'y' is empty in 3 of the 200 rows, and no model can learn from such a row"
+        " or be scored on it; take them out and start again" in _plain(result.output)
+    )
+    assert (asked, _everything(tmp_path), models.tools) == ([], before, [])
+
+
+class _Counts(_Models):
+    """The model under test, where the answer is a number."""
+
+    def _reply(self, tool: str, messages: Any) -> tuple[str, dict[str, Any]]:
+        name, said = super()._reply(tool, messages)
+        return name, {"value": float(said["value"])} if tool == "answer" else said
+
+
+def test_a_prompt_run_goes_on_past_a_number_missing_in_its_examples(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """As on Day 1: the prompt is scored on the holdout rows, and none of those is empty."""
+    _terminal(monkeypatch)
+    table = pd.DataFrame({"trap": 30, "many": range(60), "y": [float(x) for x in range(60)]})
+    table.to_csv(tmp_path / "all.csv", index=False)
+    (row, *_) = load_csv(tmp_path / "all.csv", "y").train_target.index
+    table.loc[row, "y"] = None
+    table.to_csv(tmp_path / "all.csv", index=False)
+    flags = ("--task", "How many are there?", "--target-model", "fake", "--metric", "mae")
+
+    models = _Counts([_asks("many")])
+    result = _run(tmp_path, monkeypatch, models, "--data", "all.csv", "--target", "y", *flags)
+
+    assert result.exit_code == 0, result.output
+    assert "Run summary, 12 holdout rows. main: mae" in result.output
+    assert "best: try 1 (mae=2.2500" in result.output
 
 
 @pytest.mark.parametrize("yes", [(), ("--yes",)], ids=["alone", "with --yes"])

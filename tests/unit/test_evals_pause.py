@@ -713,7 +713,7 @@ def test_no_line_is_offered_on_two_labels_that_differ_in_a_space() -> None:
     ("said", "answer"),
     [
         *((word, True) for word in ("yes", "y", "ok", "start", "go", "looks good")),
-        *((word, True) for word in ("YES", " Yes. ", "ok!", "Looks  good.")),
+        *((word, True) for word in ("YES", " Yes. ", "ok!", "Looks  good.", "yes!!!!!!!")),
         *((word, False) for word in ("no", "n", "stop", "quit", "exit", "No.", "  STOP ")),
         *((word, None) for word in ("", "  ", ".", "ye", "yes to all", "not yet", "no way")),
         *((word, None) for word in ("go away", "start again", "1", "true", "maybe", "worse")),
@@ -911,6 +911,34 @@ def test_a_label_is_the_one_the_screen_writes(typed: str, gives: dict[str, Any] 
     now = _after(seen)
     said = evals.read_reply(typed, now, seen)
     assert said == (gives and replace(now, by="you", **gives))
+
+
+@pytest.mark.parametrize(
+    ("typed", "says"),
+    [
+        ("drop the bar on y = no.", "There is no bar on it."),
+        ("y = no. must not get worse", "The holdout has 0 rows with y = no., and a bar needs 30."),
+        ("find at least 9% of y = no.", "The holdout has 0 rows with y = no., and a bar needs 30."),
+        (
+            "find at least 9% of y = no..",
+            "The holdout has 0 rows with y = no., and a bar needs 30.",
+        ),
+        (
+            "find at least 9% of y = no.!",
+            "The holdout has 0 rows with y = no., and a bar needs 30.",
+        ),
+        ("main is f1 of no.", "the holdout holds no 'no.', so it cannot be scored"),
+        ("main is f1 of no.!", "the holdout holds no 'no.', so it cannot be scored"),
+        ("--metric 'recall of no.'", "the holdout holds no 'no.', so it cannot be scored"),
+        ("main is f1 of a  b", "the holdout holds no 'a  b', so it cannot be scored"),
+    ],
+)
+def test_a_line_about_one_label_never_acts_on_another(typed: str, says: str) -> None:
+    """Two of the labels are another one with a full stop or a space more."""
+    seen = _counted(("no.", "no", "a  b", "a b") * 60, ("no", "a b") * 40)
+    now = _after(seen, "y = no must not get worse")
+    said = evals.read_reply(typed, now, seen)
+    assert said == (f"That cannot be the main score: {says}" if "holds no" in says else says)
 
 
 def test_a_label_that_no_training_row_has_gets_no_bar() -> None:
@@ -1170,11 +1198,33 @@ def test_a_file_with_no_evals_to_read_is_left_as_it_is(db: Path, holds: str, sai
     assert _files(db.parent) == before
 
 
-def test_the_score_of_this_command_beats_the_one_kept(db: Path) -> None:
-    _run(db, _two(), "main is accuracy", "y = no must not get worse", metric="f1_macro")
-    judge = _pause(_two(), "yes", db=db, metric="f1_macro").judge
-    assert judge is not None
-    assert (judge.evals.main, judge.evals.bars) == ("f1_macro", (_YES, _NO))
+def test_a_score_typed_at_the_pause_comes_back_with_the_same_command(db: Path) -> None:
+    first = _run(db, _two(), "main is accuracy", "y = no must not get worse", metric="f1_macro")
+    for _ in range(2):
+        then = _run(db, _two(), metric="f1_macro")
+        assert (then.evals.main, then.evals.bars) == ("accuracy", first.evals.bars)
+        assert dict(evals.lines(then.evals, then.look))["main"][0] == (
+            "accuracy, as you asked at the pause of that run, in place of f1_macro."
+        )
+    assert _run(db, _two()).evals == evals.by_code(_two())
+    fresh = _run(db, _two(), "start over", metric="f1_macro").evals
+    assert fresh == evals.by_code(_two(), "f1_macro")
+
+
+def test_the_score_of_the_command_typed_again_is_yours(db: Path) -> None:
+    _run(db, _two(), "main is accuracy", "main is f1_macro", metric="f1_macro")
+    then = _run(db, _two(), metric="f1_macro").evals
+    assert (then.main, then.why) == ("f1_macro", "as you asked")
+
+
+def test_the_score_of_a_command_is_read_anew_on_another_holdout(db: Path) -> None:
+    """f1 is the average over three labels, and on two the f1 of the one that sorts last."""
+    train, held = ("no",) * 200 + ("yes",) * 80, ("no",) * 80 + ("yes",) * 40
+    three = _counted(train, (*held, "zebra"))
+    first = _run(db, three, "y = no must not get worse", metric="f1").evals
+    then = _run(db, _counted(train, held), metric="f1").evals
+    assert (first.main, then.main) == ("f1_macro", "f1 of yes")
+    assert _NO in then.bars
 
 
 def _unordered(kept: evals.Evals) -> Any:
@@ -1337,7 +1387,7 @@ def test_a_reason_about_one_holdout_is_not_given_on_another(db: Path) -> None:
 
 def test_a_main_score_of_yours_stands_and_codes_is_picked_anew(db: Path) -> None:
     assert evals.by_code(_two()).main_by == "code"
-    assert evals.by_code(_two(), "accuracy").main_by == "you"
+    assert evals.by_code(_two(), "accuracy").main_by == "command"
     first = _run(db, _three(), "main is accuracy")
     assert (first.evals.main, first.evals.main_by) == ("accuracy", "you")
     then = _run(db, _three_without_c()).evals
