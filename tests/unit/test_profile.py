@@ -32,7 +32,7 @@ _AT = np.arange(ROWS)
 Y = np.where(_AT < ROWS / 4, "yes", "no")
 X = _AT / 2
 FIRST = "25 of 100 rows have y = yes. x tells the most about it."
-OF_ITS_OWN = "Almost every row of y has an answer of its own."
+FREE_TEXT = "y reads as free text: {} different answers in {} rows."
 
 
 def _rows(y: Sequence[Any], **columns: Any) -> TabularDataset:
@@ -311,8 +311,14 @@ _ANSWERS = [f"answer {at}" for at in range(ROWS)]
             [FIRST, '1 cell of it\'s is empty, and the "new" one has one value only.'],
             id="quotes in names",
         ),
-        pytest.param(["a"], {}, [OF_ITS_OWN, "x has one value only."], id="one row"),
-        pytest.param(_ANSWERS, {}, [OF_ITS_OWN], id="free text"),
+        pytest.param(["a"], {}, [FREE_TEXT.format(1, 1), "x has one value only."], id="one row"),
+        pytest.param(_ANSWERS, {}, [FREE_TEXT.format(120, 120)], id="free text"),
+        pytest.param(
+            ["not said"] * 900 + [f"answer {at}" for at in range(1100)],
+            {},
+            [FREE_TEXT.format("1,101", "2,000")],
+            id="free text, 45 in 100 rows with the same",
+        ),
         pytest.param(
             [f"label {at // 12}" for at in range(1200)],
             {},
@@ -411,7 +417,7 @@ def test_one_label_is_studied() -> None:
 def test_free_text_names_no_answer() -> None:
     """Not even one that stands on a few rows, which ``x`` could tell."""
     found = study(_rows(["not said"] * 5 + _ANSWERS[5:], x=X, word=_A))
-    assert lines(found) == [OF_ITS_OWN]
+    assert lines(found) == [FREE_TEXT.format(116, 120)]
     assert "not said" not in str(found)
     assert "answer 5" not in str(found)
 

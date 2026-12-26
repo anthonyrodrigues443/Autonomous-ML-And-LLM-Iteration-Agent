@@ -122,9 +122,9 @@ def _prices(name: str = "scale {}") -> evals.Look:
 
 @functools.cache
 def _texts() -> evals.Look:
-    """Almost every row has an answer of its own."""
+    """Free text. Ten of the holdout's answers stand in training too."""
     said = [f"answer {n}" for n in range(300)]
-    return evals.look_at(sides(said[:200], said[200:]))
+    return evals.look_at(sides(said[:200], said[190:]))
 
 
 # ─── typing ──────────────────────────────────────────────────────────────────
@@ -941,6 +941,23 @@ def test_a_line_about_one_label_never_acts_on_another(typed: str, says: str) -> 
     assert said == (f"That cannot be the main score: {says}" if "holds no" in says else says)
 
 
+def test_a_label_that_ends_in_dots_is_reached_past_four_signs_more() -> None:
+    seen = _counted(("wait", "wait...") * 60, ("wait", "wait...") * 40)
+    now = _after(seen)
+    for more in ("", ".", "!", "..", "!!!", "...."):
+        main = evals.read_reply(f"main is f1 of wait...{more}", now, seen)
+        assert isinstance(main, evals.Evals)
+        assert main.main == "f1 of wait...", more
+
+
+def test_a_line_of_many_dots_is_not_read_once_for_each(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every reading is held against each label, and a file can have thousands."""
+    read: list[str] = []
+    monkeypatch.setattr(evals, "_change", lambda typed, *args: read.append(typed))
+    assert evals.read_reply("yes" + "." * 3000, _after(_two()), _two()) is True
+    assert len(read) < 10
+
+
 def test_a_label_that_no_training_row_has_gets_no_bar() -> None:
     """No model learns it, so no try can find fewer of it than the base."""
     seen = evals.look_at(sides(["no", "no", "yes"] * 60, ["no", "no", "other"] * 40))
@@ -978,6 +995,7 @@ def test_a_column_called_main_is_no_main_score() -> None:
 # ─── another main score ──────────────────────────────────────────────────────
 
 _CANNOT = "That cannot be the main score: "
+_THESE_CAN = ". Some that can: accuracy, f1, f1_macro, precision, recall, roc_auc, log_loss"
 
 
 @pytest.mark.parametrize(
@@ -1001,12 +1019,14 @@ _CANNOT = "That cannot be the main score: "
         (
             _two,
             "main is rmse",
-            f"{_CANNOT}'rmse' is a regression metric but the target looks like classification",
+            f"{_CANNOT}'rmse' is a regression metric but the target looks like classification"
+            f"{_THESE_CAN}",
         ),
         (
             _prices,
             "main is f1_macro",
-            f"{_CANNOT}'f1_macro' is a classification metric but the target looks like regression",
+            f"{_CANNOT}'f1_macro' is a classification metric but the target looks like regression"
+            ". Some that can: mae, rmse, r2",
         ),
         (
             _two,
@@ -1018,8 +1038,20 @@ _CANNOT = "That cannot be the main score: "
             "main is f1 of c",
             f"{_CANNOT}the holdout holds no 'c', so it cannot be scored",
         ),
-        (_two, "main is sharper", f"{_CANNOT}'sharper' is not a known metric"),
-        (_two, "Main is Sharper.", f"{_CANNOT}'Sharper' is not a known metric"),
+        (_two, "main is sharper", f"{_CANNOT}'sharper' is not a known metric{_THESE_CAN}"),
+        (_two, "Main is Sharper.", f"{_CANNOT}'Sharper' is not a known metric{_THESE_CAN}"),
+        (_two, "main is AUC", f"{_CANNOT}'AUC' is not a known metric{_THESE_CAN}"),
+        (
+            _three_without_c,
+            "main is AUC",
+            f"{_CANNOT}'AUC' is not a known metric. Some that can: accuracy, f1_macro",
+        ),
+        (
+            _three_without_c,
+            "main is roc_auc",
+            f"{_CANNOT}'roc_auc' reads a probability for each label, so the training rows and the"
+            " holdout have to hold the same ones, and only one of them has 'c'",
+        ),
     ],
     ids=[
         "main is",
@@ -1035,6 +1067,9 @@ _CANNOT = "That cannot be the main score: "
         "a label the holdout has not",
         "no score",
         "no score, with a full stop",
+        "a name of its own",
+        "a name of its own where few scores can",
+        "a score of its kind that cannot",
     ],
 )
 def test_a_main_score_typed_at_the_pause(
@@ -1042,6 +1077,37 @@ def test_a_main_score_typed_at_the_pause(
 ) -> None:
     said = evals.read_reply(typed, _after(seen()), seen())
     assert ((said.main, said.why) if isinstance(said, evals.Evals) else said) == gives
+
+
+@pytest.mark.parametrize("seen", [_two, _three, _three_without_c, _untold, _prices, _texts])
+def test_every_score_a_refusal_names_is_taken(seen: Seen) -> None:
+    now = _after(seen())
+    refused = evals.read_reply("main is AUC", now, seen())
+    assert isinstance(refused, str)
+    names = refused.partition(". Some that can: ")[2].split(", ")
+    for name in names:
+        said = evals.read_reply(f"main is {name}", now, seen())
+        assert isinstance(said, evals.Evals), f"{name}: {said}"
+
+
+@pytest.mark.parametrize(
+    ("typed", "asked"),
+    [
+        ("main is AUC", ["AUC"]),
+        ("main is AUC...", ["AUC"]),
+        ("main is accuracy.", []),
+        ("main is f1 of maybe", ["f1 of maybe"]),
+    ],
+)
+def test_the_scores_that_can_are_looked_for_once_and_only_for_a_refusal(
+    typed: str, asked: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each look tries seven scores on every holdout row. A line has a reading for each full
+    stop in it."""
+    looked: list[str] = []
+    monkeypatch.setattr(evals, "_that_can", lambda metric, look: looked.append(metric) or "")
+    evals.read_reply(typed, _after(_two()), _two())
+    assert looked == asked
 
 
 @pytest.mark.parametrize(
@@ -1209,6 +1275,15 @@ def test_a_score_typed_at_the_pause_comes_back_with_the_same_command(db: Path) -
     assert _run(db, _two()).evals == evals.by_code(_two())
     fresh = _run(db, _two(), "start over", metric="f1_macro").evals
     assert fresh == evals.by_code(_two(), "f1_macro")
+
+
+def test_a_score_typed_over_an_average_names_the_score_it_stands_in_for(db: Path) -> None:
+    seen = replace(_two(), average="macro")
+    _run(db, seen, "main is accuracy")
+    then = _run(db, seen)
+    assert dict(evals.lines(then.evals, then.look))["main"][0] == (
+        "accuracy, as you asked at the pause of that run, in place of f1_macro."
+    )
 
 
 def test_the_score_of_the_command_typed_again_is_yours(db: Path) -> None:

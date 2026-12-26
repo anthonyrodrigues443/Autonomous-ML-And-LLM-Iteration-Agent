@@ -263,6 +263,8 @@ _ODD: dict[str, tuple[str, list[Any]]] = {
     "a name led by a space": (" plan", ["x", "y", "z"]),
     "a name in small letters": ("contract", ["x", "y", "z"]),
     "the same name in capitals": ("CONTRACT", ["x", "y", "z"]),
+    "two words in small letters": ("home town", ["x", "y", "z"]),
+    "the same two in capitals": ("Home Town", ["x", "y", "z"]),
     "a comma": ("colours", ["red, green", "red", "green"]),
     "double quotes": ("screen", ['15" (wide)', '15"', "15"]),
     "a single quote": ("answer", ["it's [a] list", "its", "it"]),
@@ -317,7 +319,7 @@ def test_every_rule_code_writes_can_be_read_back(letters: int) -> None:
 @pytest.mark.parametrize(
     "twin",
     [
-        *("age ", "age)", "age is empty", "age is not empty", "age <= 22", "age in"),
+        *("age ", "age)", "age is empty", "age is not empty", "age <= 22", "age <= -22", "age in"),
         *("age not in", 'age contains "4"', 'age has word "4"'),
     ],
 )
@@ -329,8 +331,9 @@ def test_a_rule_reads_back_beside_a_column_named_like_it(twin: str) -> None:
     def tests(column: str) -> list[tuple[pd.DataFrame, groups.Test]]:
         return [
             *(
-                (numbers, groups.Test(column, op, (22.0,)))
+                (numbers, groups.Test(column, op, (number,)))
                 for op in ("<", "<=", ">", ">=", "==", "!=")
+                for number in (22.0, -22.0)
             ),
             *((numbers, groups.Test(column, op, (-5.0, 40.0))) for op in ("in", "not in")),
             *((words, groups.Test(column, op, ("4",))) for op in ("contains", "has word")),

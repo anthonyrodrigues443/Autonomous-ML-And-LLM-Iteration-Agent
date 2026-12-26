@@ -55,8 +55,8 @@ class Study:
     # Columns that can tell nothing: one value on every row, or another on every row.
     single: tuple[str, ...]
     names: tuple[str, ...]
-    # Almost every row has an answer of its own, so no line may name one.
-    free_text: bool = False
+    # How many different answers a column of free text has, else 0. No line may name one.
+    free_text: int = 0
 
 
 def study(dataset: TabularDataset) -> Study:
@@ -96,7 +96,7 @@ def study(dataset: TabularDataset) -> Study:
         twice=int(pd.concat([x.astype(str), y.astype(str)], axis=1).duplicated().sum()),
         single=tuple(str(c) for c in single if x[c].notna().any()),
         names=tuple(map(str, names)),
-        free_text=free_text,
+        free_text=int(y.nunique()) if free_text else 0,
     )
 
 
@@ -181,7 +181,8 @@ def lines(found: Study) -> list[str]:
     then at most two things to know about the rows."""
     target = found.target
     if found.free_text:
-        said = f"Almost every row of {target} has an answer of its own."
+        said = f"{target} reads as free text: {found.free_text:,} different answers in "
+        said += f"{found.rows:,} rows."
     elif len(found.labels) == 2:
         rare, least = found.labels[-1]
         said = f"{of_100(least).capitalize()} rows have {target} = {rare}."

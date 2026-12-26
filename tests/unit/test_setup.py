@@ -449,6 +449,55 @@ def test_a_table_whose_holdout_holds_one_new_label_is_refused_for_what_it_is(
     )
 
 
+@pytest.mark.parametrize(
+    "flags",
+    [[], ["--metric", "accuracy"], ["--metric", "f1"], ["--average", "macro"]],
+    ids=["nothing", "accuracy", "f1", "macro"],
+)
+@pytest.mark.parametrize(
+    ("train", "held"),
+    [
+        (["Oslo", "Bergen", "Molde"] * 9, ["Bodo", "Narvik"] * 6),
+        ([f"home {i}" for i in range(40)], [f"flat {i}" for i in range(12)]),
+    ],
+    ids=["shops", "names"],
+)
+def test_a_table_whose_sides_share_no_label_is_refused(
+    start: Callable[..., Any], train: list[str], held: list[str], flags: list[str]
+) -> None:
+    """Every try would score 0, also on a score or an average that was typed."""
+    refused = start(train, held, *flags)
+    assert refused.exit_code == 2, refused.output
+    said = _said(refused.output)
+    assert (
+        "--metric: no training row has a label the holdout has, so nothing learned from them can "
+        "be scored" in said
+    )
+    assert not {name for name in held if name in said}
+    assert start(train, [*held, train[0]], *flags).exit_code == _STARTED
+
+
+def test_a_picked_label_only_the_holdout_has_is_the_reason(start: Callable[..., Any]) -> None:
+    refused = start(["Oslo", "Molde"] * 9, ["Bodo", "Narvik"] * 6, "--metric", "f1 of Bodo")
+    assert refused.exit_code == 2, refused.output
+    assert "--metric: no training rows hold 'Bodo', so it cannot be learned" in _said(
+        refused.output
+    )
+
+
+def test_a_column_named_like_a_style_is_printed_as_it_is(start: Callable[..., Any]) -> None:
+    paid = [0] * 10 + [*range(500, 510)]
+    begun = start(paid, [0, *range(700, 709)], "--metric", "accuracy", target="paid [/b] :fire:")
+    assert begun.exit_code == _STARTED, begun.output
+    assert "9 of the 10 holdout rows have a 'paid [/b] :fire:' no training row has" in begun.output
+
+
+def test_true_and_false_are_the_labels_1_and_0(start: Callable[..., Any]) -> None:
+    """They are to every score, where the texts of the two sides have nothing in common."""
+    assert start([True, False] * 9, [0, 1, 2] * 4, "--average", "macro").exit_code == _STARTED
+    assert start([True, False] * 9, [0, 1, 2] * 4, "--metric", "accuracy").exit_code == _STARTED
+
+
 def test_a_picked_label_the_one_label_holdout_lacks_is_the_reason(
     start: Callable[..., Any],
 ) -> None:
@@ -524,8 +573,8 @@ def test_free_text_has_no_label_to_pick(
     refused = start(answers, held, *task, "--metric", "f1 of answer 2")
     assert refused.exit_code == 2
     assert (
-        "--metric: almost every row of 'y' has an answer of its own, so there is no label to "
-        "pick" in _said(refused.output)
+        "--metric: 'y' has 40 different answers in 40 training rows and reads as free text, so "
+        "there is no label to pick" in _said(refused.output)
     )
     # With no label picked it runs, and none of the holdout's answers is said, or offered,
     # or in the score's name, which the agents read.

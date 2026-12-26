@@ -626,7 +626,7 @@ def score(
         y_pred=y_pred,
         y_proba=y_proba,
         classes=classes,
-        average=resolve_average(average, binary=len(classes) <= 2),
+        average=resolve_average(average, binary=len(classes) <= 2 or task == "regression"),
         open_vocabulary=open_vocabulary,
     )
     by_name = {str(c): c for c in classes}

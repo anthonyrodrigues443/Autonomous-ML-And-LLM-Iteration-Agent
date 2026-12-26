@@ -7155,8 +7155,8 @@ def test_a_label_picked_on_free_text_is_refused_and_no_answer_is_printed(
 
     said = _refused(result, tmp_path)
     assert (
-        "--metric: almost every row of 'label' has an answer of its own, so there is no label "
-        "to pick"
+        "--metric: 'label' has 20 different answers in 20 training rows and reads as free text, "
+        "so there is no label to pick"
     ) in said
     assert "sealed answer" not in said
     assert result.exit_code == 2

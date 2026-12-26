@@ -1325,8 +1325,10 @@ def run(
         help="Primary metric: f1 | accuracy | roc_auc | average_precision | rmse | r2 | … "
         "Omit it and a table run works it out from your training rows and shows it with the "
         "reason before the first try; on other runs the agent picks one from your data profile "
-        "and the literature, then states why. An explicit choice always wins. f1, precision, "
-        "recall, jaccard and average_precision can name the label they score: "
+        "and the literature, then states why. What you name here wins over both. Only another "
+        "main score you type at the pause takes its place, also when the same command runs "
+        "again. f1, precision, recall, jaccard and average_precision can name the label they "
+        "score: "
         '--metric "f1 of ironic".',
     ),
     labels_as: str | None = typer.Option(
@@ -1578,8 +1580,9 @@ def run(
         "best",
         "--notebooks",
         help=(
-            "Runnable .ipynb deliverable: best (winner only) | all (one per experiment) | none. "
-            "Saved under .iterate/runs/<run_id>/ (best.ipynb; all → notebooks/)."
+            "Runnable .ipynb deliverable: best (the winner, and a try that a bar kept from "
+            "winning) | all (one per experiment) | none. Saved under .iterate/runs/<run_id>/ "
+            "(best.ipynb, thrown-out.ipynb; all → notebooks/)."
         ),
     ),
     int8_copy: bool = typer.Option(
@@ -1857,7 +1860,13 @@ def run(
     # loader guess.
     from pandas.api.types import is_numeric_dtype
 
-    from iterate.adapters.data.tabular import LabelsAsError, describe_target
+    from iterate.adapters.data.tabular import (
+        LabelsAsError,
+        OwnAnswersError,
+        describe_target,
+        no_numbers,
+        why_not_labels,
+    )
     from iterate.core.scoring import task_for_metric as _task_for_metric
 
     named_task = _task_for_metric(metric) if metric is not None else None
@@ -1872,6 +1881,20 @@ def run(
             )
     except LabelsAsError as exc:
         raise typer.BadParameter(str(exc)) from None
+    except OwnAnswersError as exc:
+        by_hand = "split the rows yourself and pass --train and --holdout"
+        instead = by_hand if exc.repeats else "pick a --target with fewer different answers"
+        if task is not None:
+            instead = by_hand
+            if not exc.numbers and not allow_free_text:
+                instead += ", and --allow-free-text, as each answer has to match word for word"
+        elif exc.numbers:
+            instead = _for_a_number(metric, labels_as)
+            if exc.repeats:
+                instead += f"; for labels {by_hand}"
+        raise typer.BadParameter(
+            f"the data could not be split as given: {exc}; {instead}"
+        ) from None
     except ValueError as exc:
         # A split that cannot be made is a message, not a scikit-learn traceback.
         raise typer.BadParameter(f"the data could not be split as given: {exc}") from None
@@ -1894,12 +1917,25 @@ def run(
             f"{describe_target(dataset.train_target)}"
         )
     a_table = task is None and found is None
+    as_labels = a_table and dataset.task == "classification"
+    if as_labels and (why := why_not_labels(dataset.train_target, dataset.test_target)):
+        said = f"{target!r} is read as labels ({describe_target(dataset.train_target)})"
+        if metric is not None:
+            said = f"--metric: {metric} scores labels"
+        elif labels_as is not None:
+            said = "--labels-as: classes repeat from row to row"
+        raise typer.BadParameter(f"{said}, and {why}; {_for_a_number(metric, labels_as)}")
     empty = int(dataset.train_target.isna().sum() + dataset.test_target.isna().sum())
     if a_table and empty:
         raise typer.BadParameter(
             f"{target!r} is empty in {empty:,} of the {dataset.n_train + dataset.n_test:,} rows, "
             "and no model can learn from such a row or be scored on it; take them out and start "
             "again"
+        )
+    if a_table and not as_labels and (words := no_numbers(dataset.test_target)):
+        raise typer.BadParameter(
+            f"{target!r} is not a number in {words:,} of the {dataset.n_test:,} holdout rows, and "
+            "no try can be scored on such a row; correct them or take them out and start again"
         )
     free_text = run_setup_mod.is_free_text(dataset)
     picked = metric is not None and " of " in metric
@@ -1910,10 +1946,7 @@ def run(
     scored_in_loop = loop_holdout if task is not None else 0
     try:
         if picked and free_text:
-            raise ValueError(
-                f"almost every row of {target!r} has an answer of its own, so there is no "
-                "label to pick"
-            )
+            raise ValueError(run_setup_mod.no_label_to_pick(dataset))
         if metric is not None:
             metric = run_setup_mod.with_label(metric, dataset)
         if a_table and metric is None and average is None:
@@ -1962,6 +1995,16 @@ def run(
             f"--metric {metric} reads the labels as {named_task}, where the link read them as "
             f"{linked_task}"
         )
+    if as_labels and is_numeric_dtype(dataset.test_target):
+        new = int((~dataset.test_target.isin(dataset.train_target)).sum())
+        if new * 2 > dataset.n_test:
+            console.print(
+                f"{new:,} of the {dataset.n_test:,} holdout rows have a {target!r} no training "
+                f"row has, so no try can get them right; {_for_a_number(metric, labels_as)}",
+                style="yellow",
+                markup=False,
+                highlight=False,
+            )
     prepared = (
         _prepare_image_run(dataset, metric=metric, average=average) if found is not None else None
     )
@@ -3816,6 +3859,14 @@ def _checked_labels_as(labels_as: str | None, metric: str | None) -> str | None:
             f"as {labels_as}; drop --metric and the run picks a metric for {labels_as}"
         )
     return labels_as
+
+
+def _for_a_number(metric: str | None, labels_as: str | None) -> str:
+    """What to type where a column of numbers was to be read as labels."""
+    if metric is None and labels_as is not None:
+        return "for a number use --labels-as numbers"
+    without = " and leave --labels-as out" if labels_as is not None else ""
+    return f"for a number use --metric mae, rmse or r2{without}"
 
 
 def _refuse_for_images(*, compute: str, task: str | None, code: bool) -> None:

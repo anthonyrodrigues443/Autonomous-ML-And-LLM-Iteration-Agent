@@ -42,6 +42,7 @@ from iterate.core.interactive import RunController
 from iterate.core.orchestrator import Orchestrator, RunResult
 from iterate.core.prompt_runtime import NO_REPLY, UNPARSEABLE
 from iterate.core.prompting import Prompt
+from iterate.core.scoring import REGRESSION_METRICS
 from iterate.deliver import leaderboard, prompt_record
 from iterate.schemas.experiment import Candidate, Experiment, ExperimentResult
 from iterate.ui.tui import IterateTUI
@@ -465,6 +466,26 @@ def test_a_large_main_score_is_written_short_only_where_it_has_no_room(
         others = [v for row in shown.values() for k, v in row.items() if k not in _MAIN]
         assert len(others) == 6, width
         assert not any("e+" in cell or "…" in cell for cell in others), width
+
+
+@pytest.mark.parametrize("metric", sorted(REGRESSION_METRICS))
+@pytest.mark.parametrize("scale", [1.0, 1e5, 1e14])
+def test_no_name_of_a_score_takes_the_room_of_the_tries_at_40_columns(
+    metric: str, scale: float, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    truth = [scale * (i + 1) for i in range(60)]
+    dataset = _dataset(truth)
+    answers = [[v * by for v in truth] for by in (1.5, 1.2)]
+    result = _run(*(_scored(dataset, given, metric) for given in answers), best=1)
+    board = _board(result, dataset, metric)
+    was, now = (row.values[metric] for row in board.rows)
+    assert was is not None
+    assert now is not None
+    whole = {f"{now - was:+.4f}", f"{now - was:+,.1f}", f"{now - was:+.4e}"}
+    for width in range(40, 60):
+        main = _tables(_screen(monkeypatch, result, board, width))[0]
+        assert list(main) == ["base", "1"], width
+        assert main["1"]["vs base"] in whole, width
 
 
 def test_a_score_with_no_room_in_a_table_of_its_own_is_written_short(
@@ -912,7 +933,7 @@ def test_free_text_writes_no_holdout_answer(
     (tmp_path / "prompts.yaml").write_text(_prompts_yaml(result, board), encoding="utf-8")
     screen = _screen(monkeypatch, result, board)
 
-    line = "almost every row has an answer of its own, so no label is scored"
+    line = "y reads as free text, so no label is scored"
     assert line in screen.splitlines()
     files = {file.name: file.read_text(encoding="utf-8") for file in tmp_path.iterdir()}
     assert sorted(files) == ["best.json", "leaderboard.csv", "prompts.yaml"]

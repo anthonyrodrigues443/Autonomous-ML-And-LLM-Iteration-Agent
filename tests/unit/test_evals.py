@@ -96,9 +96,9 @@ def _prices() -> evals.Look:
 
 @functools.cache
 def _texts() -> evals.Look:
-    """Almost every row has an answer of its own."""
+    """Free text. Ten answers stand on two training rows each and in the holdout too."""
     said = [f"answer {n}" for n in range(300)]
-    return evals.look_at(sides(said[:200], said[200:]))
+    return evals.look_at(sides([*said[:190], *said[:10]], [*said[:10], *said[200:]]))
 
 
 @functools.cache
@@ -347,7 +347,11 @@ def test_an_average_of_yours_with_no_score_is_one_of_f1() -> None:
 
 def test_free_text_has_no_label_to_pick() -> None:
     """A label is an answer of the sealed holdout there."""
-    with pytest.raises(ValueError, match="has an answer of its own, so there is no label to pick"):
+    why = (
+        "'y' has 190 different answers in 200 training rows and reads as free text, so there is"
+        " no label to pick"
+    )
+    with pytest.raises(ValueError, match=f"^{why}$"):
         evals.main_score("f1 of answer 7", _texts())
 
 
@@ -672,8 +676,8 @@ ONLY_MAIN = "so only the main score decides."
             _texts,
             None,
             [],
-            "No bar and no group, because almost every row of y has an answer of its own: a label"
-            " is then an answer of the sealed holdout, so none is named.",
+            "No bar and no group, because y reads as free text: a label is then an answer of the"
+            " sealed holdout, so none is named.",
         ),
         (
             _prices,

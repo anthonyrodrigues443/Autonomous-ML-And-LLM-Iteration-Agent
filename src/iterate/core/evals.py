@@ -28,8 +28,17 @@ from iterate.core.scoring import (
     named,
     score,
     split_name,
+    task_for_metric,
 )
-from iterate.core.setup import check_label, is_free_text, to_pick, to_type, validate, with_label
+from iterate.core.setup import (
+    check_label,
+    is_free_text,
+    no_label_to_pick,
+    to_pick,
+    to_type,
+    validate,
+    with_label,
+)
 from iterate.core.weak_spots import FEWEST
 
 if TYPE_CHECKING:
@@ -377,10 +386,7 @@ def main_score(metric: str, look: Look, *, typed: str = "") -> tuple[str, str]:
     if (no := validate(name, look.dataset)) is not None:
         raise ValueError(no)
     if picked is not None and look.free_text:
-        raise ValueError(
-            f"almost every row of {look.target} has an answer of its own, so there is no label"
-            " to pick"
-        )
+        raise ValueError(no_label_to_pick(look.dataset))
     metric = with_label(metric, look.dataset)
     check_label(metric, look.dataset, average=look.average, table=True)
     if picked is not None:
@@ -931,8 +937,8 @@ def _no_bar(evals: Evals, look: Look) -> str:
     """Why no bar holds a try, and the line that adds one."""
     if look.free_text:
         return (
-            f"No bar and no group, because almost every row of {look.target} has an answer of its"
-            " own: a label is then an answer of the sealed holdout, so none is named."
+            f"No bar and no group, because {look.target} reads as free text: a label is then an"
+            " answer of the sealed holdout, so none is named."
         )
     line = example(evals, look)
     end = ", so only the main score decides." + (f" To add one, type: {line}" if line else "")
@@ -1073,7 +1079,7 @@ def read_reply(
     what code wrote, for a start over."""
     # Words that name a label or a group which is there get their answer. Read on, they could
     # name another one: "a." without its full stop is "a".
-    refused = None
+    refused = asked = ""
     for typed in _readings(said):
         text = typed.lower()
         if text in _YES:
@@ -1088,10 +1094,24 @@ def read_reply(
             try:
                 return _with_main(evals, *main_score(metric, look), look)
             except ValueError as exc:
-                refused = f"That cannot be the main score: {exc}"
+                refused, asked = f"That cannot be the main score: {exc}", metric
                 if split_name(metric)[1] in look.labels:
                     return refused
-    return refused
+    return f"{refused}{_that_can(asked, look)}" if refused else None
+
+
+def _that_can(metric: str, look: Look) -> str:
+    """The usual scores this file can be scored on, after a name that is none of its kind."""
+    name = split_name(metric)[0]
+    if name in REGISTRY and task_for_metric(name) == look.dataset.task:
+        return ""
+    usual = ("accuracy", "f1", "f1_macro", "precision", "recall", "roc_auc", "log_loss")
+    can = []
+    for one in ("mae", "rmse", "r2") if look.numbers else usual:
+        with contextlib.suppress(ValueError):
+            main_score(one, look)
+            can.append(one)
+    return f". Some that can: {', '.join(can)}"
 
 
 def _works(line: str, evals: Evals, look: Look) -> bool:

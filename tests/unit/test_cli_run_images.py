@@ -493,10 +493,11 @@ def test_free_text_that_cannot_be_split_never_lists_its_answers(
     assert result.exit_code == 2, result.output
     said = " ".join(_plain(result.output).replace("│", " ").split())
     assert (
-        "the data could not be split as given: almost every row of 'reply' has an answer of its "
-        "own, so no split has the same ones on both sides; split the rows yourself and pass "
-        "--train and --holdout" in said
+        "the data could not be split as given: 'reply' has 40 different answers in 40 rows, too "
+        "many for a split to have each on both sides; split the rows yourself and pass --train "
+        "and --holdout" in said
     )
+    assert "--allow-free-text" not in said
     assert "reply number" not in said
     assert calls == []
 

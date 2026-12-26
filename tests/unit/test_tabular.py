@@ -8,9 +8,18 @@ from typing import TYPE_CHECKING
 import pandas as pd
 import pytest
 
-from iterate.adapters.data.tabular import TabularDataset, dataset_from_frames, load_csv
+from iterate.adapters.data.tabular import (
+    OwnAnswersError,
+    TabularDataset,
+    dataset_from_frames,
+    load_csv,
+    no_numbers,
+    split_frame,
+    why_not_labels,
+)
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
     from pathlib import Path
 
 
@@ -447,6 +456,79 @@ def test_the_task_rule_reads_kind_before_count(values: list[object], expected: b
     from iterate.adapters.data.tabular import looks_like_classification
 
     assert looks_like_classification(pd.Series(values)) is expected
+
+
+_NONE_SHARED = "no training row has a 'y' the holdout has"
+
+
+@pytest.mark.parametrize(
+    ("train", "held", "why"),
+    [
+        ([1.0, 2.0, 3.0] * 20, [1, 2] * 5, ""),
+        (
+            [1.0, 1.5, 2.0] * 20,
+            [1.0, 2.0] * 5,
+            "'y' has 3 distinct numbers with fractional values",
+        ),
+        (
+            [1, 2, 3] * 20,
+            [1.0, 2.0, 3.0, 2.5] * 5,
+            "the holdout's 'y' has 4 distinct numbers with fractional values",
+        ),
+        (range(100, 160), range(160, 180), _NONE_SHARED),
+        (range(100, 160), range(159, 180), ""),
+        ([*range(20)] * 3, range(40, 60), _NONE_SHARED),
+        ([f"home {i}" for i in range(60)], ["another"] * 20, ""),
+        ([1, 2, 3] * 20, ["1.5", "another"], ""),
+        ([True, False] * 30, [1, 0] * 5, ""),
+        ([1.0, None, 2.0] * 20, [2.0, None] * 5, ""),
+    ],
+    ids=[
+        *("whole numbers", "half steps", "a half held out", "prices", "one price on both sides"),
+        *("years to come", "words", "a word held out", "true and false", "empty cells"),
+    ],
+)
+def test_a_number_is_no_label_only_where_no_try_can_be_scored(
+    train: Iterable[object], held: Iterable[object], why: str
+) -> None:
+    assert why_not_labels(pd.Series(train, name="y"), pd.Series(held, name="y")) == why
+
+
+@pytest.mark.parametrize(
+    ("answers", "words"),
+    [([1.5, None], 0), ([True, False], 0), (["1", " 2.5 ", None, "call us", "1,200", ""], 3)],
+    ids=["numbers", "true and false", "text"],
+)
+def test_the_answers_that_are_no_number_are_counted(answers: list[object], words: int) -> None:
+    assert no_numbers(pd.Series(answers)) == words
+    assert no_numbers(pd.Series(answers, dtype=object)) == words
+
+
+@pytest.mark.parametrize(
+    ("answers", "numbers", "repeats"),
+    [
+        ([0] * 10 + [*range(1, 31)], True, True),
+        ([0] * 9 + [*range(1, 31)], True, False),
+        ([0.0] * 10 + [x + 0.5 for x in range(30)], True, False),
+        (["none"] * 10 + [f"home {x}" for x in range(30)], False, True),
+        ([f"home {x}" for x in range(30)], False, False),
+        ([f"home {x // 2}" for x in range(4, 27)] + [None] * 9, False, False),
+    ],
+    ids=["an amount or 0", "too few zeros", "with cents", "a name or none", "names", "and empty"],
+)
+def test_a_column_no_split_can_have_on_both_sides(
+    answers: list[object], numbers: bool, repeats: bool
+) -> None:
+    """``repeats``: one answer stands on enough rows to be learned from a split by hand."""
+    table = pd.DataFrame({"a": range(len(answers)), "y": answers})
+    with pytest.raises(OwnAnswersError) as refused:
+        split_frame(table, "y", task="classification")
+    given = [answer for answer in answers if answer is not None]
+    assert str(refused.value) == (
+        f"'y' has {len(set(given))} different answers in {len(given)} rows, too many for a split"
+        " to have each on both sides"
+    )
+    assert (refused.value.numbers, refused.value.repeats) == (numbers, repeats)
 
 
 def test_a_tiny_float_target_is_regression(tmp_path: Path) -> None:

@@ -174,7 +174,7 @@ def build(
             if labelled:
                 board.label = board.label or split_name(full_name("f1", dataset.test_target))[1]
             else:
-                board.no_labels = "almost every row has an answer of its own, so no label is scored"
+                board.no_labels = f"{board.target} reads as free text, so no label is scored"
     runs: list[tuple[str, str, str, ExperimentResult | None]] = [
         ("base", "baseline", "", result.baseline)
     ]
@@ -287,7 +287,8 @@ def _head(metric: str, short: Mapping[str, str]) -> str:
     """A score's name over two or three short lines."""
     name, label = split_name(metric)
     if len(name) > 9:
-        name = "\n".join(name.rsplit("_", 1))
+        # One break leaves a name of 21 letters too wide beside the tries at 40 columns.
+        name = "\n".join(name.rsplit("_", 1 if len(name) < 21 else 2))
     return name if label is None else f"{name}\nof {short[label]}"
 
 

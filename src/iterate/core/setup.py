@@ -161,6 +161,15 @@ def is_free_text(dataset: TabularDataset) -> bool:
     return target_kind(dataset) == "free_text"
 
 
+def no_label_to_pick(dataset: TabularDataset) -> str:
+    """Why a score can name no label of a column that reads as free text."""
+    rows = dataset.train_target
+    return (
+        f"{str(dataset.target)!r} has {rows.nunique():,} different answers in {len(rows):,} "
+        "training rows and reads as free text, so there is no label to pick"
+    )
+
+
 def to_pick(dataset: TabularDataset) -> list[str]:
     """The labels a message may offer, in the order they sort: both sides hold them, so
     they can be learned and scored."""
@@ -242,7 +251,14 @@ def check_labels(dataset: TabularDataset) -> None:
             f"every training row is {_only(dataset, seen)}, so there is nothing to learn; the "
             "training rows need another label too"
         )
-    if not is_free_text(dataset) and not seen & _texts(dataset.test_target):
+    _refuse_nothing_shared(dataset)
+
+
+def _refuse_nothing_shared(dataset: TabularDataset) -> None:
+    """A try may answer labels of the training rows only. They are compared by value, since
+    true and false are 1 and 0 to every score."""
+    held = pd.Series(dataset.test_target.unique())
+    if not held.isin(dataset.train_target.unique()).any():
         raise ValueError(
             "no training row has a label the holdout has, so nothing learned from them can be "
             "scored"
@@ -291,6 +307,8 @@ def check_label(
     seen = _texts(dataset.train_target)
     if table and (picked is None or picked in _texts(truth)):
         _refuse_one_holdout_label(dataset)
+    if table and picked is None:
+        _refuse_nothing_shared(dataset)
     label = split_name(full_name(metric, truth, average, free_text=is_free_text(dataset)))[1]
     # An average or a score about no label reads every answer, so it needs no third label.
     as_two = label is not None or name in PROBA_METRICS
@@ -502,6 +520,7 @@ __all__ = [
     "check_labels",
     "default_setup",
     "is_free_text",
+    "no_label_to_pick",
     "offered_for_images",
     "refuse_labels",
     "resolve",

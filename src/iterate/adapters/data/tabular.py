@@ -107,6 +107,23 @@ def mostly_unique(target: pd.Series) -> bool:
     return bool(values.nunique() / max(1, len(values)) > _MOSTLY_UNIQUE)
 
 
+def _has_fractions(numbers: pd.Series) -> bool:
+    return bool((numbers.dropna().astype(float) % 1 != 0).any())
+
+
+def why_not_labels(train: pd.Series, holdout: pd.Series) -> str:
+    """Why no try on a table can be scored by label on these numbers, or "" where one can:
+    scikit-learn takes no number with a fractional part for a label, and a try may answer
+    labels of the training rows only."""
+    if not all(pd.api.types.is_numeric_dtype(side) for side in (train, holdout)):
+        return ""
+    name = repr(str(train.name))
+    for side, whose in ((train, name), (holdout, f"the holdout's {name}")):
+        if _has_fractions(side):
+            return f"{whose} has {describe_target(side)}"
+    return "" if holdout.isin(train).any() else f"no training row has a {name} the holdout has"
+
+
 def describe_target(target: pd.Series) -> str:
     """Why the task was read the way it was, for the line printed before a run."""
     values = target.dropna()
@@ -122,6 +139,22 @@ def describe_target(target: pd.Series) -> str:
 
 class LabelsAsError(ValueError):
     """--labels-as names a reading these labels cannot take; the message says why."""
+
+
+class OwnAnswersError(ValueError):
+    """More than half as many different answers as rows, so some stand on one row and no split
+    has each on both sides. What helps goes by the kind of run, which the loader is not told."""
+
+    def __init__(self, target: pd.Series) -> None:
+        super().__init__(
+            f"{str(target.name)!r} has {target.nunique():,} different answers in "
+            f"{target.count():,} rows, too many for a split to have each on both sides"
+        )
+        self.numbers = pd.api.types.is_numeric_dtype(target)
+        # A label on this many rows can be learned once the rows are split by hand.
+        self.repeats = int(target.value_counts().iloc[0]) >= 10 and not (
+            self.numbers and _has_fractions(target)
+        )
 
 
 def task_for_labels(target: pd.Series, labels_as: str) -> str:
@@ -204,10 +237,7 @@ def split_frame(
     stratify_on = target_col if (stratify and resolved == "classification") else None
     if stratify_on is not None and mostly_unique(target_col):
         # scikit-learn refuses it too, and its message lists every one of the answers.
-        raise ValueError(
-            f"almost every row of {target!r} has an answer of its own, so no split has the same "
-            "ones on both sides; split the rows yourself and pass --train and --holdout"
-        )
+        raise OwnAnswersError(target_col)
     train_feat, test_feat, train_tgt, test_tgt = train_test_split(
         feature_frame,
         target_col,
@@ -255,6 +285,13 @@ def _number(label: Any) -> float | None:
         return float({"true": "1", "false": "0"}.get(text, text))
     except ValueError:
         return None
+
+
+def no_numbers(answers: pd.Series) -> int:
+    """How many of these no score of numbers can read, empty cells aside."""
+    if pd.api.types.is_numeric_dtype(answers):
+        return 0
+    return sum(_number(one) is None for one in answers.dropna())
 
 
 def _in_one_type(train: pd.Series, holdout: pd.Series) -> tuple[pd.Series, pd.Series]:
@@ -416,13 +453,16 @@ __all__ = [
     "DEFAULT_TEST_SIZE",
     "LABELS_AS",
     "LabelsAsError",
+    "OwnAnswersError",
     "TabularDataset",
     "dataset_from_frames",
     "describe_target",
     "load_csv",
     "load_split",
+    "no_numbers",
     "split_frame",
     "task_for_labels",
     "train_fingerprint",
+    "why_not_labels",
     "with_smaller_holdout",
 ]

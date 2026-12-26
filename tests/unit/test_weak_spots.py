@@ -1011,6 +1011,15 @@ def test_an_empty_cell_counts_for_the_value_it_gets(empty: int, kept: list[str])
     assert _columns(data, "accuracy") == [*kept, "side_a", "side_b"]
 
 
+def test_of_two_values_as_common_only_one_gets_the_empty_cells() -> None:
+    """``basic`` sorts first, so it stands on 20 rows with them and ``extra`` on its own 6."""
+    rare = [f"plan {i}" for i in range(28)] * 5
+    plans = ["extra"] * 6 + ["basic"] * 6 + [None] * 14 + rare
+    frame = pd.DataFrame({"plan": plans, "side": ["a", "b"] * 83, "y": ["a", "b"] * 83})
+    data = dataset_from_frames(frame, frame.copy(), "y")
+    assert _columns(data, "accuracy") == ["plan_basic", "side_a", "side_b"]
+
+
 @pytest.mark.parametrize("empty", [0, 1, 5])
 def test_an_id_with_an_empty_cell_gets_no_column_either(empty: int) -> None:
     """Each id stands on one row, so an empty cell can get any of them."""
