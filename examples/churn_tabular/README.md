@@ -16,60 +16,87 @@ as a runnable notebook.
 python examples/churn_tabular/prepare.py
 
 # 2. Run the agent (needs Ollama running with gemma4:12b, or pass --backend and --model).
-iterate run --data examples/churn_tabular/data.clean.csv --target Churn --metric f1 --model gemma4:12b
+#    It works out from the training rows how to judge every try, shows it, and waits for your yes.
+iterate run --data examples/churn_tabular/data.clean.csv --target Churn --model gemma4:12b
 
-# The full research journey, one notebook per iteration:
-iterate run --data examples/churn_tabular/data.clean.csv --target Churn --metric f1 \
-            --model gemma4:12b --notebooks all
+# The full research journey, one notebook per iteration, and no question before the start:
+iterate run --data examples/churn_tabular/data.clean.csv --target Churn \
+            --model gemma4:12b --notebooks all --yes
 ```
 
-What a run prints, trimmed: two iterations (`--max-iterations 2`) on 2026-12-24, on the
-v0.8 code, with a local gemma4:12b on an Apple M5. Exact levers and scores vary run to
-run; the loop and its guards are what is deterministic.
+What a run prints, trimmed: three iterations (`--max-iterations 3`) on 2026-12-26, on the
+v0.8 code, with a local gemma4:12b on an Apple M5. The screen before that yes, how every try
+will be judged, is in the repo's `README.md`. Exact levers and scores vary run to run; the
+loop and its guards are what is deterministic.
 
 ```
-f1 of 1: 374 of the 1,409 holdout rows have Churn = 1, the label that sorts last. For the other label: --metric "f1 of 0"
+yes to start, no to stop, or type a change (--yes skips this): yes
 ...
-agent loop: iteration 1 'Baseline Model' -> f1 of 1 = 0.5565
+agent loop: iteration 1 'Baseline HistGradientBoosting' -> f1 of 1 = 0.6243
 ...
-agent loop: iteration 2 'Class Weight Balancing' -> f1 of 1 = 0.6131
+agent loop: iteration 2 'Balanced Weights for Imbalance' -> f1 of 1 = 0.6254
+...
+agent loop: iteration 3 'Feature Selection on Categoricals' -> f1 of 1 = 0.6254
 ...
 Run summary, 1,409 holdout rows. main: f1 of 1 (Churn = 1), higher is better
 
-                                        main           measured
-                                          f1                 f1  precision  recall
-iter  what was tried                    of 1  vs base      of 0       of 1    of 1  accuracy
-────────────────────────────────────────────────────────────────────────────────────────────
-base  baseline                        0.5676             0.8643     0.6388  0.5107    0.7935
-   1  Baseline Model                  0.5565  -0.0111    0.8611     0.6275  0.5000    0.7885
-   2  Class Weight Balancing  ← best  0.6131  +0.0455    0.8232     0.5314  0.7246    0.7573
+                                           main           important  measured
+                                             f1              recall        f1  precision
+iter  what was tried                       of 1  vs base       of 1      of 0       of 1  accuracy
+──────────────────────────────────────────────────────────────────────────────────────────────────
+base  baseline                           0.5676              0.5107    0.8643     0.6388    0.7935
+   1  Baseline HistGradientBoosting      0.6243  +0.0567     0.7487    0.8246     0.5354    0.7608
+   2  Balanced Weights for Imbalance     0.6254  +0.0578     0.7567    0.8228     0.5330    0.7594
+      ← best
+   3  Feature Selection on Categoricals  0.6254  +0.0578     0.7567    0.8228     0.5330    0.7594
 
       precision  recall
 iter       of 0    of 0
 ───────────────────────
 base     0.8351  0.8957
-   1     0.8317  0.8928
-   2     0.8854  0.7691
+   1     0.8939  0.7652
+   2     0.8964  0.7604
+   3     0.8964  0.7604
 
 only the baseline has roc_auc, average_precision of 1, log_loss, brier: no try wrote probabilities
+
+rows each try got right                          rows   base   try 1   try 2, best   try 3   vs base
+────────────────────────────────────────────────────────────────────────────────────────────────────
+Churn = 1  (bar)                                  374    191     280           283     283       +92
+  1  Contract is One year or Two year              45      0       5             5       5        +5
+  2  OnlineSecurity is No internet service or      86     17      32            33      33       +16
+     Yes
+  3  tenure over 10                               171     52     105           106     106       +54
+Churn = 0                                       1,035    927     792           787     787      -140
+  4  Contract is Month-to-month                   444    338     220           215     215      -123
+
+Better: 92 more of the 374 with Churn = 1.
+Worse: 140 fewer of the 1,035 with Churn = 0. 123 of them are in group 4.
+Not fine with you? At your next run, type: group 4 must not get worse
+
+every score of every try: .iterate/runs/<id>/leaderboard.csv
+beside it: leaderboard_by_label.csv, leaderboard_by_group.csv and evals.json
 ...
 stopped: max_iterations
-operating: no API fees on ollama gemma4:12b, 39 harness calls, 234k tokens in and 6k out, 13 min in calls; by role and experiment: iterate cost 31ecbf18
-best: Class Weight Balancing (f1 of 1 = 0.6131, +0.0455 vs baseline)
-serving: about $6.13 a month at 1,000 requests an hour on aws t4g.micro, prices: aws refreshed 2026-12-24 (us-east-1), gcp shipped 2026-12-22 (us-central1)
+operating: no API fees on ollama gemma4:12b, 66 harness calls, 528k tokens in and 10k out, 27 min in calls; by role and experiment: iterate cost 352f44a8
+best: Balanced Weights for Imbalance (f1 of 1 = 0.6254, +0.0578 vs baseline)
+serving: about $6.13 a month at 1,000 requests an hour on aws t4g.micro, prices: aws refreshed 2026-12-25 (us-east-1), gcp shipped 2026-12-22 (us-central1)
   basis: boosting pipeline (HistGradientBoostingClassifier) on 19 features
 ```
 
 The f1 is about `Churn = 1`, the customers who leave. The winner finds more of them
-(recall 271 of 374, up from 191) and is right less often when it says one will leave
-(271 of 510, down from 191 of 299); its accuracy fell. Every number is in
-`leaderboard.csv` and `leaderboard_by_label.csv` in the run's folder.
+(283 of 374, up from 191) and is right less often when it says one will leave
+(283 of 531, down from 191 of 299); its accuracy fell. What it costs is in the second table:
+140 more loyal customers are taken for leavers, 123 of them on a monthly contract. Every
+number is in `leaderboard.csv`, `leaderboard_by_label.csv` and `leaderboard_by_group.csv` in
+the run's folder, and how the tries were judged in `evals.json` beside them.
 
 Then open `.iterate/runs/<run_id>/best.ipynb`: the winning session as a runnable
 notebook, with the hypothesis, every staged cell and its real output, the dead
 ends labeled, and the findings.
 
-Useful flags: `--max-iterations N`, `--patience N`, `--until 30m`,
+Useful flags: `--yes` (start without the question), `--metric f1_macro` (your own
+main score), `--max-iterations N`, `--patience N`, `--until 30m`,
 `--notebooks best|all|none`, `--compute e2b` (isolated sandbox), `--backend groq
 --model openai/gpt-oss-120b --api-key ...` (cloud model), `--fresh` (new chapter),
 `--spec` (the v0.1 allow-list path).

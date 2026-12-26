@@ -283,17 +283,21 @@ replay_slices.py    the rules for ranking prompts on a sample, replayed on recor
 replay_screen.py    the model screen's choice, replayed on recorded runs
 replay_settings.py  how far one setting moves from itself, replayed on recorded runs
 replay_switch.py    how often a switch between two tied (model, setting) pairs wins
+replay_evals.py     whether the groups and bars code writes for a table hold on its holdout
 ```
 
 `.work/` (per-cell memory dbs and logs) and `results.db` are gitignored. `RESULTS.md`
 is committed. `CLAIMS.md`, README's claims beside their proof, is written by hand and
 committed; `make eval-report` rebuilds only `RESULTS.md`.
 
-The four `replay_*.py` scripts are run by hand, for example
+The five `replay_*.py` scripts are run by hand, for example
 `python -m evals.replay_screen RUN_DIR [RUN_DIR ...]`; no make target calls them. They
-call no model: they open the recorded answer caches and memory dbs read-only. Those
-recorded runs are not in the repo, so a replay runs again only where they are kept.
+call no model. Four open the recorded answer caches and memory dbs read-only. Those
+recorded runs are not in the repo, so such a replay runs again only where they are kept.
 `replay_slices.py` finds its sessions through `--evidence` and `--demo`, whose defaults
 are folders on the machine that recorded them, and the other three take the run folders
-as arguments. Each one's numbers are in the BUILD_LOG.md entry that built it, with the
-runs it read.
+as arguments. `replay_evals.py` needs no recorded run, only tables: `python -m
+evals.replay_evals` takes about two minutes for the six it knows, names those that are not
+on this machine (churn is in the repo), and exits with 1 when one of its four floors is not
+kept. Run it after any change to how groups are found or bars are held. Each one's numbers
+are in the BUILD_LOG.md entry that built it, with the runs or tables it read.
