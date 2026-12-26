@@ -681,6 +681,24 @@ ONLY_MAIN = "so only the main score decides."
             " worse",
         ),
         (
+            lambda: _weak(
+                _counted(FOUR, FOUR),
+                ("a > 9", "a", "a over 9", 0.3, 0.1),
+                ("a > 5", "b", "a over 5", 0.6, 0.2),
+            ),
+            None,
+            [],
+            f"No bar, because no label is rare, {ONLY_MAIN} To add one, type: group 1 must not get"
+            " worse",
+        ),
+        (
+            lambda: _weak(_counted(FOUR, FOUR), ("a > 9", "b", "a over 9", 1.0, 0.2)),
+            None,
+            [],
+            f"No bar, because no label is rare, {ONLY_MAIN} To add one, type: y = a must not get"
+            " worse",
+        ),
+        (
             lambda: _counted({"no": 700, "yes": 300}, ENOUGH | {"yes": 29}),
             None,
             [],
@@ -799,12 +817,24 @@ TOO_SMALL = "None: this file is too small to measure one. A group needs 30 holdo
             f"{TOO_SMALL} with the same label.",
         ),
         (
+            lambda: _counted(ENOUGH, {"no": 59, "yes": 30, "other": 90}),
+            [],
+            f"{TOO_SMALL} with the same label.",
+        ),
+        (
             lambda: _counted(NUMBERS, dict(list(NUMBERS.items())[:59])),
             [],
             f"{TOO_SMALL}.",
         ),
     ],
-    ids=["free text", "nothing weak", "dropped", "too small", "too small, a number"],
+    ids=[
+        "free text",
+        "nothing weak",
+        "dropped",
+        "too small",
+        "too small but for a label no training row has",
+        "too small, a number",
+    ],
 )
 def test_every_missing_group_says_why(
     seen: Callable[[], evals.Look], typed: list[str], line: str

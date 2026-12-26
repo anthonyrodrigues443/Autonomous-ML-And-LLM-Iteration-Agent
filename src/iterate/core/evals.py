@@ -1095,7 +1095,6 @@ def can_read(evals: Evals, look: Look) -> str:
     """The line back for words code cannot read, with this run's own names in it. Each of them
     works as it stands."""
     number = len(evals.groups)
-    # Counted first: a column of free text has a label for almost every row.
     big = [label for label in look.labels if look.records(("", label)) >= FEWEST]
     whole = [f"group {number}"] if number else [f"{look.target} = {label}" for label in big]
     first, second = ("rmse", "mae") if look.numbers else ("f1_macro", "accuracy")
@@ -1121,22 +1120,19 @@ def example(
     records the base finds, else on a label."""
     barred = {bar.on for bar in evals.bars}
 
-    def free(on: On) -> bool:
-        return on not in barred and look.records(on) >= FEWEST and not look.at_the_floor(on)
+    def found(numbered: tuple[int, Group]) -> tuple[float, int]:
+        number, group = numbered
+        finds = (look.finds(group.on) or 0) if group.label else 1
+        return look.records(group.on) * finds, number
 
-    found = [
-        (look.records(g.on) * ((look.finds(g.on) or 0) if g.label else 1), number)
-        for number, g in enumerate(evals.groups, 1)
-        if free(g.on)
-    ]
-    if found and only != "label":
-        return f"group {max(found)[1]} must not get worse"
-    if only == "group":
-        return None
-    whole = (
-        f"{look.target} = {label} must not get worse" for label in look.labels if free(("", label))
-    )
-    return next((line for line in whole if _works(line, evals, look)), None)
+    watched = sorted(enumerate(evals.groups, 1), key=found, reverse=True)
+    whom = [(f"group {number}", group.on) for number, group in watched if only != "label"]
+    if only != "group":
+        # Counted first: a line is read against every label, and there can be thousands.
+        big = (("", label) for label in look.labels if look.records(("", label)) >= FEWEST)
+        whom += [(f"{look.target} = {on[1]}", on) for on in big]
+    lines = (f"{who} must not get worse" for who, on in whom if on not in barred)
+    return next((line for line in lines if _works(line, evals, look)), None)
 
 
 def _change(typed: str, evals: Evals, look: Look) -> Evals | str | None:
