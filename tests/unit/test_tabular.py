@@ -269,6 +269,56 @@ def test_load_split_rejects_an_empty_label(tmp_path: Path) -> None:
         load_split(train, holdout, target="churn")
 
 
+@pytest.mark.parametrize(
+    ("given", "says"),
+    [
+        (
+            ["a", None, "b"],
+            "; a label written None, NA, N/A or null reads as empty too, so write it as another"
+            " word",
+        ),
+        ([1.5, None, 2.5], ""),
+    ],
+    ids=["labels", "numbers"],
+)
+@pytest.mark.parametrize("side", ["train", "holdout"])
+def test_two_files_with_an_answer_missing_are_told_what_to_do(
+    side: str, given: list[object], says: str
+) -> None:
+    whole = pd.DataFrame({"x": range(3), "y": [given[0], given[0], given[2]]})
+    frames = {"train": whole, "holdout": whole, side: whole.assign(y=given)}
+    with pytest.raises(ValueError, match="empty") as refused:
+        dataset_from_frames(frames["train"], frames["holdout"], target="y")
+    assert str(refused.value) == (
+        f"the {side} file has 1 empty 'y' value(s); take them out and start again{says}"
+    )
+
+
+@pytest.mark.parametrize("labels_as", [None, "numbers"])
+def test_a_held_out_number_is_the_number_it_is_however_it_is_written(labels_as: str | None) -> None:
+    train = pd.DataFrame({"x": range(60), "y": range(900, 960)})
+    held = pd.DataFrame({"x": range(3), "y": ["1_000", "850\u00a0", "7.5"]})
+    dataset = dataset_from_frames(train, held, target="y", labels_as=labels_as)
+    assert dataset.test_target.sort_index().tolist() == [1000.0, 850.0, 7.5]
+
+
+@pytest.mark.parametrize(
+    ("train", "held"),
+    [
+        (range(900, 960), ["1_000", "ask"]),
+        (range(900, 960), [1000, 7]),
+        (["1_000", "1000"] * 30, ["1000", "1_000"]),
+    ],
+    ids=["a word among them", "whole numbers", "labels"],
+)
+def test_any_other_held_out_answer_stays_as_it_is_written(
+    train: Iterable[object], held: list[object]
+) -> None:
+    given = pd.DataFrame({"x": range(60), "y": list(train)})
+    dataset = dataset_from_frames(given, pd.DataFrame({"x": range(2), "y": held}), target="y")
+    assert [str(v) for v in dataset.test_target.sort_index()] == [str(v) for v in held]
+
+
 def test_load_split_takes_a_regression_target_without_a_class_warning(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -483,13 +533,19 @@ _NONE_SHARED = "no training row has a 'y' the holdout has"
         (range(100, 160), range(159, 180), ""),
         ([*range(20)] * 3, range(40, 60), _NONE_SHARED),
         ([f"home {i}" for i in range(60)], ["another"] * 20, ""),
-        ([1, 2, 3] * 20, ["1.5", "another"], ""),
+        ([1, 2, 3] * 20, ["1.5", "another"], _NONE_SHARED),
+        (["ask"] * 30 + [str(x) for x in range(30)], ["31"] * 2, _NONE_SHARED),
+        (["ask"] * 31 + [str(x) for x in range(29)], ["31"] * 2, ""),
+        ([str(x) for x in range(30)], ["ask"] * 30, ""),
+        (["ask"] + [str(x) for x in range(59)], ["58"], ""),
         ([True, False] * 30, [1, 0] * 5, ""),
         ([1.0, None, 2.0] * 20, [2.0, None] * 5, ""),
     ],
     ids=[
         *("whole numbers", "half steps", "a half held out", "prices", "one price on both sides"),
-        *("years to come", "words", "a word held out", "true and false", "empty cells"),
+        *("years to come", "words", "a word held out", "just under half words", "half words"),
+        *("only words held out", "a word, and one price on both sides", "true and false"),
+        "empty cells",
     ],
 )
 def test_a_number_is_no_label_only_where_no_try_can_be_scored(

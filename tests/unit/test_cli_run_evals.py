@@ -1055,7 +1055,8 @@ _READ_IT = ("--task", "Read it", "--target-model", "fake", "--metric", "mae")
         (_ASK, _PRICES[1], ("--metric", "mae"), 1),
         (_ASK, _PRICES[1], _READ_IT, 1),
         (_ASK, ["call us", *range(39)], ("--metric", "mae"), 2),
-        (["1_000", *range(900, 1059)], ["850\u00a0", *range(39)], ("--metric", "mae"), 2),
+        (["1_000", *range(900, 1059)], ["850\u00a0", *range(39)], ("--metric", "mae"), 1),
+        (_ASK, ["call us", "850\u00a0", *range(38)], ("--metric", "mae"), 2),
         ([f"{x}\u00a0" for x in range(900, 1060)], _PRICES[1], ("--metric", "mae"), 160),
         (["call us"] * 99 + [*range(61)], _PRICES[1], ("--metric", "mae"), 99),
         (["ask"] * 80 + [*range(80)], ["ask"] * 20 + [*range(20)], ("--metric", "mae"), None),
@@ -1064,7 +1065,8 @@ _READ_IT = ("--task", "Read it", "--target-model", "fake", "--metric", "mae")
     ids=[
         *("held out", "held out from a score", "held out from a prompt", "infinity held out"),
         *("infinity to learn from", "to learn from", "a prompt's examples", "on both sides"),
-        *("text to pandas alone", "each of them text to pandas alone"),
+        *("text to pandas alone", "a word and a number with a space held out"),
+        "each of them text to pandas alone",
         *("just under half", "half of the rows", "too long for a number"),
     ],
 )
@@ -1096,18 +1098,96 @@ def test_a_row_without_a_number_is_refused_before_the_question(
     assert (asked, _everything(tmp_path), models.tools) == ([], before, [])
 
 
-def test_a_held_out_number_beside_a_space_is_scored(
+def test_one_file_is_told_of_each_odd_row_whichever_side_the_split_puts_it_on(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With a row taken out the split falls another way, and a model may learn from any."""
+    (table,) = _counted([f"{x}\u00a0" if x % 10 == 0 else x for x in range(900, 1100)])
+    table.to_csv(tmp_path / "all.csv", index=False)
+    flags = ("--data", "all.csv", "--metric", "mae")
+    refused = _run(tmp_path, monkeypatch, _Roles([]), *flags, "--yes")
+    assert refused.exit_code == 2, refused.output
+    assert "'y' is not a number in 20 of the 200 rows" in _plain(refused.output)
+
+
+@pytest.mark.parametrize(
+    ("flags", "score"),
+    [((), "  160.0060  "), (("--metric", "max_error"), "  169.4833  ")],
+    ids=["no flag", "a score that takes no text"],
+)
+def test_a_held_out_number_beside_a_space_is_scored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flags: tuple[str, ...], score: str
 ) -> None:
     """No model learns from it, and every score reads it as the number it is."""
     scores = []
-    for first in (1060, "1060\u00a0"):
+    for first in (1060, "1060\u00a0", "1_060"):
         files = _files(tmp_path, *_counted(_PRICES[0], [first, *_PRICES[1][1:]]))
-        result = _run(tmp_path, monkeypatch, _Roles([_submits("a")]), *files, "--yes")
+        result = _run(tmp_path, monkeypatch, _Roles([_submits("a")]), *files, *flags, "--yes")
         assert result.exit_code == 0, result.output
         scores.append(result.output.partition("Run summary, ")[2].partition("every score")[0])
-    assert "  160.0060  " in scores[0]
-    assert scores[1] == scores[0]
+    assert score in scores[0]
+    assert scores[1:] == scores[:1] * 2
+
+
+def test_a_prompt_is_scored_on_a_held_out_number_beside_a_space(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every holdout row was answered and paid for, and then nothing could be scored."""
+    table = pd.DataFrame({"trap": 1030, "many": range(1000, 1060), "y": range(1000, 1060)})
+    held = table[1::5].astype({"y": object})
+    held.loc[[1, 6], "y"] = "1_001", "1006\u00a0"
+    files = _files(tmp_path, table.drop(held.index), held)
+    flags = ("--task", "How many are there?", "--target-model", "fake", "--metric", "mae")
+
+    result = _run(tmp_path, monkeypatch, _Counts([_asks("many")]), *files, *flags)
+
+    assert result.exit_code == 0, result.output
+    assert "best: try 1 (mae=0.0000" in result.output
+
+
+@pytest.mark.parametrize(
+    ("train", "held", "flags", "said", "correct"),
+    [
+        (_ASK, _PRICES[1], (), "'y' is read as labels (160 text labels)", 1),
+        (_ASK, _PRICES[1], ("--metric", "f1"), "--metric: f1 scores labels", 1),
+        (_ASK, ["ask", *_PRICES[1][1:]], (), "'y' is read as labels (160 text labels)", 2),
+        (
+            _PRICES[0],
+            ["1060\u00a0", *_PRICES[1][1:]],
+            ("--metric", "f1"),
+            "--metric: f1 scores labels",
+            0,
+        ),
+    ],
+    ids=["a word", "a word and a metric", "a word on each side", "a space held out"],
+)
+def test_prices_with_a_word_among_them_in_two_files_are_told_what_to_correct(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    train: list[Any],
+    held: list[Any],
+    flags: tuple[str, ...],
+    said: str,
+    correct: int,
+) -> None:
+    """The word makes the column one of text, and no price of one file is in the other."""
+    _terminal(monkeypatch)
+    asked = _at_each_question(monkeypatch)
+    files = _files(tmp_path, *_counted(train, held))
+    refused = _run(tmp_path, monkeypatch, _Roles([]), *files, *flags, typed="yes\n")
+    assert refused.exit_code == 2, refused.output
+    rows = {0: "", 1: "correct the 1 row that holds none and ", 2: "correct the 2 rows that hold"}
+    use = f"{rows[correct]}{' none and ' if correct == 2 else ''}use --metric mae, rmse or r2"
+    assert _plain(refused.output).endswith(
+        f"Invalid value: {said}, and {_NONE_SHARED}; for a number {use}"
+    )
+    assert asked == []
+
+    numbers = [[1000 if x in ("call us", "ask") else x for x in side] for side in (train, held)]
+    files = _files(tmp_path, *_counted(*numbers))
+    result = _run(tmp_path, monkeypatch, _Roles([]), *files, "--metric", "mae", typed="no\n")
+    assert result.exit_code == 1, result.output
+    assert len(_screens(result.output)) == 1
 
 
 @pytest.mark.parametrize(

@@ -1920,7 +1920,9 @@ def run(
     rows = dataset.n_train + dataset.n_test
     in_text = not is_numeric_dtype(dataset.train_target)
     sides = dataset.train_target, dataset.test_target
-    words = sum(no_numbers(side, learned=in_text) for side in sides)
+    # Of one file, the next split may give any row to learn from.
+    any_row = in_text and not dataset.user_split
+    words = no_numbers(sides[0], learned=in_text) + no_numbers(sides[1], learned=any_row)
     if (
         named_task == "regression"
         and in_text

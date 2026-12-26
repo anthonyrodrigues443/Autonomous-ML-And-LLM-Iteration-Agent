@@ -116,13 +116,14 @@ def _has_fractions(numbers: pd.Series) -> bool:
 def why_not_labels(train: pd.Series, holdout: pd.Series) -> str:
     """Why no try on a table can be scored by label on these numbers, or "" where one can:
     scikit-learn takes no number with a fractional part for a label, and a try may answer
-    labels of the training rows only."""
-    if not all(pd.api.types.is_numeric_dtype(side) for side in (train, holdout)):
-        return ""
+    labels of the training rows only. A few words among the numbers make them text."""
     name = repr(str(train.name))
-    for side, whose in ((train, name), (holdout, f"the holdout's {name}")):
-        if _has_fractions(side):
-            return f"{whose} has {describe_target(side)}"
+    if all(pd.api.types.is_numeric_dtype(side) for side in (train, holdout)):
+        for side, whose in ((train, name), (holdout, f"the holdout's {name}")):
+            if _has_fractions(side):
+                return f"{whose} has {describe_target(side)}"
+    elif (no_numbers(train) + no_numbers(holdout)) * 2 >= len(train) + len(holdout):
+        return ""
     return "" if holdout.isin(train).any() else f"no training row has a {name} the holdout has"
 
 
@@ -249,10 +250,7 @@ def split_frame(
     if stratify_on is not None and mostly_unique(target_col):
         raise OwnAnswersError(target_col)
     if stratify_on is not None and (empty := int(target_col.isna().sum())):
-        raise ValueError(
-            f"{no_answer(target, empty, len(target_col))}; a label written None, NA, N/A or null "
-            "reads as empty too, so write it as another word"
-        )
+        raise ValueError(f"{no_answer(target, empty, len(target_col))}; {_READS_AS_EMPTY}")
     train_feat, test_feat, train_tgt, test_tgt = train_test_split(
         feature_frame,
         target_col,
@@ -274,6 +272,11 @@ def split_frame(
         task=resolved,
         labels_as=labels_as,
     )
+
+
+_READS_AS_EMPTY = (
+    "a label written None, NA, N/A or null reads as empty too, so write it as another word"
+)
 
 
 def no_answer(target: str, empty: int, rows: int) -> str:
@@ -372,9 +375,11 @@ def dataset_from_frames(
             )
         if frame.empty:
             raise ValueError(f"the {name} file has no rows")
-        if frame[target].isna().any():
+        if empty := int(frame[target].isna().sum()):
+            words = "" if pd.api.types.is_numeric_dtype(frame[target]) else f"; {_READS_AS_EMPTY}"
             raise ValueError(
-                f"the {name} file has {int(frame[target].isna().sum())} empty {target!r} value(s)"
+                f"the {name} file has {empty} empty {target!r} value(s); take them out and start "
+                f"again{words}"
             )
     features = [col for col in train.columns if col != target]
     missing = sorted(set(features) - set(holdout.columns))
@@ -390,9 +395,13 @@ def dataset_from_frames(
     holdout = holdout.sample(frac=1, random_state=seed)
 
     resolved = _resolve_task(train[target], task, labels_as)
-    if labels_as is not None:
-        task_for_labels(holdout[target], labels_as)
     train_target, test_target = train[target], holdout[target]
+    in_text = not pd.api.types.is_numeric_dtype(test_target)
+    if resolved == "regression" and in_text and not no_numbers(test_target):
+        # No model learns from it, so 1_000 is scored as the number it is.
+        test_target = test_target.map(float)
+    if labels_as is not None:
+        task_for_labels(test_target, labels_as)
     if resolved == "classification":
         for side in (train_target, test_target):
             _refuse_mixed(side)
