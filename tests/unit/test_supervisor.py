@@ -2,15 +2,27 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import contextlib
+import dataclasses
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from iterate.core.memory import InMemoryMemory, SqliteMemory
 from iterate.core.supervisor import Supervisor, SupervisorError, lever_markers_for_brief
-from iterate.schemas.experiment import Candidate, Experiment, ExperimentResult, Metrics
+from iterate.schemas.experiment import (
+    Candidate,
+    Experiment,
+    ExperimentDigest,
+    ExperimentResult,
+    Metrics,
+)
 from iterate.schemas.llm import ChatResponse, Message, ToolCall
+from tests.unit.test_agent_loop import _finds, _judged_loop, _one_bar
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from iterate.core.supervisor import SupervisorDecision
     from iterate.schemas.llm import ToolSpec
 
@@ -2085,3 +2097,398 @@ def test_the_recorded_stsb_run_is_stopped_once_two_scale_briefs_have_lost() -> N
     ) in nudge
     assert decision.title.removeprefix("untried move: ") in _PROMPT_MOVES
     assert "describe-the-scale" not in decision.brief.split("next:", 1)[1]
+
+
+# ─── a try that broke a bar (v0.8 Day 2) ─────────────────────────────────────
+
+
+def _held(
+    title: str,
+    found: tuple[int, int],
+    *,
+    at_least: float | None = None,
+    code: str = "x = 1",
+    hypothesis: str = "h",
+    digest: ExperimentDigest | None = None,
+    iteration: int = 1,
+    **marks: Any,
+) -> Experiment:
+    """A try that finds these numbers of rows, held to a bar on y = yes as a run holds it. The
+    base finds 60 of the 100. ``marks``: what else the run says of it."""
+    exp = Experiment(
+        candidate=Candidate(description=title, changes={"code": code, **marks}, rationale="r"),
+        target="tabular-model",
+        hypothesis=hypothesis,
+        status="completed",
+        iteration=iteration,
+        result=_finds(*found),
+        digest=digest,
+    )
+    judge = _one_bar(at_least)
+    judge.start(_finds(60, 60))
+    judge.stamp(exp)
+    return exp
+
+
+@pytest.mark.parametrize(
+    ("digest", "idea"),
+    [
+        (None, "a random forest"),
+        (ExperimentDigest(what_helped=["500 trees beat boosting"]), "500 trees beat boosting"),
+    ],
+    ids=["no digest", "digest"],
+)
+@pytest.mark.parametrize("before", [[(60, 40)], []], ids=["beside a best", "with no best"])
+def test_a_broken_bar_counts_as_a_loss(
+    before: list[tuple[int, int]], digest: ExperimentDigest | None, idea: str
+) -> None:
+    """The forest scores 0.6207, over the best's 0.6, and loses 15 of the 60 the base finds."""
+    kept = [_held("tuned boosting", found) for found in before]
+    forest = _held("a random forest", (45, 0), hypothesis=_FOREST_HYPOTHESIS, digest=digest)
+    fake = _FakeLLM(
+        [
+            _plan(False, "again", _FOREST_REBRIEF),
+            _plan(False, "enc", "next: categorical-encoding: frequency-encode the city."),
+        ]
+    )
+
+    decision = Supervisor(fake, metric="f1 of yes").decide(
+        data_summary="d",
+        baseline=_finds(60, 60),
+        history=[*kept, forest],
+        carried_best=kept[0] if kept else None,
+    )
+
+    broke = "it finds clearly fewer with y = yes than the base"
+    refused = (
+        f"'randomforest' was already measured this run and thrown out: {broke}; pick a different "
+        "technique"
+    )
+    assert refused in str(fake.calls[1][-1].content)
+    assert decision.title == "enc"
+    lost = f"Known dead ends this run (do NOT retry): {idea} — settled: thrown out, {broke}."
+    assert decision.brief.endswith(f" {lost}")
+
+
+_BROKE = "finds clearly fewer with y = yes than the base"
+_THROWN_OUT = f"[thrown out, it {_BROKE}: a real score, but never the winner]"
+
+_WEIGHTS = "next: imbalance-or-threshold: train with class_weight balanced."
+_FOREST = "RandomForestClassifier"
+# The brief's change stood in no cell that ran, or the session handed in nothing at all.
+_NEVER_RAN: dict[str, Any] = {"lever_unmeasured": True}
+_FALLBACK: dict[str, Any] = {"cells": [{"source": "fallback", "code": "x = 1"}]}
+_AGAIN: dict[str, Any] = {"duplicate_submission": True}
+
+
+def _hands_in(model: str) -> str:
+    return (
+        f"m = {model}(random_state=0)\nm.fit(X, y)\n"
+        "pd.Series(m.predict(X_holdout)).to_csv('predictions.csv', index=False)"
+    )
+
+
+@pytest.mark.parametrize(
+    ("asked", "model", "marks", "again", "refused"),
+    [
+        (_WEIGHTS, _FOREST, _NEVER_RAN, _WEIGHTS, None),
+        (_WEIGHTS, _FOREST, _NEVER_RAN | _AGAIN, _WEIGHTS, None),
+        (_WEIGHTS, "LogisticRegression", _FALLBACK, _WEIGHTS, None),
+        (_WEIGHTS, _FOREST, _NEVER_RAN, _FOREST_REBRIEF, "randomforest"),
+        (_FOREST_HYPOTHESIS, _FOREST, {}, _FOREST_REBRIEF, "randomforest"),
+        (_FOREST_HYPOTHESIS, _FOREST, _AGAIN, _FOREST_REBRIEF, "randomforest"),
+        (_WEIGHTS, _FOREST, _AGAIN, _WEIGHTS, "class_weight"),
+    ],
+    ids=[
+        *("it never ran", "never ran, old answers", "the fallback scored"),
+        *("handed in unasked", "it ran", "it ran, old answers", "it ran in a forest, old answers"),
+    ],
+)
+def test_a_broken_bar_refuses_only_an_idea_that_ran(
+    asked: str, model: str, marks: dict[str, Any], again: str, refused: str | None
+) -> None:
+    from iterate.core.supervisor import _recommissions_a_measured_lost_technique
+
+    broke = _held("a try", (45, 0), code=_hands_in(model), hypothesis=asked, **marks)
+
+    assert _recommissions_a_measured_lost_technique(again, [broke], None) == (
+        refused
+        and f"'{refused}' was already measured this run and thrown out: it {_BROKE}; pick a "
+        "different technique"
+    )
+
+
+@pytest.mark.parametrize("marks", [_NEVER_RAN, _FALLBACK], ids=["never ran", "fallback"])
+def test_an_idea_that_never_ran_is_briefed_again_as_a_new_one(marks: dict[str, Any]) -> None:
+    broke = _held("class weights", (45, 0), hypothesis=_WEIGHTS, **marks)
+    fake = _FakeLLM([_plan(False, "again", _WEIGHTS)])
+
+    decision = Supervisor(fake, metric="f1 of yes").decide(
+        data_summary="d", baseline=_finds(60, 60), history=[broke], carried_best=None
+    )
+
+    assert decision.title == "again"
+    assert "dead ends" not in decision.brief
+
+
+def test_what_helped_beside_an_idea_that_never_ran_is_a_dead_end() -> None:
+    from iterate.core.supervisor import _dead_ends
+
+    digest = ExperimentDigest(what_helped=["the log of z"])
+    broke = _held("class weights", (45, 0), digest=digest, **_NEVER_RAN)
+
+    assert _dead_ends([broke]) == (
+        f"Known dead ends this run (do NOT retry): the log of z — settled: thrown out, it {_BROKE}."
+    )
+
+
+@pytest.mark.parametrize(
+    ("tries", "ideas"),
+    [
+        (["class weights", "a random forest"], ["a random forest", "class weights"]),
+        (["SVM", "KNN"], ["KNN", "SVM"]),
+        (
+            ["untried lever: feature-selection", "untried lever: numeric-transform"],
+            ["numeric-transform", "feature-selection"],
+        ),
+    ],
+    ids=["in words", "short names", "titles of the harness"],
+)
+def test_two_ideas_one_bar_threw_out_are_both_dead_ends(tries: list[str], ideas: list[str]) -> None:
+    from iterate.core.supervisor import _dead_ends
+
+    said = _dead_ends([_held(tries[0], (45, 0)), _held(tries[1], (50, 0))])
+
+    each = "; ".join(f"{idea} — settled: thrown out, it {_BROKE}" for idea in ideas)
+    assert said == f"Known dead ends this run (do NOT retry): {each}."
+
+
+def test_one_idea_thrown_out_twice_is_one_dead_end() -> None:
+    from iterate.core.supervisor import _dead_ends
+
+    ideas = ["a random forest", "class weights", "a random forest of 500 trees"]
+
+    said = _dead_ends([_held(idea, (45, 0)) for idea in ideas])
+
+    named = said.removeprefix("Known dead ends this run (do NOT retry): ").split("; ")
+    assert [line.split(" — ")[0] for line in named] == [ideas[2], ideas[1]]
+
+
+def test_what_hurt_a_thrown_out_try_and_a_kept_one_is_told_once() -> None:
+    from iterate.core.supervisor import _dead_ends
+
+    hurt = ExperimentDigest(what_hurt=["KNN"])
+
+    said = _dead_ends(
+        [_held("weights", (45, 0), digest=hurt), _held("boosting", (60, 40), digest=hurt)]
+    )
+
+    assert said == (
+        f"Known dead ends this run (do NOT retry): KNN; weights — settled: thrown out, it {_BROKE}."
+    )
+
+
+def test_with_nothing_thrown_out_the_dead_ends_read_as_before() -> None:
+    """Ideas that only lost to the best are told as one, by the words of their shared reason,
+    and so are the ones with no long word."""
+    from iterate.core.supervisor import _dead_ends
+
+    best = _held("city", (80, 0))
+    log, forest = (
+        _held("a try", found, digest=ExperimentDigest(what_helped=[helped], what_hurt=[hurt]))
+        for found, helped, hurt in (
+            ((60, 40), "the log of z", "SVM"),
+            ((60, 50), "a forest", "KNN"),
+        )
+    )
+
+    assert _dead_ends([best, log, forest], best) == (
+        "Known dead ends this run (do NOT retry): a forest — settled: its holdout was 0.5714, not "
+        "the best; KNN."
+    )
+
+
+def test_a_kept_try_is_not_measured_against_a_thrown_out_one() -> None:
+    """Nothing has beaten the base yet, and the highest score was thrown out."""
+    from iterate.core.supervisor import _dead_ends
+
+    kept = _held("city", (60, 90), digest=ExperimentDigest(what_helped=["city by its share"]))
+
+    assert _dead_ends([kept]) == ""
+    assert "city" not in _dead_ends([kept, _held("a random forest", (45, 0))])
+
+
+def test_a_prompt_class_that_broke_a_bar_has_lost() -> None:
+    """Its first session scores highest and is thrown out, so a third brief is sent back."""
+    best = _prompt_try(_READ, 0.80)
+    broke = _prompt_try(_FEW_SHOT, 0.90)
+    broke.candidate.changes["failed_eval"] = "finds clearly fewer with y = yes than the base"
+    second = _prompt_try("next: few-shot: swap in six harder examples.", 0.77)
+
+    decision, _ = _prompt_decide([best, broke, second], best, _FEW_SHOT, _RULE)
+
+    assert decision.title == "decision-rule"
+
+
+def test_the_scoreboard_counts_kept_tries_only() -> None:
+    from iterate.core.supervisor import _technique_table, earlier_runs_index, earlier_runs_read
+
+    kept = _held("boosting", (60, 40), digest=ExperimentDigest(techniques=["boosting"], score=0.6))
+    both = ExperimentDigest(techniques=["boosting", "a forest"], score=0.6207)
+    table = _technique_table([kept, _held("both", (45, 0), digest=both)], "f1 of yes")
+    assert table == (
+        "Technique scoreboard (best f1 of yes when each appeared): boosting 0.6000 (x1)"
+    )
+
+    memory = InMemoryMemory()
+    result, *_ = _judged_loop(_one_bar(), (45, 0), memory=memory)
+    earlier = memory.earlier_runs("tabular-model")
+    line = earlier_runs_index(earlier, None, "tabular-model")
+    lost = "no try that broke no bar beat its baseline"
+    assert line.endswith(f"; {lost}, f1 of yes = 0.5455 on that run's data; 1 experiment")
+    read = earlier_runs_read(earlier, [result.run_id], "tabular")
+    assert f"what won: {lost}" in read.splitlines()
+
+
+def test_a_try_that_reaches_your_number_wins(tmp_path: Path) -> None:
+    """The run's winner is found again from its memory file: the fourth try, which scores under
+    the base's 0.5455 and under the first and third."""
+    from iterate.core.supervisor import best_of_run
+
+    tries = [(60, 20), (75, 150), (69, 0), (75, 120), (75, 150)]
+    with contextlib.closing(SqliteMemory(tmp_path / "memory.db")) as memory:
+        result, *_ = _judged_loop(_one_bar(at_least=0.7), *tries, memory=memory)
+    with contextlib.closing(SqliteMemory(tmp_path / "memory.db")) as memory:
+        (run,) = memory.earlier_runs("tabular-model")
+
+    winner = best_of_run(run.experiments, run.baseline)
+
+    assert winner is not None
+    assert winner.id == run.experiments[3].id
+    assert result.best is not None
+    assert result.best.id == winner.id
+
+
+def test_both_lists_of_tries_say_which_was_thrown_out() -> None:
+    from iterate.core.supervisor import _experiment_index, _format_history
+
+    run = [_held("boosting", (60, 40)), _held("a forest", (45, 0), iteration=2)]
+
+    broke = (
+        "[thrown out, it finds clearly fewer with y = yes than the base: a real score, but never "
+        "the winner]"
+    )
+    assert _format_history(run, "f1 of yes") == [
+        "- boosting -> f1 of yes = 0.6000",
+        f"- a forest -> f1 of yes = 0.6207 {broke}",
+    ]
+    assert _experiment_index(run).splitlines() == [
+        "iter 1: 'boosting' -> 0.6000",
+        f"iter 2: 'a forest' -> 0.6207 {broke}",
+    ]
+
+
+def test_a_suspicious_gain_that_broke_a_bar_still_reads_as_thrown_out() -> None:
+    """The Critic flags a try whose holdout beats its own validation, and still lets it win."""
+    from iterate.core.critic import Verdict, stamp
+    from iterate.core.supervisor import _format_history
+
+    exp = _held("a forest", (45, 0))
+    stamp(exp, Verdict(mirage=True, reason="the holdout beats every validation score"))
+
+    (line,) = _format_history([exp], "f1 of yes")
+
+    assert "thrown out, it finds clearly fewer with y = yes than the base" in line
+
+
+@pytest.mark.parametrize(
+    ("marks", "beside"),
+    [
+        (
+            {"over_budget": 147.0},
+            "[over the serving budget at $147 a month: a real score, but never the winner]",
+        ),
+        (_FALLBACK, "[floor: harness fallback submission, the lever itself did not score]"),
+        (_AGAIN, "[duplicate submission of an earlier experiment — no new information]"),
+        (
+            _NEVER_RAN,
+            "[commissioned lever never executed — the score is the carried pipeline's]",
+        ),
+    ],
+    ids=["over the budget", "the fallback scored", "the same answers", "it never ran"],
+)
+def test_a_broken_bar_is_said_beside_the_other_marks(marks: dict[str, Any], beside: str) -> None:
+    from iterate.core.supervisor import _format_history
+
+    assert _format_history([_held("a forest", (45, 0), **marks)], "f1 of yes") == [
+        f"- a forest -> f1 of yes = 0.6207 {beside} {_THROWN_OUT}"
+    ]
+
+
+def test_a_leaked_score_is_never_called_a_real_one() -> None:
+    from iterate.core.supervisor import _experiment_index, _format_history
+
+    leaked = _held("a forest", (45, 0), critic_rejected="leak: it reads y")
+
+    assert _format_history([leaked], "f1 of yes") == [
+        "- a forest -> f1 of yes = 0.6207 [REJECTED, leak: it reads y — this number is not a "
+        "result]"
+    ]
+    assert "thrown out" not in _experiment_index([leaked])
+
+
+def test_an_earlier_runs_broken_bar_is_said_of_that_run() -> None:
+    """Its user may have dropped the bar since. A try over that run's budget reads as before."""
+    from iterate.core.supervisor import earlier_runs_read
+
+    memory = InMemoryMemory()
+    result, *_ = _judged_loop(_one_bar(), (45, 0), memory=memory)
+    (run,) = memory.earlier_runs("tabular-model")
+    tries = _held("a forest", (45, 0)), _held("a network", (60, 40), over_budget=147.0)
+    earlier = dataclasses.replace(run, experiments=tries)
+
+    read = earlier_runs_read([earlier], [result.run_id], "tabular")
+
+    _, tried = read.split("what it tried:\n")
+    assert tried.splitlines() == [
+        f"- a forest -> f1 of yes = 0.6207 [thrown out, it {_BROKE}: a real score, but it could "
+        "not win in that run]",
+        "- a network -> f1 of yes = 0.6000 [over the serving budget at $147 a month: a real score, "
+        "but never the winner]",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("marks", "wins"),
+    [
+        ({}, ", so it beats the baseline whatever it scores"),
+        ({"critic_rejected": "leak: it reads y"}, ""),
+        ({"over_budget": 147.0}, ""),
+        ({"failed_eval": "finds clearly fewer with y = no than the base"}, ""),
+    ],
+    ids=["it can win", "leaked", "over the budget", "thrown out"],
+)
+def test_a_typed_question_is_answered_knowing_who_reached_your_number(
+    marks: dict[str, Any], wins: str
+) -> None:
+    from iterate.core.supervisor import _experiment_index
+
+    reached = _held("a lower cutoff", (75, 150), at_least=0.7, **marks)
+    said = _experiment_index([_held("boosting", (60, 40)), reached]).splitlines()
+
+    assert said[0] == "iter 1: 'boosting' -> 0.6000"
+    assert said[1].startswith("iter 1: 'a lower cutoff' -> 0.4615 [")
+    assert said[1].endswith(
+        f"[it finds at least 70 of 100 with y = yes, which the base does not{wins}]"
+    )
+
+
+def test_the_list_says_which_try_reached_your_number() -> None:
+    from iterate.core.supervisor import _format_history
+
+    exp = _held("a lower cutoff", (75, 150), at_least=0.7)
+
+    assert _format_history([exp], "f1 of yes") == [
+        "- a lower cutoff -> f1 of yes = 0.4615 [it finds at least 70 of 100 with y = yes, which "
+        "the base does not]"
+    ]

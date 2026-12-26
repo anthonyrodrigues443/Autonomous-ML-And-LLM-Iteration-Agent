@@ -40,6 +40,7 @@ from functools import cached_property
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from iterate.core import call_settings, codegen, tuning
+from iterate.core.evals import STAMP
 from iterate.core.prompt_runtime import NO_REPLY
 from iterate.core.prompting import Prompt
 from iterate.schemas.experiment import Candidate, Experiment, ExperimentResult
@@ -681,9 +682,12 @@ class Switcher:
                 )
                 stamped = stamp(experiment) if stamp is not None else False
                 if stamped:
-                    over = float(experiment.candidate.changes.get("over_budget") or 0.0)
+                    changes = experiment.candidate.changes
+                    over = float(changes.get("over_budget") or 0.0)
                     row.why = (
                         f"it serves over the serving budget there (about ${over:,.0f} a month)"
+                        if over
+                        else f"it {changes.get(STAMP)}"
                     )
                 elif not _wins(sign * new, sign * bar, cheaper):
                     row.why = "it did not beat the best on the holdout, so no second pass"

@@ -1,0 +1,548 @@
+"""A group of rows as a rule in plain text: the rows each word of it picks, that a saved one is
+the same group when it is read again, and that a text which is no rule is refused in words and
+never run."""
+
+from __future__ import annotations
+
+import contextlib
+import functools
+import io
+import random
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from iterate.core import groups, weak_spots
+from iterate.core.groups import Rule, RuleError, as_numbers, listed, read
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from pathlib import Path
+
+pytestmark = pytest.mark.unit
+
+# Read as a user's file is. A cell with only a space in it is as empty as one with nothing.
+TABLE = pd.read_csv(
+    io.StringIO(
+        "plan,months,ram,note,paid\n"
+        "month,1,2GB,not now,True\n"
+        "month,60,4GB,aXb is none,False\n"
+        "month,,2GB,,True\n"
+        "month,12,8GB,call back,\n"
+        "One year,10,16GB,nothing to say,False\n"
+        "One year,70,,knot,\n"
+        "One year,9,8GB,a.b is a site,True\n"
+        "Two year,55,8GB,do NOT call,True\n"
+        "Two year,10,16GB, ,True\n"
+        ",56,16GB,call me,False\n"
+        " ,5,4GB,not a. b,False\n"
+    )
+)
+
+
+def _text(cell: object) -> str:
+    return cell.strip() if isinstance(cell, str) else ""
+
+
+def _known(number: float) -> bool:
+    return not np.isnan(number)
+
+
+# ─── The rows a rule picks ──────────────────────────────────────────────────
+
+_PICKS: dict[str, Callable[[Any], bool]] = {
+    'plan == "One year"': lambda r: r.plan == "One year",
+    'plan != "One year"': lambda r: r.plan in ("month", "Two year"),
+    'plan in ["month", "Two year"]': lambda r: r.plan in ("month", "Two year"),
+    'plan not in ["month", "Two year"]': lambda r: r.plan == "One year",
+    "months == 10": lambda r: r.months == 10,
+    "months != 10": lambda r: _known(r.months) and r.months != 10,
+    "months < 10": lambda r: r.months < 10,
+    "months <= 10": lambda r: r.months <= 10,
+    "months > 56": lambda r: r.months > 56,
+    "months >= 56": lambda r: r.months >= 56,
+    "months in [10, 55]": lambda r: r.months in (10, 55),
+    "months not in [10, 55]": lambda r: _known(r.months) and r.months not in (10, 55),
+    'note contains "not"': lambda r: "not" in _text(r.note).lower(),
+    'note has word "not"': lambda r: "not" in _text(r.note).lower().split(),
+    # Never a pattern: a dot is a dot.
+    'note contains "a.b"': lambda r: "a.b" in _text(r.note),
+    'note has word "a.b"': lambda r: "a.b" in _text(r.note).split(),
+    "plan is empty": lambda r: _text(r.plan) == "",
+    "plan is not empty": lambda r: _text(r.plan) != "",
+    "months is empty": lambda r: not _known(r.months),
+    "months is not empty": lambda r: _known(r.months),
+    "length(note) > 7": lambda r: len(_text(r.note)) > 7,
+    "length(note) < 7": lambda r: 0 < len(_text(r.note)) < 7,
+    "length(plan) != 5": lambda r: len(_text(r.plan)) not in (0, 5),
+    "words(note) == 2": lambda r: len(_text(r.note).split()) == 2,
+    "words(note) < 3": lambda r: 0 < len(_text(r.note).split()) < 3,
+    "paid == true": lambda r: r.paid is True,
+    "paid != true": lambda r: r.paid is False,
+    "plan == month and months > 10": lambda r: r.plan == "month" and r.months > 10,
+    "plan == month or months > 60": lambda r: r.plan == "month" or r.months > 60,
+    # "and" binds closer than "or", and a bracket closer than both.
+    'plan == month or plan == "One year" and months > 10': lambda r: (
+        r.plan == "month" or (r.plan == "One year" and r.months > 10)
+    ),
+    '(plan == month or plan == "One year") and months > 10': lambda r: (
+        r.plan in ("month", "One year") and r.months > 10
+    ),
+    "months > 10 and (paid == true or (plan is empty))": lambda r: (
+        r.months > 10 and (r.paid is True or _text(r.plan) == "")
+    ),
+    # Other ways to write the same.
+    'PLAN = "one YEAR"': lambda r: r.plan == "One year",
+    "plan is One year": lambda r: r.plan == "One year",
+    "plan is not One year": lambda r: r.plan in ("month", "Two year"),
+    "months == missing": lambda r: not _known(r.months),
+    "plan != empty": lambda r: _text(r.plan) != "",
+}
+
+
+@pytest.mark.parametrize("text", _PICKS)
+def test_every_operator_picks_the_rows_it_says(text: str) -> None:
+    held = [_PICKS[text](row) for row in TABLE.itertuples(index=False)]
+    assert 0 < sum(held) < len(held)
+    rule = read(text, TABLE)
+    assert rule.mask(TABLE).tolist() == held
+    assert read(str(rule), TABLE) == rule
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["monthly charges > 30", "`Monthly Charges` > 30", "'monthly charges'>$30", "monthly < 30"],
+)
+def test_a_column_is_found_as_it_is_typed(text: str) -> None:
+    frame = pd.DataFrame({"monthly": [50, 10], "monthly charges": [10, 50]})
+    assert read(text, frame).mask(frame).tolist() == [False, True]
+
+
+@pytest.mark.parametrize(
+    ("text", "test"),
+    [
+        ("age is empty", groups.Test("age", "is empty")),
+        ("age is empty and total > 5", groups.Test("age", "is empty")),
+        ("(age is empty) and total > 5", groups.Test("age", "is empty")),
+        ("age is empty == 4", groups.Test("age is empty", "==", (4.0,))),
+        ("age is empty is not empty", groups.Test("age is empty", "is not empty")),
+        ("age in years > 4", groups.Test("age in years", ">", (4.0,))),
+        ("age in [4]", groups.Test("age", "in", (4.0,))),
+        ("AGE > 4", groups.Test("age", ">", (4.0,))),
+    ],
+)
+def test_of_two_columns_the_one_the_words_mean_is_read(text: str, test: groups.Test) -> None:
+    frame = pd.DataFrame({name: [4.0, 5.0] for name in ("age", "age is empty", "age in years")})
+    assert read(text, frame.assign(total=[1, 9])).ways[0][0] == test
+
+
+# What the writer meant. None: no rule can mean it, so it has to be refused.
+_SLIPS: dict[str, Callable[[Any], bool] | None] = {
+    "months => 10": lambda r: r.months >= 10,
+    "months =< 10": lambda r: r.months <= 10,
+    "months > = 10": lambda r: r.months >= 10,
+    "months <> 10": lambda r: _known(r.months) and r.months != 10,
+    "months == not 10": lambda r: _known(r.months) and r.months != 10,
+    "months>9&paid==true": lambda r: r.months > 9 and r.paid is True,
+    "months>60|paid==true": lambda r: r.months > 60 or r.paid is True,
+    "months > 9 paid == true": lambda r: r.months > 9 and r.paid is True,
+    "months == [10, 55]": lambda r: r.months in (10, 55),
+    'plan == ["month", "Two year"]': lambda r: r.plan in ("month", "Two year"),
+    'note contains ["now", "site"]': lambda r: "now" in _text(r.note) or "site" in _text(r.note),
+    "months > [10, 55]": None,
+}
+
+
+@pytest.mark.parametrize("text", _SLIPS)
+def test_a_slip_is_refused_or_read_as_meant(text: str) -> None:
+    try:
+        rule = read(text, TABLE)
+    except RuleError:
+        return
+    meant = _SLIPS[text]
+    assert meant is not None, f"read as {rule}"
+    held = [meant(row) for row in TABLE.itertuples(index=False)]
+    assert rule.mask(TABLE).tolist() == held, f"read as {rule}"
+    assert read(str(rule), TABLE).mask(TABLE).tolist() == held, f"saved as {rule}"
+
+
+@pytest.mark.parametrize(
+    ("cells", "text", "held"),
+    [
+        (["2GB", "16GB", "8GB", None], "size > 2", ["16GB", "8GB"]),
+        (["2GB", "16GB", "8GB", None], "size < 16GB", ["2GB", "8GB"]),
+        (["2GB", "16GB", "8GB", None], "size == 16GB", ["16GB"]),
+        (["950", "1,200", "15,000"], "size >= 1,200", ["1,200", "15,000"]),
+        (["$950", "$1,200", "$15,000"], "size > 1000", ["$1,200", "$15,000"]),
+        (["2.5kg", "1.2 kg", "10kg"], "size > 1.2kg", ["2.5kg", "10kg"]),
+        (["-4C", "3C", "12C"], "size < -3.5", ["-4C"]),
+        ([950, 1200, 15000], "size < 1,200", [950]),
+        # In a list a comma parts two values.
+        ([1, 200, 1200], "size in [1,200]", [1, 200]),
+        ([950, 1200, 15000], 'size in ["15,000", 950]', [950, 15000]),
+    ],
+)
+def test_numbers_with_units_and_commas_are_numbers(
+    cells: list[Any], text: str, held: list[Any]
+) -> None:
+    frame = pd.DataFrame({"size": cells})
+    assert frame["size"][read(text, frame).mask(frame)].tolist() == held
+
+
+@pytest.mark.parametrize(
+    ("words", "number"), [(1, 5.0), (2, np.nan)], ids=["nine in ten", "eight in ten"]
+)
+def test_a_column_is_numbers_where_nine_in_ten_cells_are(words: int, number: float) -> None:
+    cells = pd.Series(["5GB"] * (10 - words) + ["none"] * words + [None] * 5)
+    expected = [number] * (10 - words) + [np.nan] * (words + 5)
+    np.testing.assert_array_equal(as_numbers(cells), expected)
+
+
+@pytest.mark.parametrize(
+    "cells",
+    [["8GB"] * 9 + ["16GB"] * 9 + ["none"], ["8GB", "16GB", "none"]],
+    ids=["on the rows it was read on", "on fewer rows"],
+)
+def test_one_stray_word_hides_no_number(cells: list[str]) -> None:
+    rule = read("ram > 8", pd.DataFrame({"ram": ["8GB"] * 9 + ["16GB"] * 9 + ["none"]}))
+    assert rule.mask(pd.DataFrame({"ram": cells})).tolist() == [cell == "16GB" for cell in cells]
+
+
+@pytest.mark.parametrize(
+    ("text", "rows"),
+    [
+        ('plan == "year"', 1000),
+        ('plan != "year"', 2000),
+        ('plan contains "e"', 2000),
+        ("length(plan) < 5", 2000),
+        ("plan is empty", 0),
+        # The brackets put the last condition on both sides of the "or".
+        ("(row < 30 or row >= 2970) and plan == year", 20),
+    ],
+)
+def test_each_distinct_cell_is_read_once(text: str, rows: int) -> None:
+    reads = []
+
+    class Cell:
+        def __init__(self, word: str) -> None:
+            self.word = word
+
+        def __str__(self) -> str:
+            reads.append(self.word)
+            return self.word
+
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, Cell) and other.word == self.word
+
+        def __hash__(self) -> int:
+            return hash(self.word)
+
+    def frame(rows: int) -> pd.DataFrame:
+        cells = [Cell(("month", "year", "week")[row % 3]) for row in range(rows)]
+        return pd.DataFrame({"plan": pd.Series(cells, dtype=object), "row": range(rows)})
+
+    rule, long = read(text, frame(3)), frame(3000)
+    reads.clear()
+    assert rule.mask(long).sum() == rows
+    assert sorted(reads) == ["month", "week", "year"]
+
+
+# ─── A saved rule is the same group when it is read again ───────────────────
+
+# A column and its values, the odd one first. All the columns stand in one table.
+_ODD: dict[str, tuple[str, list[Any]]] = {
+    "a name of two words": ("monthly charges", [29.85, 30.0, 45.5]),
+    "a name that starts another": ("monthly", [5.0, 6.0, 7.0]),
+    "a name with brackets": ("size (cm)", [2.0, 3.0, 4.0]),
+    "a name like a function": ("length(note)", [3.0, 4.0, 5.0]),
+    "a name of the rule's words": ("is empty or", ["x", "y", "z"]),
+    "a name with quotes": ('the "new" one\'s', ["x", "y", "z"]),
+    "a name with a tick": ("a`b", ["x", "y", "z"]),
+    "a name led by a space": (" plan", ["x", "y", "z"]),
+    "a name in small letters": ("contract", ["x", "y", "z"]),
+    "the same name in capitals": ("CONTRACT", ["x", "y", "z"]),
+    "two words in small letters": ("home town", ["x", "y", "z"]),
+    "the same two in capitals": ("Home Town", ["x", "y", "z"]),
+    "a comma": ("colours", ["red, green", "red", "green"]),
+    "double quotes": ("screen", ['15" (wide)', '15"', "15"]),
+    "a single quote": ("answer", ["it's [a] list", "its", "it"]),
+    "a backslash": ("folder", ["C:\\new\\data", "C:\\new", "C:"]),
+    "two lines": ("address", ["1 Main St\nMumbai", "Main St", "Mumbai"]),
+    "the rule's words": ("order", ["salt and pepper or not", "salt", "pepper"]),
+    "capitals": ("reply", ["Yes", "yes", "no"]),
+    "a unit": ("ram", ["16GB", "2GB", "8GB"]),
+    "a number's comma": ("price", ["1,200", "1", "200"]),
+    "the word none": ("smoking", ["none", "daily", "seldom"]),
+    "a number under zero": ("change", [-0.05, 0.0, 0.05]),
+    "a number that never ends": ("share", [1 / 3, 2 / 3, 0.5]),
+    "13 digits": ("made at", [1734567890123.0, 1734567890124.0, 5.0]),
+}
+
+
+@functools.cache
+def _odd() -> pd.DataFrame:
+    """Each column holds its values and some empty cells, on rows of its own."""
+    rng = np.random.default_rng(0)
+    return pd.DataFrame(
+        {
+            name: [[*values, None][at] for at in rng.integers(0, 4, 60)]
+            for name, values in _ODD.values()
+        }
+    )
+
+
+@pytest.mark.parametrize("out", [False, True], ids=["in", "out"])
+@pytest.mark.parametrize("many", [1, 2], ids=["one", "two"])
+@pytest.mark.parametrize("odd", _ODD)
+def test_a_rule_reads_back_as_written(odd: str, many: int, out: bool) -> None:
+    column, values = _ODD[odd]
+    frame, named = _odd(), values[:many]
+    held = [not pd.isna(cell) and (cell in named) is not out for cell in frame[column]]
+    saved = str(listed(column, named, out=out))
+    assert read(saved, frame).mask(frame).tolist() == held, saved
+
+
+@pytest.mark.parametrize("letters", [10, 60])
+def test_every_rule_code_writes_can_be_read_back(letters: int) -> None:
+    """The longest one names the 12 most common values of a column."""
+    jobs = [f"job {i:02d} ".ljust(letters, "x") for i in range(14)]
+    frame = pd.DataFrame({"job": jobs * 3, "n": np.arange(42) / 7})
+    written = [rule for rule, _ in weak_spots.every_group(frame)]
+    assert written
+    for rule in written:
+        again = read(str(rule), frame, saved=True)
+        assert again.mask(frame).tolist() == rule.mask(frame).tolist(), str(rule)
+
+
+@pytest.mark.parametrize(
+    "twin",
+    [
+        *("age ", "age)", "age is empty", "age is not empty", "age <= 22", "age <= -22", "age in"),
+        *("age not in", 'age contains "4"', 'age has word "4"'),
+    ],
+)
+def test_a_rule_reads_back_beside_a_column_named_like_it(twin: str) -> None:
+    """The other column is named after a rule, or as the first one with a sign more."""
+    words = pd.DataFrame({twin: ["4", "5", None], "age": ["4 b", None, "5"]})
+    numbers = pd.DataFrame({twin: [4.0, 5.0, None], "age": [5.0, None, 40.0]})
+
+    def tests(column: str) -> list[tuple[pd.DataFrame, groups.Test]]:
+        return [
+            *(
+                (numbers, groups.Test(column, op, (number,)))
+                for op in ("<", "<=", ">", ">=", "==", "!=")
+                for number in (22.0, -22.0)
+            ),
+            *((numbers, groups.Test(column, op, (-5.0, 40.0))) for op in ("in", "not in")),
+            *((words, groups.Test(column, op, ("4",))) for op in ("contains", "has word")),
+            *((words, groups.Test(column, op, (2.0,), "length")) for op in ("<", ">=")),
+            *(
+                (frame, groups.Test(column, op))
+                for frame in (words, numbers)
+                for op in ("is empty", "is not empty")
+            ),
+        ]
+
+    for frame, test in (*tests("age"), *tests(twin)):
+        other = groups.Test("age", "is empty")
+        for ways in (((test,),), ((test, other),), ((other,), (test,)), ((other, test), (test,))):
+            assert read(str(Rule(ways)), frame, saved=True) == Rule(ways), str(Rule(ways))
+
+
+# ─── A text that is no rule ─────────────────────────────────────────────────
+
+_WRITE = 'write a rule such as Contract == "One year" and tenure > 55'
+_KNOWN = "the columns are plan, months, ram, note, paid"
+_REFUSED = {
+    "": f"no column ''; {_KNOWN}",
+    "contract == month": f"no column 'contract'; {_KNOWN}",
+    "month > 5": "no column 'month'; did you mean months?",
+    "months": "after months write ==, !=, <, <=, >, >=, in, contains, has word or is empty",
+    "months between 1 and 9": (
+        "after months write ==, !=, <, <=, >, >=, in, contains, has word or is empty"
+    ),
+    "months >": "months > what? Write a number, or a value in quotes",
+    "months > ten": "months > needs a number, not 'ten'",
+    "months in [10, ten]": "months in needs a number, not 'ten'",
+    "months > 10 and": f"no column ''; {_KNOWN}",
+    'months contains "1"': "months is a number, so it holds no words; use < or >",
+    "length(note) contains 1": "length(note) is a number, so it holds no words; use < or >",
+    "plan > 5": "plan holds words, so it has no order; use == or length(plan)",
+    "plan == monthly": "plan has no value 'monthly'; it has month, One year, Two year",
+    "ram == 32GB": "ram has no value '32GB'; it has 8GB, 16GB, 2GB, 4GB",
+    "plan in month": 'write the values in brackets, as in plan in ["a", "b"]',
+    'plan in ["month", "One year"': "the list of values after plan in is not closed",
+    "plan in []": "plan in what? Write a number, or a value in quotes",
+    "(months > 10": "a bracket is not closed in '(months > 10'",
+    "length(note > 5": "write length(note), with nothing else in the brackets",
+    'plan == "month" please': f"cannot read 'please'; {_WRITE}",
+    "months > 10)": f"cannot read ')'; {_WRITE}",
+}
+
+
+@pytest.mark.parametrize("text", _REFUSED)
+def test_a_refusal_says_what_to_write(text: str) -> None:
+    with pytest.raises(RuleError) as refused:
+        read(text, TABLE)
+    assert str(refused.value) == _REFUSED[text]
+    assert isinstance(refused.value, ValueError)
+
+
+@pytest.mark.parametrize(
+    "text",
+    ['plan == "C:\\data"', 'note contains "not\tnow!"', 'plan == "One\nyear"', "(" * 500],
+    ids=["a stray backslash", "a tab", "a line break", "brackets only"],
+)
+def test_a_refusal_is_never_an_error_of_python(text: str) -> None:
+    with contextlib.suppress(RuleError):
+        read(text, TABLE)
+
+
+def test_a_backslash_that_escapes_nothing_is_one_of_the_value() -> None:
+    frame = pd.DataFrame({"folder": ["C:\\data", "C:"]})
+    assert read('folder == "C:\\data"', frame).mask(frame).tolist() == [True, False]
+
+
+@pytest.mark.parametrize(
+    ("text", "holds"),
+    [
+        (" and ".join(["months > 5"] * 8), lambda r: r.months > 5),
+        (" or ".join(["months > 5"] * 8), lambda r: r.months > 5),
+        (
+            "(months > 60 or months < 2 or plan is empty) and (paid == true or paid == false)",
+            lambda r: (
+                (r.months > 60 or r.months < 2 or _text(r.plan) == "") and r.paid in (True, False)
+            ),
+        ),
+        ("months > 5".ljust(500), lambda r: r.months > 5),
+    ],
+    ids=["8 and", "8 or", "5 in brackets", "500 letters"],
+)
+def test_a_rule_can_have_8_conditions_and_500_letters(
+    text: str, holds: Callable[[Any], bool]
+) -> None:
+    held = [holds(row) for row in TABLE.itertuples(index=False)]
+    rule = read(text, TABLE)
+    assert rule.mask(TABLE).tolist() == held
+    # Brackets print as more conditions than were typed.
+    assert read(str(rule), TABLE, saved=True) == rule
+
+
+@pytest.mark.parametrize(
+    ("text", "why"),
+    [
+        (" and ".join(["months > 5"] * 9), "too many conditions; use at most 8"),
+        (" or ".join(["months > 5"] * 9), "too many conditions; use at most 8"),
+        (
+            "months > 5".ljust(501),
+            'a rule is at most 500 letters; write one such as Contract == "One year" and'
+            " tenure > 55",
+        ),
+    ],
+    ids=["9 and", "9 or", "501 letters"],
+)
+def test_a_longer_rule_is_refused_in_words(text: str, why: str) -> None:
+    with pytest.raises(RuleError) as refused:
+        read(text, TABLE)
+    assert str(refused.value) == why
+
+
+_NUMBERS = (
+    ["months", "`months`", "length(note)", "words( plan )", "ram"],
+    ["<", "<=", ">", ">="],
+    ["10", "1,200", "-2.5", "16GB", "1e3"],
+)
+_WORDS = (["plan", "note", '"ram"'], ["contains", "has word"], ["year", '"a.b"', "'not now'"])
+_VALUES = (["plan", "`plan`"], ["==", "!=", "=", "is", "is not"], ["month", '"One year"', "empty"])
+_LISTS = (["plan"], ["in", "not in"], ['["month", "One year"]', "(month, Two year)"])
+_CELLS = (["plan", "months", "note"], ["is empty", "is not empty"], [""])
+_KINDS = [_NUMBERS, _WORDS, _VALUES, _LISTS, _CELLS]
+_SYMBOLS = [*"()[]\"'`,\\&|{}$*.-=<>\n\t\0", "%s", "\u00e9", "\u8fd4", "\u202e", "\U0001f642"]
+_PIECES = [*(piece for kind in _KINDS for pieces in kind for piece in pieces), *_SYMBOLS]
+
+
+def _any_text(rng: random.Random) -> str:
+    """Loose pieces, one piece up to the last letter, or a rule, most times with a slip in it."""
+    sort = rng.random()
+    if sort < 0.02:
+        return ((rng.choice(_PIECES) or "(") * 500)[:500]
+    if sort < 0.9:
+        loose = rng.choices(_PIECES, k=rng.randint(1, 14))
+        return "".join(piece + rng.choice(("", " ")) for piece in loose)
+    said: list[str] = []
+    for _ in range(rng.randint(1, 3)):
+        said += [*map(rng.choice, rng.choice(_KINDS)), rng.choice(("and", "or"))]
+    said.pop()
+    if rng.random() < 0.6:
+        at = rng.randrange(len(said))
+        quoted = f'"{"".join(rng.choices(_PIECES, k=2))}"'
+        said[at] = rng.choice((rng.choice(_PIECES), quoted, f"({said[at]}", f"{said[at]})", ""))
+    return " ".join(said)
+
+
+@functools.cache
+def _made_of_any_text() -> tuple[list[Rule], list[str]]:
+    """What the reader makes of 20,000 texts, the same ones on every run: the rules, and what
+    is neither a rule nor a refusal."""
+    rng = random.Random(0)
+    rules, neither = [], []
+    for _ in range(20_000):
+        text = _any_text(rng)
+        try:
+            rules.append(read(text, TABLE))
+        except Exception as error:
+            if type(error) is not RuleError or not str(error):
+                neither.append(f"{type(error).__name__}: {text[:60]!r}")
+    return list(dict.fromkeys(rules)), neither
+
+
+def test_any_text_is_a_rule_or_a_refusal() -> None:
+    rules, neither = _made_of_any_text()
+    assert len(rules) > 300
+    assert not neither
+
+
+def test_a_rule_read_from_any_text_can_be_used_and_saved() -> None:
+    rules, _ = _made_of_any_text()
+    conditions = dict.fromkeys(test for rule in rules for way in rule.ways for test in way)
+    assert {test.mask(TABLE).shape for test in conditions} == {(len(TABLE),)}
+    another = []
+    for rule in rules:
+        with contextlib.suppress(RuleError):
+            if read(str(rule), TABLE) == rule:
+                continue
+        another.append(str(rule))
+    assert not another
+
+
+# ─── Never run ──────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "__import__('os').system('touch made')",
+        "months > 5 and __import__('os').system('touch made')",
+        "months > __import__('pathlib').Path('made').touch()",
+        "months == open('made', 'w')",
+        "open('made', 'w')",
+        "plan in [open('made', 'w')]",
+        "length(open('made', 'w')) > 1",
+        "plan == month or exec(\"open('made', 'w')\")",
+        "`months` > @open('made', 'w')",
+    ],
+)
+def test_no_rule_is_ever_run_as_code(
+    text: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    before = TABLE.copy()
+    with pytest.raises(RuleError):
+        read(text, TABLE)
+    # In quotes it is a value like any other.
+    cells = pd.DataFrame({"note": [text, "month", None]})
+    assert read(str(listed("note", [text])), cells).mask(cells).tolist() == [True, False, False]
+    assert not list(tmp_path.iterdir())
+    pd.testing.assert_frame_equal(TABLE, before)

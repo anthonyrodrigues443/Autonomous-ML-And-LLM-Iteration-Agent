@@ -559,8 +559,9 @@ def _researched(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_every_role_the_code_path_builds_books_its_calls_to_itself(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The setup Researcher before the run, then the Supervisor, the Researcher, the coder
-    (one wrapper for every session), the Summarizer and the Critic in iteration 1."""
+    """The Supervisor, the Researcher, the coder (one wrapper for every session), the
+    Summarizer and the Critic in iteration 1. Before the run nobody is asked: code works out
+    how a table's tries are judged."""
     _researched(monkeypatch)
     _table(tmp_path)
     seen: dict[str, Any] = {}
@@ -573,7 +574,6 @@ def test_every_role_the_code_path_builds_books_its_calls_to_itself(
     assert result.exit_code == 0, result.output
     assert len(built) == 1
     assert _usage(tmp_path / "m.db") == [
-        (0, "setup", "h-model", 1),
         (1, "coder", "h-model", 2),
         (1, "critic", "h-model", 1),
         (1, "researcher", "h-model", 1),
@@ -603,7 +603,7 @@ def test_every_role_the_code_path_builds_books_its_calls_to_itself(
         None,
     )
     assert re.search(
-        r"operating: no API fees on ollama h-model, 7 harness calls, 700 tokens in and 70 out, "
+        r"operating: no API fees on ollama h-model, 6 harness calls, 600 tokens in and 60 out, "
         rf"[0-9.]+ s in calls; by role and experiment: iterate cost {seen['run_id'][:8]}",
         _plain(result.output),
     )
@@ -1709,56 +1709,66 @@ def test_without_a_tally_the_loop_and_the_spec_path_write_no_cost() -> None:
     assert {r.iteration for r in tally.rows()} == {0}
 
 
+@pytest.mark.parametrize(
+    ("path", "asked", "failed"),
+    [
+        (
+            "--spec",
+            [(0, "setup", "h-model", 1), (1, "proposer", "h-model", 3)],
+            "sklearn.ensemble.HistGradientBoostingClassifier",
+        ),
+        (
+            "--code",
+            [(1, "researcher", "h-model", 1), (1, "supervisor", "h-model", 2)],
+            "supervisor",
+        ),
+    ],
+    ids=["spec", "code"],
+)
 def test_fresh_puts_the_calls_made_before_the_run_in_the_new_db_never_the_archive(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    asked: list[tuple[int, str, str, int]],
+    failed: str,
 ) -> None:
-    """The real loop on a table run: --fresh moves the old db aside first, then the setup
-    Researcher calls and waits in memory until the run has an id, and lands in the new db
-    with the Researcher's call and the Supervisor's, whose plan never comes, in iteration
-    1."""
-    from iterate.core import agent_loop
-
+    """The real loops on a table run: --fresh moves the old db aside first. On --spec the
+    setup Researcher then calls and waits in memory until the run has an id, and lands in the
+    new db with the Proposer's calls, whose candidate never comes, in iteration 1. On the
+    other path the first calls are iteration 1's own: the Researcher's, and the Supervisor's,
+    whose plan never comes."""
     db = tmp_path / "m.db"
     before = SqliteMemory(db)
     before.finish_run(before.start_run("tabular-model", _result(0.4)), "max_iterations")
     before.close()
     _researched(monkeypatch)
     _table(tmp_path)
-    seen: dict[str, Any] = {}
-    real = agent_loop.run_supervised
-
-    def loop(**kw: Any) -> RunResult:
-        seen.update(kw)
-        return real(**kw)
-
     result, built = _cli(
         tmp_path,
         monkeypatch,
         [
-            *["--data", "d.csv", "--target", "churn", "--code", "--fresh"],
+            *["--data", "d.csv", "--target", "churn", path, "--fresh"],
             *["--max-iterations", "1", "--memory", str(db)],
         ],
-        loop=loop,
     )
     assert result.exit_code == 0, result.output
     (archive,) = tmp_path.glob("m.*.bak.db")
     assert "operating_usage" not in _tables(archive)
-    tries = seen["supervisor"]._max_retries + 1
-    assert _usage(db) == [
-        (0, "setup", "h-model", 1),
-        (1, "researcher", "h-model", 1),
-        (1, "supervisor", "h-model", tries),
-    ]
-    assert built[0].calls == 2 + tries
+    assert _usage(db) == asked
+    calls = sum(made for *_, made in asked)
+    assert built[0].calls == calls
     found = operating.read_run(db)
     assert isinstance(found, operating.RunCost)
     assert found.other_runs == 0
-    assert [f.who for f in found.failures] == ["supervisor"]
+    assert [f.who for f in found.failures] == [failed]
     assert (
-        f"operating: no API fees on ollama h-model, {2 + tries} harness calls, "
-        f"{(2 + tries) * 100} tokens in and {(2 + tries) * 10} out"
+        f"operating: no API fees on ollama h-model, {calls} harness calls, "
+        f"{calls * 100} tokens in and {calls * 10} out"
     ) in _plain(result.output)
     assert f"iterate cost {found.short_id}" in _plain(result.output)
+    shown = _words(runner.invoke(app, ["cost", "--memory", str(db)]).output)
+    ahead = [line for line in shown if line.startswith("before the loop 1 ")]
+    assert [line.rpartition(" ")[2] for line in ahead] == ["setup"] * (path == "--spec")
 
 
 def test_a_run_a_later_fresh_run_archived_is_found_from_the_command_its_end_line_named(
@@ -2345,7 +2355,7 @@ def test_what_a_run_writes_is_what_iterate_cost_reads_and_the_end_line_opens_tha
 
     opened: list[tuple[str, list[str]]] = []
     for line, calls, tokens in (
-        (first, 13, "1.3k tokens in and 130 out"),
+        (first, 12, "1.2k tokens in and 120 out"),
         (second, 8, "800 tokens in and 80 out"),
     ):
         head, _, command = line.partition("; by role and experiment: ")
@@ -2374,7 +2384,7 @@ def test_what_a_run_writes_is_what_iterate_cost_reads_and_the_end_line_opens_tha
             "harness: openai gpt-4.1-mini, $0.4 in and $1.6 out per million tokens, read live "
             "from https://developers.openai.com/api/docs/pricing.md when the run started",
             "",
-            f"operating: {usd(13)}, 13 calls, 1.3k tokens in and 130 out, 13 s in calls",
+            f"operating: {usd(12)}, 12 calls, 1.2k tokens in and 120 out, 12 s in calls",
             "the harness's own calls; reported, never a limit",
             "",
             "by role calls in out cost time",
@@ -2382,11 +2392,9 @@ def test_what_a_run_writes_is_what_iterate_cost_reads_and_the_end_line_opens_tha
             f"supervisor 2 200 20 {usd(2)} 2.0 s",
             f"summarizer 2 200 20 {usd(2)} 2.0 s",
             f"critic 2 200 20 {usd(2)} 2.0 s",
-            f"setup 1 100 10 {usd(1)} 1.0 s",
             f"researcher 1 100 10 {usd(1)} 1.0 s",
             "",
-            f"by experiment, f1 of 1 (baseline {found.baseline_score:.4f}) calls cost time",
-            f"before the loop 1 {usd(1)} 1.0 s setup",
+            f"by experiment, f1_macro (baseline {found.baseline_score:.4f}) calls cost time",
             f"1 0.9500 7 {usd(7)} 7.0 s researcher, supervisor, coder 3, summarizer, critic",
             f"2 0.9700 5 {usd(5)} 5.0 s supervisor, coder 2, summarizer, critic",
             "",

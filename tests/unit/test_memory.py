@@ -21,6 +21,7 @@ from iterate.core.memory import (
     ProposerFailure,
     SqliteMemory,
     record_stop,
+    saved_evals,
 )
 from iterate.schemas.experiment import Candidate, Experiment, ExperimentResult, Metrics
 
@@ -416,16 +417,24 @@ def _dump(db: Path) -> list[str]:
 
 
 def test_a_0_7_1_database_opens_and_keeps_its_names(tmp_path: Path) -> None:
+    """A run that starts adds the table of the evals, and changes nothing that stood there."""
     db = tmp_path / "memory.db"
     baseline = {"accuracy": 0.7935, "precision": 0.6388, "recall": 0.5107, "f1": 0.5676}
     tried = {"accuracy": 0.7559, "precision": 0.5286, "recall": 0.7406, "f1": 0.6169}
     _written_by_0_7_1(db, baseline, tried)
     written = _dump(db)
 
+    # Read before the run starts, when there is no such table yet.
+    assert saved_evals(db, "the same rows") is None
+    assert _dump(db) == written
+
     memory = SqliteMemory(db)
     (experiment,) = memory.history("tabular-model")
     (run,) = memory.earlier_runs("tabular-model")
-    assert _dump(db) == written
+    opened = _dump(db)
+    (added,) = [line for line in opened if line not in written]
+    assert added.startswith("CREATE TABLE run_evals (")
+    assert [line for line in opened if line != added] == written
 
     assert run.experiments == (experiment,)
     assert run.record is not None

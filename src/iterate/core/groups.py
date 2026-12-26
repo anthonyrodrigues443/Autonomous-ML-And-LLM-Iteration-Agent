@@ -1,0 +1,342 @@
+"""A group of records as a rule in plain text, read here and never run as code.
+
+    Contract in ["One year", "Two year"]
+    tenure > 55 and InternetService == "DSL"
+    length(tweet) > 140 or tweet has word "not"
+    Income is empty
+
+A column is matched against the table's own and a value against the ones the column holds,
+so a slip is refused with what to write. A rule reads back as the text it prints. An empty
+cell matches ``is empty`` and nothing else."""
+
+from __future__ import annotations
+
+import itertools
+import json
+import re
+from dataclasses import dataclass
+from difflib import get_close_matches
+from math import isfinite
+from typing import TYPE_CHECKING
+
+import numpy as np
+import pandas as pd
+from pandas.api.types import is_bool_dtype, is_numeric_dtype
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator, Sequence
+
+MOST_TESTS = 8
+LONGEST = 500
+EXAMPLE = 'Contract == "One year" and tenure > 55'
+_NUMBER_IN = re.compile(r"^\s*[^\d\-+.]{0,3}\s*([-+]?\d+(?:[.,]\d+)*(?:e[-+]?\d+)?)\s*\D{0,12}$")
+# A number as it is typed: with commas, a currency or a unit, and nothing else around it.
+_TYPED = re.compile(
+    r"[$€£¥₹]?\s*([-+]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d*)?|\.\d+)(?:e[-+]?\d+)?)"
+    r"\s*[^\d\s<>=!&|,;#]{0,12}",
+    re.I,
+)
+_OF = re.compile(r"(length|words)\s*\(\s*", re.I)
+_OP = re.compile(
+    r"\s*(==|!=|>=|<=|=|>|<|is\s+not\s+empty\b|is\s+empty\b|is\s+not\b|is\b|not\s+in\b|in\b"
+    r"|contains\b|has\s+(?:the\s+)?word\b)\s*",
+    re.I,
+)
+_THOUSANDS = re.compile(r"[-+]?\d{1,3}(?:,\d{3})+(?:\.\d+)?(?![\d,])")
+_QUOTED = re.compile(r'"((?:[^"\\]|\\.)*)"|\'([^\']*)\'')
+_BARE = re.compile(r"[^\s\"'()\[\],]+(?:\s+(?!(?:and|or)\b|&|\|)[^\s\"'()\[\],]+)*", re.I)
+# What follows a column in a rule as it is written, where a name of one word stands bare.
+_WRITTEN = re.compile(
+    r'\)| (?:(?:[=!<>]=|[<>]|contains|has word) ["\d-]|(?:not )?in \['
+    r"|is (?:not )?empty(?= and | or |\)|$))"
+)
+_AND = re.compile(r"\s*(?:and\b|&&?)\s*", re.I)
+_OR = re.compile(r"\s*(?:or\b|\|\|?)\s*", re.I)
+_SAME = {"=": "==", "is": "==", "is not": "!=", "has the word": "has word"}
+_ORDER = ("<", "<=", ">", ">=")
+# What a cell with nothing in it gets called where ``is empty`` is meant.
+_NOTHING = ("empty", "missing", "nan", "null", "none")
+
+
+class RuleError(ValueError):
+    """The rule cannot be read; the message says why and what to write."""
+
+
+@dataclass(frozen=True)
+class Test:
+    """One condition on one column. ``values``: numbers for a column of numbers, a length
+    or an order, else texts. ``of``: length or words, of the cell."""
+
+    column: str
+    op: str
+    values: tuple[str, ...] | tuple[float, ...] = ()
+    of: str = ""
+
+    def __str__(self) -> str:
+        name = self.column if re.fullmatch(r"\w+", self.column) else f"`{self.column}`"
+        name = f"{self.of}({name})" if self.of else name
+        said = [
+            _written(v) if isinstance(v, float) else json.dumps(v, ensure_ascii=False)
+            for v in self.values
+        ]
+        listed = f"[{', '.join(said)}]" if self.op in ("in", "not in") else "".join(said)
+        return f"{name} {self.op} {listed}".rstrip()
+
+    def mask(self, frame: pd.DataFrame) -> np.ndarray:
+        """The rows it holds. A column of texts is read a distinct cell at a time."""
+        cells = frame[self.column]
+        if is_numeric_dtype(cells) and not is_bool_dtype(cells):
+            return self._holds(cells)
+        codes, distinct = pd.factorize(cells, use_na_sentinel=False)
+        return np.asarray(self._holds(pd.Series(distinct))[codes], dtype=bool)
+
+    def _holds(self, cells: pd.Series) -> np.ndarray:
+        numbers_only = is_numeric_dtype(cells) and not is_bool_dtype(cells)
+        by_number = not self.of and (not self.values or isinstance(self.values[0], float))
+        text = pd.Series("x", cells.index) if numbers_only and by_number else _text(cells)
+        empty = cells.isna() | (text == "")
+        if self.op == "is empty":
+            return np.asarray(empty, dtype=bool)
+        if self.op == "is not empty":
+            return np.asarray(~empty, dtype=bool)
+        if self.of:
+            cells = text.str.len() if self.of == "length" else text.str.split().str.len()
+        first = self.values[0]
+        if isinstance(first, float):
+            numbers = _numbers(cells)
+            hit = {
+                "<": numbers < first,
+                "<=": numbers <= first,
+                ">": numbers > first,
+                ">=": numbers >= first,
+            }.get(self.op, numbers.isin(self.values))
+        elif self.op == "contains":
+            hit = text.str.contains(first, case=False, regex=False)
+        elif self.op == "has word":
+            hit = text.str.contains(rf"(?<!\w){re.escape(first)}(?!\w)", case=False, regex=True)
+        else:
+            hit = text.isin(self.values)
+        if self.op in ("!=", "not in"):
+            hit = ~hit
+        return np.asarray(hit & ~empty, dtype=bool)
+
+
+def _written(number: float) -> str:
+    """The number in few digits where that is still the same number, else in all of them."""
+    short = f"{number:.10g}"
+    return short if float(short) == number else repr(float(number))
+
+
+def _text(cells: pd.Series) -> pd.Series:
+    return cells.astype(str).str.strip()
+
+
+@dataclass(frozen=True)
+class Rule:
+    """True where every test of one of its ways holds."""
+
+    ways: tuple[tuple[Test, ...], ...]
+
+    def __str__(self) -> str:
+        return " or ".join(" and ".join(map(str, tests)) for tests in self.ways)
+
+    def mask(self, frame: pd.DataFrame) -> np.ndarray:
+        """The rows the rule holds, in the frame's order."""
+        seen: dict[Test, np.ndarray] = {}
+        for test in itertools.chain(*self.ways):
+            if test not in seen:
+                seen[test] = test.mask(frame)
+        ways = [np.all([seen[test] for test in tests], axis=0) for tests in self.ways]
+        return np.asarray(np.any(ways, axis=0), dtype=bool)
+
+
+def as_numbers(cells: pd.Series) -> pd.Series:
+    """The cells as numbers; ``16GB`` and ``2.5kg`` read as 16 and 2.5 where nine in ten do."""
+    plain = pd.to_numeric(cells, errors="coerce").astype(float)
+    filled = int(cells.notna().sum())
+    if plain.notna().sum() >= 0.9 * filled:
+        return plain
+    unit = _numbers(cells)
+    return unit if unit.notna().sum() >= 0.9 * filled else plain
+
+
+def _numbers(cells: pd.Series) -> pd.Series:
+    """Each cell's own number, with a unit or without, whatever the other cells hold: a rule
+    reads the same cell alike in every file."""
+    plain = pd.to_numeric(cells, errors="coerce").astype(float)
+    if plain.notna().equals(cells.notna()):
+        return plain
+    found = cells.astype(str).str.extract(_NUMBER_IN)[0].str.replace(",", "")
+    unit = pd.to_numeric(found, errors="coerce").where(cells.notna()).astype(float)
+    return plain.fillna(unit)
+
+
+_Ways = tuple[tuple[Test, ...], ...]
+
+
+def read(text: str, frame: pd.DataFrame, *, saved: bool = False) -> Rule:
+    """The rule ``text`` spells, its columns and values as ``frame`` has them. ``saved``: one
+    that code wrote, which may be longer than a person or a model may type."""
+    if len(str(text)) > LONGEST and not saved:
+        raise RuleError(f"a rule is at most {LONGEST} letters; write one such as {EXAMPLE}")
+    left = itertools.repeat(None) if saved else iter([None] * MOST_TESTS)
+    try:
+        ways, rest = _any(str(text).strip(), frame, left)
+    except RecursionError:
+        raise RuleError(f"too many brackets; write a rule such as {EXAMPLE}") from None
+    if rest.strip():
+        raise RuleError(f"cannot read {rest.strip()[:60]!r}; write a rule such as {EXAMPLE}")
+    return Rule(ways)
+
+
+def _any(text: str, frame: pd.DataFrame, left: Iterator[None]) -> tuple[_Ways, str]:
+    """``left``: one item for each condition the rule may still have."""
+    ways, text = _all(text, frame, left)
+    while (joined := _OR.match(text)) is not None:
+        more, text = _all(text[joined.end() :], frame, left)
+        ways += more
+    return ways, text
+
+
+def _all(text: str, frame: pd.DataFrame, left: Iterator[None]) -> tuple[_Ways, str]:
+    ways, text = _one(text, frame, left)
+    while (joined := _AND.match(text)) is not None:
+        more, text = _one(text[joined.end() :], frame, left)
+        if len(ways) * len(more) > 2**MOST_TESTS:
+            raise RuleError(f"too many conditions; use at most {MOST_TESTS}")
+        ways = tuple(a + b for a, b in itertools.product(ways, more))
+    return ways, text
+
+
+def _one(text: str, frame: pd.DataFrame, left: Iterator[None]) -> tuple[_Ways, str]:
+    text = text.lstrip()
+    if text.startswith("("):
+        ways, rest = _any(text[1:], frame, left)
+        if not rest.lstrip().startswith(")"):
+            raise RuleError(f"a bracket is not closed in {text[:60]!r}")
+        return ways, rest.lstrip()[1:]
+    if next(left, "none left") is not None:
+        raise RuleError(f"too many conditions; use at most {MOST_TESTS}")
+    of = ""
+    if (function := _OF.match(text)) is not None:
+        of, text = function[1].lower(), text[function.end() :]
+    column, text = _column(text, frame)
+    if of:
+        if not text.lstrip().startswith(")"):
+            raise RuleError(f"write {of}({column}), with nothing else in the brackets")
+        text = text.lstrip()[1:]
+    found = _OP.match(text)
+    if found is None:
+        raise RuleError(
+            f"after {column} write ==, !=, <, <=, >, >=, in, contains, has word or is empty"
+        )
+    op, text = " ".join(found[1].lower().split()), text[found.end() :]
+    op = _SAME.get(op, op)
+    if op.endswith("empty"):
+        return ((Test(column, op),),), text
+    said, text = _values(text, column, op)
+    if len(said) > 1 and op not in ("in", "not in"):
+        if op not in ("==", "!="):
+            raise RuleError(f"write one value after {column} {op}, not {len(said)}")
+        op = "in" if op == "==" else "not in"
+    if op in ("==", "!=") and said[0].lower() in _NOTHING and not of:
+        held = frame[column].dropna().astype(str).str.strip().str.lower()
+        if not held.eq(said[0].lower()).any():
+            return ((Test(column, "is empty" if op == "==" else "is not empty"),),), text
+    return ((_checked(column, op, said, of, frame),),), text
+
+
+def _column(text: str, frame: pd.DataFrame) -> tuple[str, str]:
+    quote = text[:1] if text[:1] in "`\"'" else ""
+    body = text[1:] if quote else text
+    names = [str(c) for c in frame.columns]
+    bare = re.match(r"\w+", text)
+    if bare is not None and bare[0] in names and _WRITTEN.match(text, bare.end()):
+        return bare[0], text[bare.end() :]
+    # Of two names that differ in their capitals alone, the one as it is written.
+    for name in sorted(names, key=lambda n: (-len(n), body[: len(n)] != n)):
+        rest = body[len(name) :]
+        fits = rest.startswith(quote) if quote else not re.match(r"\w", rest)
+        if fits and body[: len(name)].lower() == name.lower():
+            return name, rest[1:] if quote else rest
+    said = body.split(quote)[0] if quote else re.split(r"[\s=<>!)]", body, maxsplit=1)[0]
+    near = get_close_matches(said, names, n=1)
+    known = f"did you mean {near[0]}?" if near else f"the columns are {', '.join(names[:12])}"
+    raise RuleError(f"no column {said!r}; {known}")
+
+
+def _values(text: str, column: str, op: str) -> tuple[list[str], str]:
+    """The values after the operator, and what follows them."""
+    listed = text[:1] in "[(" and text[:1] != ""
+    if op in ("in", "not in") and not listed:
+        raise RuleError(f'write the values in brackets, as in {column} {op} ["a", "b"]')
+    text = text[1:].lstrip() if listed else text
+    said: list[str] = []
+    while (
+        found := (None if listed else _THOUSANDS.match(text))
+        or _QUOTED.match(text)
+        or _BARE.match(text)
+    ) is not None:
+        if found.re is _QUOTED:
+            said.append(_unquoted(found[1]) if found[1] is not None else found[2])
+        else:
+            said.append(found[0])
+        text = text[found.end() :].lstrip() if listed else text[found.end() :]
+        if not listed:
+            break
+        text = text[1:].lstrip() if text.startswith(",") else text
+    if listed:
+        if text[:1] not in ("]", ")") or not text:
+            raise RuleError(f"the list of values after {column} {op} is not closed")
+        text = text[1:]
+    said = [value.strip() for value in said]
+    if not said or not all(said):
+        raise RuleError(f"{column} {op} what? Write a number, or a value in quotes")
+    return said, text
+
+
+def _unquoted(text: str) -> str:
+    """The text between two quote marks; a backslash that escapes nothing is one of its own."""
+    try:
+        return str(json.loads(f'"{text}"', strict=False))
+    except json.JSONDecodeError:
+        return text
+
+
+def _checked(column: str, op: str, said: list[str], of: str, frame: pd.DataFrame) -> Test:
+    cells = frame[column]
+    numeric = bool(of) or (is_numeric_dtype(cells) and not is_bool_dtype(cells))
+    name = f"{of}({column})" if of else column
+    if op in ("contains", "has word"):
+        if numeric:
+            raise RuleError(f"{name} is a number, so it holds no words; use < or >")
+        return Test(column, op, (said[0],))
+    if of or op in _ORDER or numeric:
+        if not of and not as_numbers(cells).notna().any():
+            raise RuleError(f"{column} holds words, so it has no order; use == or length({column})")
+        numbers = []
+        for value in said:
+            found = _TYPED.fullmatch(value)
+            number = float(found[1].replace(",", "")) if found else float("inf")
+            if not isfinite(number):
+                raise RuleError(f"{name} {op} needs a number, not {value!r}")
+            numbers.append(number)
+        return Test(column, op, tuple(numbers), of)
+    texts = _text(cells.dropna())
+    counts = texts[texts != ""].value_counts()
+    spelled = {str(value).lower(): str(value) for value in counts.index[::-1]}
+    values: list[str] = []
+    for value in said:
+        as_held = value if value in counts.index else spelled.get(value.lower())
+        if as_held is None:
+            known = ", ".join(map(str, counts.index[:8]))
+            raise RuleError(f"{column} has no value {value!r}; it has {known}")
+        values.append(as_held)
+    return Test(column, op, tuple(dict.fromkeys(values)))
+
+
+def listed(column: str, values: Sequence[str] | Sequence[float], *, out: bool = False) -> Rule:
+    """The rule for one or more values of a column, or for every filled cell but them."""
+    one = len(values) == 1
+    op = ("!=" if out else "==") if one else ("not in" if out else "in")
+    return Rule(((Test(column, op, tuple(values)),),))  # type: ignore[arg-type]

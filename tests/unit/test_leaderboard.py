@@ -36,20 +36,24 @@ from typer.testing import CliRunner
 
 from iterate import cli as cli_module
 from iterate.adapters.data.tabular import TabularDataset, load_csv, with_smaller_holdout
-from iterate.core import codegen
+from iterate.core import codegen, critic
+from iterate.core.evals import Bar, Evals, Group, Look
 from iterate.core.interactive import RunController
 from iterate.core.orchestrator import Orchestrator, RunResult
 from iterate.core.prompt_runtime import NO_REPLY, UNPARSEABLE
 from iterate.core.prompting import Prompt
+from iterate.core.scoring import REGRESSION_METRICS
 from iterate.deliver import leaderboard, prompt_record
 from iterate.schemas.experiment import Candidate, Experiment, ExperimentResult
 from iterate.ui.tui import IterateTUI
+from tests.unit.evals_fixtures import churn, judged, moved
 from tests.unit.test_cli_run import _stub_run_orchestrator
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
     from pathlib import Path
 
+    from iterate.core.evals import Judge
     from iterate.deliver.leaderboard import Board
 
 pytestmark = pytest.mark.unit
@@ -205,13 +209,17 @@ def _tables(screen: str) -> list[dict[str, dict[str, str]]]:
     return out
 
 
+_TITLES = ("what was tried", "what was", "what", "was", "tried")
+
+
 def _scores(screen: str) -> dict[str, dict[str, str]]:
     """{iter: {score: number}}, from as many tables as the width made of them."""
     out: dict[str, dict[str, str]] = {}
     for table in _tables(screen):
         for name, row in table.items():
             if "iter" in row:
-                kept = {k: v for k, v in row.items() if k not in ("iter", "what was tried")}
+                # On a narrow screen the head of the titles is folded too.
+                kept = {k: v for k, v in row.items() if k not in ("iter", *_TITLES)}
                 out.setdefault(name, {}).update(kept)
     return out
 
@@ -405,7 +413,7 @@ def test_no_number_is_lost_at_any_width(
     folder.mkdir(parents=True)
     board.files = leaderboard.write(board, folder)
 
-    for width in range(55, 201, 10 if kind == "wide letters" else 1):
+    for width in range(40, 201, 10 if kind == "wide letters" else 1):
         screen = _screen(monkeypatch, result, board, width)
         shown = _scores(screen)
         assert list(shown) == list(cells), width
@@ -421,7 +429,10 @@ def test_no_number_is_lost_at_any_width(
         assert not {"base", best} & set(out), width
         by_label = _by_label(screen)
         assert len(by_label) == {"three labels": 3, "many labels": 10}.get(kind, 0), width
-        for label, row in by_label.items():
+        for named, row in by_label.items():
+            # A narrow screen writes topic_d as to…c_d.
+            (label,) = (x for x in labels if (x[:2], x[-1]) == (named[:2], named[-1]))
+            assert named == label or width < 41, width
             kept = {name: f"{f1[name][label]:.4f}" for name in f1 if name not in out}
             kept[f"best {best}"] = kept.pop(best)
             change = f"{f1[best][label] - f1['base'][label]:+.4f}"
@@ -440,8 +451,10 @@ def test_a_large_main_score_is_written_short_only_where_it_has_no_room(
     whole = {"base": [f"{was:,.1f}"], "1": [f"{now:,.1f}", f"{now - was:+,.1f}"]}
     short = {"base": [f"{was:.4e}"], "1": [f"{now:.4e}", f"{now - was:+.4e}"]}
 
-    for width in (55, 60, 80, 100, 200):
-        shown = _scores(_screen(monkeypatch, result, board, width))
+    for width in (40, 55, 60, 80, 100, 200):
+        screen = _screen(monkeypatch, result, board, width)
+        assert "  baseline  " in screen, width
+        shown = _scores(screen)
         assert list(shown) == ["base", "1"], width
         # "what was tried", the iter column, the gaps, and the two numbers.
         fits = 14 + 6 + sum(len(cell) + 2 for cell in whole["1"]) <= width
@@ -455,15 +468,55 @@ def test_a_large_main_score_is_written_short_only_where_it_has_no_room(
         assert not any("e+" in cell or "…" in cell for cell in others), width
 
 
-def test_a_score_no_shorter_with_an_exponent_keeps_its_digits(
+@pytest.mark.parametrize("metric", sorted(REGRESSION_METRICS))
+@pytest.mark.parametrize("scale", [1.0, 1e5, 1e14])
+def test_no_name_of_a_score_takes_the_room_of_the_tries_at_40_columns(
+    metric: str, scale: float, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    truth = [scale * (i + 1) for i in range(60)]
+    dataset = _dataset(truth)
+    answers = [[v * by for v in truth] for by in (1.5, 1.2)]
+    result = _run(*(_scored(dataset, given, metric) for given in answers), best=1)
+    board = _board(result, dataset, metric)
+    was, now = (row.values[metric] for row in board.rows)
+    assert was is not None
+    assert now is not None
+    whole = {f"{now - was:+.4f}", f"{now - was:+,.1f}", f"{now - was:+.4e}"}
+    for width in range(40, 60):
+        main = _tables(_screen(monkeypatch, result, board, width))[0]
+        assert list(main) == ["base", "1"], width
+        assert main["1"]["vs base"] in whole, width
+
+
+def test_a_score_with_no_room_in_a_table_of_its_own_is_written_short(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    truth = ["calm", "cross"] * 30
-    result = _run(*(_scored(_dataset(truth), _noisy(truth, i), "f1 of cross") for i in (0, 1)))
-    board = _board(result, _dataset(truth), "f1 of cross")
-    screen = _screen(monkeypatch, result, board, 36)
-    assert f"{result.baseline.metrics.primary_value:.4f}" in screen  # type: ignore[union-attr]
-    assert "e-01" not in screen
+    """The mse of numbers this large has 37 digits."""
+    truth = [1e18 * i for i in range(60)]
+    dataset, answers = _dataset(truth), [_noisy(truth, seed) for seed in (1, 2)]
+    result = _run(*(_scored(dataset, given, "r2") for given in answers), "it broke", best=1)
+    board = _board(result, dataset, "r2")
+    mse = [_of_numbers(truth, given)["mse"] for given in answers]
+    needs = len("iter") + 2 + max(len(f"{score:,.1f}") for score in mse)
+    for width, form in ((40, ".4e"), (needs - 1, ".4e"), (needs, ",.1f")):
+        shown = _scores(_screen(monkeypatch, result, board, width))
+        assert "mse" not in shown.pop("2"), width
+        assert [row["mse"] for row in shown.values()] == [format(v, form) for v in mse], width
+
+
+def test_a_pair_with_no_room_in_a_table_of_its_own_stands_in_two(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    labels = ("ラベル1・とても長い名前", "ラベル2・とても長い名前")
+    truth = [*labels] * 10
+    result = _run(*(_scored(_dataset(truth), _noisy(truth, i), "accuracy") for i in (0, 1)), best=1)
+    board = _board(result, _dataset(truth), "accuracy")
+    for width, together in ((40, False), (41, False), (42, True)):
+        tables = _tables(_screen(monkeypatch, result, board, width))
+        assert all({"base", "1"} == set(table) for table in tables[:-1]), width
+        heads = [[head.split()[0] for head in table["base"]] for table in tables]
+        pairs = [names for names in heads if {"precision", "recall"} <= set(names)]
+        assert bool(pairs) == together, width
 
 
 @pytest.mark.parametrize(
@@ -757,7 +810,14 @@ def test_two_labels_never_read_the_same_on_the_screen(
 
     truth = [*labels, "thanks"] * 10
     result = _run(*(_scored(_dataset(truth), _noisy(truth, i), "f1_macro") for i in (0, 1)))
-    rows = _by_label(_screen(monkeypatch, result, _board(result, _dataset(truth), "f1_macro")))
+    board = _board(result, _dataset(truth), "f1_macro")
+    narrow = _by_label(_screen(monkeypatch, result, board, 40))
+    assert [row["records"] for row in narrow.values()] == ["10"] * 3
+    for width in (30, 40):
+        found = leaderboard.by_label(board, width)
+        assert found is not None
+        assert len({str(name) for name in found[0].columns[0].cells}) == 3, width
+    rows = _by_label(_screen(monkeypatch, result, board))
     f1 = _f1(truth, _noisy(truth, 0))
     assert {name: row["base"] for name, row in rows.items()} == {
         name: f"{f1[label]:.4f}"
@@ -873,7 +933,7 @@ def test_free_text_writes_no_holdout_answer(
     (tmp_path / "prompts.yaml").write_text(_prompts_yaml(result, board), encoding="utf-8")
     screen = _screen(monkeypatch, result, board)
 
-    line = "almost every row has an answer of its own, so no label is scored"
+    line = "y reads as free text, so no label is scored"
     assert line in screen.splitlines()
     files = {file.name: file.read_text(encoding="utf-8") for file in tmp_path.iterdir()}
     assert sorted(files) == ["best.json", "leaderboard.csv", "prompts.yaml"]
@@ -1075,7 +1135,8 @@ def test_titles_and_labels_in_brackets_print_as_typed(
 
     assert ran.exit_code == 0, ran.output
     lines = ran.output.splitlines()
-    assert "f1 of [/id]: 6 of the 12 holdout rows have tone = '[/id]', from --metric" in lines
+    assert "main        f1 of tone = [/id], as you asked." in lines
+    assert {"tone = [/id]", "tone = [pos]"} <= {line.partition("   ")[0] for line in lines}
     assert any("target='tone', metric=f1 of [/id], mode=spec" in line for line in lines)
     assert "Run summary, 12 holdout rows. main: f1 of [/id], higher is better" in lines
     assert "[/id]  ← best" in ran.output
@@ -1183,3 +1244,160 @@ def test_the_first_line_says_what_a_bare_label_is(
     result = _run(_scored(dataset, truth, metric))
     screen = _screen(monkeypatch, result, _board(result, dataset, metric))
     assert f"Run summary, 12 holdout rows. {said}" in screen.splitlines()
+
+
+# ─── how the run judged its tries ────────────────────────────────────────────
+
+
+def _judged(result: RunResult, dataset: TabularDataset, evals: Evals) -> Judge:
+    """The judge of a finished run, each try of it held to the bars as the loop does it."""
+    judge = judged(evals, Look(dataset), result.baseline)
+    for tried in result.history:
+        judge.stamp(tried)
+    return judge
+
+
+@pytest.mark.parametrize(
+    ("labels", "metric", "bars", "held"),
+    [
+        pytest.param(2, "f1 of yes", [Bar("yes")], ["yes"], id="a bar"),
+        pytest.param(2, "f1 of yes", [Bar("yes"), Bar("no")], ["yes", "no"], id="two bars"),
+        pytest.param(3, "f1_macro", [Bar("no")], ["no"], id="one of three labels"),
+        pytest.param(2, "f1 of yes", [], [], id="no bar"),
+        pytest.param(2, "recall of yes", [Bar("yes")], [], id="the main score"),
+        pytest.param(2, "f1 of yes", [Bar("yes", "x > 9")], [], id="a bar in a group"),
+    ],
+)
+def test_important_stands_between_main_and_measured(
+    labels: int,
+    metric: str,
+    bars: list[Bar],
+    held: list[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    truth = ["no", "yes", "unsure"][:labels] * 40
+    dataset = _dataset(truth)
+    answers = {name: _noisy(truth, seed) for seed, name in enumerate(("base", "1", "2"))}
+    result = _run(*(_scored(dataset, said, metric) for said in answers.values()), best=1)
+    judge = _judged(result, dataset, Evals(metric, tuple(bars)))
+
+    board = cli_module._leaderboard(result, dataset, metric, tmp_path, prompt=False, judge=judge)
+
+    shown = _scores(_screen(monkeypatch, result, board))
+    written = {row["iter"]: row for row in _csv(tmp_path / "leaderboard.csv")}
+    for name, said in answers.items():
+        recalls = {f"recall of {x}": _of_label(truth, said, x)[f"recall of {x}"] for x in held}
+        cells = [(head, f"{recall:.4f}") for head, recall in recalls.items()]
+        if cells:
+            cells[0] = (f"important {cells[0][0]}", cells[0][1])
+        head, *rest = [cell for cell in shown[name].items() if cell[0] != "vs base"]
+        assert head[0] == f"main {metric}"
+        assert rest[: len(held)] == cells
+        assert rest[len(held)][0].startswith("measured ")
+        after = " ".join(head for head, _ in rest[len(held) :])
+        assert "important" not in after
+        assert not any(recall in after for recall in recalls)
+        assert {x: float(written[name][x]) for x in recalls} == pytest.approx(recalls)
+
+
+@pytest.mark.parametrize(
+    ("first", "words"),
+    [
+        ("leaderboard.csv", "every score of every try"),
+        ("leaderboard_by_group.csv", "how each try did on the groups"),
+        ("evals.json", "how every try was judged"),
+    ],
+)
+def test_the_files_line_says_what_its_first_file_holds(
+    tmp_path: Path, first: str, words: str
+) -> None:
+    """A file that could not be written is not in the list."""
+    dataset = _dataset(["yes", "no"] * 20)
+    board = _board(_run(_scored(dataset, ["yes", "no"] * 20, "accuracy")), dataset, "accuracy")
+    board.files = [tmp_path / first, tmp_path / "last.csv"]
+    assert str(leaderboard.render(board, 100)[-1]) == (
+        f"{words}: {tmp_path / first}\nbeside it: last.csv"
+    )
+
+
+def test_a_thrown_out_try_says_why(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    dataset, metric = churn(), "f1 of 1"
+    truth = dataset.test_target
+    monthly = (dataset.test_features["Contract"] == "Month-to-month").to_numpy()
+    base = moved(truth, truth, "1", lost=183)
+    base = moved(base, truth, "0", lost=106, where=monthly)
+    fewer = moved(base, truth, "1", lost=20)
+    both = moved(fewer, truth, "0", lost=114, where=monthly)
+    result = _run(
+        *(_scored(dataset, said, metric) for said in (base, fewer, moved(base, truth, "1", won=9))),
+        _scored(dataset, both, metric),
+        best=2,
+        titles=["Fewer trees, each of them a deep one", "Class weights", "A bigger model"],
+    )
+    group = 'Contract == "Month-to-month"', "0", "Contract is Month-to-month"
+    bars = (Bar("1"), Bar("0", group[0], by="you", words=group[2]))
+    judge = _judged(result, dataset, Evals(metric, bars, (Group(*group),)))
+
+    board = cli_module._leaderboard(result, dataset, metric, tmp_path, prompt=False, judge=judge)
+
+    why = "finds 171 of the 374 with Churn = 1, the base 191"
+    more = (
+        f"{why}; finds 224 of the 444 with Churn = 0 where Contract is Month-to-month, the base 338"
+    )
+    screen = _screen(monkeypatch, result, board)
+    assert [line for line in screen.splitlines() if " thrown out: " in line] == [
+        f"1 thrown out: {why}",
+        f"3 thrown out: {more}",
+    ]
+    assert "Fewer trees, each of them a deep one  thrown out " in screen
+    assert "A bigger model  thrown out " in screen
+    assert "Class weights  ← best " in screen
+    narrow = _screen(monkeypatch, result, board, width=80).splitlines()
+    second = next(i for i, line in enumerate(narrow) if "Class weights" in line)
+    assert narrow[second - 1].strip() == "thrown out"
+    files = [
+        "leaderboard.csv",
+        "leaderboard_by_label.csv",
+        "leaderboard_by_group.csv",
+        "evals.json",
+    ]
+    assert board.files == [tmp_path / name for name in files]
+    assert sorted(path.name for path in tmp_path.iterdir()) == sorted(files)
+    assert f"beside it: {files[1]}, {files[2]} and {files[3]}" in screen.splitlines()
+    scores = _csv(tmp_path / files[0])
+    assert [(row["iter"], row["mark"], row["error"]) for row in scores] == [
+        ("base", "", ""),
+        ("1", f"thrown out: {why}", ""),
+        ("2", "best", ""),
+        ("3", f"thrown out: {more}", ""),
+    ]
+
+
+@pytest.mark.parametrize("kind", ["a table", "a table with no judge", "a prompt"])
+def test_a_leak_says_it_was_not_kept(
+    kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    truth, metric, prompt = ["no", "yes"] * 40, "f1 of yes", kind == "a prompt"
+    dataset = _dataset(truth)
+    answers = (_noisy(truth, 1), truth, _noisy(truth, 2), _noisy(truth, 3))
+    result = _run(
+        *(_scored(dataset, said, metric, prompt=prompt) for said in answers),
+        best=3,
+        titles=["More trees", "Fewer trees", "Class weights"],
+    )
+    critic.stamp(result.history[0], critic.Verdict(leak=True, reason="a column holds the answer"))
+    critic.stamp(result.history[1], critic.Verdict(mirage=True, reason="a large gain"))
+    judge = _judged(result, dataset, Evals(metric)) if kind == "a table" else None
+
+    board = cli_module._leaderboard(result, dataset, metric, tmp_path, prompt=prompt, judge=judge)
+
+    screen = _screen(monkeypatch, result, board)
+    assert "More trees  not kept: the Critic found a leak " in screen
+    assert screen.count("not kept") == 1
+    assert [row["mark"] for row in _csv(tmp_path / "leaderboard.csv")] == [
+        "",
+        "not kept: the Critic found a leak",
+        "",
+        "best",
+    ]

@@ -1,7 +1,7 @@
 """`iterate run --labels-as classes|numbers`: whole-number labels read as the flag says on a
-table, a CSV of images, a folder and a prompt run, the metric still picked by the metric
-step, and labels the flag cannot honestly name refused with the reason. The loop entry is
-stubbed; nothing trains and no model is called."""
+table, a CSV of images, a folder and a prompt run, the metric still picked for the task the
+flag names, and labels the flag cannot honestly name refused with the reason. The loop entry
+is stubbed; nothing trains and no model is called."""
 
 from __future__ import annotations
 
@@ -76,7 +76,7 @@ def test_labels_as_flips_a_tables_whole_number_labels_and_says_it_came_from_the_
 ) -> None:
     for data, target, labels_as, task, metric, how in (
         (_ids(tmp_path), "y", "classes", "classification", "f1_macro", 25),
-        (_speeds(tmp_path), "speed", "numbers", "regression", "rmse", 15),
+        (_speeds(tmp_path), "speed", "numbers", "regression", "mae", 15),
     ):
         captured = _stub_run_supervised(monkeypatch)
         argv = ["--data", str(data), "--target", target, "--labels-as", labels_as]
@@ -119,8 +119,10 @@ def test_a_spec_runs_notebook_loads_the_split_the_run_measured_on_as_the_flag_re
 
 
 def test_the_metric_step_still_picks_the_metric_from_the_metrics_of_the_flags_task(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calls: list[dict[str, Any]]
 ) -> None:
+    """On images. Code picks a table's metric: its --spec run is offered no other, and keeps
+    it whatever the step answers."""
     from iterate.core.researcher import Findings, Setup
     from iterate.core.scoring import CLASSIFICATION_METRICS, REGRESSION_METRICS
 
@@ -128,25 +130,37 @@ def test_the_metric_step_still_picks_the_metric_from_the_metrics_of_the_flags_ta
 
     def research(self: Any, *, allowed_metrics: Any = (), **kwargs: Any) -> Findings:
         offered.append(list(allowed_metrics))
-        pick = "balanced_accuracy" if "accuracy" in allowed_metrics else "mae"
+        pick = "mse" if "mae" in allowed_metrics else "balanced_accuracy"
         return Findings(setup=Setup(metric=pick, why="w"))
 
     monkeypatch.setattr(researcher_module.Researcher, "research", research)
-    for data, target, labels_as, pick in (
-        (_ids(tmp_path), "y", "classes", "balanced_accuracy"),
-        (_speeds(tmp_path), "speed", "numbers", "mae"),
+    for labels, labels_as, pick in (
+        ([i % 25 for i in range(125)], "classes", "balanced_accuracy"),
+        ([5 * (i % 15) for i in range(75)], "numbers", "mse"),
     ):
-        captured = _stub_run_supervised(monkeypatch)
-        argv = ["--data", str(data), "--target", target, "--labels-as", labels_as]
+        calls.clear()
+        csv = _csv(tmp_path / labels_as, labels)
+        argv = ["--data", str(csv), "--target", "label", "--labels-as", labels_as]
         result = runner.invoke(app, ["run", *argv, "--plain"])
         assert result.exit_code == 0, result.output
-        assert captured["target"]._metric == pick
+        assert calls[0]["target"]._metric == pick
         assert f"metric: {pick}" in _plain(result.output)
     assert len(offered) == 2
     assert offered[0]
     assert set(offered[0]) <= CLASSIFICATION_METRICS
     assert offered[1]
     assert set(offered[1]) <= REGRESSION_METRICS
+    for data, target, labels_as, metric in (
+        (_ids(tmp_path), "y", "classes", "f1_macro"),
+        (_speeds(tmp_path), "speed", "numbers", "mae"),
+    ):
+        offered.clear()
+        captured = _stub_run_orchestrator(monkeypatch)
+        argv = ["--data", str(data), "--target", target, "--labels-as", labels_as, "--spec"]
+        result = runner.invoke(app, ["run", *argv, "--plain"])
+        assert result.exit_code == 0, result.output
+        assert offered == [[metric]]
+        assert captured["run_record"].metric == metric
 
 
 def test_labels_as_and_a_metric_of_the_other_task_are_refused_before_the_data_is_read(
@@ -233,7 +247,8 @@ def test_a_target_named_with_brackets_is_said_as_it_is(
     """[/min] was read as a closing tag and ended the run in a traceback."""
     _stub_run_supervised(monkeypatch)
     data = tmp_path / "d.csv"
-    pd.DataFrame({"x": range(60), name: [i % 2 for i in range(60)]}).to_csv(data, index=False)
+    marks = [int(i % 3 == 0) for i in range(60)]
+    pd.DataFrame({"x": range(60), name: marks}).to_csv(data, index=False)
 
     argv = ["--data", str(data), "--target", name, "--no-research", "--plain"]
     result = runner.invoke(app, ["run", *argv])
@@ -241,7 +256,11 @@ def test_a_target_named_with_brackets_is_said_as_it_is(
     assert result.exit_code == 0, result.output
     said = _plain(result.output)
     assert f"target '{name}' read as classification (2 distinct integer values)" in said
-    assert f"holdout rows have {name} = 1, the label that sorts last" in said
+    assert f"your data 33 of 100 rows have {name} = 1." in said
+    assert (
+        f"main f1_macro, the average of f1 over both labels, because {name} = 1 has too few "
+        "holdout rows for an f1 of its own" in said
+    )
 
 
 def test_labels_as_flips_an_image_csvs_whole_number_labels_and_says_it_came_from_the_flag(
@@ -274,10 +293,14 @@ def test_the_picked_metrics_line_prints_a_label_in_brackets_as_the_file_has_it(
     data = tmp_path / "tone.csv"
     pd.DataFrame({"x": range(60), "tone": ["(neg)", label] * 30}).to_csv(data, index=False)
 
-    result = runner.invoke(app, ["run", "--data", str(data), "--target", "tone", "--plain"])
-
-    assert result.exit_code == 0, result.output
-    assert f"metric: f1 of {label} — the rare one [matters]" in _plain(result.output)
+    for flags, line in (
+        (["--task", "read the tone"], f"metric: f1 of {label} — the rare one [matters]"),
+        (["--metric", "f1"], f"main f1 of tone = {label}, the label that sorts last"),
+    ):
+        argv = ["--data", str(data), "--target", "tone", *flags, "--plain"]
+        result = runner.invoke(app, ["run", *argv])
+        assert result.exit_code == 0, result.output
+        assert line in _plain(result.output)
 
 
 def test_the_image_metric_step_still_chooses_among_the_metrics_of_the_flags_task(

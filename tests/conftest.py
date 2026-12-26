@@ -16,6 +16,13 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
 
+def pytest_sessionstart() -> None:
+    """What the shell says of its own terminal reaches no test: rich reads COLUMNS once, when
+    iterate.cli is imported, and typer the colors. In a pipe pytest's own lines are then 80 wide."""
+    for name in ("COLUMNS", "TERM", "FORCE_COLOR", "PY_COLORS", "TTY_COMPATIBLE", "GITHUB_ACTIONS"):
+        os.environ.pop(name, None)
+
+
 @pytest.fixture(autouse=True)
 def _isolate_user_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Point user config and the user cache at throwaway dirs so tests never read the

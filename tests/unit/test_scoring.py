@@ -235,6 +235,12 @@ def test_binary_averaging_on_a_multiclass_target_is_refused() -> None:
         score("classification", MULTI_TRUE, MULTI_PRED, average="binary")
 
 
+@pytest.mark.parametrize("average", AVERAGES)
+def test_an_average_changes_no_score_of_a_number(average: str) -> None:
+    truth, said = [1.0, 2.0, 4.0], [1.0, 2.5, 3.0]
+    assert score("regression", truth, said, average=average) == score("regression", truth, said)
+
+
 def test_unknown_average_names_the_known_ones() -> None:
     with pytest.raises(ValueError, match="weighted"):
         score("classification", BINARY_TRUE, BINARY_PRED, average="nonsense")

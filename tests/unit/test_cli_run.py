@@ -7155,8 +7155,8 @@ def test_a_label_picked_on_free_text_is_refused_and_no_answer_is_printed(
 
     said = _refused(result, tmp_path)
     assert (
-        "--metric: almost every row of 'label' has an answer of its own, so there is no label "
-        "to pick"
+        "--metric: 'label' has 20 different answers in 20 training rows and reads as free text, "
+        "so there is no label to pick"
     ) in said
     assert "sealed answer" not in said
     assert result.exit_code == 2
@@ -7165,20 +7165,24 @@ def test_a_label_picked_on_free_text_is_refused_and_no_answer_is_printed(
 
 @pytest.mark.parametrize("task", [None, "say whether it is toxic"], ids=["table", "prompt"])
 @pytest.mark.parametrize(
-    ("flags", "line"),
+    ("flags", "line", "main"),
     [
         (
             [],
             "f1 of toxic: 2 of the 6 holdout rows have label = 'toxic', the label that sorts "
             'last. For the other label: --metric "f1 of clean"',
+            "f1 of label = toxic, the label that sorts last, because you typed f1 and no label. "
+            'For the other, type: main is f1 of clean (in a script: --metric "f1 of clean").',
         ),
         (
             ["--metric", "f1 of clean"],
             "f1 of clean: 4 of the 6 holdout rows have label = 'clean', from --metric",
+            "f1 of label = clean, as you asked.",
         ),
         (
             ["--average", "macro"],
             'f1_macro: the macro average over the 2 labels. For one label: --metric "f1 of toxic"',
+            "f1_macro, the average of f1 over both labels, as you asked.",
         ),
     ],
     ids=["nobody-picks", "picked", "every-label"],
@@ -7188,8 +7192,10 @@ def test_a_run_says_whose_number_it_is_and_scores_that_one(
     monkeypatch: pytest.MonkeyPatch,
     flags: list[str],
     line: str,
+    main: str,
     task: str | None,
 ) -> None:
+    """A prompt run in a line of its own, a table run in the main line of its evals."""
     under_test = [] if task is None else _QWEN
     result, built = _prompt_run(
         tmp_path, monkeypatch, [*under_test, *flags], env=_GROQ_KEY, task=task
@@ -7197,7 +7203,9 @@ def test_a_run_says_whose_number_it_is_and_scores_that_one(
 
     assert result.exit_code == 0, result.output
     assert built["harness"] is not None
-    assert line in " ".join(_plain(result.output).split())
+    said = " ".join(_plain(result.output).split())
+    assert (line in said) is (task is not None)
+    assert (f" main {main} " in said) is (task is None)
     asked = "macro" if "macro" in flags else None
     for part in ("target", "coder"):
         scores_with = built["loop"][part]
@@ -7337,8 +7345,9 @@ def test_best_json_holds_the_label_scores(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
     """The try finds the three spam and calls three of the nine ham spam; the baseline is
-    wrong on all twelve. A picture run writes the file twice, the second time with what its
-    int8 step did."""
+    wrong on all twelve. The table is scored by the average of both labels' f1, the pictures
+    by the spam's. A picture run writes the file twice, the second time with what its int8
+    step did."""
     if kind == "pictures":
         result, folder = _a_picture_winner(tmp_path, monkeypatch)
     else:
@@ -7355,6 +7364,7 @@ def test_best_json_holds_the_label_scores(
         **{"f1 of spam": 0.6667, "precision of spam": 0.5, "recall of spam": 1.0},
         **{"f1 of ham": 0.8, "precision of ham": 1.0, "recall of ham": 0.6667},
         "accuracy": 0.75,
+        **({"f1_macro": 0.7333} if kind == "table" else {}),
     }
     nothing = {"found": 0, "precision": 0.0, "recall": 0.0, "f1": 0.0, "too_few": True}
     assert best["by_label"] == {
@@ -7390,7 +7400,7 @@ def test_a_table_that_cannot_be_worked_out_never_costs_the_run(
 
     assert result.exit_code == 0, result.output
     said = _plain(result.output)
-    assert "1 try 1 ← best 0.6667 +0.6667 0.5000 1.0000 0.7500" in said
+    assert "1 try 1 ← best 0.7333 +0.7333 0.6667 0.7500 0.5000 1.0000" in said
     assert "the scores of the labels could not be worked out: no such label" in said
     rows = _rows_of(folder / "leaderboard.csv")
     assert [(row["iter"], row["mark"], row["accuracy"]) for row in rows] == [
@@ -7428,7 +7438,7 @@ def test_files_that_cannot_be_written_never_cost_the_run(
     assert result.exit_code == 0, result.output
     said = _plain(result.output)
     assert f"the leaderboard files were not written: {error}" in said
-    assert "1 try 1 ← best 0.6667 +0.6667" in said
+    assert "1 try 1 ← best 0.7333 +0.7333" in said
     assert "every score of every try" not in said
     assert "by_label" in json.loads((folder / "best.json").read_text())
 
@@ -7457,8 +7467,12 @@ def test_an_output_that_cannot_be_written_never_costs_the_table(
     said = _said_and_failed(result)
     lost = {"table": ["best.json"], "pictures": ["the network", "best.json"]}[kind]
     assert re.findall(r"(best\.json|the \w+) (?:was|were) not written: \[Errno", said) == lost
-    assert "← best 0.6667 +0.6667" in said
-    assert "(f1 of spam = 0.6667, +0.6667 vs baseline)" in said
+    score, best = {
+        "table": ("0.7333", "f1_macro=0.7333"),
+        "pictures": ("0.6667", "f1 of spam = 0.6667"),
+    }[kind]
+    assert f"← best {score} +{score}" in said
+    assert f"({best}, +{score} vs baseline)" in said
     if kind == "pictures":
         kept = f"it is still at {folder / 'best_model.pt'} best.json was not written"
         assert kept in said
@@ -7611,7 +7625,7 @@ def test_a_typed_stop_writes_the_leaderboard_too(
         ("1", "ham", "6"),
         ("1", "spam", "3"),
     ]
-    assert "1 try 1 ← best 0.6667 +0.6667" in said
+    assert "1 try 1 ← best 0.7333 +0.7333" in said
     assert f"every score of every try: {folder / 'leaderboard.csv'}" in said
     assert "best.json" not in left
     line = f"stopped before best.json was written; the winner is in {tmp_path / 'm.db'}"

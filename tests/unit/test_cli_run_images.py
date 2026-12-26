@@ -493,10 +493,11 @@ def test_free_text_that_cannot_be_split_never_lists_its_answers(
     assert result.exit_code == 2, result.output
     said = " ".join(_plain(result.output).replace("│", " ").split())
     assert (
-        "the data could not be split as given: almost every row of 'reply' has an answer of its "
-        "own, so no split has the same ones on both sides; split the rows yourself and pass "
-        "--train and --holdout" in said
+        "the data could not be split as given: 'reply' has 40 different answers in 40 rows, too "
+        "many for a split to have each on both sides; split those rows yourself and pass --train "
+        "and --holdout" in said
     )
+    assert "--allow-free-text" not in said
     assert "reply number" not in said
     assert calls == []
 
@@ -564,8 +565,11 @@ def test_the_metric_step_speaks_images_offers_what_scores_and_chooses_without_pa
 def test_a_table_run_whose_search_finds_nothing_keeps_the_default_metric(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Choosing a ruler with no papers is the image lane's call. A table run takes the
-    deterministic default there, as it did before images."""
+    """Choosing with no papers is the image lane's call. A table's --spec run, the only one
+    that still searches before the start, takes code's metric and the default model there."""
+    from tests.unit.test_cli_run import _stub_run_orchestrator
+
+    captured = _stub_run_orchestrator(monkeypatch)
     monkeypatch.setattr(researcher_module.Researcher, "research", _RESEARCH)
     monkeypatch.setattr(researcher_module, "OpenAlexClient", _Papers)
     monkeypatch.setattr(researcher_module, "ArxivClient", _Papers)
@@ -575,10 +579,17 @@ def test_a_table_run_whose_search_finds_nothing_keeps_the_default_metric(
     pd.DataFrame({"x": range(60), "label": [float(i) for i in range(60)]}).to_csv(
         table, index=False
     )
-    result = runner.invoke(app, ["run", "--data", str(table), "--target", "label", "--plain"])
+    argv = ["run", "--data", str(table), "--target", "label", "--plain"]
+    result = runner.invoke(app, [*argv, "--spec"])
     assert result.exit_code == 0, result.output
     assert [name for name, _, _ in chooser.seen] == ["plan_queries"]
     assert "mean_absolute_error" not in _plain(result.output)
+    assert captured["run_record"].metric == "mae"
+    assert "starting model: sklearn.ensemble.HistGradientBoostingRegressor" in result.output
+    chooser.seen.clear()
+    result = runner.invoke(app, argv)
+    assert result.exit_code == 0, result.output
+    assert chooser.seen == []
 
 
 def test_the_monitor_report_lands_in_the_run_folder_at_the_first_experiment_and_at_the_end(
@@ -1006,7 +1017,9 @@ def test_an_image_run_host_never_loads_lightgbm(tmp_path: Path) -> None:
         from typer.testing import CliRunner
         from iterate.cli import app
         from tests.unit.image_fixtures import stub_image_run
-        stub_image_run(pytest.MonkeyPatch(), Path({str(tmp_path)!r}))
+        patch = pytest.MonkeyPatch()
+        stub_image_run(patch, Path({str(tmp_path)!r}))
+        patch.setattr("iterate.core.prices._start_refresh", lambda jobs: None)
         result = CliRunner().invoke(app, ["run", "--data", {str(csv)!r}, "--target", "label", "--plain"])
         assert result.exit_code == 0, result.output
         print("lightgbm" in sys.modules)

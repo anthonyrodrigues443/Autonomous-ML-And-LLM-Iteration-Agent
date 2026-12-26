@@ -59,6 +59,7 @@ if TYPE_CHECKING:
     from iterate.core.call_settings import AskedSettings, CallSettings, ModelRules, Thinks
     from iterate.core.candidates import Candidate as ModelCandidate
     from iterate.core.candidates import Found
+    from iterate.core.evals import Evals, Judge, Row
     from iterate.core.interactive import RunController
     from iterate.core.linker import Linker
     from iterate.core.memory import Memory, RunRecord
@@ -1314,16 +1315,21 @@ def run(
     yes: bool = typer.Option(
         False,
         "--yes",
-        help="Folders only: accept a link the rules could not fully prove, or one the "
-        "Linker proposed, without asking. Every such plan was measured first.",
+        help="Start without asking: how every try will be judged is shown and stands as it is, "
+        "and on folders a link the rules could not fully prove, or one the Linker proposed, is "
+        "accepted. Every such plan was measured first.",
     ),
     metric: str | None = typer.Option(
         None,
         "--metric",
         help="Primary metric: f1 | accuracy | roc_auc | average_precision | rmse | r2 | … "
-        "Omit it and the agent picks one from your data profile and the literature, "
-        "then states why. An explicit choice always wins. f1, precision, recall, jaccard and "
-        'average_precision can name the label they score: --metric "f1 of ironic".',
+        "Omit it and a table run works it out from your training rows and shows it with the "
+        "reason before the first try; on other runs the agent picks one from your data profile "
+        "and the literature, then states why. What you name here wins over both. Only another "
+        "main score you type at the pause takes its place, also when the same command runs "
+        "again. f1, precision, recall, jaccard and average_precision can name the label they "
+        "score: "
+        '--metric "f1 of ironic".',
     ),
     labels_as: str | None = typer.Option(
         None,
@@ -1574,8 +1580,9 @@ def run(
         "best",
         "--notebooks",
         help=(
-            "Runnable .ipynb deliverable: best (winner only) | all (one per experiment) | none. "
-            "Saved under .iterate/runs/<run_id>/ (best.ipynb; all → notebooks/)."
+            "Runnable .ipynb deliverable: best (the winner, and a try that a bar kept from "
+            "winning) | all (one per experiment) | none. Saved under .iterate/runs/<run_id>/ "
+            "(best.ipynb, thrown-out.ipynb; all → notebooks/)."
         ),
     ),
     int8_copy: bool = typer.Option(
@@ -1658,8 +1665,8 @@ def run(
     if not folders:
         if target is None:
             raise typer.BadParameter("--target is required for a CSV")
-        if labels is not None or key is not None or yes:
-            raise typer.BadParameter("--labels, --key and --yes describe a folder of images")
+        if labels is not None or key is not None:
+            raise typer.BadParameter("--labels and --key describe a folder of images")
 
     _clouds_in_use(cloud, region)
     if serving_budget is not None and serving_budget <= 0:
@@ -1853,10 +1860,19 @@ def run(
     # loader guess.
     from pandas.api.types import is_numeric_dtype
 
-    from iterate.adapters.data.tabular import LabelsAsError, describe_target
+    from iterate.adapters.data.tabular import (
+        LabelsAsError,
+        OwnAnswersError,
+        describe_target,
+        no_answer,
+        no_numbers,
+        why_not_labels,
+    )
+    from iterate.core.scoring import requires_proba
     from iterate.core.scoring import task_for_metric as _task_for_metric
 
     named_task = _task_for_metric(metric) if metric is not None else None
+    picked = metric is not None and " of " in metric
     try:
         if data is not None:
             dataset = load_csv(data, target=target, task=named_task, labels_as=labels_as)
@@ -1868,6 +1884,23 @@ def run(
             )
     except LabelsAsError as exc:
         raise typer.BadParameter(str(exc)) from None
+    except OwnAnswersError as exc:
+        instead = "split those rows yourself and pass --train and --holdout"
+        # Such a split is refused too: free text has no label to pick, and on a table --spec
+        # takes one file, a probability needs each label on both sides, and an answer that
+        # stands on a few rows cannot be learned.
+        in_vain = picked and not exc.numbers
+        if task is None:
+            in_vain = in_vain or not (exc.repeats and code) or requires_proba(metric or "")
+        if in_vain:
+            instead = "pick a --target with fewer different answers"
+        elif task is not None and not exc.numbers and not allow_free_text:
+            instead += ", and --allow-free-text, as each answer has to match word for word"
+        if exc.without or (exc.numbers and task is None):
+            instead = f"{_for_a_number(metric, labels_as, exc.without)}; for labels {instead}"
+        raise typer.BadParameter(
+            f"the data could not be split as given: {exc}; {instead}"
+        ) from None
     except ValueError as exc:
         # A split that cannot be made is a message, not a scikit-learn traceback.
         raise typer.BadParameter(f"the data could not be split as given: {exc}") from None
@@ -1884,13 +1917,40 @@ def run(
         raise _refused(exc) from exc
     from iterate.core import setup as run_setup_mod
 
-    if named_task == "regression" and not is_numeric_dtype(dataset.train_target):
+    rows = dataset.n_train + dataset.n_test
+    in_text = not is_numeric_dtype(dataset.train_target)
+    sides = dataset.train_target, dataset.test_target
+    # Of one file, the next split may give any row to learn from.
+    any_row = in_text and not dataset.user_split
+    words = no_numbers(sides[0], learned=in_text) + no_numbers(sides[1], learned=any_row)
+    if (
+        named_task == "regression"
+        and in_text
+        and (not words or sum(map(no_numbers, sides)) * 2 >= rows)
+    ):
         raise typer.BadParameter(
             f"--metric: {metric} scores numbers, and {target!r} has "
             f"{describe_target(dataset.train_target)}"
         )
+    a_table = task is None and found is None
+    as_labels = a_table and dataset.task == "classification"
+    if as_labels and (why := why_not_labels(dataset.train_target, dataset.test_target)):
+        said = f"{target!r} is read as labels ({describe_target(dataset.train_target)})"
+        if metric is not None:
+            said = f"--metric: {metric} scores labels"
+        elif labels_as is not None:
+            said = "--labels-as: classes repeat from row to row"
+        raise typer.BadParameter(f"{said}, and {why}; {_for_a_number(metric, labels_as, words)}")
+    empty = int(dataset.train_target.isna().sum() + dataset.test_target.isna().sum())
+    # A prompt is scored on the holdout rows alone.
+    if empty and (a_table or (found is None and dataset.test_target.hasnans)):
+        raise typer.BadParameter(no_answer(target, empty, rows))
+    if words and dataset.task == "regression":
+        raise typer.BadParameter(
+            f"{target!r} is not a number in {words:,} of the {rows:,} rows, and no model can learn "
+            "from such a row or be scored on it; correct each or take it out, and start again"
+        )
     free_text = run_setup_mod.is_free_text(dataset)
-    picked = metric is not None and " of " in metric
     try:
         run_setup_mod.check_average(average, dataset)
     except ValueError as exc:
@@ -1898,20 +1958,21 @@ def run(
     scored_in_loop = loop_holdout if task is not None else 0
     try:
         if picked and free_text:
-            raise ValueError(
-                f"almost every row of {target!r} has an answer of its own, so there is no "
-                "label to pick"
-            )
+            raise ValueError(run_setup_mod.no_label_to_pick(dataset))
         if metric is not None:
             metric = run_setup_mod.with_label(metric, dataset)
-        run_setup_mod.check_label(
-            metric,
-            dataset,
-            average=average,
-            rows=scored_in_loop,
-            table=task is None and found is None,
-            prompt=task is not None,
-        )
+        if a_table and metric is None and average is None:
+            # Code picks the score, so a table is refused only where none would work.
+            run_setup_mod.check_labels(dataset)
+        else:
+            run_setup_mod.check_label(
+                metric or ("f1" if a_table else None),
+                dataset,
+                average=average,
+                rows=scored_in_loop,
+                table=a_table,
+                prompt=task is not None,
+            )
     except ValueError as exc:
         raise typer.BadParameter(f"--metric: {exc}") from None
     if found is not None:
@@ -1946,6 +2007,16 @@ def run(
             f"--metric {metric} reads the labels as {named_task}, where the link read them as "
             f"{linked_task}"
         )
+    if as_labels and not picked and is_numeric_dtype(dataset.test_target):
+        new = int((~dataset.test_target.isin(dataset.train_target)).sum())
+        if new * 2 > dataset.n_test:
+            console.print(
+                f"{new:,} of the {dataset.n_test:,} holdout rows have a {target!r} no training "
+                f"row has, so no try can get them right; {_for_a_number(metric, labels_as)}",
+                style="yellow",
+                markup=False,
+                highlight=False,
+            )
     prepared = (
         _prepare_image_run(dataset, metric=metric, average=average) if found is not None else None
     )
@@ -2129,6 +2200,17 @@ def run(
         )
     )
     run_setup = None
+    judge: Judge | None = None
+    if task is None and prepared is None:
+        judge = _settle_evals(
+            dataset,
+            metric=metric,
+            average=average,
+            yes=yes,
+            memory=None if fresh or source is not None else resolved_memory_path,
+        )
+        if judge is not None:
+            run_setup = run_setup_mod.resolve(dataset, explicit=judge.evals.main)
     if task is not None:
         run_setup = _resolve_setup(
             dataset=dataset,
@@ -2342,6 +2424,16 @@ def run(
     # ─── LLM clients + memory ──────────────────────────────────────────────
     # The metric is resolved BEFORE the target is built, since every role is
     # constructed around it, and then fixed for the run; a prompt run's above.
+    if judge is not None and research and metric is None and not code:
+        run_setup = _resolve_setup(
+            dataset=dataset,
+            explicit=None,
+            data_summary=data_summary,
+            client=operating.RoleClient(client, operating.SETUP, tally),
+            enabled=True,
+            settled=judge.evals.main,
+        )
+        _dim(f"starting model: {run_setup.starting_model}")
     if run_setup is None:
         run_setup = _resolve_setup(
             dataset=dataset,
@@ -2451,6 +2543,25 @@ def run(
         console.print(
             f"[dim]the baseline runs first: a plain CNN trained from zero for {BASELINE.epochs} "
             f"epochs at {min(BASELINE_SIZE, prepared.image_size)} px, with no time limit[/dim]\n"
+        )
+
+    def _thrown_out_notebook(result: RunResult) -> Path | None:
+        """The code of the highest try a bar kept from winning, where one did."""
+        beat = _thrown_out(result, judge) if judge is not None else []
+        if notebooks == "none" or not result.run_id or not beat:
+            return None
+        folder = Path(settings.iterate_runs_dir) / result.run_id
+        of = result.baseline.metrics
+        return _save_thrown_out(
+            beat[0],
+            folder / THROWN_OUT,
+            inputs=session_inputs,
+            baseline_score=of.primary_value if of is not None else None,
+            metric=metric,
+            data_path=_absolute(data or train),
+            holdout_path=_absolute(holdout) or None,
+            target=str(target),
+            data_task=dataset.task,
         )
 
     # Set when the TUI hands back the loop's snapshot on a hard quit.
@@ -2599,6 +2710,11 @@ def run(
                                     metric,
                                     Path(settings.iterate_runs_dir) / (tally.run_id or "run"),
                                     prompt=is_prompt_run,
+                                    judge=judge,
+                                ),
+                                judge=judge,
+                                thrown_out=_written(
+                                    [], f"{THROWN_OUT} was", _thrown_out_notebook, result
                                 ),
                                 wall=wall,
                                 tuning=_tuning_spend(
@@ -2870,6 +2986,7 @@ def run(
                 switcher=switcher,
                 operating=tally,
                 run_record=run_record,
+                judge=judge,
             )
 
         loop_began = time.monotonic()
@@ -2944,6 +3061,8 @@ def run(
             baseline_candidate = None
             baseline_model = run_setup.starting_model
 
+        if judge is not None:
+            judge.other_start = baseline_candidate is not None
         orchestrator = Orchestrator(
             model_target,
             Proposer(operating.RoleClient(client, operating.PROPOSER, tally)),
@@ -2956,6 +3075,7 @@ def run(
             wall=wall,
             operating=tally,
             run_record=run_record,
+            judge=judge,
         )
         result = orchestrator.run()
 
@@ -2967,7 +3087,7 @@ def run(
 
     # ─── The deliverable the user actually leaves with ─────────────────────
     run_dir = Path(settings.iterate_runs_dir) / (result.run_id or "run")
-    leaders = _leaderboard(result, dataset, metric, run_dir, prompt=is_prompt_run)
+    leaders = _leaderboard(result, dataset, metric, run_dir, prompt=is_prompt_run, judge=judge)
     lost: list[str] = []
     # A run that got an id but no finished experiment still leaves the checks behind.
     if prepared is not None and result.run_id:
@@ -3133,6 +3253,8 @@ def run(
         result,
         metric,
         leaders=leaders,
+        judge=judge,
+        thrown_out=_written(lost, f"{THROWN_OUT} was", _thrown_out_notebook, result),
         serving=serving_profile,
         wall=wall,
         tuning=tuning_spend,
@@ -3154,7 +3276,8 @@ def _written(
     finished run goes on to its table, and ``lost`` makes it end with exit code 1."""
     try:
         return write(*args, **kwargs)
-    except (OSError, ValueError) as exc:
+    except Exception as exc:
+        logging.getLogger(__name__).debug("%s not written", what, exc_info=True)
         _dim(f"{what} not written: {exc}")
         lost.append(what)
         return None
@@ -3482,11 +3605,13 @@ def _cost_by_role(run: RunCost) -> list[tuple[str, bool]]:
 
 
 def _cost_by_experiment(run: RunCost) -> list[tuple[str, bool]]:
-    """Before the loop, then each pass: its experiment's score, or why it has none, its
-    calls, cost and time, and which roles called."""
+    """Before the loop where a call was made there, then each pass: its experiment's score,
+    or why it has none, its calls, cost and time, and which roles called."""
     from iterate.core.operating import BEFORE_THE_LOOP
 
-    passes = run.by_iteration()
+    passes = [p for p in run.by_iteration() if p.iteration != BEFORE_THE_LOOP or p.counts.calls]
+    if not passes:
+        return []
     priced = run.price_state == "priced"
     head = "by experiment" + (f", {run.metric}" if run.metric else "")
     if run.baseline_score is not None:
@@ -3533,6 +3658,8 @@ def _cost_pass(found: IterationCost, *, width: int, live: bool) -> tuple[str, li
             notes.append("a switch")
         if experiment.rejected:
             notes.append("the critic rejected it")
+        if experiment.thrown_out:
+            notes.append("thrown out")
     if not found.experiments:
         shown.append("in progress" if live and not found.failures else "no experiment")
         for failure in found.failures:
@@ -3744,6 +3871,18 @@ def _checked_labels_as(labels_as: str | None, metric: str | None) -> str | None:
             f"as {labels_as}; drop --metric and the run picks a metric for {labels_as}"
         )
     return labels_as
+
+
+def _for_a_number(metric: str | None, labels_as: str | None, without: int = 0) -> str:
+    """What to do where a column of numbers was to be read as labels. ``without``: how many
+    of its rows hold none."""
+    use = "use --metric mae, rmse or r2"
+    if labels_as is not None:
+        use = "use --labels-as numbers" if metric is None else f"{use} and leave --labels-as out"
+    if without:
+        hold = "row that holds" if without == 1 else "rows that hold"
+        use = f"correct the {without:,} {hold} none and {use}"
+    return f"for a number {use}"
 
 
 def _refuse_for_images(*, compute: str, task: str | None, code: bool) -> None:
@@ -9245,11 +9384,11 @@ def _refuse_prompt_answers(dataset: Any, *, metric: str | None, allow_free_text:
         # matching rates three genuinely correct summaries at 0.0000, so without
         # this a summarisation dataset gets a confident, meaningless zero — worse
         # than an error, because it looks like an answer.
-        distinct = int(dataset.train_target.dropna().nunique())
+        answers = dataset.train_target
         raise typer.BadParameter(
-            f"the answer column has {distinct} distinct values and almost every row "
-            "differs, which reads as free text. A prompt run scores one answer "
-            "against a known set or a number; iterate has no metric for free-form "
+            f"the answer column has {answers.nunique():,} different answers in "
+            f"{len(answers):,} training rows, which reads as free text. A prompt run scores one "
+            "answer against a known set or a number; iterate has no metric for free-form "
             "text yet, and exact-string matching would score correct answers as "
             "wrong. Pass --allow-free-text to score on exact matches anyway."
         )
@@ -11214,6 +11353,166 @@ def _trained(exp: Experiment) -> str:
     return f" (trained: {name} at {size} px)" if size else f" (trained: {name})"
 
 
+# How long the look at the data may take before a line says what the run is doing.
+_SLOW_LOOK = 3.0
+
+
+def _settle_evals(
+    dataset: Any, *, metric: str | None, average: str | None, yes: bool, memory: Path | None
+) -> Judge | None:
+    """How every try will be judged, settled before anything is paid or written. On a
+    terminal the user says yes, no or a change, as often as they like; a script reads the
+    same screen and starts. ``memory``: where an earlier run on the same rows left its
+    evals, None for a fresh start. None where they cannot be worked out: the run then goes
+    on by its main score alone."""
+    from iterate.core import setup as run_setup_mod
+
+    try:
+        judge, fresh, heads = _first_evals(dataset, metric=metric, average=average, memory=memory)
+    except Exception as exc:
+        logging.getLogger(__name__).debug("evals", exc_info=True)
+        _dim(
+            f"the evals could not be worked out ({type(exc).__name__}: {exc}), so only the main "
+            "score decides in this run"
+        )
+        try:
+            run_setup_mod.check_label(metric, dataset, average=average, table=True)
+        except ValueError as refused:
+            raise typer.BadParameter(f"--metric: {refused}") from None
+        return None
+    # Outside the guard above: once the question is on the screen, only a yes starts the run.
+    if not yes and _stdin_owns_tty() and sys.stdout.isatty():
+        _ask_for_the_evals(judge, fresh, heads)
+    return judge
+
+
+def _first_evals(
+    dataset: Any, *, metric: str | None, average: str | None, memory: Path | None
+) -> tuple[Judge, Evals, tuple[str, str]]:
+    """The judge the first screen shows, what code writes afresh, and the head of a screen for
+    each of the two."""
+    from iterate.adapters.data.tabular import train_fingerprint
+    from iterate.core import evals as ev
+    from iterate.core.memory import saved_evals
+
+    rows = len(dataset.train_target)
+    slow = threading.Timer(
+        _SLOW_LOOK,
+        _dim,
+        (
+            f"looking at {rows:,} training rows to work out how every try will be judged. A big "
+            "file can take a minute.",
+        ),
+    )
+    slow.daemon = True
+    slow.start()
+    began = time.monotonic()
+    try:
+        look = ev.look_at(dataset, average)
+    finally:
+        slow.cancel()
+        slow.join()
+    took = time.monotonic() - began
+    evals = fresh = ev.by_code(look, metric)
+    asked = len(look.first.rows) if look.first is not None else rows
+    some = f"a random {asked:,} of " if asked < rows else ""
+    by_code = f"worked out by code in {max(1, took):.0f} s from {some}{rows:,} training rows"
+    head = by_code
+    kept_for = " | ".join(
+        (train_fingerprint(dataset), look.target, dataset.task, metric or "", average or "")
+    )
+    if memory is not None and (kept := saved_evals(memory, kept_for)) is not None:
+        try:
+            saved = ev.Evals.read(kept[1])
+            evals, look = ev.again(saved, fresh, look)
+        except Exception as exc:
+            _dim(
+                f"the evals of your last run here could not be read ({exc}), so code wrote new ones"
+            )
+        else:
+            if saved.by == "you" or saved == fresh:
+                day = kept[0].astimezone()
+                head = f"as in your run of {day:%b} {day.day}"
+    _show_evals(head, ev.lines(evals, look))
+    return ev.Judge(evals, look, kept_for=kept_for), fresh, (head, by_code)
+
+
+def _ask_for_the_evals(judge: Judge, fresh: Evals, heads: tuple[str, str]) -> None:
+    """Ask until the user says yes, and leave their changes in ``judge``. A line that cannot be
+    read, or whose screen cannot be drawn, changes nothing and is asked for again."""
+    from iterate.core import evals as ev
+
+    head, by_code = heads
+    console.print()
+    while True:
+        try:
+            said = typer.prompt(
+                "yes to start, no to stop, or type a change (--yes skips this)", prompt_suffix=": "
+            )
+        except UnicodeError as exc:
+            _not_done(exc)
+            continue
+        try:
+            answer = ev.read_reply(said, judge.evals, judge.look, fresh=fresh)
+            if answer is None:
+                answer = ev.can_read(judge.evals, judge.look)
+            if isinstance(answer, str):
+                console.print(answer, highlight=False, markup=False)
+            elif isinstance(answer, ev.Evals):
+                again = by_code if answer is fresh else head
+                changes = ", with your changes" * (answer is not fresh)
+                _show_evals(f"{again}{changes}", ev.lines(answer, judge.look))
+                console.print()
+                judge.evals, head = answer, again
+        except Exception as exc:
+            _not_done(exc)
+            continue
+        if answer is False:
+            raise typer.Exit(code=1)
+        if answer is True:
+            return
+
+
+def _not_done(exc: Exception) -> None:
+    """The answer to a line typed at the pause that something broke on."""
+    logging.getLogger(__name__).debug("evals: a typed line", exc_info=True)
+    console.print(
+        f"I could not do that ({type(exc).__name__}: {exc}). Nothing changed.",
+        highlight=False,
+        markup=False,
+    )
+
+
+def _show_evals(head: str, rows: Sequence[tuple[str, Sequence[str | Row]]]) -> None:
+    from rich.cells import cell_len
+    from rich.table import Table
+
+    from iterate.core.evals import Row
+
+    console.print()
+    console.print(
+        f"How every try will be judged      {head}", style="bold", highlight=False, markup=False
+    )
+    console.print()
+    for name, lines in rows:
+        groups = [line for line in lines if isinstance(line, Row)]
+        words = max((cell_len(group.words) for group in groups), default=0)
+        beside = max((cell_len(group.number + group.counts) for group in groups), default=0)
+        words = min(words, max(console.width - 12 - beside, 12))
+        for number, line in enumerate(lines):
+            table = Table.grid(padding=0)
+            table.add_column(width=12)
+            if isinstance(line, Row):
+                table.add_column()
+                table.add_column(width=words, overflow="fold")
+                table.add_column(overflow="fold")
+            else:
+                table.add_column(ratio=1, overflow="fold")
+            cells = line if isinstance(line, Row) else (line,)
+            table.add_row(name if not number else "", *map(Text, cells))
+            console.print(table)
+
+
 def _resolve_setup(
     *,
     dataset: Any,
@@ -11224,16 +11523,19 @@ def _resolve_setup(
     family: str = "tabular",
     prompt: bool = False,
     average: str | None = None,
+    settled: str | None = None,
 ) -> Any:
     """Decide the run's metric + starting model. Never raises: every failure path
     lands on the deterministic default, so the dial can only upgrade a working run.
-    A prompt run is offered label metrics only, since it answers with no probabilities."""
+    A prompt run is offered label metrics only, since it answers with no probabilities.
+    With a ``settled`` metric the agent picks the starting model alone."""
     from iterate.core import setup as run_setup_mod
     from iterate.core.scoring import (
         CLASSIFICATION_METRICS,
         PROBA_METRICS,
         REGRESSION_METRICS,
         full_name,
+        split_name,
     )
 
     truth = dataset.test_target.astype(str) if prompt else dataset.test_target
@@ -11258,6 +11560,8 @@ def _resolve_setup(
             - (PROBA_METRICS if prompt else frozenset())
         )
     )
+    if settled is not None:
+        allowed = [split_name(settled)[0]]
     try:
         findings = Researcher(client, family=family).research(
             profile=data_summary,
@@ -11270,6 +11574,8 @@ def _resolve_setup(
         proposed = findings.setup
     except Exception:  # a specialist must never stop a run from starting
         proposed = None
+    if settled is not None:
+        return run_setup_mod.starting_from(dataset, settled, proposed)
     resolved = run_setup_mod.resolve(
         dataset, proposed=proposed, offered=allowed if images or prompt else None
     )
@@ -11727,6 +12033,21 @@ def _write_experiment_notebook(
             save_inputs(run_dir, inputs)
 
 
+THROWN_OUT = "thrown-out.ipynb"
+
+
+def _save_thrown_out(
+    exp: Experiment, path: Path, *, inputs: dict[str, bytes] | None, **of: Any
+) -> Path:
+    """The try's notebook, with the files it reads beside it."""
+    from iterate.deliver.notebook import save_inputs, save_notebook
+
+    save_notebook(_render_experiment(exp, is_best=False, with_setup=True, **of), path)
+    if inputs is not None:
+        save_inputs(path.parent, inputs)
+    return path
+
+
 def _write_notebooks(
     result: RunResult,
     *,
@@ -11815,6 +12136,10 @@ def _tried(exp: Experiment, best: Experiment | None) -> tuple[str, str]:
         marks.append(f"over the serving budget: ${float(over):,.0f} a month")
     if isinstance(switch := exp.candidate.changes.get("switch"), dict):
         marks.append(str(switch.get("outcome") or "stayed"))
+    if exp.candidate.changes.get("failed_eval"):
+        marks.append("thrown out")
+    if exp.candidate.changes.get("critic_rejected"):
+        marks.append("not kept: the Critic found a leak")
     if prompt_floor(exp):
         marks.append("fallback: no prompt was submitted")
     return title, ", ".join(marks)
@@ -11835,24 +12160,45 @@ def _board_of(result: RunResult, dataset: Any, metric: str, *, prompt: bool) -> 
         return board
 
 
-def _write_leaderboard(board: Leaderboard, run_dir: Path) -> None:
-    from iterate.deliver import leaderboard
+def _write_leaderboard(board: Leaderboard, run_dir: Path, judge: Judge | None = None) -> None:
+    from iterate.deliver import cases, leaderboard
 
-    try:
+    def tables() -> list[Path]:
         run_dir.mkdir(parents=True, exist_ok=True)
-        board.files = leaderboard.write(board, run_dir)
-    except (OSError, ValueError) as exc:
-        _dim(f"the leaderboard files were not written: {exc}")
+        return leaderboard.write(board, run_dir)
+
+    board.files = _written([], "the leaderboard files were", tables) or []
+    groups = board.cases
+    if groups is not None and (
+        file := _written([], f"{cases.GROUPS_CSV} was", cases.write, groups, run_dir)
+    ):
+        board.files.append(file)
+    if judge is not None and (kept := _written([], "evals.json was", judge.evals.write, run_dir)):
+        board.files.append(kept)
 
 
 def _leaderboard(
-    result: RunResult, dataset: Any, metric: str, run_dir: Path, *, prompt: bool
+    result: RunResult,
+    dataset: Any,
+    metric: str,
+    run_dir: Path,
+    *,
+    prompt: bool,
+    judge: Judge | None = None,
 ) -> Leaderboard:
     """Every score of every try, worked out from the kept answers and written beside the
     run's other files."""
+    from iterate.deliver import leaderboard
+
     board = _board_of(result, dataset, metric, prompt=prompt)
+    if judge is not None:
+        try:
+            leaderboard.add_evals(board, result, judge)
+        except Exception as exc:
+            logging.getLogger(__name__).debug("leaderboard: no groups", exc_info=True)
+            _dim(f"how each try did on the groups could not be worked out: {exc}")
     if result.run_id:
-        _write_leaderboard(board, run_dir)
+        _write_leaderboard(board, run_dir, judge)
     return board
 
 
@@ -11877,6 +12223,8 @@ def _render_summary(
     metric: str,
     *,
     leaders: Leaderboard | None = None,
+    judge: Judge | None = None,
+    thrown_out: Path | None = None,
     serving: ServingProfile | None = None,
     wall: Wall | None = None,
     tuning: _TuningSpend | None = None,
@@ -11890,7 +12238,8 @@ def _render_summary(
     """``compared`` is a run with no cloud saved or passed, whose machine price compared
     AWS and GCP. ``operating`` holds the run's harness calls as they stand, never read
     back from the db, so a stop typed mid-run prints them too. ``int8`` is what the image
-    run's int8 step left, said after the serving lines."""
+    run's int8 step left, said after the serving lines. ``thrown_out`` is the notebook of
+    the highest try a bar kept from winning."""
     from iterate.core.supervisor import COMPARED_ON_COMMON
 
     baseline_score = (
@@ -11902,8 +12251,17 @@ def _render_summary(
     if leaders is None:
         leaders = _board_of(result, None, metric, prompt=False)
     console.print()
-    for part in leaderboard.render(leaders, console.width):
-        console.print(part, soft_wrap=isinstance(part, Text) and part.no_wrap)
+    try:
+        parts = leaderboard.render(leaders, console.width)
+    except Exception as exc:
+        logging.getLogger(__name__).debug("leaderboard: no table", exc_info=True)
+        parts = [Text(f"the table of the tries could not be shown: {exc}", "dim")]
+    for part in parts:
+        try:
+            console.print(part, soft_wrap=isinstance(part, Text) and part.no_wrap)
+        except Exception as exc:
+            logging.getLogger(__name__).debug("leaderboard: a part of it", exc_info=True)
+            _dim(f"a part of the table could not be shown: {exc}")
     if any(COMPARED_ON_COMMON in exp.candidate.changes for exp in result.history):
         console.print(
             "[dim]a pass the provider left records out of is scored on the records it got; "
@@ -11931,6 +12289,19 @@ def _render_summary(
         console.print(line, markup=False, highlight=False)
     for line in _switch_lines(switches, metric):
         console.print(line, markup=False, highlight=False)
+    # Whether the price can be what kept the tries from winning.
+    priced = wall is not None
+    try:
+        beat = _thrown_out(result, judge) if judge is not None else []
+        passed = _why_not_the_highest(result, judge, beat, thrown_out)
+        within = (e for e in result.history if "over_budget" not in e.candidate.changes)
+        priced = priced and not any(_higher(result, exp) for exp in within)
+    except Exception as exc:
+        logging.getLogger(__name__).debug("why the highest try did not win", exc_info=True)
+        priced, what = False, "whether a better try broke a bar"
+        if result.best is None:
+            what = "no try was kept, and why"
+        passed = [f"{what} could not be worked out: {exc}"]
     if result.best is not None and result.best.result and result.best.result.metrics:
         improvement = (
             result.best.result.metrics.primary_value - baseline_score
@@ -11947,31 +12318,38 @@ def _render_summary(
                 f"on the whole holdout, {whole.records:,} records answered: "
                 f"{escape(equals(metric, whole.values[metric]))}, the number to quote"
             )
+        for line in passed:
+            # soft_wrap: rich must not break the path, or the words to type at the next run.
+            console.print(line, style="dim", markup=False, highlight=False, soft_wrap=True)
         if serving is not None:
             for line in serving.render():
                 console.print(line, markup=False, highlight=False)
             if compared and serving.chosen is not None and serving.chosen.host.kind != "api":
                 console.print(_CLOUD_NUDGE, markup=False, highlight=False)
-    elif wall is not None and _over_budget_beat(result):
-        console.print(
-            "[dim]no candidate within the serving budget beat the baseline; the ones that "
-            "beat it could not be served for the money.[/dim]"
-        )
-    elif wall is not None and _held_back_untried(result, wall):
-        console.print(
-            "[dim]no candidate within the serving budget beat the baseline; what the wall "
-            "held back was never tried.[/dim]"
-        )
-    elif not _spend_stopped_the_baseline(result, tuning):
-        if not result.history and result.stopped_because in (
-            "tuning_budget",
-            "provider_spend_limit",
-        ):
+    else:
+        for line in passed:
+            console.print(line, style="dim", markup=False, highlight=False, soft_wrap=True)
+        if priced and _over_budget_beat(result):
             console.print(
-                "[dim]no candidate was tried: the spend stopped the run after the baseline.[/dim]"
+                "[dim]no candidate within the serving budget beat the baseline; the ones that "
+                "beat it could not be served for the money.[/dim]"
             )
-        else:
-            console.print("[dim]no candidate beat the baseline.[/dim]")
+        elif priced and wall is not None and _held_back_untried(result, wall):
+            console.print(
+                "[dim]no candidate within the serving budget beat the baseline; what the wall "
+                "held back was never tried.[/dim]"
+            )
+        elif not passed and not _spend_stopped_the_baseline(result, tuning):
+            if not result.history and result.stopped_because in (
+                "tuning_budget",
+                "provider_spend_limit",
+            ):
+                console.print(
+                    "[dim]no candidate was tried: the spend stopped the run after the "
+                    "baseline.[/dim]"
+                )
+            else:
+                console.print("[dim]no candidate beat the baseline.[/dim]")
     for line in int8.lines if int8 is not None else ():
         console.print(line, style="dim", markup=False, highlight=False)
     if int8 is not None and int8.path is not None:
@@ -12066,6 +12444,129 @@ def _spend_stopped_the_baseline(result: RunResult, tuning: _TuningSpend | None) 
         and result.baseline.metrics is None
         and result.stopped_because in (TuningBudgetSpent.code, ProviderSpendLimit.code)
     )
+
+
+def _thrown_out(result: RunResult, judge: Judge) -> list[Experiment]:
+    """The tries a bar kept from winning, the highest first. Not among them is one with a leak
+    or over the serving budget, which no bar let go would make win."""
+    from iterate.core.critic import REJECTED
+
+    def won(exp: Experiment) -> bool:
+        return _higher(result, exp) or (result.best is None and _reached(judge, exp))
+
+    broke = [e for e in result.history if e.id in judge.broken and _scored(e.result) is not None]
+    out = [e for e in broke if won(e) and not {REJECTED, "over_budget"} & {*e.candidate.changes}]
+    return sorted(out, key=lambda e: _scored(e.result) or 0.0, reverse=True)
+
+
+def _reached(judge: Judge, exp: Experiment) -> bool:
+    """Whether the try finds what the user typed a number for and the base does not, whatever
+    else kept it from winning."""
+    from iterate.core.evals import REACHED
+
+    asked, broke = judge.missed_by_the_base(), judge.broken.get(exp.id)
+    if broke is None:
+        return REACHED in exp.candidate.changes
+    return bool(asked) and not any(verdict.bar in asked for verdict in broke)
+
+
+def _scored(result: ExperimentResult | None) -> float | None:
+    """The main score, the higher the better."""
+    if result is None or result.metrics is None:
+        return None
+    sign = -1.0 if result.metrics.direction == "minimize" else 1.0
+    return sign * result.metrics.primary_value
+
+
+def _higher(result: RunResult, exp: Experiment) -> bool:
+    """Whether the try scored higher than what the run kept."""
+    kept = _scored(result.best.result if result.best is not None else result.baseline)
+    here = _scored(exp.result)
+    return kept is not None and here is not None and here > kept
+
+
+def _would_win(result: RunResult, judge: Judge, exp: Experiment) -> bool:
+    """Whether the try would win without the bars it broke: it beats the base, or it still
+    finds what the user typed a number for and the base does not."""
+    base, here = _scored(result.baseline), _scored(exp.result)
+    if base is not None and here is not None and here > base:
+        return True
+    broke = [verdict.bar for verdict in judge.broken[exp.id]]
+    return any(bar not in broke for bar in judge.missed_by_the_base())
+
+
+def _why_not_the_highest(
+    result: RunResult, judge: Judge | None, beat: Sequence[Experiment], notebook: Path | None
+) -> list[str]:
+    """What kept ``beat``, the tries that scored higher than the winner and broke a bar, from
+    winning, where the highest one's code is, and what to type so that it can. With no winner,
+    why none was kept."""
+    from iterate.core.critic import REJECTED
+    from iterate.core.evals import REACHED
+
+    def its(exp: Experiment) -> str:
+        assert exp.result is not None
+        assert exp.result.metrics is not None
+        return f"{exp.result.metrics.primary_value:.4f}"
+
+    best, of, lines = result.best, result.baseline.metrics, []
+    higher, highest = "higher", "The highest"
+    if of is not None and of.direction == "minimize":
+        higher, highest = "better", "The best of them"
+    if best is not None and (reached := best.candidate.changes.get(REACHED)):
+        here, base = _scored(best.result), _scored(result.baseline)
+        if here is not None and base is not None and here <= base:
+            lines.append(f"It is kept because it {reached}.")
+    if judge is not None and beat:
+        top, many = beat[0], sum(_higher(result, exp) for exp in beat)
+        broke, bars = top.candidate.changes["failed_eval"], len(judge.broken[top.id])
+        head = "" if best is not None else "no try was kept. "
+        over = f"scored {higher}"
+        if best is None:
+            over = f"beat {judge.base} on {judge.evals.main}"
+        if many > 1:
+            said = f"{many} tries {over} and broke a bar. {highest}, try {top.iteration}"
+            said += f" ({its(top)}), {broke}."
+        elif many:
+            a_bar = "a bar" if bars == 1 else f"{bars} bars"
+            said = f"Try {top.iteration} {over} ({its(top)}) and broke {a_bar}: it {broke}."
+        else:
+            finds = judge.asked_for(judge.missed_by_the_base())
+            another = "another bar" if bars == 1 else f"{bars} other bars"
+            said = f"Try {top.iteration} finds {finds}, and broke {another}: it {broke}."
+        where = f" Its notebook: {notebook}." if notebook is not None else ""
+        drop = ""
+        if _would_win(result, judge, top):
+            drop = f" To let it win, at your next run type: {judge.to_drop(top.id)}"
+        lines.append(f"{head}{said}{where}{drop}")
+        return lines
+    if best is not None:
+        return lines
+
+    def leaks(exp: Experiment) -> bool:
+        return bool(exp.candidate.changes.get(REJECTED))
+
+    if above := [e for e in result.history if leaks(e) and _higher(result, e)]:
+        top = max(above, key=lambda e: _scored(e.result) or 0.0)
+        start = judge.base if judge is not None else "the baseline"
+        lines.append(
+            f"no try was kept. Try {top.iteration} scored {higher} than {start} ({its(top)}) and"
+            " the Critic found a leak in it."
+        )
+    if judge is None or not result.history or not (asked := judge.missed_by_the_base()):
+        return lines
+    finds = judge.asked_for(asked)
+    if found := [e for e in result.history if e not in above and _reached(judge, e)]:
+        # One that is only too dear is a real result, and a leak is none.
+        top = max(found, key=lambda e: (not leaks(e), _scored(e.result) or 0.0))
+        but = "it costs more to serve than your budget"
+        if leaks(top):
+            but = "the Critic found a leak in it"
+        head = "" if above else "no try was kept. "
+        lines.append(f"{head}Try {top.iteration} finds {finds}, but {but}.")
+    elif not above:
+        lines.append(f"no try was kept: none finds {finds}, and neither does {judge.base}.")
+    return lines
 
 
 def _over_budget_beat(result: RunResult) -> bool:

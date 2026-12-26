@@ -7,6 +7,7 @@ from __future__ import annotations
 import csv
 import itertools
 import json
+import logging
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -27,12 +28,14 @@ from iterate.core.scoring import (
     task_for_metric,
 )
 from iterate.core.setup import is_free_text
+from iterate.deliver import cases
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
     from pathlib import Path
 
     from iterate.adapters.data.tabular import TabularDataset
+    from iterate.core.evals import Judge
     from iterate.core.orchestrator import RunResult
     from iterate.schemas.experiment import ExperimentResult
 
@@ -89,6 +92,12 @@ class Board:
     label: str | None = None
     # Whether a label is a number or true/false, which says little alone.
     bare: bool = False
+    # The scores a try must not lose, which stand beside the main one.
+    important: tuple[str, ...] = ()
+    # Why each try that broke a bar was thrown out, by iter.
+    thrown: dict[str, str] = field(default_factory=dict)
+    # How every try did on the groups the run watches.
+    cases: cases.Cases | None = None
 
     @property
     def best(self) -> Row | None:
@@ -165,7 +174,7 @@ def build(
             if labelled:
                 board.label = board.label or split_name(full_name("f1", dataset.test_target))[1]
             else:
-                board.no_labels = "almost every row has an answer of its own, so no label is scored"
+                board.no_labels = f"{board.target} reads as free text, so no label is scored"
     runs: list[tuple[str, str, str, ExperimentResult | None]] = [
         ("base", "baseline", "", result.baseline)
     ]
@@ -181,6 +190,24 @@ def build(
         if labelled and dataset is not None:
             _score_labels(row, scored, dataset, prompt=prompt)
     return board
+
+
+def add_evals(board: Board, result: RunResult, judge: Judge) -> None:
+    """How the run judged its tries: the scores with a bar, why a try was thrown out, and
+    every try on the groups."""
+    for bar in judge.evals.bars:
+        if bar.label and not bar.group:
+            name = f"recall of {bar.label}"
+            board.important += (name,)
+            for row in board.rows:
+                if bar.label in row.by_label:
+                    row.values.setdefault(name, row.by_label[bar.label]["recall"])
+    board.thrown = {
+        str(exp.iteration): "; ".join(verdict.why for verdict in judge.broken[exp.id])
+        for exp in result.history
+        if exp.id in judge.broken
+    }
+    board.cases = cases.build(result, judge)
 
 
 def _score_labels(
@@ -260,7 +287,8 @@ def _head(metric: str, short: Mapping[str, str]) -> str:
     """A score's name over two or three short lines."""
     name, label = split_name(metric)
     if len(name) > 9:
-        name = "\n".join(name.rsplit("_", 1))
+        # One break leaves a name of 21 letters too wide beside the tries at 40 columns.
+        name = "\n".join(name.rsplit("_", 1 if len(name) < 21 else 2))
     return name if label is None else f"{name}\nof {short[label]}"
 
 
@@ -270,7 +298,7 @@ def _cut(text: str, most: int) -> str:
     return text if cell_len(text) <= most else set_cell_size(text, most - 1).rstrip() + "…"
 
 
-def _apart(labels: Iterable[str], most: int, every: Iterable[str]) -> dict[str, str]:
+def apart(labels: Iterable[str], most: int, every: Iterable[str]) -> dict[str, str]:
     """Each label in this many columns, as a name no other label here can be read as, nor
     one of ``every``, the labels a table has no room for, that differs only in its spaces."""
     listed = list(labels)
@@ -326,13 +354,16 @@ def measured(board: Board) -> tuple[list[str], list[str]]:
     return sorted(names, key=place), sorted(set(base) - names - {board.metric}, key=place)
 
 
-def _columns(board: Board, *, large: bool = False) -> list[list[_Column]]:
+def _columns(board: Board, width: int, *, large: bool = False) -> list[list[_Column]]:
     """The score columns in the units they move in: precision and recall of one label are
-    read together, so they stay together. ``large``: the main score and its change as
-    3.4618e+17, for a screen with no room for the whole number beside the names."""
-    names = [board.metric, *measured(board)[0]]
+    read together, so they stay together where there is room. ``large``: the main score and
+    its change as 3.4618e+17, for a screen with no room for the whole number beside the
+    names. The others are written so where they have no room in a table of their own."""
+    others = measured(board)[0]
+    held = [name for name in board.important if name in others]
+    names = [board.metric, *held, *(name for name in others if name not in held)]
     picked = [label for _, label in map(split_name, names) if label is not None]
-    short = _apart(picked, 14, board.labels())
+    short = apart(picked, 14, board.labels())
     base = board.rows[0].values.get(board.metric)
     main = [r.values.get(board.metric) for r in board.rows]
     scores = [number(v) for v in main]
@@ -344,12 +375,17 @@ def _columns(board: Board, *, large: bool = False) -> list[list[_Column]]:
         [_Column("main", _head(board.metric, short), [score or "FAILED" for score in scores])],
         [_Column("", "vs base", ["", *changes])],
     ]
+    # What stands beside "iter" in a table of its own.
+    alone = width - len("iter")
     pairs: dict[str, list[_Column]] = {}
     for i, name in enumerate(names[1:]):
-        cells = [number(r.values.get(name)) for r in board.rows]
-        column = _Column("" if i else "measured", _head(name, short), cells)
+        values = [r.values.get(name) for r in board.rows]
+        role = "important" if held and i == 0 else "measured" if i == len(held) else ""
+        column = _Column(role, _head(name, short), [number(v) for v in values])
+        if column.size > alone:
+            column = column._replace(cells=["" if v is None else f"{v:.4e}" for v in values])
         own = name.replace("recall", "precision", 1) if name.startswith("recall") else ""
-        if own in pairs:
+        if own in pairs and _size([pairs[own], [column]]) <= alone:
             pairs[own].append(column)
         else:
             units.append([column])
@@ -377,14 +413,14 @@ def tables(board: Board, width: int) -> list[Table]:
         fewest,
         *(cell_len(r.tried) + (cell_len(r.mark) + 4 if r.mark else 0) for r in board.rows),
     )
-    units, out = _columns(board), list[Table]()
+    units, out = _columns(board, width), list[Table]()
     # The main score and its change stand beside the names at any width. The names start at
     # 24 letters, or at what those two leave, and take the room the other scores do not.
     beside = _size(units[:2])
     if width - 6 - beside < fewest:
-        units = min(units, _columns(board, large=True), key=lambda some: _size(some[:2]))
+        units = min(units, _columns(board, width, large=True), key=lambda some: _size(some[:2]))
         beside = _size(units[:2])
-    tried = max(fewest, min(longest, 24, width - 8 - beside))
+    tried = max(len("tried"), min(longest, 24, width - 6 - beside))
     while units:
         first = not out
         left = width - 6 - (tried + 2 if first else 0)
@@ -436,7 +472,6 @@ def by_label(board: Board, width: int) -> tuple[Table, str] | None:
     best = board.best if board.best is not None and board.best.by_label else None
     last = board.labels(best)
     shown = shown_labels(last)
-    short = _apart(shown, 28, last)
     few = {name for name in shown if last[name].get("too_few")}
 
     def f1(row: Row, name: str) -> float | None:
@@ -447,8 +482,10 @@ def by_label(board: Board, width: int) -> tuple[Table, str] | None:
     always = {base.iter, best.iter if best is not None else base.iter}
     counts = {name: f"{last[name]['records']:,}" for name in shown}
     change = best is not None or bool(few)
-    room = width - max(5, *map(cell_len, short.values())) - 2 - max(7, *map(len, counts.values()))
+    room = width - 2 - max(7, *map(len, counts.values()))
     room -= sum(size[name] for name in always) + (2 + len("vs base") if change else 0)
+    short = apart(shown, max(5, min(28, room)), last)
+    room -= max(5, *map(cell_len, short.values()))
     keep, out = [], []
     for row in scored:
         if row.iter not in always:
@@ -500,6 +537,7 @@ def render(board: Board, width: int) -> list[Any]:
         for table in tables(board, width):
             out += ["", table]
         out.append("")
+    out += [Text(f"{name} thrown out: {why}", "dim") for name, why in board.thrown.items()]
     missing = measured(board)[1]
     if missing:
         why = ": no try wrote probabilities" if all(map(requires_proba, missing)) else ""
@@ -515,9 +553,21 @@ def render(board: Board, width: int) -> list[Any]:
         out += [""] if out[-1] != "" else []
         out += [Text("f1 by label, weakest first", "bold"), "", table, ""]
         out += [Text(note, "dim")] if note else []
+    if board.cases is not None:
+        out += [""] if out[-1] != "" else []
+        try:
+            out += [*cases.render(board.cases, width), ""]
+        except Exception as exc:
+            logging.getLogger(__name__).debug("leaderboard: no table of groups", exc_info=True)
+            out += [Text(f"the table of the groups could not be shown: {exc}", "dim"), ""]
     if board.files:
-        where = f"every score of every try: {board.files[0]}"
-        if beside := " and ".join(file.name for file in board.files[1:]):
+        what = {
+            SCORES_CSV: "every score of every try",
+            cases.GROUPS_CSV: "how each try did on the groups",
+        }.get(board.files[0].name, "how every try was judged")
+        where = f"{what}: {board.files[0]}"
+        if names := [file.name for file in board.files[1:]]:
+            beside = " and ".join(filter(None, [", ".join(names[:-1]), names[-1]]))
             where += f"\nbeside it: {beside}"
         out.append(Text(where, "dim", no_wrap=True, overflow="ignore"))
     return out
@@ -534,7 +584,10 @@ def write(board: Board, folder: Path) -> list[Path]:
     labels: list[list[Any]] = [["iter", "label", *_LABEL_COLUMNS, "too_few"]]
     for row in rows:
         values = [row.values.get(name) for name in metrics]
-        scores.append([row.iter, row.tried, row.mark, row.records, *values, row.error])
+        # Not in ``error``: a try that was thrown out has run and has its scores.
+        why = board.thrown.get(row.iter)
+        mark = row.mark.replace("thrown out", f"thrown out: {why}") if why else row.mark
+        scores.append([row.iter, row.tried, mark, row.records, *values, row.error])
         for name, entry in row.by_label.items():
             few = "yes" if entry.get("too_few") else ""
             labels.append([row.iter, name, *(entry[k] for k in _LABEL_COLUMNS), few])

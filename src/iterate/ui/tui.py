@@ -366,6 +366,8 @@ class IterateTUI(App[Any]):
                     )
                 else:
                     best = "  ← best so far" if payload.get("is_best") else ""
+                    if payload.get("thrown_out"):
+                        best = "  thrown out"
                     score = payload.get("score")
                     said = "?"
                     if score is not None:

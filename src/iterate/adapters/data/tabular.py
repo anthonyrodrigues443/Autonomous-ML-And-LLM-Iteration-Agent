@@ -15,10 +15,12 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
 from sklearn.model_selection import train_test_split
 
@@ -107,6 +109,24 @@ def mostly_unique(target: pd.Series) -> bool:
     return bool(values.nunique() / max(1, len(values)) > _MOSTLY_UNIQUE)
 
 
+def _has_fractions(numbers: pd.Series) -> bool:
+    return bool((numbers.dropna().astype(float) % 1 != 0).any())
+
+
+def why_not_labels(train: pd.Series, holdout: pd.Series) -> str:
+    """Why no try on a table can be scored by label on these numbers, or "" where one can:
+    scikit-learn takes no number with a fractional part for a label, and a try may answer
+    labels of the training rows only. A few words among the numbers make them text."""
+    name = repr(str(train.name))
+    if all(pd.api.types.is_numeric_dtype(side) for side in (train, holdout)):
+        for side, whose in ((train, name), (holdout, f"the holdout's {name}")):
+            if _has_fractions(side):
+                return f"{whose} has {describe_target(side)}"
+    elif (no_numbers(train) + no_numbers(holdout)) * 2 >= len(train) + len(holdout):
+        return ""
+    return "" if holdout.isin(train).any() else f"no training row has a {name} the holdout has"
+
+
 def describe_target(target: pd.Series) -> str:
     """Why the task was read the way it was, for the line printed before a run."""
     values = target.dropna()
@@ -122,6 +142,30 @@ def describe_target(target: pd.Series) -> str:
 
 class LabelsAsError(ValueError):
     """--labels-as names a reading these labels cannot take; the message says why."""
+
+
+class OwnAnswersError(ValueError):
+    """More than half as many different answers as rows, so some stand on one row and no split
+    has each on both sides. What helps goes by the kind of run, which the loader is not told."""
+
+    def __init__(self, target: pd.Series) -> None:
+        given = target.count()
+        rows = f"{len(target):,} rows"
+        if given < len(target):
+            rows = f"the {given:,} of its {rows} that have one"
+        super().__init__(
+            f"{str(target.name)!r} has {target.nunique():,} different answers in {rows}, too many "
+            "for a split to have each on both sides"
+        )
+        self.numbers = pd.api.types.is_numeric_dtype(target)
+        # The rows to correct in a column of numbers, which a few words turn into one of text.
+        of_numbers = no_numbers(target) * 2 < given
+        words = no_numbers(target, learned=True)
+        self.without = words + len(target) - given if of_numbers else 0
+        # A label on this many rows can be learned once the rows are split by hand.
+        self.repeats = int(target.value_counts().iloc[0]) >= 10 and not (
+            self.numbers and _has_fractions(target)
+        )
 
 
 def task_for_labels(target: pd.Series, labels_as: str) -> str:
@@ -202,12 +246,11 @@ def split_frame(
         _refuse_mixed(target_col)
 
     stratify_on = target_col if (stratify and resolved == "classification") else None
+    # scikit-learn refuses both too: its message lists every answer, or says "contains NaN".
     if stratify_on is not None and mostly_unique(target_col):
-        # scikit-learn refuses it too, and its message lists every one of the answers.
-        raise ValueError(
-            f"almost every row of {target!r} has an answer of its own, so no split has the same "
-            "ones on both sides; split the rows yourself and pass --train and --holdout"
-        )
+        raise OwnAnswersError(target_col)
+    if stratify_on is not None and (empty := int(target_col.isna().sum())):
+        raise ValueError(f"{no_answer(target, empty, len(target_col))}; {_READS_AS_EMPTY}")
     train_feat, test_feat, train_tgt, test_tgt = train_test_split(
         feature_frame,
         target_col,
@@ -231,6 +274,18 @@ def split_frame(
     )
 
 
+_READS_AS_EMPTY = (
+    "a label written None, NA, N/A or null reads as empty too, so write it as another word"
+)
+
+
+def no_answer(target: str, empty: int, rows: int) -> str:
+    return (
+        f"{target!r} is empty in {empty:,} of the {rows:,} rows, and no model can learn from such a "
+        "row or be scored on it; take them out and start again"
+    )
+
+
 def _refuse_mixed(labels: pd.Series) -> None:
     """pandas reads a big file in pieces, and one stray word leaves numbers in one piece
     and text in the next. Such labels cannot be sorted, or matched to an answer."""
@@ -240,7 +295,7 @@ def _refuse_mixed(labels: pd.Series) -> None:
         number = next(v for v in values if not isinstance(v, str))
         # The word itself, and not a number that was read as text beside it.
         word = next((v for v in texts if _number(v) is None), texts[0])
-        # Where almost every row has a label of its own, one is a holdout answer.
+        # Where most rows have a label of their own, one is a holdout answer.
         such = "" if mostly_unique(labels) else f", such as {number} and {word!r}"
         raise ValueError(
             f"some labels of {str(labels.name)!r} are numbers and some are text{such}; "
@@ -257,10 +312,29 @@ def _number(label: Any) -> float | None:
         return None
 
 
+def no_numbers(answers: pd.Series, *, learned: bool = False) -> int:
+    """How many of these no score of numbers can read, empty cells aside: words and infinity.
+    ``learned``: a model learns from them, so what pandas keeps as text counts too, such as
+    1_000 or a number beside the space a web page leaves."""
+    rows = answers.value_counts()
+    if learned:
+        read = pd.to_numeric(rows.index.astype(str), errors="coerce")
+        return int(rows[~np.isfinite(read)].sum())
+
+    def reads(one: Any) -> bool:
+        try:
+            return math.isfinite(float(one))
+        except (ValueError, OverflowError):
+            return False
+
+    return sum(int(n) for one, n in rows.items() if not reads(one))
+
+
 def _in_one_type(train: pd.Series, holdout: pd.Series) -> tuple[pd.Series, pd.Series]:
     """Both sides' labels in one type. Two files can write one label as 1 and 1.0, as 1
     and True, or as 1.0 and "1" where only one of them also holds a word, and a name or a
-    count reads the text. The training rows' way of writing it is kept."""
+    count reads the text. The training rows' way of writing it is kept where the holdout's
+    labels can be written so too."""
     numeric = [pd.api.types.is_numeric_dtype(side) for side in (train, holdout)]
     if train.dtype == holdout.dtype or not any(numeric):
         return train, holdout
@@ -270,7 +344,11 @@ def _in_one_type(train: pd.Series, holdout: pd.Series) -> tuple[pd.Series, pd.Se
         as_train = {v: written.get(_number(v), str(v)) for v in holdout.unique()}
         return train.astype(str), holdout.map(as_train)
     cast = holdout.astype(train.dtype)
-    return train, cast if bool((cast == holdout).all()) else holdout
+    if bool((cast == holdout).all()):
+        return train, cast
+    # True is 1 beside a 2, and 4 is 4.0 beside 4.5.
+    cast = train.astype(holdout.dtype)
+    return cast if bool((cast == train).all()) else train, holdout
 
 
 def dataset_from_frames(
@@ -297,9 +375,11 @@ def dataset_from_frames(
             )
         if frame.empty:
             raise ValueError(f"the {name} file has no rows")
-        if frame[target].isna().any():
+        if empty := int(frame[target].isna().sum()):
+            words = "" if pd.api.types.is_numeric_dtype(frame[target]) else f"; {_READS_AS_EMPTY}"
             raise ValueError(
-                f"the {name} file has {int(frame[target].isna().sum())} empty {target!r} value(s)"
+                f"the {name} file has {empty} empty {target!r} value(s); take them out and start "
+                f"again{words}"
             )
     features = [col for col in train.columns if col != target]
     missing = sorted(set(features) - set(holdout.columns))
@@ -315,9 +395,13 @@ def dataset_from_frames(
     holdout = holdout.sample(frac=1, random_state=seed)
 
     resolved = _resolve_task(train[target], task, labels_as)
-    if labels_as is not None:
-        task_for_labels(holdout[target], labels_as)
     train_target, test_target = train[target], holdout[target]
+    in_text = not pd.api.types.is_numeric_dtype(test_target)
+    if resolved == "regression" and in_text and not no_numbers(test_target):
+        # No model learns from it, so 1_000 is scored as the number it is.
+        test_target = test_target.map(float)
+    if labels_as is not None:
+        task_for_labels(test_target, labels_as)
     if resolved == "classification":
         for side in (train_target, test_target):
             _refuse_mixed(side)
@@ -416,13 +500,17 @@ __all__ = [
     "DEFAULT_TEST_SIZE",
     "LABELS_AS",
     "LabelsAsError",
+    "OwnAnswersError",
     "TabularDataset",
     "dataset_from_frames",
     "describe_target",
     "load_csv",
     "load_split",
+    "no_answer",
+    "no_numbers",
     "split_frame",
     "task_for_labels",
     "train_fingerprint",
+    "why_not_labels",
     "with_smaller_holdout",
 ]

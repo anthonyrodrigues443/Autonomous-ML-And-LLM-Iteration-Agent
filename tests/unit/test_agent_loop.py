@@ -2,18 +2,38 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import contextlib
+import functools
+import io
+import logging
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import pytest
+import yaml
+from rich.console import Console
 
+from iterate import cli
+from iterate.core import codegen
 from iterate.core.agent_loop import _winning_code, run_supervised
 from iterate.core.coder import Cell, CodingResult
-from iterate.core.memory import InMemoryMemory
+from iterate.core.critic import Verdict
+from iterate.core.evals import Bar, Evals, Judge, Look
+from iterate.core.memory import InMemoryMemory, SqliteMemory
+from iterate.core.prompting import Prompt
 from iterate.core.supervisor import SupervisorDecision
-from iterate.core.terminator import MaxIterations
+from iterate.core.terminator import Composite, MaxIterations, Patience
+from iterate.deliver import prompt_record
 from iterate.schemas.experiment import Candidate, Experiment, ExperimentResult, Metrics
+from tests.unit import evals_fixtures as fx
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+    from pathlib import Path
+
+    from iterate.adapters.data.tabular import TabularDataset
+    from iterate.core.memory import Memory
     from iterate.core.orchestrator import RunResult
 
 pytestmark = pytest.mark.unit
@@ -1957,3 +1977,407 @@ def test_a_refused_raise_is_not_counted_as_a_move() -> None:
     assert top_up.read("tuning $5") == "no"
     assert top_up.moves == 0
     assert top_up.read("budget $5") is None
+
+
+# ─── a try that breaks a bar is recorded and never wins (v0.8 Day 2) ─────────
+
+
+@functools.cache
+def _yes_no() -> TabularDataset:
+    """A holdout of 100 rows with y = yes and 300 with y = no."""
+    return fx.sides(["yes"] * 30 + ["no"] * 90, ["yes"] * 100 + ["no"] * 300)
+
+
+def _finds(yes: int, wrong: int) -> ExperimentResult:
+    """A scored try that finds ``yes`` of the 100 and says yes to ``wrong`` of the 300. Its f1
+    is 2 * yes / (100 + yes + wrong)."""
+    truth = _yes_no().test_target.astype(str)
+    nth = truth.groupby(truth.to_numpy()).cumcount()
+    answers = np.where(nth < truth.map({"yes": yes, "no": wrong}), "yes", "no")
+    result = fx.tried(_yes_no(), list(answers), "f1 of yes").result
+    assert result is not None
+    return result
+
+
+def _one_bar(at_least: float | None = None) -> Judge:
+    """A bar on y = yes: code's own, or with the number a user typed."""
+    bar = Bar("yes") if at_least is None else Bar("yes", floor=at_least, by="you")
+    return Judge(Evals("f1 of yes", (bar,)), Look(_yes_no()))
+
+
+def _f1s(history: list[Experiment]) -> list[float]:
+    results = [exp.result for exp in history]
+    return [result.metrics.primary_value for result in results if result and result.metrics]
+
+
+class _KeptTarget(_FakeTarget):
+    """Its base finds 60 of the 100 and says yes to 60 of the 300: an f1 of 0.5455."""
+
+    def baseline(self) -> ExperimentResult:
+        return _finds(60, 60)
+
+
+class _CarryingCoder(_FakeCoder):
+    """Keeps the score of the try it was handed to start from."""
+
+    started_from: float | None = None
+
+    def run(self, *, starting_score: float | None = None, **given: Any) -> CodingResult:
+        self.started_from = starting_score
+        return super().run(**given)
+
+
+def _judged_loop(
+    judge: Judge | None,
+    *tries: tuple[int, int],
+    supervisor: Callable[[list[SupervisorDecision]], Any] = _FakeSupervisor,
+    **given: Any,
+) -> tuple[RunResult, Any, list[_CarryingCoder]]:
+    """A run whose tries find these numbers of rows, each held to the judge's bars."""
+    coders = [_CarryingCoder(_finds(*found)) for found in tries]
+    sessions = iter(coders)
+    planner = supervisor(
+        [SupervisorDecision(False, f"try {n}", "next: a try") for n in range(1, len(tries) + 1)]
+    )
+    parts: dict[str, Any] = {
+        "terminator": MaxIterations(len(tries)),
+        "memory": InMemoryMemory(),
+    }
+    result = run_supervised(
+        target=_KeptTarget(),
+        dataset=object(),  # type: ignore[arg-type]
+        supervisor=planner,
+        make_coder=lambda: next(sessions),  # type: ignore[arg-type,return-value]
+        data_summary="d",
+        judge=judge,
+        **(parts | given),
+    )
+    return result, planner, coders
+
+
+@pytest.mark.parametrize("before", [[(60, 40)], []], ids=["after a best", "with no best"])
+def test_a_try_that_breaks_a_bar_is_never_the_best(
+    before: list[tuple[int, int]], tmp_path: Path
+) -> None:
+    """The last two tries lose 15 and 10 of the 60 the base finds and score highest."""
+    with contextlib.closing(SqliteMemory(tmp_path / "memory.db")) as memory:
+        result, supervisor, coders = _judged_loop(
+            _one_bar(),
+            *before,
+            (45, 0),
+            (50, 0),
+            memory=memory,
+            terminator=Composite(MaxIterations(9), Patience(2)),
+        )
+        recorded = memory.history("tabular-model", result.run_id)
+
+    best = result.history[0] if before else None
+    assert result.best is best
+    # Neither counts as a gain, and the next brief and session start from the try that was kept.
+    assert result.stopped_because == "patience"
+    assert supervisor.seen_carried[-1] is best
+    assert coders[-1].started_from == (0.6 if before else None)
+    assert _f1s(recorded)[-2:] == pytest.approx([90 / 145, 100 / 150])
+    broke = "finds clearly fewer with y = yes than the base"
+    marks = [exp.candidate.changes.get("failed_eval") for exp in recorded]
+    assert marks == [None] * len(before) + [broke, broke]
+
+
+def test_the_next_best_that_passes_wins() -> None:
+    """The first try scores 0.6207 and is thrown out, so 0.6 has only the base to beat."""
+    result, supervisor, _ = _judged_loop(_one_bar(), (45, 0), (60, 40), (60, 50))
+
+    _, passed, _ = result.history
+    assert _f1s(result.history) == pytest.approx([90 / 145, 120 / 200, 120 / 210])
+    assert result.best is passed
+    assert supervisor.seen_carried == [None, None, passed]
+
+
+def test_a_try_that_reaches_your_number_wins() -> None:
+    """At least 70 of 100 were asked for and the base finds 60. The highest score finds 69."""
+    result, supervisor, _ = _judged_loop(
+        _one_bar(at_least=0.7), (60, 20), (75, 150), (69, 0), (75, 120), (75, 150)
+    )
+
+    _, first, highest, second, _ = result.history
+    assert _f1s(result.history) == pytest.approx(
+        [120 / 180, 150 / 325, 138 / 169, 150 / 295, 150 / 325]
+    )
+    # Both that reach it score under the base's 0.5455.
+    assert supervisor.seen_carried == [None, None, first, first, second]
+    assert result.best is second
+    assert highest.candidate.changes["failed_eval"] == "finds under 70 of 100 with y = yes"
+
+
+@pytest.mark.parametrize("no", ["the Critic", "the serving budget"])
+def test_a_try_that_reaches_your_number_still_has_to_pass_the_rest(no: str) -> None:
+    leak = SimpleNamespace(review=lambda *_, **__: Verdict(leak=True, reason="it read the holdout"))
+    _, price = _linear_wall(None)
+    given = {"critic": leak} if no == "the Critic" else {"wall": _linear_wall(price - 1)[0]}
+
+    result, *_ = _judged_loop(_one_bar(at_least=0.7), (75, 150), **given)
+
+    assert "reached_eval" in result.history[0].candidate.changes
+    assert result.best is None
+
+
+# Where a step can fail, the try that then wins, and what the run says. The first of the two
+# tries scores highest and breaks the bar, so it wins wherever the failure leaves no bar.
+_FAILS = [
+    pytest.param(
+        "iterate.core.evals.look_at",
+        1,
+        [
+            "the evals could not be worked out (RuntimeError: boom), so only the main score "
+            "decides in this run"
+        ],
+        id="the look",
+    ),
+    pytest.param(
+        "iterate.core.evals.Judge.start",
+        1,
+        ["evals: no bar holds a try in this run (RuntimeError: boom)"],
+        id="the start of the judge",
+    ),
+    pytest.param(
+        "iterate.core.memory.SqliteMemory.keep_evals",
+        2,
+        ["evals: they are not kept for your next run (RuntimeError: boom)"],
+        id="keeping them",
+    ),
+    pytest.param(
+        "iterate.core.evals.Judge.stamp",
+        1,
+        [f"evals: iteration {n} is held to no bar (RuntimeError: boom)" for n in (1, 2)],
+        id="the stamp",
+    ),
+    pytest.param(
+        "iterate.core.evals.Judge.who_paid",
+        2,
+        ["evals: what iteration 2 gives up is not known (RuntimeError: boom)"],
+        id="who paid",
+    ),
+    pytest.param(
+        "iterate.deliver.cases.build",
+        2,
+        ["how each try did on the groups could not be worked out: boom"],
+        id="the table",
+    ),
+]
+
+
+def _from_the_look_to_the_files(
+    loop: Callable[[Judge | None, Memory], RunResult],
+    breaks: str,
+    folder: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> tuple[RunResult, list[str]]:
+    """A run as the command drives it, with the step ``breaks`` failing: its result, and what
+    the screen and the log say of the failure."""
+
+    def boom(*_: object, **__: object) -> None:
+        raise RuntimeError("boom")
+
+    out = io.StringIO()
+    monkeypatch.setattr(cli, "console", Console(file=out, width=200))
+    monkeypatch.setattr("iterate.core.evals.look_at", Look)
+    monkeypatch.setattr(breaks, boom)
+    dataset, metric = _yes_no(), "f1 of yes"
+    with (
+        caplog.at_level(logging.INFO, logger="iterate.core.evals"),
+        contextlib.closing(SqliteMemory(folder / "memory.db")) as memory,
+    ):
+        judge = cli._settle_evals(dataset, metric=metric, average=None, yes=True, memory=None)
+        result = loop(judge, memory)
+        cli._leaderboard(result, dataset, metric, folder, prompt=False, judge=judge)
+    said = [*out.getvalue().splitlines(), *(record.getMessage() for record in caplog.records)]
+    return result, [line for line in said if "boom" in line]
+
+
+@pytest.mark.parametrize(("breaks", "won", "lines"), _FAILS)
+def test_a_judge_that_fails_stops_nothing(
+    breaks: str,
+    won: int,
+    lines: list[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    result, said = _from_the_look_to_the_files(
+        lambda judge, memory: _judged_loop(judge, (45, 0), (60, 40), memory=memory)[0],
+        breaks,
+        tmp_path,
+        monkeypatch,
+        caplog,
+    )
+
+    assert said == lines
+    assert result.stopped_because == "max_iterations"
+    assert result.best is result.history[won - 1]
+    assert (tmp_path / "leaderboard.csv").exists()
+
+
+# Tries whose first three are each a new best, over a base of (60, 60), and what the log says.
+# The second gives up nothing beside the first, and the third nothing beside the base.
+_WHO_PAID = [(80, 100), (80, 40), (95, 62), (90, 90), (45, 0)]
+_WHO_PAID_SAID = [
+    "evals: Better than the base: 20 more of the 100 with y = yes.",
+    "evals: Worse than the base: 40 fewer of the 300 with y = no.",
+    "evals: Better than try 2: 15 more of the 100 with y = yes.",
+    "evals: Worse than try 2: 22 fewer of the 300 with y = no.",
+    "evals: iteration 5 is thrown out: it finds clearly fewer with y = yes than the base",
+]
+
+
+def test_who_paid_is_said_at_a_new_best(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.INFO, logger="iterate.core.evals"):
+        result, *_ = _judged_loop(_one_bar(), *_WHO_PAID)
+
+    assert result.best is result.history[2]
+    said = [record.getMessage() for record in caplog.records if record.name.endswith("evals")]
+    assert said == _WHO_PAID_SAID
+
+
+class _RoutingSupervisor(_GuidedSupervisor):
+    """Keeps every typed line it is asked to route."""
+
+    def __init__(self, decisions: list[SupervisorDecision]) -> None:
+        super().__init__(decisions)
+        self.routed: list[str] = []
+
+    def route_message(self, text: str, *, live_session: bool) -> str:
+        self.routed.append(text)
+        return "steer_now"
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "y = no must not get worse",
+        "group 4 must not get worse",
+        "find at least 70% of y = yes",
+        "drop all bars",
+        "main is f1_macro",
+        "start over",
+    ],
+)
+def test_a_bar_typed_while_the_run_goes_waits_for_the_next_pause(line: str) -> None:
+    from iterate.core.interactive import RunController
+
+    said: list[str] = []
+    ctrl = RunController(reply=said.append)
+    ctrl.submit_line(line)
+    ctrl.submit_line("prefer smaller models")
+    judge = _one_bar()
+
+    _, supervisor, _ = _judged_loop(judge, (60, 40), supervisor=_RoutingSupervisor, controller=ctrl)
+
+    assert said[-2:] == [
+        "This does not change how tries are judged. Type it at the pause of the next run.",
+        "folding into the next experiment's brief",
+    ]
+    assert supervisor.routed == ["prefer smaller models"]
+    assert supervisor.seen_guidance == ["prefer smaller models"]
+    assert judge.evals == _one_bar().evals
+
+
+def test_a_typed_line_the_judge_cannot_read_is_still_delivered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from iterate.core.interactive import RunController
+
+    def boom(*_: object) -> bool:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(Judge, "for_the_pause", boom)
+    ctrl = RunController()
+    ctrl.submit_line("prefer smaller models")
+
+    result, supervisor, _ = _judged_loop(
+        _one_bar(), (60, 40), supervisor=_GuidedSupervisor, controller=ctrl
+    )
+
+    assert supervisor.seen_guidance == ["prefer smaller models"]
+    assert result.best is result.history[0]
+
+
+def test_a_switch_that_breaks_a_bar_does_not_move_the_run() -> None:
+    """It scores highest on the holdout, and is asked no training row after it."""
+    from tests.unit.test_switch_loop import HOLDOUT, A, B, FakeHooks, _prompt_json, _switcher
+
+    def asked(yes: int, wrong: int) -> ExperimentResult:
+        result = _finds(yes, wrong)
+        result.artifacts[codegen.PROMPT_JSON] = _prompt_json(Prompt("tuned", "{input}"))
+        return result
+
+    class _Hooks(FakeHooks):
+        def holdout(self, *args: Any, **given: Any) -> ExperimentResult:
+            super().holdout(*args, **given)
+            return asked(45, 0)
+
+    hooks = _Hooks({B.name: 0.0})
+    switcher = _switcher(hooks)
+    result = run_supervised(
+        target=_KeptTarget(),
+        dataset=object(),  # type: ignore[arg-type]
+        supervisor=_FakeSupervisor([SupervisorDecision(False, "a", "b")]),  # type: ignore[arg-type]
+        make_coder=lambda: _FakeCoder(asked(60, 40)),  # type: ignore[arg-type,return-value]
+        terminator=MaxIterations(2),
+        memory=InMemoryMemory(),
+        data_summary="d",
+        switcher=switcher,
+        judge=_one_bar(),
+    )
+
+    session, switch = result.history
+    assert _f1s(result.history) == pytest.approx([0.6, 90 / 145])
+    assert result.best is session
+    row = switch.candidate.changes["switch"]
+    assert (row["outcome"], row["why"]) == (
+        "stayed",
+        "it finds clearly fewer with y = yes than the base",
+    )
+    assert hooks.asked == [("holdout", B.name, HOLDOUT)]
+    assert switcher.at == A
+
+
+def _versions(*found: tuple[int, int]) -> list[dict[str, Any]]:
+    """The versions in the prompts.yaml of a run whose prompts find these numbers of rows."""
+    history = _judged_loop(_one_bar(), *found)[0].history
+    for exp in history:
+        assert exp.result is not None
+        exp.result.artifacts[codegen.PROMPT_JSON] = '{"system": "s", "user_template": "{input}"}'
+    text = prompt_record.build(
+        task="Say yes or no.",
+        metric="f1 of yes",
+        direction="maximize",
+        model_under_test="gemma4:12b",
+        baseline_prompt=Prompt("Say yes or no.", "{input}"),
+        baseline_score=120 / 220,
+        history=history,
+    )
+    versions: list[dict[str, Any]] = yaml.safe_load(text)["versions"]
+    return versions
+
+
+def test_a_prompt_that_broke_a_bar_is_never_marked_best() -> None:
+    marks = [
+        (version["version"], version["best"], version.get("failed_eval"))
+        for version in _versions((60, 40), (45, 0))
+    ]
+
+    assert marks == [
+        ("v0", False, None),
+        ("v1", True, None),
+        ("v2", False, "finds clearly fewer with y = yes than the base"),
+    ]
+
+
+def test_a_version_that_broke_a_bar_is_known_again() -> None:
+    """Given back to a run without its user_template, it is a version of an earlier run and
+    not the user's own prompt, which would put its holdout score in front of the model."""
+    _, version = _versions((45, 0))
+    del version["user_template"]
+
+    assert cli._earlier_versions([version]) == [version]
