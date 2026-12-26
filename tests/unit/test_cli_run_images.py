@@ -494,7 +494,7 @@ def test_free_text_that_cannot_be_split_never_lists_its_answers(
     said = " ".join(_plain(result.output).replace("│", " ").split())
     assert (
         "the data could not be split as given: 'reply' has 40 different answers in 40 rows, too "
-        "many for a split to have each on both sides; split the rows yourself and pass --train "
+        "many for a split to have each on both sides; split those rows yourself and pass --train "
         "and --holdout" in said
     )
     assert "--allow-free-text" not in said
@@ -1017,7 +1017,9 @@ def test_an_image_run_host_never_loads_lightgbm(tmp_path: Path) -> None:
         from typer.testing import CliRunner
         from iterate.cli import app
         from tests.unit.image_fixtures import stub_image_run
-        stub_image_run(pytest.MonkeyPatch(), Path({str(tmp_path)!r}))
+        patch = pytest.MonkeyPatch()
+        stub_image_run(patch, Path({str(tmp_path)!r}))
+        patch.setattr("iterate.core.prices._start_refresh", lambda jobs: None)
         result = CliRunner().invoke(app, ["run", "--data", {str(csv)!r}, "--target", "label", "--plain"])
         assert result.exit_code == 0, result.output
         print("lightgbm" in sys.modules)

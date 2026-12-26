@@ -7,6 +7,7 @@ import dataclasses
 import functools
 import itertools
 import json
+import math
 import re
 import signal
 import sqlite3
@@ -740,7 +741,9 @@ def test_a_table_nothing_can_score_is_refused_as_on_day_1(
 
 _FOR_A_NUMBER = "for a number use --metric mae, rmse or r2"
 _NONE_SHARED = "no training row has a 'y' the holdout has"
-_BY_HAND = "split the rows yourself and pass --train and --holdout"
+_BY_HAND = "split those rows yourself and pass --train and --holdout"
+_FEWER = "pick a --target with fewer different answers"
+_FOR_LABELS_FEWER = f"{_FOR_A_NUMBER}; for labels {_FEWER}"
 _PRICES = [*range(900, 1060)], [*range(1060, 1100)]
 _YEARS = [*range(2000, 2015)] * 10, [*range(2015, 2020)] * 8
 _STARS = [1 + x % 5 for x in range(160)], [4.5, *(1 + x % 5 for x in range(39))]
@@ -835,17 +838,18 @@ def test_a_number_no_try_can_be_scored_on_as_a_label_is_refused_with_what_to_typ
 
 _AMOUNTS = [0] * 90 + [*range(500, 610)]
 _NAMES = [f"home {x}" for x in range(200)]
+_NAME_OR_NONE = ["none"] * 90 + _NAMES[:110]
 
 
 @pytest.mark.parametrize(
     ("y", "flags", "why", "instead", "ways_out"),
     [
-        ([*range(900, 1100)], ("--metric", "f1"), 200, _FOR_A_NUMBER, [("--metric", "mae")]),
+        ([*range(900, 1100)], ("--metric", "f1"), 200, _FOR_LABELS_FEWER, [("--metric", "mae")]),
         (
             [*range(900, 1100)],
             ("--labels-as", "classes"),
             200,
-            "for a number use --labels-as numbers",
+            f"for a number use --labels-as numbers; for labels {_FEWER}",
             [("--labels-as", "numbers")],
         ),
         (
@@ -862,8 +866,20 @@ _NAMES = [f"home {x}" for x in range(200)]
             f"{_FOR_A_NUMBER} and leave --labels-as out; for labels {_BY_HAND}",
             [("--metric", "r2"), None],
         ),
-        (_NAMES, (), 200, "pick a --target with fewer different answers", []),
-        (["none"] * 90 + _NAMES[:110], (), 111, _BY_HAND, [None]),
+        (_AMOUNTS, ("--metric", "log_loss"), 111, _FOR_LABELS_FEWER, [("--metric", "mae")]),
+        (
+            _AMOUNTS,
+            ("--spec", "--metric", "f1"),
+            111,
+            _FOR_LABELS_FEWER,
+            [("--spec", "--metric", "mae")],
+        ),
+        (_NAMES, (), 200, _FEWER, []),
+        (_NAME_OR_NONE, (), 111, _BY_HAND, [None]),
+        (_NAME_OR_NONE, ("--metric", "accuracy"), 111, _BY_HAND, [None]),
+        (_NAME_OR_NONE, ("--metric", "f1 of none"), 111, _FEWER, []),
+        (_NAME_OR_NONE, ("--metric", "roc_auc"), 111, _FEWER, []),
+        (_NAME_OR_NONE, ("--spec",), 111, _FEWER, []),
         (
             [1 + x % 9 / 2 for x in range(200)],
             ("--metric", "f1"),
@@ -873,8 +889,9 @@ _NAMES = [f"home {x}" for x in range(200)]
         ),
     ],
     ids=[
-        *("prices", "prices as classes", "an amount or 0", "both flags", "names"),
-        *("a name or none", "half stars"),
+        *("prices", "prices as classes", "an amount or 0", "both flags", "an amount's odds"),
+        *("an amount with --spec", "names", "a name or none", "and a metric", "and its label"),
+        *("and its odds", "and --spec", "half stars"),
     ],
 )
 def test_one_file_that_cannot_be_split_by_label_is_refused_with_each_way_out(
@@ -922,11 +939,12 @@ _PAID = [0] * 70 + [*range(500, 590)]
         (
             _PAID,
             [0] * 19 + [700] * 10 + [*range(710, 721)],
-            ("--metric", "f1 of 0"),
+            ("--metric", "accuracy"),
             f"21 of the 40 holdout rows have a 'y' no training row has, so no try can get them"
             f" right; {_FOR_A_NUMBER}",
         ),
-        (_PAID, [0] * 20 + [*range(700, 720)], ("--metric", "f1 of 0"), None),
+        (_PAID, [0] * 20 + [*range(700, 720)], ("--metric", "accuracy"), None),
+        (_PAID, [0] * 10 + [*range(700, 730)], ("--metric", "f1 of 0"), None),
         (
             _PAID,
             [0, *range(500, 510), *range(700, 729)],
@@ -944,7 +962,10 @@ _PAID = [0] * 70 + [*range(500, 590)]
         (_PAID, [*range(700, 740)], ("--metric", "mae"), None),
         (["a", "b"] * 80, ["a", "b", "c", "d", "e"] * 8, (), None),
     ],
-    ids=["an amount or 0", "half of them", "as classes", "no flag", "as a number", "words"],
+    ids=[
+        *("an amount or 0", "half of them", "one label", "as classes", "no flag"),
+        *("as a number", "words"),
+    ],
 )
 def test_a_table_is_told_how_many_numbers_no_try_can_get_right(
     tmp_path: Path,
@@ -954,8 +975,8 @@ def test_a_table_is_told_how_many_numbers_no_try_can_get_right(
     flags: tuple[str, ...],
     says: str | None,
 ) -> None:
-    """It starts all the same: how often an amount is 0 can be scored, and so can an id that
-    stands on two rows."""
+    """It starts all the same: an id that stands on two rows can be scored. The score of one
+    label can be perfect, so there nothing is said."""
     _terminal(monkeypatch)
     files = _files(tmp_path, *_counted(train, held))
     result = _run(tmp_path, monkeypatch, _Roles([]), *files, *flags, typed="no\n")
@@ -976,6 +997,10 @@ def test_words_for_a_prompt_run_are_split_by_hand_with_the_flag_that_scores_them
     assert _plain(refused.output).endswith(
         f"{_BY_HAND}, and --allow-free-text, as each answer has to match word for word"
     )
+    label = ("--metric", "f1 of home 3")
+    refused = _run(tmp_path, monkeypatch, _Models([]), "--data", "all.csv", *flags[:4], *label)
+    assert refused.exit_code == 2, refused.output
+    assert _plain(refused.output).endswith(f"for a split to have each on both sides; {_FEWER}")
 
     rows = table.index % 5
     files = _files(tmp_path, table[rows > 0], table[rows == 0])
@@ -1003,24 +1028,115 @@ def test_a_prompt_run_can_be_right_on_a_number_it_has_not_seen(
     assert "best: try 1 (accuracy=1.0000" in result.output
 
 
-@pytest.mark.parametrize("flags", [(), ("--metric", "rmse")], ids=str)
-def test_a_word_among_the_numbers_held_out_is_refused_before_the_question(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flags: tuple[str, ...]
+def test_infinity_among_the_stars_is_corrected_before_they_are_scored_as_numbers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    files = _files(tmp_path, *_counted([math.inf, *_STARS[0][1:]], _STARS[0][:40]))
+    result = _run(tmp_path, monkeypatch, _Roles([]), *files, "--metric", "accuracy")
+    assert result.exit_code == 2, result.output
+    assert _plain(result.output).endswith(
+        "--metric: accuracy scores labels, and 'y' has 6 distinct numbers with fractional values;"
+        " for a number correct the 1 row that holds none and use --metric mae, rmse or r2"
+    )
+
+
+_ASK = ["call us", *range(900, 1059)]
+_READ_IT = ("--task", "Read it", "--target-model", "fake", "--metric", "mae")
+
+
+@pytest.mark.parametrize(
+    ("train", "held", "flags", "rows"),
+    [
+        (_PRICES[0], ["call us", "1,200", *range(38)], (), 2),
+        (_PRICES[0], ["call us", "1,200", *range(38)], ("--metric", "rmse"), 2),
+        (_PRICES[0], ["call us", *range(39)], _READ_IT, 1),
+        (_PRICES[0], [math.inf, *range(39)], (), 1),
+        ([-math.inf, *range(900, 1059)], _PRICES[1], (), 1),
+        (_ASK, _PRICES[1], ("--metric", "mae"), 1),
+        (_ASK, _PRICES[1], _READ_IT, 1),
+        (_ASK, ["call us", *range(39)], ("--metric", "mae"), 2),
+        (["call us"] * 99 + [*range(61)], _PRICES[1], ("--metric", "mae"), 99),
+        (["call us"] * 100 + [*range(60)], _PRICES[1], ("--metric", "mae"), None),
+        ([10**23 + x for x in range(160)], _PRICES[1], ("--metric", "mae"), None),
+    ],
+    ids=[
+        *("held out", "held out from a score", "held out from a prompt", "infinity held out"),
+        *("infinity to learn from", "to learn from", "a prompt's examples", "on both sides"),
+        *("just under half", "half of the rows", "too long for a number"),
+    ],
+)
+def test_a_row_without_a_number_is_refused_before_the_question(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    train: list[Any],
+    held: list[Any],
+    flags: tuple[str, ...],
+    rows: int | None,
+) -> None:
+    """``rows``: how many hold none, or None where the column is one of text."""
     _terminal(monkeypatch)
     asked = _at_each_question(monkeypatch)
-    files = _files(tmp_path, *_counted(range(900, 1060), ["call us", "1,200", *range(38)]))
+    files = _files(tmp_path, *_counted(train, held))
     before = _everything(tmp_path)
     models = _Roles([_submits("a")])
 
     result = _run(tmp_path, monkeypatch, models, *files, *flags, typed="yes\n")
 
     assert result.exit_code == 2, result.output
-    assert _plain(result.output).endswith(
-        "Invalid value: 'y' is not a number in 2 of the 40 holdout rows, and no try can be scored"
-        " on such a row; correct them or take them out and start again"
-    )
+    why = f"--metric: mae scores numbers, and 'y' has {len(set(train))} text labels"
+    if rows is not None:
+        why = (
+            f"'y' is not a number in {rows} of the 200 rows, and no model can learn from such a row"
+            " or be scored on it; correct each or take it out, and start again"
+        )
+    assert _plain(result.output).endswith(f"Invalid value: {why}")
     assert (asked, _everything(tmp_path), models.tools) == ([], before, [])
+
+
+@pytest.mark.parametrize(
+    ("odd", "correct", "flags", "labels"),
+    [
+        (["ask"], "the 1 row that holds none", (), _FEWER),
+        (["ask", None, "inf"], "the 3 rows that hold none", ("--metric", "f1"), _FEWER),
+        ([None, None], "the 2 rows that hold none", ("--metric", "f1"), _FEWER),
+        (
+            ["ask"],
+            "the 1 row that holds none",
+            ("--task", "Read it", "--target-model", "fake"),
+            f"{_BY_HAND}, and --allow-free-text, as each answer has to match word for word",
+        ),
+    ],
+    ids=["a word", "of each kind", "empty cells", "a prompt"],
+)
+def test_a_row_without_a_price_in_one_file_is_what_to_correct(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    odd: list[str | None],
+    correct: str,
+    flags: tuple[str, ...],
+    labels: str,
+) -> None:
+    """One word, and pandas reads the whole column as text. It may be an answer held out, so it
+    is counted and not printed."""
+    _terminal(monkeypatch)
+    (table,) = _counted([*odd, *range(900, 1100 - len(odd))])
+    table.to_csv(tmp_path / "all.csv", index=False)
+    refused = _run(tmp_path, monkeypatch, _Roles([]), "--data", "all.csv", *flags, typed="yes\n")
+    assert refused.exit_code == 2, refused.output
+    given = table["y"].count()
+    rows = "200 rows" if given == 200 else f"the {given} of its 200 rows that have one"
+    assert _plain(refused.output).endswith(
+        f"'y' has {given} different answers in {rows}, too many for a split to have each on both"
+        f" sides; for a number correct {correct} and use --metric mae, rmse or r2; for labels"
+        f" {labels}"
+    )
+
+    table.iloc[: len(odd), 1] = 800
+    table.to_csv(tmp_path / "all.csv", index=False)
+    score = ("--metric", "mae")
+    result = _run(tmp_path, monkeypatch, _Roles([]), "--data", "all.csv", *score, typed="no\n")
+    assert result.exit_code == 1, result.output
+    assert len(_screens(result.output)) == 1
 
 
 @pytest.mark.parametrize("flags", [(), ("--metric", "rmse"), ("--spec",)], ids=str)
@@ -1048,6 +1164,32 @@ def test_a_table_with_a_number_missing_is_refused_before_the_question(
     assert (
         "Invalid value: 'y' is empty in 3 of the 200 rows, and no model can learn from such a row"
         " or be scored on it; take them out and start again" in _plain(result.output)
+    )
+    assert (asked, _everything(tmp_path), models.tools) == ([], before, [])
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [(), ("--metric", "f1 of 1"), ("--spec",), ("--task", "Say it", "--target-model", "fake")],
+    ids=["no flag", "a label", "--spec", "a prompt"],
+)
+@pytest.mark.parametrize("y", [[None, "0", "1"], [None, "0", "1", "2 or more"]], ids=str)
+def test_one_file_with_a_label_missing_is_refused_with_what_to_do(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, y: list[str | None], flags: tuple[str, ...]
+) -> None:
+    """It ended in scikit-learn's own words: "Input contains NaN"."""
+    _terminal(monkeypatch)
+    asked = _at_each_question(monkeypatch)
+    (table,) = _counted([y[x % len(y)] if x < 9 else y[1 + x % (len(y) - 1)] for x in range(200)])
+    table.to_csv(tmp_path / "all.csv", index=False)
+    before, models = _everything(tmp_path), _Roles([_submits("a")])
+
+    result = _run(tmp_path, monkeypatch, models, "--data", "all.csv", *flags, typed="yes\n")
+
+    assert result.exit_code == 2, result.output
+    assert _plain(result.output).endswith(
+        "Invalid value: the data could not be split as given: 'y' is empty in 3 of the 200 rows,"
+        " and no model can learn from such a row or be scored on it; take them out and start again"
     )
     assert (asked, _everything(tmp_path), models.tools) == ([], before, [])
 

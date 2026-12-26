@@ -1864,12 +1864,15 @@ def run(
         LabelsAsError,
         OwnAnswersError,
         describe_target,
+        no_answer,
         no_numbers,
         why_not_labels,
     )
+    from iterate.core.scoring import requires_proba
     from iterate.core.scoring import task_for_metric as _task_for_metric
 
     named_task = _task_for_metric(metric) if metric is not None else None
+    picked = metric is not None and " of " in metric
     try:
         if data is not None:
             dataset = load_csv(data, target=target, task=named_task, labels_as=labels_as)
@@ -1882,16 +1885,19 @@ def run(
     except LabelsAsError as exc:
         raise typer.BadParameter(str(exc)) from None
     except OwnAnswersError as exc:
-        by_hand = "split the rows yourself and pass --train and --holdout"
-        instead = by_hand if exc.repeats else "pick a --target with fewer different answers"
-        if task is not None:
-            instead = by_hand
-            if not exc.numbers and not allow_free_text:
-                instead += ", and --allow-free-text, as each answer has to match word for word"
-        elif exc.numbers:
-            instead = _for_a_number(metric, labels_as)
-            if exc.repeats:
-                instead += f"; for labels {by_hand}"
+        instead = "split those rows yourself and pass --train and --holdout"
+        # Such a split is refused too: free text has no label to pick, and on a table --spec
+        # takes one file, a probability needs each label on both sides, and an answer that
+        # stands on a few rows cannot be learned.
+        in_vain = picked and not exc.numbers
+        if task is None:
+            in_vain = in_vain or not (exc.repeats and code) or requires_proba(metric or "")
+        if in_vain:
+            instead = "pick a --target with fewer different answers"
+        elif task is not None and not exc.numbers and not allow_free_text:
+            instead += ", and --allow-free-text, as each answer has to match word for word"
+        if exc.without or (exc.numbers and task is None):
+            instead = f"{_for_a_number(metric, labels_as, exc.without)}; for labels {instead}"
         raise typer.BadParameter(
             f"the data could not be split as given: {exc}; {instead}"
         ) from None
@@ -1911,7 +1917,10 @@ def run(
         raise _refused(exc) from exc
     from iterate.core import setup as run_setup_mod
 
-    if named_task == "regression" and not is_numeric_dtype(dataset.train_target):
+    rows = dataset.n_train + dataset.n_test
+    words = no_numbers(dataset.train_target) + no_numbers(dataset.test_target)
+    in_text = not is_numeric_dtype(dataset.train_target)
+    if named_task == "regression" and in_text and not 0 < words * 2 < rows:
         raise typer.BadParameter(
             f"--metric: {metric} scores numbers, and {target!r} has "
             f"{describe_target(dataset.train_target)}"
@@ -1924,21 +1933,16 @@ def run(
             said = f"--metric: {metric} scores labels"
         elif labels_as is not None:
             said = "--labels-as: classes repeat from row to row"
-        raise typer.BadParameter(f"{said}, and {why}; {_for_a_number(metric, labels_as)}")
+        raise typer.BadParameter(f"{said}, and {why}; {_for_a_number(metric, labels_as, words)}")
     empty = int(dataset.train_target.isna().sum() + dataset.test_target.isna().sum())
     if a_table and empty:
+        raise typer.BadParameter(no_answer(target, empty, rows))
+    if words and dataset.task == "regression":
         raise typer.BadParameter(
-            f"{target!r} is empty in {empty:,} of the {dataset.n_train + dataset.n_test:,} rows, "
-            "and no model can learn from such a row or be scored on it; take them out and start "
-            "again"
-        )
-    if a_table and not as_labels and (words := no_numbers(dataset.test_target)):
-        raise typer.BadParameter(
-            f"{target!r} is not a number in {words:,} of the {dataset.n_test:,} holdout rows, and "
-            "no try can be scored on such a row; correct them or take them out and start again"
+            f"{target!r} is not a number in {words:,} of the {rows:,} rows, and no model can learn "
+            "from such a row or be scored on it; correct each or take it out, and start again"
         )
     free_text = run_setup_mod.is_free_text(dataset)
-    picked = metric is not None and " of " in metric
     try:
         run_setup_mod.check_average(average, dataset)
     except ValueError as exc:
@@ -1995,7 +1999,7 @@ def run(
             f"--metric {metric} reads the labels as {named_task}, where the link read them as "
             f"{linked_task}"
         )
-    if as_labels and is_numeric_dtype(dataset.test_target):
+    if as_labels and not picked and is_numeric_dtype(dataset.test_target):
         new = int((~dataset.test_target.isin(dataset.train_target)).sum())
         if new * 2 > dataset.n_test:
             console.print(
@@ -3861,12 +3865,16 @@ def _checked_labels_as(labels_as: str | None, metric: str | None) -> str | None:
     return labels_as
 
 
-def _for_a_number(metric: str | None, labels_as: str | None) -> str:
-    """What to type where a column of numbers was to be read as labels."""
-    if metric is None and labels_as is not None:
-        return "for a number use --labels-as numbers"
-    without = " and leave --labels-as out" if labels_as is not None else ""
-    return f"for a number use --metric mae, rmse or r2{without}"
+def _for_a_number(metric: str | None, labels_as: str | None, without: int = 0) -> str:
+    """What to do where a column of numbers was to be read as labels. ``without``: how many
+    of its rows hold none."""
+    use = "use --metric mae, rmse or r2"
+    if labels_as is not None:
+        use = "use --labels-as numbers" if metric is None else f"{use} and leave --labels-as out"
+    if without:
+        hold = "row that holds" if without == 1 else "rows that hold"
+        use = f"correct the {without:,} {hold} none and {use}"
+    return f"for a number {use}"
 
 
 def _refuse_for_images(*, compute: str, task: str | None, code: bool) -> None:
@@ -9368,11 +9376,11 @@ def _refuse_prompt_answers(dataset: Any, *, metric: str | None, allow_free_text:
         # matching rates three genuinely correct summaries at 0.0000, so without
         # this a summarisation dataset gets a confident, meaningless zero — worse
         # than an error, because it looks like an answer.
-        distinct = int(dataset.train_target.dropna().nunique())
+        answers = dataset.train_target
         raise typer.BadParameter(
-            f"the answer column has {distinct} distinct values and almost every row "
-            "differs, which reads as free text. A prompt run scores one answer "
-            "against a known set or a number; iterate has no metric for free-form "
+            f"the answer column has {answers.nunique():,} different answers in "
+            f"{len(answers):,} training rows, which reads as free text. A prompt run scores one "
+            "answer against a known set or a number; iterate has no metric for free-form "
             "text yet, and exact-string matching would score correct answers as "
             "wrong. Pass --allow-free-text to score on exact matches anyway."
         )

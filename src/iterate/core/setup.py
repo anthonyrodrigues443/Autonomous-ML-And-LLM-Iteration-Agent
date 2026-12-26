@@ -154,8 +154,8 @@ def _texts(target: pd.Series) -> set[str]:
 
 
 def is_free_text(dataset: TabularDataset) -> bool:
-    """Whether almost every row has an answer of its own. A label is then a holdout answer,
-    word for word, so no message, name or file may hold one."""
+    """Whether text has more than half as many different answers as rows. A label is then a
+    holdout answer, word for word, so no message, name or file may hold one."""
     from iterate.targets.prompt import target_kind
 
     return target_kind(dataset) == "free_text"
@@ -245,12 +245,7 @@ def check_labels(dataset: TabularDataset) -> None:
     if dataset.task != "classification":
         return
     _refuse_one_holdout_label(dataset)
-    seen = _texts(dataset.train_target)
-    if len(seen) == 1:
-        raise ValueError(
-            f"every training row is {_only(dataset, seen)}, so there is nothing to learn; the "
-            "training rows need another label too"
-        )
+    _refuse_one_training_label(dataset)
     _refuse_nothing_shared(dataset)
 
 
@@ -282,6 +277,15 @@ def _refuse_one_holdout_label(dataset: TabularDataset) -> None:
     raise ValueError(f"every holdout row is {_only(dataset, held)}, {so}")
 
 
+def _refuse_one_training_label(dataset: TabularDataset) -> None:
+    seen = _texts(dataset.train_target)
+    if len(seen) == 1:
+        raise ValueError(
+            f"every training row is {_only(dataset, seen)}, so there is nothing to learn; the "
+            "training rows need another label too"
+        )
+
+
 def check_label(
     metric: str | None,
     dataset: TabularDataset,
@@ -307,6 +311,8 @@ def check_label(
     seen = _texts(dataset.train_target)
     if table and (picked is None or picked in _texts(truth)):
         _refuse_one_holdout_label(dataset)
+    if table:
+        _refuse_one_training_label(dataset)
     if table and picked is None:
         _refuse_nothing_shared(dataset)
     label = split_name(full_name(metric, truth, average, free_text=is_free_text(dataset)))[1]

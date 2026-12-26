@@ -435,6 +435,31 @@ def test_a_table_whose_holdout_holds_one_label_is_refused(
 
 @pytest.mark.parametrize(
     "flags",
+    [
+        [],
+        ["--metric", "accuracy"],
+        ["--metric", "roc_auc"],
+        ["--metric", "f1 of no"],
+        ["--metric", "f1 of yes"],
+        ["--average", "macro"],
+    ],
+    ids=["nothing", "accuracy", "roc_auc", "the-label-it-has", "the-other", "macro"],
+)
+def test_a_table_with_one_label_to_learn_from_is_refused(
+    start: Callable[..., Any], flags: list[str]
+) -> None:
+    refused = start(["no"] * 18, ["no", "yes"] * 6, *flags)
+    assert refused.exit_code == 2, refused.output
+    assert (
+        "--metric: every training row is 'no', so there is nothing to learn; the training rows "
+        "need another label too" in _said(refused.output)
+    )
+    prompt = ["--task", "read it", "--metric", "accuracy"]
+    assert start(["no"] * 18, ["no", "yes"] * 6, *prompt).exit_code == _STARTED
+
+
+@pytest.mark.parametrize(
+    "flags",
     [[], ["--metric", "accuracy"], ["--metric", "f1 of maybe"]],
     ids=["f1", "accuracy", "picked"],
 )
@@ -496,6 +521,7 @@ def test_true_and_false_are_the_labels_1_and_0(start: Callable[..., Any]) -> Non
     """They are to every score, where the texts of the two sides have nothing in common."""
     assert start([True, False] * 9, [0, 1, 2] * 4, "--average", "macro").exit_code == _STARTED
     assert start([True, False] * 9, [0, 1, 2] * 4, "--metric", "accuracy").exit_code == _STARTED
+    assert start([True, False] * 9, [0, 1, 2] * 4, "--metric", "f1 of 1").exit_code == _STARTED
 
 
 def test_a_picked_label_the_one_label_holdout_lacks_is_the_reason(

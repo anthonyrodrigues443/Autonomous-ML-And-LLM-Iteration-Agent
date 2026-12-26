@@ -17,8 +17,8 @@ if TYPE_CHECKING:
 
 
 def pytest_sessionstart() -> None:
-    """What the shell says of its own terminal reaches no test. rich reads COLUMNS once, when
-    iterate.cli is imported, and typer the colors; pytest has read them for its own output."""
+    """What the shell says of its own terminal reaches no test: rich reads COLUMNS once, when
+    iterate.cli is imported, and typer the colors. In a pipe pytest's own lines are then 80 wide."""
     for name in ("COLUMNS", "TERM", "FORCE_COLOR", "PY_COLORS", "TTY_COMPATIBLE", "GITHUB_ACTIONS"):
         os.environ.pop(name, None)
 

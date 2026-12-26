@@ -676,13 +676,17 @@ def test_a_free_text_answer_column_is_refused_before_the_run(tmp_path: Path) -> 
     """Exact-string matching rates three genuinely correct summaries at 0.0000. A
     confident meaningless zero is worse than an error, because it looks like an
     answer."""
-    lines = ["text,summary"] + [f"input {i},a distinct summary of item {i}" for i in range(60)]
+    lines = ["text,summary"] + [f"input {i},a summary of item {i % 45}" for i in range(60)]
     path = tmp_path / "summaries.csv"
     path.write_text("\n".join(lines), encoding="utf-8")
 
-    with pytest.raises(typer.BadParameter, match="free text"):
+    dataset = load_csv(path, target="summary", stratify=False)
+    different = dataset.train_target.nunique()
+    assert different < 48
+    why = f"has {different} different answers in 48 training rows, which reads as free text"
+    with pytest.raises(typer.BadParameter, match=why):
         _build_prompt_target(
-            load_csv(path, target="summary", stratify=False),
+            dataset,
             metric="f1",
             average=None,
             task="summarise the input",

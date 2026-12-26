@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from typing import TYPE_CHECKING
 
@@ -358,8 +359,11 @@ def test_load_split_hash_covers_both_files(tmp_path: Path) -> None:
         (["False", "True"], ["0", "1", "?"], ["False", "True"], ["False", "True", "?"]),
         (["0", "1"], ["false", "true", "?"], ["0", "1"], ["0", "1", "?"]),
         (["0", "1", "?"], ["2", "1"], ["0", "1", "?"], ["2", "1"]),
-        # Whole numbers here would turn 1.5 into the label 1.
-        (["0", "1"], ["0.0", "1.0", "1.5"], [0, 1], [0.0, 1.0, 1.5]),
+        # Whole numbers here would turn 1.5 into the label 1, and true or false 2 into true.
+        (["0", "1"], ["0.0", "1.0", "1.5"], [0.0, 1.0], [0.0, 1.0, 1.5]),
+        (["False", "True"], ["0", "1", "2"], [0, 1], [0, 1, 2]),
+        # Neither side can be written as the other: one is below zero, one past int64.
+        ([str(2**63 + 1), "3"], ["-1", "3"], [2**63 + 1, 3], [-1, 3]),
     ],
 )
 def test_two_files_that_write_a_label_two_ways_hold_it_one_way(
@@ -496,8 +500,19 @@ def test_a_number_is_no_label_only_where_no_try_can_be_scored(
 
 @pytest.mark.parametrize(
     ("answers", "words"),
-    [([1.5, None], 0), ([True, False], 0), (["1", " 2.5 ", None, "call us", "1,200", ""], 3)],
-    ids=["numbers", "true and false", "text"],
+    [
+        ([1.5, None], 0),
+        ([True, False], 0),
+        (["1", " 2.5 ", None, "call us", "1,200", ""], 3),
+        ([900.0, math.inf, -math.inf], 2),
+        (["900", "True", "-inf"], 2),
+        ([10**23, 10**400], 1),
+        (["900", "1_000"], 0),
+    ],
+    ids=[
+        *("numbers", "true and false", "text", "infinity", "true among numbers", "too long"),
+        "text to pandas, a number to a score",
+    ],
 )
 def test_the_answers_that_are_no_number_are_counted(answers: list[object], words: int) -> None:
     assert no_numbers(pd.Series(answers)) == words
@@ -505,30 +520,41 @@ def test_the_answers_that_are_no_number_are_counted(answers: list[object], words
 
 
 @pytest.mark.parametrize(
-    ("answers", "numbers", "repeats"),
+    ("answers", "numbers", "repeats", "without"),
     [
-        ([0] * 10 + [*range(1, 31)], True, True),
-        ([0] * 9 + [*range(1, 31)], True, False),
-        ([0.0] * 10 + [x + 0.5 for x in range(30)], True, False),
-        (["none"] * 10 + [f"home {x}" for x in range(30)], False, True),
-        ([f"home {x}" for x in range(30)], False, False),
-        ([f"home {x // 2}" for x in range(4, 27)] + [None] * 9, False, False),
+        ([0] * 10 + [*range(1, 31)], True, True, 0),
+        ([0] * 9 + [*range(1, 31)], True, False, 0),
+        ([0.0] * 10 + [x + 0.5 for x in range(30)], True, False, 0),
+        ([math.inf, None, None, *range(30)], True, False, 3),
+        (["none"] * 10 + [f"home {x}" for x in range(30)], False, True, 0),
+        ([f"home {x}" for x in range(30)], False, False, 0),
+        ([f"home {x // 2}" for x in range(4, 27)] + [None] * 9, False, False, 0),
+        ([f"home {x}" for x in range(14)] + [str(x) for x in range(15)], False, False, 14),
+        ([f"home {x}" for x in range(9)] + [str(x) for x in range(9)] + [None], False, False, 0),
     ],
-    ids=["an amount or 0", "too few zeros", "with cents", "a name or none", "names", "and empty"],
+    ids=[
+        *("an amount or 0", "too few zeros", "with cents", "with gaps", "a name or none", "names"),
+        *("and empty", "words among numbers", "as many words as numbers"),
+    ],
 )
 def test_a_column_no_split_can_have_on_both_sides(
-    answers: list[object], numbers: bool, repeats: bool
+    answers: list[object], numbers: bool, repeats: bool, without: int
 ) -> None:
-    """``repeats``: one answer stands on enough rows to be learned from a split by hand."""
+    """``repeats``: one answer stands on enough rows to be learned from a split by hand.
+    ``without``: the rows to correct in a column that is one of numbers otherwise."""
     table = pd.DataFrame({"a": range(len(answers)), "y": answers})
     with pytest.raises(OwnAnswersError) as refused:
         split_frame(table, "y", task="classification")
     given = [answer for answer in answers if answer is not None]
+    rows = f"{len(answers)} rows"
+    if len(given) < len(answers):
+        rows = f"the {len(given)} of its {rows} that have one"
     assert str(refused.value) == (
-        f"'y' has {len(set(given))} different answers in {len(given)} rows, too many for a split"
-        " to have each on both sides"
+        f"'y' has {len(set(given))} different answers in {rows}, too many for a split to have each"
+        " on both sides"
     )
-    assert (refused.value.numbers, refused.value.repeats) == (numbers, repeats)
+    said = refused.value
+    assert (said.numbers, said.repeats, said.without) == (numbers, repeats, without)
 
 
 def test_a_tiny_float_target_is_regression(tmp_path: Path) -> None:
