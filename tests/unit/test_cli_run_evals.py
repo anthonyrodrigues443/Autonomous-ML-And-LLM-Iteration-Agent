@@ -1055,13 +1055,16 @@ _READ_IT = ("--task", "Read it", "--target-model", "fake", "--metric", "mae")
         (_ASK, _PRICES[1], ("--metric", "mae"), 1),
         (_ASK, _PRICES[1], _READ_IT, 1),
         (_ASK, ["call us", *range(39)], ("--metric", "mae"), 2),
+        (["1_000", *range(900, 1059)], ["850\u00a0", *range(39)], ("--metric", "mae"), 2),
+        ([f"{x}\u00a0" for x in range(900, 1060)], _PRICES[1], ("--metric", "mae"), 160),
         (["call us"] * 99 + [*range(61)], _PRICES[1], ("--metric", "mae"), 99),
-        (["call us"] * 100 + [*range(60)], _PRICES[1], ("--metric", "mae"), None),
+        (["ask"] * 80 + [*range(80)], ["ask"] * 20 + [*range(20)], ("--metric", "mae"), None),
         ([10**23 + x for x in range(160)], _PRICES[1], ("--metric", "mae"), None),
     ],
     ids=[
         *("held out", "held out from a score", "held out from a prompt", "infinity held out"),
         *("infinity to learn from", "to learn from", "a prompt's examples", "on both sides"),
+        *("text to pandas alone", "each of them text to pandas alone"),
         *("just under half", "half of the rows", "too long for a number"),
     ],
 )
@@ -1093,11 +1096,27 @@ def test_a_row_without_a_number_is_refused_before_the_question(
     assert (asked, _everything(tmp_path), models.tools) == ([], before, [])
 
 
+def test_a_held_out_number_beside_a_space_is_scored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No model learns from it, and every score reads it as the number it is."""
+    scores = []
+    for first in (1060, "1060\u00a0"):
+        files = _files(tmp_path, *_counted(_PRICES[0], [first, *_PRICES[1][1:]]))
+        result = _run(tmp_path, monkeypatch, _Roles([_submits("a")]), *files, "--yes")
+        assert result.exit_code == 0, result.output
+        scores.append(result.output.partition("Run summary, ")[2].partition("every score")[0])
+    assert "  160.0060  " in scores[0]
+    assert scores[1] == scores[0]
+
+
 @pytest.mark.parametrize(
     ("odd", "correct", "flags", "labels"),
     [
         (["ask"], "the 1 row that holds none", (), _FEWER),
         (["ask", None, "inf"], "the 3 rows that hold none", ("--metric", "f1"), _FEWER),
+        (["ask", "850\u00a0"], "the 2 rows that hold none", ("--metric", "f1"), _FEWER),
+        ([f"{x}\u00a0" for x in range(150)], "the 150 rows that hold none", (), _FEWER),
         ([None, None], "the 2 rows that hold none", ("--metric", "f1"), _FEWER),
         (
             ["ask"],
@@ -1106,7 +1125,7 @@ def test_a_row_without_a_number_is_refused_before_the_question(
             f"{_BY_HAND}, and --allow-free-text, as each answer has to match word for word",
         ),
     ],
-    ids=["a word", "of each kind", "empty cells", "a prompt"],
+    ids=["a word", "of each kind", "a space from a web page", "in most", "empty cells", "a prompt"],
 )
 def test_a_row_without_a_price_in_one_file_is_what_to_correct(
     tmp_path: Path,
@@ -1189,7 +1208,8 @@ def test_one_file_with_a_label_missing_is_refused_with_what_to_do(
     assert result.exit_code == 2, result.output
     assert _plain(result.output).endswith(
         "Invalid value: the data could not be split as given: 'y' is empty in 3 of the 200 rows,"
-        " and no model can learn from such a row or be scored on it; take them out and start again"
+        " and no model can learn from such a row or be scored on it; take them out and start again;"
+        " a label written None, NA, N/A or null reads as empty too, so write it as another word"
     )
     assert (asked, _everything(tmp_path), models.tools) == ([], before, [])
 
@@ -1220,6 +1240,28 @@ def test_a_prompt_run_goes_on_past_a_number_missing_in_its_examples(
     assert result.exit_code == 0, result.output
     assert "Run summary, 12 holdout rows. main: mae" in result.output
     assert "best: try 1 (mae=2.2500" in result.output
+
+
+@pytest.mark.parametrize("score", [(), ("--metric", "mae")], ids=["no flag", "mae"])
+def test_a_prompt_run_with_a_held_out_number_missing_is_refused_before_a_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, score: tuple[str, ...]
+) -> None:
+    """Every holdout row was answered and paid for, and then nothing could be scored."""
+    table = pd.DataFrame({"trap": 30, "many": range(60), "y": [x + 0.5 for x in range(60)]})
+    table.to_csv(tmp_path / "all.csv", index=False)
+    table.loc[load_csv(tmp_path / "all.csv", "y").test_target.index[:2], "y"] = None
+    table.to_csv(tmp_path / "all.csv", index=False)
+    flags = ("--task", "How many are there?", "--target-model", "fake", *score)
+
+    models = _Roles([_asks("many")])
+    result = _run(tmp_path, monkeypatch, models, "--data", "all.csv", "--target", "y", *flags)
+
+    assert result.exit_code == 2, result.output
+    assert _plain(result.output).endswith(
+        "Invalid value: 'y' is empty in 2 of the 60 rows, and no model can learn from such a row or"
+        " be scored on it; take them out and start again"
+    )
+    assert models.tools == []
 
 
 @pytest.mark.parametrize("yes", [(), ("--yes",)], ids=["alone", "with --yes"])

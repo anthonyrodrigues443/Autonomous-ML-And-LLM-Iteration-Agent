@@ -1918,9 +1918,14 @@ def run(
     from iterate.core import setup as run_setup_mod
 
     rows = dataset.n_train + dataset.n_test
-    words = no_numbers(dataset.train_target) + no_numbers(dataset.test_target)
     in_text = not is_numeric_dtype(dataset.train_target)
-    if named_task == "regression" and in_text and not 0 < words * 2 < rows:
+    sides = dataset.train_target, dataset.test_target
+    words = sum(no_numbers(side, learned=in_text) for side in sides)
+    if (
+        named_task == "regression"
+        and in_text
+        and (not words or sum(map(no_numbers, sides)) * 2 >= rows)
+    ):
         raise typer.BadParameter(
             f"--metric: {metric} scores numbers, and {target!r} has "
             f"{describe_target(dataset.train_target)}"
@@ -1935,7 +1940,8 @@ def run(
             said = "--labels-as: classes repeat from row to row"
         raise typer.BadParameter(f"{said}, and {why}; {_for_a_number(metric, labels_as, words)}")
     empty = int(dataset.train_target.isna().sum() + dataset.test_target.isna().sum())
-    if a_table and empty:
+    # A prompt is scored on the holdout rows alone.
+    if empty and (a_table or (found is None and dataset.test_target.hasnans)):
         raise typer.BadParameter(no_answer(target, empty, rows))
     if words and dataset.task == "regression":
         raise typer.BadParameter(

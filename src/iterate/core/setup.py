@@ -250,10 +250,8 @@ def check_labels(dataset: TabularDataset) -> None:
 
 
 def _refuse_nothing_shared(dataset: TabularDataset) -> None:
-    """A try may answer labels of the training rows only. They are compared by value, since
-    true and false are 1 and 0 to every score."""
-    held = pd.Series(dataset.test_target.unique())
-    if not held.isin(dataset.train_target.unique()).any():
+    """A try may answer labels of the training rows only."""
+    if not _texts(dataset.train_target) & _texts(dataset.test_target):
         raise ValueError(
             "no training row has a label the holdout has, so nothing learned from them can be "
             "scored"

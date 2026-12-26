@@ -518,7 +518,7 @@ def test_a_column_named_like_a_style_is_printed_as_it_is(start: Callable[..., An
 
 
 def test_true_and_false_are_the_labels_1_and_0(start: Callable[..., Any]) -> None:
-    """They are to every score, where the texts of the two sides have nothing in common."""
+    """They are to every score, so one side's labels are written as the other side's."""
     assert start([True, False] * 9, [0, 1, 2] * 4, "--average", "macro").exit_code == _STARTED
     assert start([True, False] * 9, [0, 1, 2] * 4, "--metric", "accuracy").exit_code == _STARTED
     assert start([True, False] * 9, [0, 1, 2] * 4, "--metric", "f1 of 1").exit_code == _STARTED

@@ -503,7 +503,7 @@ def test_a_number_is_no_label_only_where_no_try_can_be_scored(
     [
         ([1.5, None], 0),
         ([True, False], 0),
-        (["1", " 2.5 ", None, "call us", "1,200", ""], 3),
+        (["1", " 2.5 ", None, "call us", "call us", "1,200", ""], 4),
         ([900.0, math.inf, -math.inf], 2),
         (["900", "True", "-inf"], 2),
         ([10**23, 10**400], 1),
@@ -517,6 +517,19 @@ def test_a_number_is_no_label_only_where_no_try_can_be_scored(
 def test_the_answers_that_are_no_number_are_counted(answers: list[object], words: int) -> None:
     assert no_numbers(pd.Series(answers)) == words
     assert no_numbers(pd.Series(answers, dtype=object)) == words
+
+
+@pytest.mark.parametrize(
+    ("answers", "words"),
+    [
+        ([1.5, None, 1.5, math.inf], 1),
+        (["900", " 7 ", None, "ask", "ask", "1_000", "12\u00a0", "inf"], 5),
+        ([10**23, 10**400], 1),
+    ],
+    ids=["numbers", "text", "too long"],
+)
+def test_a_row_to_learn_from_holds_a_number_pandas_reads(answers: list[object], words: int) -> None:
+    assert no_numbers(pd.Series(answers), learned=True) == words
 
 
 @pytest.mark.parametrize(

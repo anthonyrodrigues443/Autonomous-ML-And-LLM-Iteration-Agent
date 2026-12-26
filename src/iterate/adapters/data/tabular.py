@@ -20,6 +20,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
 from sklearn.model_selection import train_test_split
 
@@ -157,8 +158,9 @@ class OwnAnswersError(ValueError):
         )
         self.numbers = pd.api.types.is_numeric_dtype(target)
         # The rows to correct in a column of numbers, which a few words turn into one of text.
-        words = no_numbers(target)
-        self.without = words + len(target) - given if words * 2 < given else 0
+        of_numbers = no_numbers(target) * 2 < given
+        words = no_numbers(target, learned=True)
+        self.without = words + len(target) - given if of_numbers else 0
         # A label on this many rows can be learned once the rows are split by hand.
         self.repeats = int(target.value_counts().iloc[0]) >= 10 and not (
             self.numbers and _has_fractions(target)
@@ -247,7 +249,10 @@ def split_frame(
     if stratify_on is not None and mostly_unique(target_col):
         raise OwnAnswersError(target_col)
     if stratify_on is not None and (empty := int(target_col.isna().sum())):
-        raise ValueError(no_answer(target, empty, len(target_col)))
+        raise ValueError(
+            f"{no_answer(target, empty, len(target_col))}; a label written None, NA, N/A or null "
+            "reads as empty too, so write it as another word"
+        )
     train_feat, test_feat, train_tgt, test_tgt = train_test_split(
         feature_frame,
         target_col,
@@ -304,8 +309,14 @@ def _number(label: Any) -> float | None:
         return None
 
 
-def no_numbers(answers: pd.Series) -> int:
-    """How many of these no score of numbers can read, empty cells aside: words and infinity."""
+def no_numbers(answers: pd.Series, *, learned: bool = False) -> int:
+    """How many of these no score of numbers can read, empty cells aside: words and infinity.
+    ``learned``: a model learns from them, so what pandas keeps as text counts too, such as
+    1_000 or a number beside the space a web page leaves."""
+    rows = answers.value_counts()
+    if learned:
+        read = pd.to_numeric(rows.index.astype(str), errors="coerce")
+        return int(rows[~np.isfinite(read)].sum())
 
     def reads(one: Any) -> bool:
         try:
@@ -313,7 +324,7 @@ def no_numbers(answers: pd.Series) -> int:
         except (ValueError, OverflowError):
             return False
 
-    return sum(int(rows) for one, rows in answers.value_counts().items() if not reads(one))
+    return sum(int(n) for one, n in rows.items() if not reads(one))
 
 
 def _in_one_type(train: pd.Series, holdout: pd.Series) -> tuple[pd.Series, pd.Series]:
