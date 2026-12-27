@@ -6,6 +6,7 @@ Populated as the framework lands. v1 conftest stays intentionally light.
 from __future__ import annotations
 
 import os
+import signal
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -21,6 +22,18 @@ def pytest_sessionstart() -> None:
     iterate.cli is imported, and typer the colors. In a pipe pytest's own lines are then 80 wide."""
     for name in ("COLUMNS", "TERM", "FORCE_COLOR", "PY_COLORS", "TTY_COMPATIBLE", "GITHUB_ACTIONS"):
         os.environ.pop(name, None)
+
+
+@pytest.fixture(autouse=True)
+def _signals_as_they_were() -> Iterator[None]:
+    """A run changes what Ctrl-C does until its program ends. A test runs it in this process, so
+    the next test gets every signal back as it was."""
+    names = ("SIGINT", "SIGTERM", "SIGHUP", "SIGTTIN")
+    before = {one: signal.getsignal(one) for name in names if (one := getattr(signal, name, None))}
+    yield
+    for one, handler in before.items():
+        if handler is not None and signal.getsignal(one) is not handler:
+            signal.signal(one, handler)
 
 
 @pytest.fixture(autouse=True)
