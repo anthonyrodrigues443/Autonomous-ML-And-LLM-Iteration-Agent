@@ -162,7 +162,10 @@ def test_the_screen_says_why_the_mistake_did_not_set_the_score(
     # Typed all the same it says so again. With precision comes the bar that stops it.
     typed = _after(now, seen, f"main is {name} of yes")
     careful = [line for line in _screen(typed, seen)["main"] if line.startswith("Careful: ")]
-    assert careful[-1:] == [f"Careful: {because}."]
+    assert careful == [f"Careful: {because}."]
+    # Where another warning stands it is enough.
+    bare = _screen(_after(typed, seen, "drop all bars"), seen)["main"]
+    assert sum(line.startswith("Careful: ") for line in bare) == 1
 
 
 # ─── the mistake, typed ──────────────────────────────────────────────────────

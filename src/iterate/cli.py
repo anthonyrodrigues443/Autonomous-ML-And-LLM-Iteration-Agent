@@ -2250,8 +2250,6 @@ def run(
                 signal.signal(signal.SIGINT, signal.SIG_IGN)
             if builder is not None:
                 builder.no_run()
-            else:
-                _dim(_NO_RUN)
             raise
         if judge is not None:
             run_setup = run_setup_mod.resolve(dataset, explicit=judge.evals.main)
