@@ -1595,7 +1595,8 @@ def run(
         help=(
             "Runnable .ipynb deliverable: best (the winner, and a try that a bar kept from "
             "winning) | all (one per experiment) | none. Saved under .iterate/runs/<run_id>/ "
-            "(best.ipynb, thrown-out.ipynb; all → notebooks/)."
+            "(best.ipynb, thrown-out.ipynb, and eval_builder.ipynb with what the Eval Builder ran; "
+            "all → notebooks/)."
         ),
     ),
     int8_copy: bool = typer.Option(
@@ -2694,9 +2695,11 @@ def run(
                 # Replies carry user/LLM text with brackets (code, lists) — print
                 # them literally, never through rich markup (which would eat
                 # "df[cols]" or raise on a stray closing tag).
-                controller.bind_reply(
-                    lambda text: console.print(f">> {text}", style="cyan", markup=False)
-                )
+                def _reply(text: str) -> None:
+                    with _TABLE:
+                        console.print(f">> {text}", style="cyan", markup=False)
+
+                controller.bind_reply(_reply)
                 # If the run is later backgrounded (Ctrl-Z + bg), the listener's
                 # tty read must fail with EIO (ending the thread quietly) instead
                 # of SIGTTIN-stopping the whole process mid-run.
@@ -11482,10 +11485,12 @@ def _settle_evals(
     None where they cannot be worked out: the run then goes on by its main score alone."""
     from iterate.core import setup as run_setup_mod
 
+    terminal = _stdin_owns_tty() and sys.stdout.isatty()
     try:
         pause = _first_evals(
             dataset, metric=metric, average=average, memory=memory, builder=builder
         )
+        pause.show(asks=terminal and not yes, typing=terminal)
     except Exception as exc:
         logging.getLogger(__name__).debug("evals", exc_info=True)
         _dim(
@@ -11498,7 +11503,7 @@ def _settle_evals(
             raise typer.BadParameter(f"--metric: {refused}") from None
         return None
     # Outside the guard above: once the question is on the screen, only a yes starts the run.
-    if not yes and _stdin_owns_tty() and sys.stdout.isatty():
+    if terminal and not yes:
         pause.ask()
     return pause.judge
 
@@ -11511,8 +11516,8 @@ def _first_evals(
     memory: Path | None,
     builder: _Builder | None,
 ) -> _Pause:
-    """The first screen: the evals of an earlier run on these rows, else the Eval Builder's,
-    else code's."""
+    """What the first screen shows: the evals of an earlier run on these rows, else the Eval
+    Builder's, else code's."""
     from iterate.adapters.data.tabular import train_fingerprint
     from iterate.core import evals as ev
     from iterate.core.memory import saved_evals
@@ -11566,7 +11571,6 @@ def _first_evals(
             if saved is not None and (mine := ev.again(saved, wrote.evals, look)) != wrote.evals:
                 now = _Shown(mine, wrote.head, f"{wrote.head}, with your changes of {day}")
     now = now or fresh or code
-    _show_evals(now.head, ev.lines(now.evals, look))
     return _Pause(ev.Judge(now.evals, look, kept_for=kept_for), now, fresh, code, builder)
 
 
@@ -11610,6 +11614,21 @@ class _Pause:
     code: _Shown
     builder: _Builder | None = None
     before: list[_Shown] = field(default_factory=list)
+
+    def show(self, *, asks: bool, typing: bool) -> None:
+        """The first screen. ``asks``: a question follows. ``typing``: a line can be typed
+        while the run goes."""
+        from iterate.core import evals as ev
+
+        evals, look = self.now.evals, self.judge.look
+        if asks:
+            _show_evals(self.now.head, ev.lines(evals, look))
+            return
+        _show_evals(self.now.head, ev.lines_unasked(evals, look, typing=typing))
+        why = "--yes starts the run as it stands" if typing else "No terminal, so nobody is asked"
+        how = "without it" if typing else "at one"
+        console.print()
+        _dim(f"{why}. To change how every try is judged, start it {how}.")
 
     def ask(self) -> None:
         """Ask until the user says yes. A line that cannot be read, or whose screen cannot be
@@ -12692,6 +12711,10 @@ def _whole_holdout_scores(
     return board.saved_row(leaders.final)
 
 
+# Held while the table is written, so that no reply to a typed line stands in the middle of it.
+_TABLE = threading.RLock()
+
+
 def _render_summary(
     result: RunResult,
     metric: str,
@@ -12730,12 +12753,13 @@ def _render_summary(
     except Exception as exc:
         logging.getLogger(__name__).debug("leaderboard: no table", exc_info=True)
         parts = [Text(f"the table of the tries could not be shown: {exc}", "dim")]
-    for part in parts:
-        try:
-            console.print(part, soft_wrap=isinstance(part, Text) and part.no_wrap)
-        except Exception as exc:
-            logging.getLogger(__name__).debug("leaderboard: a part of it", exc_info=True)
-            _dim(f"a part of the table could not be shown: {exc}")
+    with _TABLE:
+        for part in parts:
+            try:
+                console.print(part, soft_wrap=isinstance(part, Text) and part.no_wrap)
+            except Exception as exc:
+                logging.getLogger(__name__).debug("leaderboard: a part of it", exc_info=True)
+                _dim(f"a part of the table could not be shown: {exc}")
     if judge is not None and (changes := judge.said_of_changes):
         _dim(changes)
     if any(COMPARED_ON_COMMON in exp.candidate.changes for exp in result.history):

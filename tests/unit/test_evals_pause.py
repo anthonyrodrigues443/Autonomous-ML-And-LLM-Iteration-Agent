@@ -1556,6 +1556,28 @@ def test_codes_left_out_bar_goes_with_the_score_it_was_for(db: Path) -> None:
     assert left == [[group, f"The bar on y = yes: {_FEW}", _KEPT], [group, _KEPT]]
 
 
+def test_a_score_that_a_mistake_made_is_left_out_with_its_reason(db: Path) -> None:
+    _run(db, look(), "to say yes where y = no is worse", "drop all groups")
+    small = _run(db, _few_yes())
+    says = "precision of yes as the main score: a mistake sets it only where each label has 30"
+    left = dict(evals.lines(small.evals, small.look))["left out"]
+    assert left[0] == f"{says} holdout rows."
+
+
+def test_a_main_score_that_stands_all_the_same_is_not_left_out(db: Path) -> None:
+    _run(db, look(), "both are as bad", "drop all groups", "drop all bars")
+    small = _run(db, _few_yes())
+    assert (small.evals.main, small.evals.aside is not None) == ("f1_macro", True)
+    assert "left out" not in dict(evals.lines(small.evals, small.look))
+
+
+def test_a_question_ends_the_reason_why_words_were_not_read() -> None:
+    typed = 'watch coulour == "red"'
+    told = evals.can_read(evals.by_code(look()), look(), typed)
+    says = "I could not read that: no column 'coulour'; did you mean colour? I can read: yes, no,"
+    assert told.startswith(says)
+
+
 def test_a_left_out_group_that_goes_is_told_once(db: Path) -> None:
     _run(db, look(), 'y = yes where plan == "year" must not get worse')
     shown = _run(db, _few_yes())

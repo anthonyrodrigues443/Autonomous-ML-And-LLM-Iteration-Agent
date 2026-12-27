@@ -173,6 +173,12 @@ def _text(cells: pd.Series) -> pd.Series:
     return cells.astype(str).str.strip()
 
 
+def _some(names: Sequence[str], most: int) -> str:
+    """The first names, and how many more there are."""
+    more = f" and {len(names) - most:,} more" if len(names) > most else ""
+    return f"{', '.join(names[:most])}{more}"
+
+
 def on_one_line(text: str) -> str:
     """A name or a value as a line shows it: the head of a column can hold a line break."""
     return " ".join(text.split())
@@ -358,7 +364,7 @@ def _column(text: str, frame: pd.DataFrame) -> tuple[str, str]:
             return name, rest[1:] if quote else rest
     said = body.split(quote)[0] if quote else re.split(r"[\s=<>!)]", body, maxsplit=1)[0]
     near = get_close_matches(said, names, n=1)
-    known = f"did you mean {near[0]}?" if near else f"the columns are {', '.join(names[:12])}"
+    known = f"did you mean {near[0]}?" if near else f"the columns are {_some(names, 12)}"
     raise RuleError(f"no column {said!r}; {known}")
 
 
@@ -463,7 +469,7 @@ def _checked(column: str, op: str, said: list[str], of: str, frame: pd.DataFrame
     for value in said:
         as_held = value if value in counts.index else spelled.get(value.lower())
         if as_held is None:
-            raise NoValueError(column, value, ", ".join(map(str, counts.index[:8])))
+            raise NoValueError(column, value, _some([*map(str, counts.index)], 8))
         values.append(as_held)
     return Test(column, op, tuple(dict.fromkeys(values)))
 

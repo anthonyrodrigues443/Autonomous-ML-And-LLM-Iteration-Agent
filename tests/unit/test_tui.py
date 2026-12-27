@@ -12,7 +12,7 @@ import time
 
 import pytest
 from textual import events
-from textual.widgets import Input
+from textual.widgets import Input, RichLog
 
 from iterate.core.interactive import RunController
 from iterate.ui.tui import IterateTUI, _WidgetLogHandler
@@ -40,6 +40,21 @@ def test_widget_log_handler_never_raises() -> None:
     handler = _WidgetLogHandler(_BrokenApp())  # type: ignore[arg-type]
     record = logging.LogRecord("t", logging.INFO, __file__, 1, "x", (), None)
     handler.emit(record)  # must not raise
+
+
+@pytest.mark.asyncio
+async def test_a_line_wraps_at_the_edge_of_a_narrow_screen() -> None:
+    release = threading.Event()
+    app = IterateTUI(lambda: release.wait(timeout=10), RunController(), title="t")
+    line = "evals: Not fine with you? Type: Churn = 0 must not get worse"
+    async with app.run_test(size=(48, 20)) as pilot:
+        await pilot.pause()
+        app.post_line(line)
+        await pilot.pause()
+        shown = [strip.text.rstrip() for strip in app.query_one(RichLog).lines]
+        release.set()
+    assert " ".join(shown).endswith(line)
+    assert max(map(len, shown)) <= 48
 
 
 @pytest.mark.asyncio

@@ -396,7 +396,7 @@ def test_the_most_tries_hold_whatever_is_typed() -> None:
         "again. That was the last try."
     ]
     assert run.judge.said_of_changes == (
-        "You changed the bars after try 2. Every try here was judged again by the new ones."
+        "You changed the bars after try 2. Every try here is judged by the new ones."
     )
 
 

@@ -14,6 +14,8 @@ import os
 import signal
 import sqlite3
 import sys
+import threading
+import time
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -38,7 +40,7 @@ from tests.unit.prompt_fixtures import keep_import_hooks
 from tests.unit.test_cli_run import _Models, _on_a_terminal, _submits, _the_real_run, app, runner
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Iterator, Sequence
 
     from iterate.schemas.experiment import Experiment, ExperimentResult
 
@@ -258,6 +260,28 @@ def _play(
         result, run = _the_real_run(folder, patched, roles, *flags)
     assert person is None or not person.typed, result.output
     return _Ran(result.exit_code, result.output, run, left or files(), roles.asked)
+
+
+def test_a_line_typed_while_the_table_is_written_is_answered_behind_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    person, render = _Person("yes"), leaderboard.render
+
+    class _Slow:
+        """A part of the table that takes its time, while somebody types."""
+
+        def __rich_console__(self, *_: Any) -> Iterator[str]:
+            threading.Thread(target=person.types, args=("no trees",), daemon=True).start()
+            time.sleep(0.3)
+            yield "the slow part"
+
+    monkeypatch.setattr(leaderboard, "render", lambda *x, **y: [_Slow(), *render(*x, **y)])
+    ran = _play(tmp_path / "run", "better", person=person)
+    lines = ran.output.splitlines()
+    late = lines.index(">> the run is over, so this came too late: no trees")
+    table = [n for n, line in enumerate(lines) if line.startswith(("the slow part", "beside it: "))]
+    assert len(table) == 2
+    assert late > max(table)
 
 
 def _on_the_same_memory(folder: Path) -> tuple[str, str]:
@@ -965,7 +989,7 @@ def _counted(*tries: str) -> list[_Row]:
     return out
 
 
-_CHANGED = "You changed the bars after try 1. Every try here was judged again by the new ones."
+_CHANGED = "You changed the bars after try 1. Every try here is judged by the new ones."
 
 
 def test_a_bar_typed_after_a_try_moves_the_winner_and_its_files(tmp_path: Path) -> None:

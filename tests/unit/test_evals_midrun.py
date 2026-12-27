@@ -81,7 +81,10 @@ def test_a_bar_or_one_more_group_is_taken_as_at_the_pause(typed: str) -> None:
 
 _LATER = "Type that at the pause of your next run."
 _SCORE = f"The main score stays while a run goes, for every try was picked by it. {_LATER}"
-_NUMBERS = f"The groups keep their numbers while a run goes. {_LATER}"
+_NUMBERS = (
+    "The groups keep their numbers while a run goes. Take them off at the pause of your next run,"
+    " by the numbers they have there."
+)
 
 
 @pytest.mark.parametrize(
@@ -97,7 +100,7 @@ _NUMBERS = f"The groups keep their numbers while a run goes. {_LATER}"
         ("", "the other mistake is worse", _SCORE),
         ("", "I use it to visit everyone it marks", _SCORE),
         ("", "Start over", _SCORE),
-        ("", "1 means they left", f"What a label means helps to pick the main score. {_SCORE}"),
+        ("", "1 means they left", f"What a label means changes nothing while a run goes. {_LATER}"),
         ("", "drop group 3", _NUMBERS),
         ("", "drop all groups", _NUMBERS),
         ("", "only watch group 1", _NUMBERS),
@@ -138,7 +141,10 @@ def test_a_worse_mistake_named_where_there_is_none_is_no_hint(
     """The pause says what sets the score there. No line can while the run goes."""
     seen = evals.Look(sides(labels * 100, labels * 100))
     now = evals.by_code(seen)
-    why = "Only with two labels does the worse mistake set the main score."
+    why = (
+        "The worse mistake can set the main score only where there are two labels, each with 30"
+        " holdout rows or more."
+    )
     assert str(evals.read_reply(typed, now, seen)).startswith(f"{why} To set it, type: ")
     assert evals.Judge(now, seen).read(typed) == why
 
@@ -324,7 +330,7 @@ def test_undo_takes_the_last_change_back() -> None:
     assert _type(judge, tries, "drop the bar on y = yes") == [2]
     assert (_marks(tries), judge.said_of_changes) == (
         ["out", "", "", ""],
-        "You changed the bars after try 4. Every try here was judged again by the new ones.",
+        "You changed the bars after try 4. Every try here is judged by the new ones.",
     )
 
     assert _type(judge, tries, "undo") == [2]
@@ -345,7 +351,7 @@ def test_the_table_says_when_the_bars_changed() -> None:
     _type(judge, tries, "drop all bars")
     assert judge.said_of_changes == (
         "You changed the bars before the first try and after try 2 and after try 4. Every try here"
-        " was judged again by the new ones."
+        " is judged by the new ones."
     )
 
 

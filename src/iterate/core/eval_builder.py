@@ -355,7 +355,8 @@ class EvalBuilder:
                 target=target,
             )
             talk += _back(text, why)
-        self._say(_step("read what ", f"{target} = {' and '.join(codes)}", " may stand for"))
+        every = " and ".join(filter(None, (", ".join(codes[:-1]), codes[-1])))
+        self._say(_step("read what ", f"{target} = {every}", " may stand for"))
         return (*theirs, *(Meaning(label, found.get(label, "")) for label in codes))
 
     # ─── The look, with tools ──────────────────────────────────────────────
@@ -442,7 +443,7 @@ class EvalBuilder:
         ]
         if not spots:
             return "\n".join(out) or str(say["no_rows"])
-        self._say(_step("tested ", spots[0].words, f": {table.counts(spots[0])}"))
+        self._say(_step("tested ", table.who(spots[0]), f": {table.counts(spots[0])}"))
         for spot in sorted(spots[:MOST_LABELS], key=table.place):
             out.append(table.measured(spot))
             seen.append(f"{table.rule(rule)}: {out[-1]}")
@@ -546,7 +547,8 @@ class EvalBuilder:
         except Exception:
             log.debug("eval builder: some groups have no name", exc_info=True)
         if names:
-            some = "them" if len(names) == len(spots) else f"{len(names)} of {len(spots)}"
+            some = "it" if len(spots) == 1 else "them"
+            some = some if len(names) == len(spots) else f"{len(names)} of {len(spots)}"
             self._say(f"named {some}")
         return names
 
@@ -784,10 +786,16 @@ class _Table:
             )
         )
 
+    def who(self, spot: Spot) -> str:
+        """The rows of a group, for the person who waits."""
+        return f"{self.target} = {spot.label} where {spot.words}" if spot.label else spot.words
+
     def counts(self, spot: Spot) -> str:
-        """How often the base is wrong in a group, for the person who waits."""
+        """How often the base is wrong there, for the person who waits."""
+        if self.verdict(spot) == "too_few":
+            return "too few rows to judge"
         if self.look.numbers:
-            return f"off by {_off(spot.here)}, elsewhere {_off(spot.elsewhere)}"
+            return f"off by {_off(spot.here)}, rows predicted alike by {_off(spot.elsewhere)}"
         return f"wrong on {_of_100(spot.here)} of 100, elsewhere {_of_100(spot.elsewhere)}"
 
     def weak_groups(self, own: list[Spot]) -> list[Spot]:

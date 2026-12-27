@@ -184,6 +184,21 @@ def test_its_evals_are_the_first_screen(hire: Callable[..., _Agent]) -> None:
     assert agent.jobs == [("write", None)]
 
 
+def test_where_nobody_is_asked_its_screen_names_nothing_to_type(
+    hire: Callable[..., _Agent],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    seen = leavers()
+    monkeypatch.setenv("COLUMNS", "200")
+    monkeypatch.setattr(evals, "look_at", lambda *_: seen)
+    how = {"metric": None, "average": None, "yes": True, "memory": None}
+    cli_module._settle_evals(seen.dataset, **how, builder=hire(_writes).builder)
+    shown = capsys.readouterr().out
+    assert "a customer who goes is gone" in shown
+    assert "ype: " not in shown
+
+
 @pytest.mark.parametrize(
     ("fails", "why"),
     [

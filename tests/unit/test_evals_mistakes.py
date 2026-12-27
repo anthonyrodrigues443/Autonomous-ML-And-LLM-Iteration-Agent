@@ -209,18 +209,29 @@ def test_words_that_name_no_one_mistake_change_nothing(
     assert evals.read_reply(typed, _code(leavers(), before), leavers()) == says
 
 
-@pytest.mark.parametrize(
-    ("seen", "best"),
-    [(_three, "main is accuracy"), (_few, "main is accuracy"), (_numbers, "main is rmse")],
+_ONLY_TWO = (
+    "The worse mistake can set the main score only where there are two labels, each with 30"
+    " holdout rows or more."
 )
-def test_where_no_mistake_has_a_side_the_line_names_one_that_works(seen: Seen, best: str) -> None:
-    now = evals.by_code(seen())
-    for typed in ("the other mistake is worse", "both are as bad"):
-        assert evals.read_reply(typed, now, seen()) == (
-            "Only with two labels does the worse mistake set the main score. To set it, type:"
-            f" {best}"
-        )
-    assert _after(now, seen(), best).main == best.removeprefix("main is ")
+
+
+@pytest.mark.parametrize(
+    ("seen", "metric", "best"),
+    [
+        (_three, None, "main is accuracy"),
+        (_three, "accuracy", "main is f1_macro"),
+        (_few, None, "main is accuracy"),
+        (_numbers, None, "main is rmse"),
+        (_numbers, "rmse", "main is mae"),
+    ],
+)
+def test_where_no_mistake_has_a_side_the_line_names_one_that_works(
+    seen: Seen, metric: str | None, best: str
+) -> None:
+    now = evals.by_code(seen(), metric)
+    for typed in ("the other mistake is worse", "both are as bad", "I use it to call them"):
+        assert evals.read_reply(typed, now, seen()) == f"{_ONLY_TWO} To set it, type: {best}"
+    assert _after(now, seen(), best).main == best.removeprefix("main is ") != now.main
     assert "is worse" not in evals.can_read(now, seen())
 
 
@@ -303,7 +314,8 @@ def test_a_typed_meaning_is_kept(typed: str, label: str, words: str) -> None:
     assert now == replace(
         code, by="you", notes=evals.Notes(means=(evals.Meaning(label, words, "you"),))
     )
-    assert _screen(now, leavers())["your data"][-1] == f"You said Churn = {label} means: {words}."
+    ended = words if words.endswith("!") else f"{words}."
+    assert _screen(now, leavers())["your data"][-1] == f"You said Churn = {label} means: {ended}"
 
 
 @pytest.mark.parametrize(
@@ -431,7 +443,7 @@ def test_a_use_that_can_move_no_score_is_told_what_does(seen: Seen) -> None:
     said = evals.read_reply("I use it to plan", evals.by_code(seen()), seen())
     assert isinstance(said, str)
     told, _, line = said.partition("To set it, type: ")
-    assert told == "Only with two labels does the worse mistake set the main score. "
+    assert told == f"{_ONLY_TWO} "
     now = evals.read_reply(line, evals.by_code(seen()), seen())
     assert isinstance(now, evals.Evals)
     assert f"main is {now.main}" == line
@@ -1019,6 +1031,55 @@ def test_the_bar_that_comes_and_goes_with_a_score_is_no_change_of_its_own() -> N
     assert not back.bars
     said = "main is f1_macro. Either mistake is then as bad"
     assert evals.read_as(now, back, even) == said
+
+
+def test_the_reason_of_a_mistake_comes_back_as_it_was_and_not_as_a_score_you_typed() -> None:
+    fresh = evals.by_code(leavers(), "accuracy")
+    saved = evals.with_mistake(fresh, leavers(), "false alarm", "a visit costs a day", "agent")
+    back = evals.again(saved, fresh, leavers())
+    assert (back.main, back.why) == ("precision of 1", "a visit costs a day")
+    says = "as you asked at the pause of that run, in place of accuracy"
+    for line in ("main is f1_macro", "to say 1 where Churn = 0 is worse"):
+        assert evals.again(_after(fresh, leavers(), line), fresh, leavers()).why == says
+
+
+@pytest.mark.parametrize("use_by", ["agent", "you"])
+def test_the_agents_guess_does_not_stand_beside_a_mistake_you_named_before(use_by: str) -> None:
+    saved = _after(_code(leavers()), leavers(), "to say 1 where Churn = 0 is worse")
+    back = evals.again(saved, _agents(use_by=use_by), leavers())
+    assert (back.main, back.main_by) == ("precision of 1", "you")
+    assert back.notes is not None
+    assert back.notes.use == ("" if use_by == "agent" else _USE)
+
+
+def test_what_a_label_means_is_answered_by_who_picked_the_main_score() -> None:
+    later = "Type that at the pause of your next run."
+    stays = f"The main score stays while a run goes, for every try was picked by it. {later}"
+    helps = f"What a label means helps to pick the main score. {stays}"
+    nothing = f"What a label means changes nothing while a run goes. {later}"
+    yours = _after(_agents(), leavers(), "main is accuracy")
+    for now, says in ((_agents(), helps), (yours, nothing), (_code(leavers()), nothing)):
+        assert evals.Judge(now, leavers()).read("1 means they left") == says
+
+
+@pytest.mark.parametrize("typing", [True, False])
+def test_a_run_that_asks_nobody_shows_no_line_to_type_that_cannot_count(typing: bool) -> None:
+    now = _agents()
+    shown = dict(evals.lines_unasked(now, leavers(), typing=typing))
+    assert shown["your data"][-1] == "I read Churn = 1 as: customers who churned."
+    assert shown["main"] == _screen(now, leavers())["main"][:-1]
+    # A bar can be typed while the run goes too.
+    ranks = _after(now, leavers(), "main is roc_auc")
+    bars = dict(evals.lines_unasked(ranks, leavers(), typing=typing))["important"]
+    assert str(bars[0]).endswith(" To stop that, type: Churn = 1 must not get worse") == typing
+
+
+def test_what_was_typed_ends_in_one_sign_where_it_is_read_back() -> None:
+    now = _after(_agents(), leavers(), "1 means they left!")
+    says = "I read that as: Churn = 1 means they left!   (undo takes it back)"
+    assert evals.read_back(_agents(), now, leavers()) == says
+    use = replace(_agents(use="I use it to call them.", use_by="you"))
+    assert "You said: I use it to call them." in _screen(use, leavers())["main"]
 
 
 def test_the_name_of_a_column_keeps_its_first_letter() -> None:

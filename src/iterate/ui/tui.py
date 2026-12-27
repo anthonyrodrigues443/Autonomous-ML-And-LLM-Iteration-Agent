@@ -174,7 +174,10 @@ class IterateTUI(App[Any]):
         yield Static(self._title_line, id="status", markup=False)
         # markup/highlight off: log lines contain bracketed text like
         # "coder[iter-01]" that rich markup would misparse.
-        yield RichLog(id="log", wrap=True, markup=False, highlight=False, auto_scroll=True)
+        # It lays a line out for 78 letters at least, and a narrow screen would cut it.
+        yield RichLog(
+            id="log", min_width=1, wrap=True, markup=False, highlight=False, auto_scroll=True
+        )
         yield OptionList(id="palette")
         yield ChatInput(
             placeholder="type anything — a question or an instruction; / for commands",

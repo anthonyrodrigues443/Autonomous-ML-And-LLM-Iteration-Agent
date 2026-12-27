@@ -535,6 +535,17 @@ def test_a_rule_reads_back_beside_a_column_named_like_it(twin: str) -> None:
 
 _WRITE = 'write a rule such as Contract == "One year" and tenure > 55'
 _KNOWN = "the columns are plan, months, ram, note, paid"
+
+
+def test_a_long_list_says_how_many_more_there_are() -> None:
+    wide = pd.DataFrame({f"c{n}": [f"v{n % 9}"] for n in range(14)})
+    with pytest.raises(groups.RuleError, match=r"c10, c11 and 2 more$"):
+        groups.read("zzz == 1", wide)
+    tall = pd.DataFrame({"code": [f"v{n}" for n in range(1010)]})
+    with pytest.raises(groups.RuleError, match=r"it has v0, .+, v7 and 1,002 more$"):
+        groups.read("code == zzz", tall)
+
+
 _REFUSED = {
     "": f"no column ''; {_KNOWN}",
     "contract == month": f"no column 'contract'; {_KNOWN}",

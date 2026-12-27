@@ -384,7 +384,8 @@ def test_each_step_is_said_in_one_short_line_with_the_numbers_that_count() -> No
     assert steps == [
         "read what y = 1 and 0 may stand for",
         "looked at x",
-        f"tested plan is year and z over 0: wrong on {here} of 100, elsewhere {elsewhere}",
+        f"tested y = 1 where plan is year and z over 0: wrong on {here} of 100, elsewhere"
+        f" {elsewhere}",
         "ran Python",
         "weighed the two mistakes",
         "picked 2 groups",
@@ -409,6 +410,13 @@ def test_the_step_on_the_groups_counts_as_many_as_the_screen_shows(kinds: str, s
     assert len(out.groups) == 4
 
 
+def test_the_step_of_a_group_with_too_few_rows_has_no_numbers() -> None:
+    look, steps = table(), list[str]()
+    model = Model(look=[("test_group", {"rule": "z > 2.4", "label": "1"}), ("write_evals", {})])
+    written(model, look, say=steps.append)
+    assert steps[1] == "tested y = 1 where z over 2.4: too few rows to judge"
+
+
 def test_a_step_keeps_its_numbers_where_the_rule_is_too_long_for_the_line() -> None:
     look, steps = table(), list[str]()
     rule = 'plan == "year" and z > -1.5 and x > -1.5 and colour in ["red", "green"] and z <= 2.5'
@@ -416,7 +424,7 @@ def test_a_step_keeps_its_numbers_where_the_rule_is_too_long_for_the_line() -> N
     written(model, look, say=steps.append)
     here, elsewhere = (f"{100 * x:.0f}" for x in _wrong(look, rule, "1"))
     assert re.fullmatch(
-        rf"tested plan is year and .+\.\.\.: wrong on {here} of 100, elsewhere {elsewhere}",
+        rf"tested y = 1 where plan is year and .+\.\.\.: wrong on {here} of 100, elsewhere {elsewhere}",
         steps[1],
     )
     assert len(steps[1]) <= 90
@@ -425,13 +433,18 @@ def test_a_step_keeps_its_numbers_where_the_rule_is_too_long_for_the_line() -> N
 def test_a_number_is_watched_in_its_own_unit_and_no_mistake_is_asked_for() -> None:
     look, steps = a_number(), list[str]()
     rule = 'plan == "year" and z > 0'
-    model = Model(look=[("test_group", {"rule": rule}), ("write_evals", {})])
+    model = Model(
+        look=[("test_group", {"rule": rule}), ("write_evals", {})],
+        names="1: offers billed by the year",
+    )
     out = written(model, look, say=steps.append)
     assert [sent.step for sent in model.sent] == ["look", "look", "groups", "names"]
     assert "watch: COLUMN > 10 and COLUMN ==" in model.asked("groups")[0].last
     assert all("label" not in tool.parameters["properties"] for tool in model.sent[0].tools)
     assert 'group 1: plan == "year": off by' in model.sent[0].text
-    assert re.fullmatch(r"tested plan is year and z over 0: off by \d+, elsewhere \d+", steps[0])
+    says = r"tested plan is year and z over 0: off by \d+, rows predicted alike by \d+"
+    assert re.fullmatch(says, steps[0])
+    assert steps[-1] == "named it"
     assert (out.main, out.main_by, out.mistake) == ("mae", "code", "")
     assert [(group.on, group.by) for group in out.groups] == [(('plan == "year"', ""), "agent")]
 
@@ -812,8 +825,9 @@ def test_only_labels_that_are_codes_are_asked_for_their_meaning(
 
 
 def test_three_codes_are_asked_for_and_seven_are_not() -> None:
-    model = Model()
-    written(model, three_labels())
+    model, steps = Model(), list[str]()
+    written(model, three_labels(), say=steps.append)
+    assert steps[0] == "read what y = 0, 1 and 2 may stand for"
     assert re.findall(r"\n([A-C])\. y = (\d)", model.sent[0].last) == [
         *zip("ABC", "012", strict=True)
     ]
