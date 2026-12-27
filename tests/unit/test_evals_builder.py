@@ -105,7 +105,9 @@ def test_the_cases_are_whole() -> None:
     assert all(table["use_where_a_false_alarm_costs_more"] for table in tables)
     assert {*screens} == {each["table"] for each in sentences} <= {*TABLES}
     asks = [builder.asks_for(each) for each in sentences]
-    assert (len(asks), asks.count("typed: other changes")) == (84, 66)
+    assert len(asks) == 84
+    assert asks.count("typed: other changes") == 48
+    assert asks.count("typed: nothing to change") == 18
     assert len({each["id"] for each in sentences}) == 84
 
 

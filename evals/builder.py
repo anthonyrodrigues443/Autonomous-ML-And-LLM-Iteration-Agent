@@ -12,7 +12,8 @@ Three parts:
   model takes a label for is printed beside what it stands for: that is for a person to judge.
 - words: 84 sentences people typed at the pause, on the screens of five real tables. Each is
   held against what it may come to, by the rows and not by the words. "misread" changed the
-  evals to something else, "not understood" changed nothing.
+  evals to something else, "not understood" changed nothing. For 18 of them nothing should
+  change: a remark, a question, or a wish no evals can meet.
 - kinds: the same sentences typed while a run goes. Does the Supervisor take those that ask
   for a change of the evals for one?
 
@@ -192,8 +193,11 @@ def _weighed(
 
 
 def asks_for(sentence: dict[str, Any]) -> str:
-    """What a sentence is about: which mistake is worse, what a label means, or the rest."""
+    """What a sentence is about: which mistake is worse, what a label means, another change, or
+    nothing that these evals can do."""
     lines = [line for lines in sentence["readings"] for line in lines]
+    if not lines:
+        return "typed: nothing to change"
     if any(line.startswith("to say ") for line in lines):
         return "typed: which mistake is worse"
     if any(" means " in line for line in lines):
