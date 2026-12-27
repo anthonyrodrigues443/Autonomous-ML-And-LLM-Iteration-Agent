@@ -12710,27 +12710,35 @@ class _Replies:
     behind them."""
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        # Never held while a line is printed: a second Ctrl-C has the run write its last lines
+        # from the middle of any line, one of these too.
+        self._lock = threading.RLock()
         self.waiting: list[str] | None = None
 
     def say(self, text: str) -> None:
         with self._lock:
-            if self.waiting is None:
-                self._print(text)
-            else:
+            if self.waiting is not None:
                 self.waiting.append(text)
+                return
+        self._print(text)
 
     @contextlib.contextmanager
     def held(self) -> Iterator[None]:
         with self._lock:
-            self.waiting = []
+            self.waiting = self.waiting or []
         try:
             yield
         finally:
-            with self._lock:
-                late, self.waiting = self.waiting, None
-                for text in late or []:
-                    self._print(text)
+            while (text := self._next()) is not None:
+                self._print(text)
+
+    def _next(self) -> str | None:
+        """The answer that has waited longest. With none left, the next one is printed at once."""
+        with self._lock:
+            if self.waiting:
+                return self.waiting.pop(0)
+            self.waiting = None
+            return None
 
     @staticmethod
     def _print(text: str) -> None:

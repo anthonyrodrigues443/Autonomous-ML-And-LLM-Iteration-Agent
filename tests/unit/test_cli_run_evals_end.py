@@ -288,6 +288,39 @@ def test_a_line_typed_while_the_table_is_written_is_answered_behind_it(
     assert late == len(lines) - 1
 
 
+@pytest.mark.parametrize("who", ["the run itself", "another thread"])
+def test_the_last_lines_never_wait_for_an_answer_that_is_being_printed(
+    who: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A second Ctrl-C has the run write them from the middle of any line, an answer too."""
+    replies, printed = cli_module._Replies(), []
+    begun, done = threading.Event(), threading.Event()
+
+    def last_lines() -> None:
+        with replies.held():
+            replies.say("late")
+            replies.say("later")
+            printed.append("the table")
+        done.set()
+
+    def printing(text: str) -> None:
+        printed.append(text)
+        if text == "an answer":
+            begun.set()
+            if who == "the run itself":
+                last_lines()
+            done.wait(10)
+
+    monkeypatch.setattr(replies, "_print", printing)
+    threading.Thread(target=replies.say, args=("an answer",), daemon=True).start()
+    assert begun.wait(5)
+    if who == "another thread":
+        threading.Thread(target=last_lines, daemon=True).start()
+    assert done.wait(5)
+    assert printed == ["an answer", "the table", "late", "later"]
+    assert replies.waiting is None
+
+
 def _on_the_same_memory(folder: Path) -> tuple[str, str]:
     return "--memory", str(folder / "m.db")
 
