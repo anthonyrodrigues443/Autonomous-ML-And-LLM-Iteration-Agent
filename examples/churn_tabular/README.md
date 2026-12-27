@@ -6,8 +6,8 @@ Customer Churn** dataset (IBM sample via Kaggle `blastchar/telco-customer-churn`
 each iteration is a cell-by-cell coding session: a Supervisor briefs one
 experiment, the coding agent writes and runs real notebook cells in a live kernel
 (inspect, transform, fit, validate, submit), and the submission is scored on a
-sealed holdout the agent never sees. Every attempt is recorded; the winner ships
-as a runnable notebook.
+sealed holdout the agent gets without its answers. Every attempt is recorded; the
+winner ships as a runnable notebook.
 
 ## Run it
 
