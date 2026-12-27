@@ -935,6 +935,19 @@ def test_it_is_told_the_labels_there_are(labels: tuple[str, ...], named: str) ->
     assert f"The models predict y, which is {named}. " in system
 
 
+@pytest.mark.parametrize(
+    "typed",
+    [
+        "a wrong no costs me more than a wrong yes",
+        "id rather miss a few than annoy them",
+        "we did not see it coming, that costs more than a call",
+        "0 is under 50k a year",
+    ],
+)
+def test_words_with_no_plain_wish_in_them_are_asked_about(typed: str) -> None:
+    assert _about(typed, "mistake")[0] == "mistake"
+
+
 def test_a_label_that_few_rows_have_is_another_one() -> None:
     rows = ["a"] * 700 + ["b"] * 650 + ["ann@home.example"] * 3
     system = _about("so", "wish", evals.Look(sides(rows, rows)))[1].talks[0][0].content or ""
@@ -945,7 +958,15 @@ def test_nothing_is_asked_where_no_word_of_it_would_count() -> None:
     # Prices of which two are on many rows.
     rows = [5.0, 7.0] * 60 + [n + 0.25 for n in range(200)]
     often = evals.Look(sides(rows, rows))
-    for typed, seen in (("is a miss worse? ", leavers()), ("a 5 is cheap", often)):
+    for typed, seen in (
+        ("is a miss worse? ", leavers()),
+        ("a 5 is cheap", often),
+        ("a miss hurts most, and the first ones must not get worse", leavers()),
+        ("dont lose any more of them than now", leavers()),
+        ("group 1 is nobody", leavers()),
+        ("1 is gone, find 8 of 10", leavers()),
+        ("find 80% of the leavers", leavers()),
+    ):
         got, model = _about(typed, "label", seen)
         assert (got, model.talks) == ("", [])
 

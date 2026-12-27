@@ -96,6 +96,11 @@ _NUMBERS = (
         ("", "main is rmse", _SCORE),
         ("", "to say 1 where Churn = 0 is worse", _SCORE),
         ("", "both are as bad", _SCORE),
+        (
+            "",
+            "to say 1 where Churn = 1 is worse",
+            "To say 1 where Churn = 1 is right, so it is no mistake.",
+        ),
         # Two lines to type would be offered, and neither counts while a run goes.
         ("", "the other mistake is worse", _SCORE),
         ("", "I use it to visit everyone it marks", _SCORE),

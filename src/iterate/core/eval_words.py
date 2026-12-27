@@ -37,6 +37,14 @@ REPLIES = 3
 MOST_MEANT = 4
 LONGEST_CODE = 20
 _SAYS = "say: TEXT"
+# Asks for a bar, for a share to be found, or names a group.
+_A_WISH = re.compile(
+    r"\b(?:(?:do|does|did|wo|would|ca|could|should|must)n['\u2019]?t|cannot|not|never"
+    r"|(?<!\ba )(?<!wrong )no)\b[^,.;:!?]{0,90}\b(?:worse|fewer|less|more)\b"
+    r"|\b(?:groups?|bars?|watch|drop)\b|\d\s*(?:%|per\s?cent\b)|\b\d+\s+(?:of|in|out\s+of)\s+\d"
+    r"|\bat\s+least\b",
+    re.I,
+)
 # With none of these the words do not say that both mistakes are as bad.
 _ALIKE = re.compile(
     r"\b(?:same|both|either|neither|equal\w*|alike|no\s+dif\w*|just\s+as|as\s+\w+\s+as)\b", re.I
@@ -87,9 +95,11 @@ class _No(NamedTuple):
 
 def about(typed: str, look: Look, ask: Callable[[list[Message], int], str]) -> str:
     """What typed words are, by the model's own word: a wish, a question, about a mistake or
-    about a label. "" where no such word changes how they are read. ``ask``: as for ``read``."""
+    about a label. "" where nothing hangs on it: a wish in plain sight, or no label that could
+    be meant. ``ask``: as for ``read``."""
     named = [*(look.pair or _known(look))]
-    if look.numbers or not named or typed.rstrip().endswith("?"):
+    plain = typed.rstrip().endswith("?") or _A_WISH.search(typed) is not None
+    if plain or look.numbers or not named:
         return ""
     *others, last = named if len(named) == len(look.shares) else [*named, "another"]
     labels = f"{', '.join(others)} or {last}" if others else last

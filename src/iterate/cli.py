@@ -11490,7 +11490,7 @@ def _settle_evals(
         pause = _first_evals(
             dataset, metric=metric, average=average, memory=memory, builder=builder
         )
-        pause.show(asks=terminal and not yes, typing=terminal)
+        pause.show(asks=terminal and not yes, typing=terminal, yes=yes)
     except Exception as exc:
         logging.getLogger(__name__).debug("evals", exc_info=True)
         _dim(
@@ -11615,9 +11615,9 @@ class _Pause:
     builder: _Builder | None = None
     before: list[_Shown] = field(default_factory=list)
 
-    def show(self, *, asks: bool, typing: bool) -> None:
+    def show(self, *, asks: bool, typing: bool, yes: bool) -> None:
         """The first screen. ``asks``: a question follows. ``typing``: a line can be typed
-        while the run goes."""
+        while the run goes. ``yes``: the yes came with the command."""
         from iterate.core import evals as ev
 
         evals, look = self.now.evals, self.judge.look
@@ -11626,8 +11626,8 @@ class _Pause:
             return
         _show_evals(self.now.head, ev.lines_unasked(evals, look, typing=typing))
         says = "Nobody can be asked here, so the run starts. At a terminal it waits for your yes."
-        if typing:
-            says = "--yes starts the run as it stands. Leave it out to change how tries are judged."
+        if yes:
+            says = "--yes starts the run as it stands. At a terminal, leave it out to change that."
         console.print()
         _dim(says)
 

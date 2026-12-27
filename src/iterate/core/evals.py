@@ -966,10 +966,12 @@ class Judge:
                 return self.before[-1] if self.before else "There is nothing to undo."
             named = split_name(_main_named(text, look) or "")[0] in REGISTRY
             use = look.pair is not None and _USE.fullmatch(text) is not None
-            worse = _mistake_named(text, evals, look) is not None
-            if worse and look.pair is None:
+            worse = _mistake_named(text, evals, look)
+            if isinstance(worse, str) and _NO_MISTAKE in worse:
+                return worse.partition(" Type: ")[0]
+            if worse is not None and look.pair is None:
                 return _ONLY_TWO
-            if named or use or worse or text.lower() == "start over":
+            if named or use or worse is not None or text.lower() == "start over":
                 return _MAIN_STAYS
             now: Evals | str | None = None
             with contextlib.suppress(groups.RuleError):
@@ -2096,6 +2098,9 @@ def _as_said(mistake: Mistake, evals: Evals, look: Look) -> Evals:
     return replace(now, notes=_without_the_guess(now.notes))
 
 
+_NO_MISTAKE = "is right, so it is no mistake."
+
+
 def _mistake_named(typed: str, evals: Evals, look: Look) -> tuple[Mistake] | str | None:
     """The mistake a line calls the worse one, or a line back where it is not clear which."""
     if typed.lower() in _NEITHER:
@@ -2109,15 +2114,12 @@ def _mistake_named(typed: str, evals: Evals, look: Look) -> tuple[Mistake] | str
     if other:
         return f"The screen names no worse mistake. Type: {_OR_TYPE.join(both)}"
     said = re.sub(r"^\s*say\b", "to say", typed, flags=re.I)
-    if (which := _nearest(said, both)) is not None:
-        return (("missed", "false alarm")[which],)
-    for label in look.pair:
-        if _nearest(said, [f"to say {label} where {look.target} = {label} is worse"]) is not None:
-            return (
-                f"To say {label} where {look.target} = {label} is right, so it is no mistake."
-                f" Type: {_OR_TYPE.join(both)}"
-            )
-    return None
+    right = [f"to say {label} where {look.target} = {label} is worse" for label in look.pair]
+    which = _nearest(said, [*both, *right])
+    if which is None or which < len(both):
+        return None if which is None else (("missed", "false alarm")[which],)
+    label = look.pair[which - len(both)]
+    return f"To say {label} where {look.target} = {label} {_NO_MISTAKE} Type: {_OR_TYPE.join(both)}"
 
 
 # With no label in it: a model gets to read this too.
@@ -2274,7 +2276,8 @@ def _nearest(said: str, each: Sequence[str]) -> int | None:
         return re.sub(r"\s*=\s*", "=", one_line(words)).lower()
 
     def looser(words: str) -> str:
-        return re.sub(r"\s*(?:==|=|\bis\b)\s*[\"']?", "=", one_line(words)).lower().rstrip("\"'")
+        bare = re.sub(r"(?<!\w)[\"']|[\"'](?!\w)", "", one_line(words))
+        return re.sub(r"\s*(?:==|=|\bis\b)\s*", "=", bare).lower()
 
     for form in (str.strip, one_line, loose, looser):
         same = [n for n, line in enumerate(each) if form(line) == form(said)]

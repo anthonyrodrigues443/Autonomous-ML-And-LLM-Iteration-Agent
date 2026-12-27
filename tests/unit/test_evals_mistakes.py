@@ -179,6 +179,7 @@ _NO_MISTAKE = (
         ("", "To  say 1 where churn=0 is WORSE.", "precision of 1", "false alarm"),
         ("", "say 1 where Churn = 0 is worse", "precision of 1", "false alarm"),
         ("", "to say 1 where Churn is 0 is worse", "precision of 1", "false alarm"),
+        ("", "to say \"0\" where Churn = '1' is worse", "f1 of 1", "missed"),
         (_MISS, "the other mistake is worse", "precision of 1", "false alarm"),
         (_ALARM, "The other mistake is worse!", "f1 of 1", "missed"),
         (_ALARM, "both are as bad", "f1_macro", "neither"),
@@ -202,6 +203,7 @@ def test_a_typed_line_names_the_worse_mistake(
         ("main is accuracy", "the other mistake is worse", _BOTH),
         ("", "to say 1 where Churn = 1 is worse", _NO_MISTAKE),
         ("", "say 1 where Churn is 1 is worse", _NO_MISTAKE),
+        ("", "to say \"1\" where Churn = '1' is worse", _NO_MISTAKE),
         ("", "to say 0 where Churn = 0 is worse", _NO_MISTAKE.replace("1", "0", 2)),
         ("", "a false alarm is worse", None),
         ("", "worse", None),
@@ -212,6 +214,18 @@ def test_words_that_name_no_one_mistake_change_nothing(
     before: str, typed: str, says: str | None
 ) -> None:
     assert evals.read_reply(typed, _code(leavers(), before), leavers()) == says
+
+
+def test_no_mistake_is_read_where_only_the_capitals_tell_two_labels_apart() -> None:
+    rows = ["m"] * 100 + ["M"] * 70
+    seen = evals.Look(sides(rows, rows))
+    code = evals.by_code(seen)
+    assert seen.pair == ("M", "m")
+    exact = evals.read_line("to say m where y = M is worse", code, seen)
+    assert isinstance(exact, evals.Evals)
+    assert exact.mistake == "missed"
+    for typed in ("To say m where y = M is worse", "to say m where y == M is worse"):
+        assert evals.read_line(typed, code, seen) is None
 
 
 _ONLY_TWO = (

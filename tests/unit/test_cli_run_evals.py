@@ -675,6 +675,19 @@ def test_a_script_is_never_asked(
     assert "best: try 1 (f1 of yes = 1.0000" in result.output
 
 
+def test_a_script_with_a_yes_is_told_of_that(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _terminal(monkeypatch, reads=False, shows=False)
+    result = _run(
+        tmp_path, monkeypatch, _Roles([_submits("said")]), *_yes_and_no(tmp_path), "--yes"
+    )
+    assert result.exit_code == 0, result.output
+    says = "--yes starts the run as it stands. At a terminal, leave it out to change that."
+    assert says in result.output.splitlines()
+    assert "Nobody can be asked" not in result.output
+
+
 def test_yes_skips_the_pause_on_a_csv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The try calls no "no" a "yes" and gives away six of the "yes" the base finds: a better
     f1, and a loss too big to be luck."""
@@ -700,7 +713,7 @@ def test_yes_skips_the_pause_on_a_csv(tmp_path: Path, monkeypatch: pytest.Monkey
     assert result.exit_code == 0, result.output
     assert asked == []
     assert _screens(result.output) == _screens(person.output)
-    says = "--yes starts the run as it stands. Leave it out to change how tries are judged."
+    says = "--yes starts the run as it stands. At a terminal, leave it out to change that."
     assert says in result.output.splitlines()
     out = f"1 thrown out: finds {found} of the {many} with y = yes, the base {found + 6}"
     assert out in result.output.splitlines()
