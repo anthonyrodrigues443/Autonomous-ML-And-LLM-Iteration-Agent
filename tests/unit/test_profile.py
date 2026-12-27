@@ -16,7 +16,7 @@ from sklearn.metrics import roc_auc_score
 
 from iterate.adapters.data.tabular import dataset_from_frames, split_frame
 from iterate.core import profile
-from iterate.core.profile import Study, lines, study
+from iterate.core.profile import Study, lines, rounded, study
 from tests.unit.evals_fixtures import churn, frame, table
 
 if TYPE_CHECKING:
@@ -468,3 +468,10 @@ def test_the_second_line_names_two_things_at_most(odd: dict[str, Any], said: str
     )
     assert lines(plain) == [FIRST]
     assert lines(dataclasses.replace(plain, **odd)) == [FIRST, said]
+
+
+def test_numbers_close_together_keep_the_digits_that_tell_them_apart() -> None:
+    assert rounded([2008, 2013, 2018]) == [2008, 2013, 2018]
+    assert rounded([0.0123, 0.456, 7.89]) == [0.012, 0.46, 7.9]
+    assert rounded([18_234, 70_350, 118_750]) == [18_000, 70_000, 120_000]
+    assert rounded([5, 5, 5]) == [5, 5, 5]

@@ -204,7 +204,7 @@ def test_where_it_fails_code_s_evals_stand_and_the_run_goes_on(
     assert paused.judge.evals == evals.by_code(leavers())
     (head,) = _heads(paused.output)
     assert re.fullmatch(r"worked out by code in \d+ s from 5,634 training rows", head)
-    said = r"the Eval Builder stopped after 2 calls, 9 s \((.+)\): these evals are code's"
+    said = r"the Eval Builder stopped after 9 s, 2 calls, \$0\.\d+ \((.+)\): these evals are code's"
     (told,) = (found[1] for line in _lines(paused.output) if (found := re.fullmatch(said, line)))
     assert told == why or why is None
 

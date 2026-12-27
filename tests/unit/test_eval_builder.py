@@ -503,6 +503,19 @@ def test_a_model_that_is_down_is_told_in_one_reason_and_not_asked_again(step: st
             ),
             "RuntimeError: POST http://proxy.local:80/v1 with api_key=... and ...",
         ),
+        (
+            RuntimeError("Incorrect API key provided: 9f1c2d3e-4b5a. MY_API_KEY=let42 is bad"),
+            "RuntimeError: Incorrect API key provided: ... MY_API_KEY=... is bad",
+        ),
+        (
+            RuntimeError("user=tony pass=let42, passwd: let42 or access_token=let42"),
+            "RuntimeError: user=tony pass=... passwd: ... or access_token=...",
+        ),
+        (RuntimeError("no key AKIAABCDEFGHIJKLMNOP here"), "RuntimeError: no key ... here"),
+        (
+            RuntimeError("first pass: 3 of 7, max_token: 4096, eos_token=2"),
+            "RuntimeError: first pass: 3 of 7, max_token: 4096, eos_token=2",
+        ),
         (TimeoutError(), "TimeoutError"),
         (OSError("x" * 500), f"OSError: {'x' * 108}..."),
         (
@@ -1955,6 +1968,64 @@ def test_a_label_only_the_holdout_has_is_in_no_message() -> None:
     assert "zebra" not in "".join(sent.text + sent.of_tools for sent in model.sent)
 
 
+def test_what_the_owner_says_of_a_label_that_few_rows_have_is_not_passed_on() -> None:
+    train, held = fx.frame(1200), fx.frame(600, seed=1)
+    held.loc[:3, "y"] = "zebra"
+    data = dataset_from_frames(train, held, "y")
+    truth, wrong = data.train_target, mostly_wrong_in_year(data)
+    look = beside(data, np.where(wrong, truth.map({"yes": "no", "no": "yes"}), truth))
+    typed = Meaning("yes", "people who left", "you"), Meaning("zebra", "people who moved", "you")
+    model = Model()
+    agent = EvalBuilder(model)
+    out = agent.write(look, evals.by_code(look), Notes(means=typed))
+    agent.decide(replace(out, notes=Notes(means=typed)), look, "I use it to call them")
+    said = "".join(sent.text for sent in model.sent)
+    assert said.count("y = yes means: people who left") >= 2
+    assert "zebra" not in said
+    assert "moved" not in said
+
+
+def test_how_the_rows_of_a_label_differ_is_told_of_ten_rows_or_more() -> None:
+    def facts(rows: int) -> str:
+        y = [1] * rows + [0] * (400 - rows), [1] * 60 + [0] * 140
+        pay = {
+            "pay": lambda n: [900 + i if i < rows else 100 + i % 50 for i in range(n)],
+            "town": lambda n: ["Pune" if i < rows or not i % 20 else "Delhi" for i in range(n)],
+        }
+        data = fx.sides(*y, **pay)
+        return eval_builder._Table(beside(data, data.train_target)).facts()
+
+    assert facts(9) == ""
+    assert "- pay: typically " in facts(10)
+    assert "- town is Pune: 100 of 100, elsewhere 5" in facts(10)
+
+
+@pytest.mark.parametrize("filled", [9, 10])
+def test_a_column_that_is_filled_in_for_few_rows_of_a_label_is_not_among_how_they_differ(
+    filled: int,
+) -> None:
+    y = [1] * 100 + [0] * 300, [1] * 60 + [0] * 140
+    dose = {
+        "dose": lambda n: (
+            [900.0 + i if i < filled else np.nan for i in range(100)]
+            + [100.0 + i % 50 for i in range(n - 100)]
+        )
+    }
+    data = fx.sides(*y, **dose)
+    facts = eval_builder._Table(beside(data, data.train_target)).facts()
+    assert ("- dose: typically " in facts) == (filled == 10)
+
+
+def test_a_number_that_few_rows_have_is_not_told_in_a_rule() -> None:
+    known, rows = eval_builder._Table(marked("two")), marked("two").dataset.train_features
+    for typed, told in (
+        ("pay is 987654.5", "pay is a rare value"),
+        ("pay is not 987654.5", "pay is not a rare value"),
+        ("pay over 987654", "pay over 987654"),
+    ):
+        assert known.rule(read(typed, rows), eval_builder._in_words) == told
+
+
 def test_a_label_that_few_rows_have_is_in_no_message() -> None:
     rare = "maria.quill@private.example"
 
@@ -2056,14 +2127,6 @@ def test_a_number_is_told_by_its_middle_and_never_by_its_ends() -> None:
     said = model.sent[0].text
     assert f"\npay: {mostly(data.train_features['pay'])}\n" in said
     assert f"THE DATA\ny is {mostly(data.train_target)}. x tells the most about it.\n\n" in said
-
-
-def test_numbers_close_together_keep_the_digits_that_tell_them_apart() -> None:
-    rounded = eval_builder._rounded
-    assert rounded([2008, 2013, 2018]) == [2008, 2013, 2018]
-    assert rounded([0.0123, 0.456, 7.89]) == [0.012, 0.46, 7.9]
-    assert rounded([18_234, 70_350, 118_750]) == [18_000, 70_000, 120_000]
-    assert rounded([5, 5, 5]) == [5, 5, 5]
 
 
 def test_a_wide_table_is_told_by_the_forty_columns_that_tell_the_most() -> None:

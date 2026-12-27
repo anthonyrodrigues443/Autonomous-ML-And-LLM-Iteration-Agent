@@ -65,6 +65,8 @@ A_THIRD = 1 / 3
 # A bar breaks past this many standard errors of the difference on the same records.
 SURE = 2.0
 MOST_GROUPS = 4
+# Of fewer training rows a share says nothing, and it can be about one person.
+FEW = 10
 # Where the 1 row in 100 furthest from the middle holds this part of the squared distance,
 # a few rows decide rmse.
 FAR_OUT = 0.15
@@ -300,6 +302,8 @@ class Look:
     # or with its answers in ``first`` the search itself failed.
     unstudied: str = ""
     trouble: str = ""
+    # Of fewer training rows no share is shown.
+    least: int = FEW
 
     @property
     def target(self) -> str:
@@ -407,15 +411,16 @@ class Look:
         return groups.read(text, self.dataset.train_features, saved=True)
 
     def finds(self, on: On) -> float | None:
-        """The share of a label's training records the base finds, all of them or a group's."""
+        """The share of a label's training records the base finds, all of them or a group's.
+        None where there are too few to say."""
         rule, label = on
         if rule:
             spot = self.spot(on)
-            return None if spot is None else 1 - spot.here
+            return None if spot is None or spot.records < self.least else 1 - spot.here
         if self.first is None:
             return None
         its = self.first.truth == label
-        return float((self.first.said[its] == label).mean()) if its.any() else None
+        return float((self.first.said[its] == label).mean()) if its.sum() >= self.least else None
 
     def records(self, on: On) -> int:
         """How many holdout records a bar there would count."""
@@ -1476,7 +1481,7 @@ def _groups(evals: Evals, look: Look) -> list[str | Row]:
     head = f"The base gets {these} wrong more often than the rest."
     if look.numbers:
         head = f"The base is further off on {these} than on the rest."
-    if any(spot.here <= spot.elsewhere for spot in spots):
+    if any(spot.records < look.least or spot.here <= spot.elsewhere for spot in spots):
         head = f"Every try is counted on {these}."
     out: list[str | Row] = [f"{head} {so}"]
     said = [
@@ -1487,7 +1492,8 @@ def _groups(evals: Evals, look: Look) -> list[str | Row]:
     ]
     far = max((len(here) for here, _ in said), default=0)
     under = None
-    for number, (group, (here, elsewhere)) in enumerate(zip(evals.groups, said, strict=True), 1):
+    each = zip(evals.groups, spots, said, strict=True)
+    for number, (group, spot, (here, elsewhere)) in enumerate(each, 1):
         if group.label != under:
             under = group.label
             out.append(
@@ -1496,6 +1502,8 @@ def _groups(evals: Evals, look: Look) -> list[str | Row]:
                 else f"of 100 with {look.target} = {under} it gets wrong"
             )
         counts = f"  {here:>{far}} (elsewhere {elsewhere})"
+        if spot.records < look.least:
+            counts = "  (too few training rows to say)"
         bar = "  has a bar" if group.on in barred else ""
         out.append(Row(f"  {number}  ", group.shown, f"{counts}{bar}"))
     return out
@@ -1508,7 +1516,8 @@ def _left_out(aside: Evals, look: Look) -> list[str]:
     what = {group.on: f"The group {group.who(look.target)}" for group in aside.groups}
     what |= {bar.on: f"The bar on {bar.who(look.target)}" for bar in aside.bars}
     for on, words in what.items():
-        why = f"this holdout has {look.records(on):,} such rows and {FEWEST} are needed"
+        many = look.records(on)
+        why = f"this holdout has {many:,} such row{'s' * (many != 1)} and {FEWEST} are needed"
         if on[0] and look.trouble and look.first is None:
             why = f"the base could not be asked about them ({look.trouble})"
         out.append(f"{words}: {why}.")
@@ -1967,7 +1976,8 @@ def _too_small(on: On, look: Look, what: str) -> str | None:
 def without_counts(said: str) -> str:
     """A line back with no count of the holdout in it, for a model to read."""
     said = re.sub(r" Then a try needs [\d,]+ of the [\d,]+\.", "", said)
-    few = r"The holdout has [\d,]+ rows? ((?:with|where) .+), and (a \w+) needs \d+\."
+    # A label, a value or the head of a column can hold a line break.
+    few = r"(?s)The holdout has [\d,]+ rows? ((?:with|where) .+?), and (a \w+) needs \d+\."
     return re.sub(few, r"There are too few rows \1 for \2.", said)
 
 

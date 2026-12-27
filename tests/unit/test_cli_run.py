@@ -1524,7 +1524,7 @@ def test_a_local_run_confines_its_kernel_to_what_the_run_gave_it(
     assert kernel._target_key is None
     assert (
         "cells are confined: they open their own folder, and model weights under "
-        "~/cache/iterate/weights, nothing else"
+        "~/cache/iterate/weights, nothing else of yours"
     ) in output
 
 

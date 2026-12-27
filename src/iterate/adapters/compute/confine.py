@@ -239,9 +239,15 @@ def profile(workdir: Path, scratch: Path, confinement: Confinement) -> str:
         "(allow default)",
         "(deny file-read-data)",
         f'(allow file-read-data (literal "/") {_subpaths(readable)} {literals})',
+        # What a person types in another window is read at its terminal.
+        '(deny file-read-data (regex #"^/dev/(tty|pty)"))',
         "(deny file-write*)",
         f'(allow file-write* (literal "/dev/null") {_subpaths(writable)} {literals})',
         "(deny appleevent-send)",
+        # A program that macOS opens for a cell runs outside the sandbox. The settings, the
+        # clipboard and the search of the disk are read past the rules on files.
+        "(deny lsopen user-preference-read)",
+        '(deny mach-lookup (global-name-regex #"^com\\.apple\\.(pasteboard|metadata)\\."))',
         f"(deny process-exec {_subpaths(writable)} {programs})",
         *(_APART if _keeps_apart() else ()),
     ]

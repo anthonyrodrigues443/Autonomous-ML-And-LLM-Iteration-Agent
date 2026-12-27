@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import functools
 import json
+import re
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
@@ -15,7 +16,7 @@ import pytest
 
 from iterate.adapters.data.tabular import dataset_from_frames
 from iterate.core import evals, weak_spots
-from tests.unit.evals_fixtures import churn, frame, leavers, look, sides
+from tests.unit.evals_fixtures import beside, churn, frame, leavers, look, sides
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -613,6 +614,54 @@ def test_a_model_is_told_no_count_of_the_holdout() -> None:
     )
     assert low.endswith(" Then a try needs 5 of the 45.")
     assert evals.without_counts(low) == low.removesuffix(" Then a try needs 5 of the 45.")
+
+
+@pytest.mark.parametrize(
+    ("head", "kind", "label"),
+    [("kind", "old\nvan", "gone"), ("the\nkind", "van", "gone"), ("kind", "van", "on\nhold")],
+)
+def test_no_count_is_told_where_a_name_holds_a_line_break(head: str, kind: str, label: str) -> None:
+    column = {head: lambda n: [kind if i < 34 else "car" for i in range(n)]}
+    seen = evals.look_at(sides([label, "in"] * 200, [label, "in"] * 60, **column))
+    typed = " ".join(f"y = {label} where {head} is {kind} must not get worse".split())
+    said = evals.read_reply(typed, evals.by_code(seen), seen)
+    assert isinstance(said, str)
+    assert said.startswith("The holdout has 17 rows with y = ")
+    told = evals.without_counts(said)
+    assert told.startswith("There are too few rows with y = ")
+    assert "17" not in told
+
+
+def test_a_share_of_a_few_training_rows_is_not_told() -> None:
+    # The rows of 9 or 10 training rows and of 80 holdout rows are vans.
+    def screen(vans: int) -> str:
+        kind = {
+            "kind": lambda n: ["van" if i < (vans if n == 400 else 80) else "car" for i in range(n)]
+        }
+        yes = [*["yes"] * 100, *["no"] * 300], [*["yes"] * 100, *["no"] * 100]
+        seen = beside(sides(*yes, **kind), np.full(400, 0.5))
+        now = evals.by_code(seen)
+        for line in (
+            "watch y = yes where kind is van",
+            "find at least 1 in 2 of y = yes where kind is van",
+        ):
+            changed = evals.read_line(line, now, seen)
+            assert isinstance(changed, evals.Evals), changed
+            now = changed
+        return "\n".join(
+            row if isinstance(row, str) else "".join(row)
+            for _, rows in evals.lines(now, seen)
+            for row in rows
+        )
+
+    few, enough = screen(9), screen(10)
+    assert "  kind is van  (too few training rows to say)  has a bar" in few
+    assert re.search(r"  kind is van +\d+ \(elsewhere \d+\)  has a bar", enough)
+    assert "Every try is counted on this one. " in few
+    assert "The base gets this one wrong more often than the rest. " in enough
+    asks = "a try must find at least 50 of 100 there."
+    assert f"{asks} If the base misses it" in few
+    assert f"{asks} The base finds " in enough
 
 
 def test_too_few_rows_of_a_number_are_named_as_rows() -> None:

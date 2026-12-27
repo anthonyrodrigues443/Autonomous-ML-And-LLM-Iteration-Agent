@@ -10,9 +10,11 @@ from dataclasses import dataclass, replace
 from math import isfinite
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from iterate.core.evals import Evals, lines, read_line, why_not, without_counts
-from iterate.core.groups import Test, as_numbers
-from iterate.core.scoring import split_name
+from iterate.core.evals import FEW, Evals, lines, read_line, why_not, without_counts
+from iterate.core.groups import Test, as_numbers, on_one_line, plain
+from iterate.core.profile import rounded
+from iterate.core.scoring import ONE_LABEL, split_name
+from iterate.core.weak_spots import FEWEST
 from iterate.prompts import PROMPTS
 from iterate.schemas.llm import Message
 
@@ -32,6 +34,10 @@ _RARE: str = PROMPTS["eval_builder"]["rare_value"]
 _RARE_LABEL: str = PROMPTS["eval_builder"]["rare_label"]
 REPLIES = 3
 TOKENS = 300
+# What the screen puts before a label where it does not name the target.
+_BEFORE_LABEL = "|".join(
+    f"(?<={x} )" for x in (*(f"{score} of" for score in ONE_LABEL), "says", "saying", "calls")
+)
 # No line of a reply is read after these. A model that has lost its way writes one bad line
 # after another, and on a large table each takes seconds.
 MOST_REFUSED = 5
@@ -139,16 +145,22 @@ def screen(evals: Evals, look: Look) -> str:
     known = {_RARE_LABEL, *(label for label in look.labels if can_be_told(label, look))}
     # The longest first: one label can be the start of another.
     names = "|".join(map(re.escape, sorted({*look.labels, *known}, key=len, reverse=True)))
-    label = re.compile(rf"(?<={re.escape(look.target)} = )(?:{names})(?!\w)")
+    label = re.compile(
+        rf"(?:(?<={re.escape(look.target)} = )|{_BEFORE_LABEL})(?:{names})(?!\w)"
+        rf"|(?<=; )(?:{names})(?= as: )|(?<= Type: )(?:{names})(?= means )"
+    )
     out = []
-    for head, rows in lines(_told(evals, look), replace(look, study=study(look))):
+    told = replace(look, study=study(look), least=FEWEST)
+    for head, rows in lines(_told(evals, look), told):
         for n, row in enumerate(rows):
             text = row if isinstance(row, str) else "".join(row)
             if text.startswith("Too few holdout rows"):
                 text = re.sub(
                     r"(?s)(?<=group: ).+(?=\. \d+ are needed)", lambda _: _too_few(look), text
                 )
-            text = re.sub(r"has [\d,]+ such rows and \d+ are needed", "has too few such rows", text)
+            text = re.sub(
+                r"has [\d,]+ such rows? and \d+ are needed", "has too few such rows", text
+            )
             text = re.sub(r", the largest is \S+?\.(?=\s|$)", ".", text)
             text = label.sub(lambda own: own[0] if own[0] in known else _RARE_LABEL, text)
             # An error can quote a cell.
@@ -179,7 +191,10 @@ def study(look: Look) -> Study | None:
     if look.study is None:
         return None
     each = ((x if can_be_told(x, look) else _RARE_LABEL, share) for x, share in look.study.labels)
-    return replace(look.study, labels=tuple(each))
+    if (spread := look.study.spread) is not None:
+        middle, high, top = rounded(spread)
+        spread = middle, high, top
+    return replace(look.study, labels=tuple(each), spread=spread)
 
 
 def _told(evals: Evals, look: Look) -> Evals:
@@ -206,23 +221,24 @@ def _without_rare(said: str, rule: str, look: Look) -> str:
     frame = look.dataset.train_features
     every, rare = set[str](), set[str]()
     for test in (test for way in look.rule(rule).ways for test in way) if rule else ():
-        op = test.op if test.op in ("contains", "has word") else "=="
-        for value in (value for value in test.values if isinstance(value, str)):
-            forms = {value, json.dumps(value, ensure_ascii=False)[1:-1]}
+        for value in test.values:
+            if isinstance(value, str):
+                forms = {value, on_one_line(value), json.dumps(value, ensure_ascii=False)[1:-1]}
+            else:
+                forms = {plain(value), plain(value, year=True)}
             if any(form in said for form in forms):
-                few = replace(test, op=op, values=(value,)).mask(frame).sum() < enough(frame)
-                every, rare = every | forms, rare | forms if few else rare
+                every, rare = every | forms, rare if shared(test, value, frame) else rare | forms
     if not rare:
         return said
     # All at once and the longest first: one value can be a part of another.
     each = "|".join(map(re.escape, sorted(every, key=len, reverse=True)))
-    whole = re.compile(rf"(?<!\w)(?:{each})(?!\w)")
+    whole = re.compile(rf"(?<!\w)(?<!\d[.,])(?:{each})(?!\w|[.,]\d)")
     return whole.sub(lambda found: _RARE if found[0] in rare else found[0], said)
 
 
 def _label(evals: Evals, look: Look) -> str:
     """The label a line is about where the person names none."""
-    if (label := split_name(evals.main)[1]) is not None:
+    if (label := split_name(evals.main)[1]) is not None and can_be_told(label, look):
         return label
     if look.pair is not None:
         return look.pair[0]
@@ -244,7 +260,8 @@ def _for_a_model(said: str, line: str, look: Look) -> str:
     """What is said back to a line, without what no model may read: what only the holdout can
     tell, and a text that only a few rows have. Without the number it offers too, which nobody
     typed."""
-    said = without_counts(said).partition(" You can ask for a number, such as: ")[0]
+    said = without_counts(on_one_line(said))
+    said = said.partition(" You can ask for a number, such as: ")[0]
     if "most common" in line.lower():
         # Said back, "one of its 12 most common values" is a list of them.
         said = said.partition(" where ")[0]
@@ -279,8 +296,18 @@ def _shared(cells: pd.Series) -> list[str]:
 
 
 def enough(rows: pd.DataFrame | pd.Series) -> float:
-    """How many rows have to share a text that a model may read."""
-    return max(10, len(rows) / 100)
+    """How many rows have to share a value that a model may read."""
+    return max(FEW, len(rows) / 100)
+
+
+def shared(test: Test, value: str | float, rows: pd.DataFrame) -> bool:
+    """Whether a model may read this value of a rule: the edge of a range, or a text or a number
+    that enough rows have."""
+    if test.op in ("<", "<=", ">", ">="):
+        return True
+    op = test.op if test.op in ("contains", "has word") else "=="
+    its = replace(test, op=op, values=(value,))  # type: ignore[arg-type]
+    return bool(its.mask(rows).sum() >= enough(rows))
 
 
 # ─── What the model wrote ──────────────────────────────────────────────────

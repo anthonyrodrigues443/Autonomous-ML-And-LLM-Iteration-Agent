@@ -24,6 +24,7 @@ from pandas.api.types import is_bool_dtype, is_numeric_dtype
 
 from iterate.core import eval_words, groups, profile, weak_spots
 from iterate.core.evals import (
+    FEW,
     MOST_GROUPS,
     Group,
     Meaning,
@@ -80,7 +81,8 @@ _LETTERS = "ABCDEF"
 # A key by its own shape, or by the word before it, which may stay.
 _KEY = re.compile(
     r"\b(?:sk|pk|rk|gsk|xai|hf)[-_][-\w*]{6,}|\bAIza[-\w]{8,}"
-    r"|(\b(?:api[-_ ]?key|password|secret|token)\b[\"']?\s*[=:]\s*)\S+"
+    r"|\bAKIA\w{12,}|((?:\b|_)(?:(?:api[-_ ]?key|passw(?:or)?d|pwd|secret)\b[\"']?(?: provided)?"
+    r"\s*[=:]\s*|token\b[\"']?\s*[=:]\s*(?!\d+\b)|pass=))\S+"
     r"|\b(?:basic|bearer)\b[\s:]+\S+|\b(?=\w*\d)(?=\w*[a-z])\w{24,}\b",
     re.I,
 )
@@ -321,7 +323,7 @@ class EvalBuilder:
             )
             for letter, label in by_letter.items()
         )
-        said = _owner_says(target, "", theirs)
+        said = _owner_says(table.look, "", theirs)
         user = ask["user"].format(seen=table.seen, said=said, target=target, values=values)
         talk = _talk(_WORDS["names"]["system"], user)
         wrote, found, refused = dict[str, str](), dict[str, str](), list[str]()
@@ -475,7 +477,7 @@ class EvalBuilder:
         whose = "their_words" if typed else "a_guess"
         user = ask["user"].format(
             seen=table.seen,
-            said=_owner_says(target, typed, means),
+            said=_owner_says(table.look, typed, means),
             first=first,
             first_is=first_is,
             second=second,
@@ -686,22 +688,15 @@ class _Table:
         return on_one_line(" or ".join(ways))
 
     def _test(self, test: Test, words: Callable[[Test], str]) -> str:
-        rare = {value for value in test.values if not self.tells(test, value)}
+        rare = {v for v in test.values if not eval_words.shared(test, v, self.frame)}
         many = len(test.values)
         if not rare:
             return words(test)
         if many > 1 and {*test.values} == {*groups.by_count(self.frame[test.column])[:many]}:
             which = "most_common" if test.op == "in" else "not_most_common"
             return f"{_named(test)} {_WORDS[which].format(many=many)}"
-        told = dict.fromkeys(_WORDS["rare_value"] if v in rare else str(v) for v in test.values)
-        return words(replace(test, values=tuple(told)))
-
-    def tells(self, test: Test, value: str | float) -> bool:
-        """Whether a value of a rule is a number or a text that many rows share."""
-        if isinstance(value, float):
-            return True
-        op = test.op if test.op in ("contains", "has word") else "=="
-        return bool(replace(test, op=op, values=(value,)).mask(self.frame).sum() >= self.least)
+        told = dict.fromkeys(_WORDS["rare_value"] if v in rare else v for v in test.values)
+        return words(replace(test, values=tuple(told)))  # type: ignore[arg-type]
 
     # ─── What it wrote ─────────────────────────────────────────────────────
 
@@ -743,7 +738,7 @@ class _Table:
         for column in self.shown:
             cells, shared = self.frame[column], self._shared(column)
             if is_numeric_dtype(cells) and cells.nunique() > 6:
-                numbers.append(Test(column, ">", (_rounded(_at(cells, [0.5]))[0],)))
+                numbers.append(Test(column, ">", (profile.rounded(_at(cells, [0.5]))[0],)))
             elif shared and not is_numeric_dtype(cells):
                 texts.append(Test(column, "==", (shared[0],)))
         tests = [*numbers[:1], *texts[:1]] or [Test(self.shown[0], "is not empty")]
@@ -858,7 +853,7 @@ class _Table:
         ends, else each value that many rows share."""
         cells = self.frame[column]
         if is_numeric_dtype(cells) and not is_bool_dtype(cells) and cells[its].nunique() > 8:
-            cuts = _rounded(_at(cells[its], [0.01, 0.2, 0.4, 0.6, 0.8, 0.99]))[1:-1]
+            cuts = profile.rounded(_at(cells[its], [0.01, 0.2, 0.4, 0.6, 0.8, 0.99]))[1:-1]
             for low, high in pairwise([None, *dict.fromkeys(cuts), None]):
                 over = [] if low is None else [Test(column, ">", (low,))]
                 up_to = [] if high is None else [Test(column, "<=", (high,))]
@@ -902,15 +897,19 @@ class _Table:
             return ""
         say, rarer = _WORDS["meanings"], self.look.pair[0]
         its, found = self.its(rarer), list[tuple[float, str]]()
+        if its.sum() < FEW:
+            return ""
         for column in map(str, self.frame.columns):
             cells = self.frame[column]
             if is_numeric_dtype(cells) and not is_bool_dtype(cells) and cells.nunique() > 2:
                 numbers = cells.astype(float)
                 ours, theirs = numbers[its].dropna(), numbers[~its].dropna()
                 spread = float(numbers.std())
-                if ours.empty or theirs.empty or not spread > 0 or ours.median() == theirs.median():
+                if min(len(ours), len(theirs)) < FEW or not spread > 0:
                     continue
-                here, there = map(_figure, _rounded([ours.median(), theirs.median()]))
+                if ours.median() == theirs.median():
+                    continue
+                here, there = map(_figure, profile.rounded([ours.median(), theirs.median()]))
                 fact = say["fact_of_a_number"].format(column=column, here=here, elsewhere=there)
                 found.append((abs(ours.mean() - theirs.mean()) / spread, fact))
             elif cells.nunique() <= 60 and (shared := self._shared(column)):
@@ -978,7 +977,7 @@ class _Table:
 def _mostly(cells: pd.Series) -> str:
     """A column of numbers by its 1st, middle and 99th value in 100. The lowest and the highest
     are one row's."""
-    low, middle, high = map(_figure, _rounded(_at(cells, [0.01, 0.5, 0.99])))
+    low, middle, high = map(_figure, profile.rounded(_at(cells, [0.01, 0.5, 0.99])))
     return str(_WORDS["columns"]["number"].format(low=low, middle=middle, high=high))
 
 
@@ -990,17 +989,6 @@ def _at(cells: pd.Series, parts: Sequence[float]) -> list[float]:
     low = np.quantile(numbers, 0.01, method="higher")
     high = np.quantile(numbers, 0.99, method="lower")
     return [float(x) for x in np.clip(np.quantile(numbers, parts), low, high)]
-
-
-def _rounded(numbers: Sequence[float]) -> list[float]:
-    """The numbers in two digits, or in as many as keep them apart: 2008 to 2018, not 2000 to
-    2000."""
-    spread = max(numbers) - min(numbers)
-    out = []
-    for number in numbers:
-        size = min((x for x in (abs(number), spread) if x > 0), default=1.0)
-        out.append(round(number, 1 - math.floor(math.log10(size))))
-    return out
 
 
 def _figure(number: float) -> str:
@@ -1120,12 +1108,12 @@ def _in_short(message: Message) -> Message:
     return message.model_copy(update={"content": content, "tool_calls": calls})
 
 
-def _owner_says(target: str, typed: str, means: Iterable[Meaning]) -> str:
+def _owner_says(look: Look, typed: str, means: Iterable[Meaning]) -> str:
     """What the owner of the data typed, a line each, for a question that goes by it."""
     lines = [typed] if typed else []
     for meaning in means:
-        if meaning.by == "you":
-            words = {"target": target, "label": meaning.label, "words": meaning.words}
+        if meaning.by == "you" and eval_words.can_be_told(meaning.label, look):
+            words = {"target": look.target, "label": meaning.label, "words": meaning.words}
             lines.append(_WORDS["owner_means"].format(**words))
     said = "\n".join(_WORDS["owner_says"].format(line=line) for line in lines)
     return f"{said}\n\n" if said else ""
@@ -1592,7 +1580,7 @@ def _names_some(name: str, tests: Sequence[Test], table: _Table) -> str:
             named += [v for v in values if named and v not in named and _stems(v) & words]
         if named and len(named) < len(values):
             others = [
-                repr(text if table.tells(test, value) else _WORDS["rare_value"])
+                repr(text if eval_words.shared(test, value, table.frame) else _WORDS["rare_value"])
                 for text, value in zip(values, [*test.values], strict=True)
                 if text not in named
             ]

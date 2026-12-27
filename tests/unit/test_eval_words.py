@@ -538,6 +538,89 @@ def test_a_rare_text_is_hidden_whole_and_leaves_the_text_it_is_a_part_of() -> No
     assert "The bar on y = yes where who is a rare value: this holdout has too few" in left_out
 
 
+def test_what_is_said_back_to_a_line_is_one_line_with_no_count_in_it() -> None:
+    plan = {"plan": lambda n: ["Two\nyear" if i < 34 else "Month" for i in range(n)]}
+    seen = beside(sides(["no", "yes"] * 200, ["no", "yes"] * 60, **plan), np.full(400, 0.5))
+    line = 'y = yes where plan == "Two year" must not get worse'
+    _, model = _play("the two year ones must not get worse", line, "say: No.", seen=seen)
+    assert "too few rows with y = yes where plan is Two year for a bar." in model.read
+
+
+def _seldom(value: object) -> functools.partial[list[object]]:
+    """A column that 4 training rows and 80 holdout rows have this value in."""
+
+    def cells(value: object, rows: int) -> list[object]:
+        return [value if i < (4 if rows == 400 else 80) else "Cy" for i in range(rows)]
+
+    return functools.partial(cells, value)
+
+
+@pytest.mark.parametrize("name", ["Zoe  Lee", "Zoe\tLee", "Zoe\nLee"])
+def test_a_rare_text_is_hidden_however_its_words_are_spaced(name: str) -> None:
+    dataset = sides(["no", "yes"] * 200, ["no", "yes"] * 100, who=_seldom(name))
+    seen = beside(dataset, np.full(400, 0.5))
+    now = _after("watch who is Zoe Lee", seen=seen)
+    assert "Zoe Lee" in str(evals.lines(now, seen))
+    assert "  who is a rare value" in screen(now, seen)
+    assert "Zoe" not in screen(now, seen)
+
+
+def test_a_number_that_few_rows_have_is_hidden_and_the_edge_of_a_range_is_not() -> None:
+    kids = {"kids 1.4": lambda n: [4 if i < (4 if n == 400 else 80) else 5 + i for i in range(n)]}
+    seen = beside(
+        sides(
+            ["no", "yes"] * 200, ["no", "yes"] * 100, **kids, z=lambda n: [i / 10 for i in range(n)]
+        ),
+        np.full(400, 0.5),
+    )
+    now = _after("watch kids 1.4 is 4 and z under 6.4", "watch kids 1.4 under 4.5", seen=seen)
+    each = screen(now, seen)
+    assert "  kids 1.4 is a rare value and z under 6.4" in each
+    assert "  kids 1.4 under 4.5" in each
+    phone = beside(
+        sides(
+            ["no", "yes"] * 200,
+            ["no", "yes"] * 100,
+            phone=lambda n: [9_876_543_210 if i < (4 if n == 400 else 80) else i for i in range(n)],
+        ),
+        np.full(400, 0.5),
+    )
+    each = screen(_after("watch phone is 9876543210", seen=phone), phone)
+    assert "  phone is a rare value" in each
+    assert "543" not in each
+
+
+@pytest.mark.parametrize("rare", ["ann@home.example", "zoe@home.example"])
+@pytest.mark.parametrize("main", ["f1", "precision", "recall of RARE", "f1 of stays"])
+def test_a_rare_label_is_not_named_where_the_main_score_is_about_it(rare: str, main: str) -> None:
+    seen = evals.Look(sides([rare] * 8 + ["stays"] * 992, [rare] * 4 + ["stays"] * 396))
+    now = evals.by_code(seen, main.replace("RARE", rare))
+    assert rare in str(evals.lines(now, seen))
+    _, model = _play("why?", "say: So.", seen=seen, now=now)
+    assert "a rare one" in model.read
+    assert "home" not in model.read
+
+
+def test_a_rare_label_is_not_named_in_what_it_stands_for_nor_in_what_was_left_out() -> None:
+    seen = evals.Look(sides(["7a"] * 8 + ["0"] * 992, ["7a"] * 4 + ["0"] * 396))
+    left, stayed = evals.Meaning("7a", "people who left"), evals.Meaning("0", "people who stayed")
+
+    def shown(*means: evals.Meaning) -> str:
+        now = replace(evals.by_code(seen), notes=evals.Notes(means=means))
+        return screen(replace(now, aside=evals.Evals("f1 of 7a")), seen)
+
+    assert (
+        "I read y = a rare one as: people who left; 0 as: people who stayed. Wrong? Type: a rare"
+        " one means ..."
+    ) in shown(left, stayed)
+    assert "as: people who stayed; a rare one as: people who left." in shown(stayed, left)
+    assert "I can't tell what y = a rare one stands for. Type: a rare one means ..." in shown(
+        evals.Meaning("7a", "")
+    )
+    assert "f1 of a rare one as the main score: this file cannot be scored on it." in shown()
+    assert "7a" not in shown(left, stayed) + shown(stayed, left) + shown(evals.Meaning("7a", ""))
+
+
 def test_no_label_that_only_a_few_rows_have_reaches_the_model() -> None:
     few = ["ann@home.example"] * 3 + ["bo@home.example"] * 2
     seen = evals.Look(sides(["x"] * 200 + ["y"] * 90 + ["z"] * 12 + few, ["x", "y"] * 40 + few))
@@ -624,15 +707,33 @@ def test_the_screen_holds_no_count_of_the_holdout() -> None:
 def test_what_was_left_out_has_no_count_of_the_holdout_either() -> None:
     few = evals.Group('SeniorCitizen == 1 and Contract == "Two year"', "1")
     now = replace(_after(), aside=evals.Evals(main="", groups=(few,)))
-    assert "this holdout has 1 such rows and 30 are needed" in str(evals.lines(now, leavers()))
+    assert "this holdout has 1 such row and 30 are needed" in str(evals.lines(now, leavers()))
     assert 'Contract == "Two year": this holdout has too few such rows.' in screen(now, leavers())
 
 
-def test_the_screen_leaves_out_the_largest_value_and_what_an_error_quotes() -> None:
+@pytest.mark.parametrize("rows", [29, 30])
+def test_no_share_of_a_group_of_few_training_rows_reaches_the_model(rows: int) -> None:
+    kind = {
+        "kind": lambda n: ["van" if i < (rows if n == 400 else 80) else "car" for i in range(n)]
+    }
+    y = [*["yes"] * 100, *["no"] * 300], [*["yes"] * 100, *["no"] * 100]
+    seen = beside(sides(*y, **kind), np.full(400, 0.5))
+    now = _after("find at least 1 in 2 of y = yes where kind is van", seen=seen)
+    few = "  1  kind is van  (too few training rows to say)  has a bar"
+    assert (few in screen(now, seen)) == (rows == 29)
+    assert ("The base finds" in screen(now, seen)) == (rows == 30)
+    assert few not in "\n".join(
+        row if isinstance(row, str) else "".join(row)
+        for _, each in evals.lines(now, seen)
+        for row in each
+    )
+
+
+def test_the_screen_rounds_a_number_to_predict_and_leaves_out_the_largest_and_an_error() -> None:
     seen = _prices()
     now = evals.by_code(seen)
     assert "at most 189.3, the largest is 199.2. No column" in str(evals.lines(now, seen))
-    assert "at most 189.3. No column tells" in screen(now, seen)
+    assert "half are at most 100, 95 of 100 at most 189. No column tells" in screen(now, seen)
     broken = replace(leavers(), first=None, spots=(), unstudied="E: 'Ann Lee'", trouble="E: 'Bo'")
     shown = screen(replace(_after(), groups=()), broken)
     assert "No summary of it could be made: an error" in shown

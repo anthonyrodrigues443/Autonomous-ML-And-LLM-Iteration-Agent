@@ -75,6 +75,13 @@ def test_profile_quotes_awkward_paths_and_lists_every_folder(tmp_path: Path) -> 
     assert "network" not in text
 
 
+def test_the_terminals_are_closed_though_the_other_devices_open(tmp_path: Path) -> None:
+    text = confine.profile(tmp_path / "work", tmp_path / "scratch", confine.Confinement())
+    assert (
+        '(subpath "/dev")' in text.partition('(deny file-read-data (regex #"^/dev/(tty|pty)"))')[0]
+    )
+
+
 def test_an_import_path_that_holds_home_or_a_protected_path_is_not_opened(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -699,6 +706,35 @@ def test_a_cell_cannot_run_an_installer_or_a_binary_it_wrote(
     _cell(kernel, "import shutil, os\nshutil.copy('/bin/echo', 'echo2'); os.chmod('echo2', 0o755)")
     assert _cell(kernel, code.format("./echo2")).startswith("PermissionError")
     assert _cell(kernel, "import platform; print(platform.uname().system)") == "Darwin"
+
+
+@sandboxed
+def test_a_cell_cannot_read_what_is_typed_in_another_window(
+    boot: Callable[..., LocalKernel],
+) -> None:
+    mine, theirs = os.openpty()
+    try:
+        os.write(mine, b"typed elsewhere\n")
+        opens = f"os.open({os.ttyname(theirs)!r}, os.O_RDONLY | os.O_NONBLOCK)"
+        said = _cell(boot(), f"import os; print(os.read({opens}, 99))")
+    finally:
+        os.close(mine)
+        os.close(theirs)
+    assert said.startswith("PermissionError: [Errno 1]")
+
+
+@sandboxed
+def test_a_cell_gets_nothing_past_the_rules_on_files(boot: Callable[..., LocalKernel]) -> None:
+    kernel = boot()
+    ends = "import subprocess; print(subprocess.run({}, capture_output=True, text=True))"
+    # The board of the ruler, which nobody uses, and never the clipboard itself.
+    assert "returncode=1" in _cell(kernel, ends.format(["pbpaste", "-pboard", "ruler"]))
+    assert "returncode=1" in _cell(kernel, ends.format(["defaults", "read", "-g", "AppleLocale"]))
+    found = _cell(kernel, ends.format(["mdfind", "-count", "kMDItemFSName == Calculator.app"]))
+    assert "stdout=''" in found
+    # Asked of the sandbox itself: a program that opened would stand on the screen.
+    asks = "import ctypes, os; print(ctypes.CDLL(None).sandbox_check(os.getpid(), b'lsopen', 0))"
+    assert _cell(kernel, asks) == "1"
 
 
 @sandboxed

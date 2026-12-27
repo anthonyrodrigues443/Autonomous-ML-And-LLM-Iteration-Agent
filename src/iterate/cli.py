@@ -11799,7 +11799,12 @@ class _Builder:
         _dim(f"asking {self.name} how every try should be judged. This can take 3 minutes.")
         cells = None if self._kernel is None else Cells(look, self._kernel)
         agent = self._agent(python=cells, say=lambda line: _dim(f"  {line}"))
-        before = self._usd()
+        before = self._usd() or 0.0
+
+        def cost() -> str:
+            now = self._usd()
+            return self._money(None if now is None else now - before)
+
         try:
             evals = agent.write(look, code, told)
             # A screen that cannot be drawn is no answer either.
@@ -11810,18 +11815,16 @@ class _Builder:
             if isinstance(exc, eval_builder.Stopped):
                 why = str(exc)
             _dim(
-                f"the Eval Builder stopped after {_cost_calls(agent.calls)}, {agent.seconds:.0f} s "
-                f"({why}): these evals are code's"
+                f"the Eval Builder stopped after {agent.seconds:.0f} s, {_cost_calls(agent.calls)}, "
+                f"{cost()} ({why}): these evals are code's"
             )
             return None
         finally:
             if cells is not None:
                 cells.close()
         self.cells = cells
-        now = self._usd()
-        cost = self._money(None if now is None else now - (before or 0.0))
         took = f"{max(1, agent.seconds):.0f} s, {_cost_calls(agent.calls)}"
-        head = f"by {self.name} in {took}, {cost}"
+        head = f"by {self.name} in {took}, {cost()}"
         return _Shown(evals, head, head)
 
     def weigh(self, evals: Evals, look: Look, use: str) -> Evals:
@@ -11913,7 +11916,7 @@ def _say_what_cells_open(*, cache: bool = False, images: Path | None = None) -> 
                 else ""
             )
             + f"and model weights under {escape(_home_tilde(confine.weights_dir()))}, "
-            "nothing else[/dim]"
+            "nothing else of yours[/dim]"
         )
     else:
         console.print(
