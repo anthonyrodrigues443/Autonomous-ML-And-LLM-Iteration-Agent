@@ -1458,7 +1458,7 @@ def _bar(bar: Bar, evals: Evals, look: Look) -> str:
             base += " If the base misses it, a try that reaches it wins, even with a lower main"
             base += " score."
         else:
-            base += " So a try may find fewer than the base."
+            base += " A try may then find fewer than the base, as long as it finds that many."
         least = f"at least {_in_100(bar.floor)}{there}"
         return f"{head}, {AS_ASKED}: a try must find {least}.{base}"
     line = f"{head}, {AS_ASKED}."

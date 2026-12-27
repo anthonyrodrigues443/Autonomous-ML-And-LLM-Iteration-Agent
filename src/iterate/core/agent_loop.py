@@ -878,6 +878,7 @@ def _stamped(
 # To a question that waits for a yes. Read on, they would go to the coder as a wish.
 _NO_IN_OTHER_WORDS = {"nope", "nah", "no thanks", "never mind", "no never mind", "cancel"}
 _NO_IN_OTHER_WORDS |= {"forget it", "no forget it", "not now", "leave it", "no leave it"}
+_NO_IN_OTHER_WORDS |= {"no thank you", "don't", "dont", "no don't", "no dont", "do not"}
 
 
 @dataclass

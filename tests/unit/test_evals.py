@@ -748,7 +748,8 @@ ONLY_MAIN = "so only the main score decides."
             None,
             ["find at least 1 in 10 of y = yes"],
             "y = yes has a bar, as you asked: a try must find at least 10 of 100. The base finds"
-            " {finds} of 100. So a try may find fewer than the base.",
+            " {finds} of 100. A try may then find fewer than the base, as long as it finds that"
+            " many.",
         ),
         (
             look,

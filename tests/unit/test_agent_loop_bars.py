@@ -584,7 +584,7 @@ def test_a_yes_typed_before_the_question_counts_for_nothing(while_it_reads: bool
     assert run.supervisor.routed == [_FREE]
 
 
-@pytest.mark.parametrize("no", ["No, never mind", "nope", "nah", "forget it.", "not now"])
+@pytest.mark.parametrize("no", ["No, never mind", "nope", "forget it.", "not now", "don't"])
 def test_a_no_in_other_words_reaches_no_coder(no: str) -> None:
     given = {"free": [_FREE], "read_words": _reads()}
     run = _typed({1: [_FREE], 2: [no]}, _LOSES_NO, _MISSES, _WINS, **given)

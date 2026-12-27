@@ -11623,17 +11623,10 @@ class _Pause:
         """Ask until the user says yes. A line that cannot be read, or whose screen cannot be
         drawn, changes nothing and is asked for again."""
         console.print()
-        # The line editor of a terminal. Without it an arrow key is typed into the answer, and a
-        # Mac takes no line of more than 1,023 letters.
-        with contextlib.suppress(ImportError):
-            import readline  # noqa: F401
         _forget_typed_ahead()
         while True:
             try:
-                said = typer.prompt(
-                    "yes to start, no to stop, or type a change (--yes skips this)",
-                    prompt_suffix=": ",
-                )
+                said = _a_line("yes to start, no to stop, or type a change (--yes skips this)")
             except UnicodeError as exc:
                 _not_done(exc)
                 continue
@@ -11746,6 +11739,25 @@ class _Pause:
                 _forget_typed_ahead()
         undo = bool(self.before)
         return ev.can_read(self.now.evals, self.judge.look, said, undo=undo, why=why), ""
+
+
+def _a_line(question: str) -> str:
+    """What is typed behind a question. On a terminal its line editor is told the whole of it:
+    an edit would land on a question it does not know of."""
+    keyboard = sys.__stdin__
+    real = keyboard is not None and keyboard is sys.stdin and keyboard.isatty()
+    if not (real and sys.stdout.isatty()):
+        return str(typer.prompt(question, prompt_suffix=": "))
+    # Without it an arrow key is typed into the answer, and a Mac takes no line of more than
+    # 1,023 letters.
+    with contextlib.suppress(ImportError):
+        import readline  # noqa: F401
+    try:
+        while not (said := input(f"{question}: ")):
+            pass
+    except (KeyboardInterrupt, EOFError):
+        raise typer.Abort from None
+    return said
 
 
 def _say(line: str) -> None:

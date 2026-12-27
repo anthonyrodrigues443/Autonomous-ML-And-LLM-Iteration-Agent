@@ -5,6 +5,7 @@ evals code writes has its tests in test_evals."""
 from __future__ import annotations
 
 import functools
+import io
 import itertools
 import os
 import re
@@ -15,6 +16,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, NamedTuple
+from unittest import mock
 
 import numpy as np
 import pandas as pd
@@ -370,7 +372,8 @@ def _screen(now: evals.Evals) -> list[tuple[str, list[Any]]]:
             reads={
                 "important": [
                     "Churn = 1 has a bar, as you asked: a try must find at least 40 of 100. The"
-                    " base finds 52 of 100. So a try may find fewer than the base."
+                    " base finds 52 of 100. A try may then find fewer than the base, as long as it"
+                    " finds that many."
                 ]
             },
         ),
@@ -760,11 +763,39 @@ def test_only_watch_stays_in_the_line_it_offers(monkeypatch: pytest.MonkeyPatch)
     assert [group.words for group in now.groups] == ["a over 50"]
 
 
-def test_the_question_has_the_line_editor_of_the_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+class _Terminal(io.StringIO):
+    def isatty(self) -> bool:
+        return True
+
+
+def test_a_terminal_s_line_editor_is_told_the_whole_question(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     pytest.importorskip("readline")
     monkeypatch.delitem(sys.modules, "readline")
-    _pause(leavers(), "yes")
+    keyboard, asked, typed = _Terminal(), [], iter(["", "yes"])
+
+    def reads(question: str) -> str:
+        asked.append(question)
+        return next(typed)
+
+    for name, stands in (("stdin", keyboard), ("__stdin__", keyboard), ("stdout", _Terminal())):
+        monkeypatch.setattr(sys, name, stands)
+    monkeypatch.setattr("builtins.input", reads)
+    # Nothing typed is asked for again.
+    assert cli_module._a_line("start?") == "yes"
+    assert asked == ["start?: "] * 2
     assert "readline" in sys.modules
+
+    for leaves in (KeyboardInterrupt, EOFError):
+        monkeypatch.setattr("builtins.input", mock.Mock(side_effect=leaves))
+        with pytest.raises(typer.Abort):
+            cli_module._a_line("start?")
+
+    # A pipe has no line to edit.
+    monkeypatch.setattr(sys, "stdout", io.StringIO())
+    monkeypatch.setattr(typer, "prompt", lambda text, prompt_suffix: f"{text}{prompt_suffix}piped")
+    assert cli_module._a_line("start?") == "start?: piped"
 
 
 @pytest.mark.parametrize(
