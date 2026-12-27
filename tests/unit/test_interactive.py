@@ -382,6 +382,34 @@ def test_a_pause_typed_during_a_wait_does_not_end_it_and_parks_the_next_checkpoi
     assert ctrl.take_brief_notes() == ["carry on"]
 
 
+def test_a_pause_stays_one_after_a_line_was_read_in_it() -> None:
+    """Nothing runs in it, so a stop there ends the run with its record written."""
+    ctrl = RunController()
+    quit_at_once: list[int] = []
+    ctrl.on_stop_now = lambda: quit_at_once.append(1)
+    read = threading.Event()
+
+    def interpret(batch: list[str], live_session: bool) -> None:
+        read.set()
+
+    def types() -> None:
+        ctrl.submit_line("more trees")
+        assert read.wait(5)
+        time.sleep(0.05)
+        ctrl.submit_line("stop")
+
+    ctrl.interpreter = interpret
+    ctrl.submit_line("pause")
+    person = threading.Timer(0.05, types)
+    person.start()
+    ctrl.checkpoint(None)
+    person.join(5)
+
+    assert ctrl.abort_requested
+    assert ctrl.quit_now
+    assert quit_at_once == []
+
+
 def test_stop_typed_while_the_run_waits_winds_it_down_and_never_quits_at_once() -> None:
     """Nothing runs during the wait, so the run ends with its record written: the hard
     quit, which leaves before the record is written, is not called."""
@@ -584,6 +612,16 @@ def test_the_end_of_a_run_does_not_wait_for_good(monkeypatch: pytest.MonkeyPatch
         closing.start()
         closing.join(5)
         assert ctrl.over
+
+
+def test_a_line_that_slips_in_as_the_run_ends_is_read_by_nobody() -> None:
+    read: list[str] = []
+    ctrl = RunController()
+    ctrl.interpreter = lambda batch, live_session: read.extend(batch)
+    ctrl.close()
+    ctrl.give_back(["more trees"])
+    ctrl.checkpoint(None)
+    assert read == []
 
 
 def test_a_stop_after_the_last_try_does_not_say_that_the_run_quits() -> None:

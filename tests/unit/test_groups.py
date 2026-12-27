@@ -229,6 +229,7 @@ def test_a_slip_is_refused_or_read_as_meant(text: str) -> None:
         ([0.5, 12.0, 90.0], "size over 24 hours", [90.0]),
         # Here the letter is one of the column's own, on every row of it.
         (["2k", "16k", "8k"], "size over 5k", ["16k", "8k"]),
+        (["2m", "16m", "8m"], "size over 5m", ["16m", "8m"]),
     ],
 )
 def test_numbers_with_units_and_commas_are_numbers(

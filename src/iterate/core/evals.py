@@ -1144,7 +1144,7 @@ def say_how_to_refuse(judge: Judge | None, before: Experiment | None, after: Exp
     if judge is None:
         return
     try:
-        if judge.who_paid(before, after) and (line := judge.offer(before, after)) is not None:
+        if (line := judge.offer(before, after)) is not None:
             log.info("evals: Not fine with you? Type: %s", line)
     except Exception as exc:
         _went_on(exc, f"how to take back the win of iteration {after.iteration} is not known")
@@ -1531,7 +1531,6 @@ _YES = {"yes", "y", "start"}
 _NO = {"no", "n", "stop", "quit", "exit"}
 # Said of the screen as often as of the run, so it starts nothing.
 _NEARLY = {"ok", "okay", "go", "good", "fine", "sure", "looks good", "looks fine", "yes please"}
-_NEARLY |= {"start"}
 _OTHER_IS_WORSE = "the other mistake is worse"
 _NEITHER = {"both are as bad", "both mistakes are as bad", "neither is worse"}
 _OR_TYPE = "   or: "
@@ -1583,11 +1582,9 @@ def _readings(said: str) -> Iterator[str]:
 
 
 def nearly_yes(said: str) -> bool:
-    """Whether a line is said of many things as often as to a question, or asks back, so that it
-    is no yes."""
-    asks = said.strip().endswith("?")
-    words = _NEARLY | _YES if asks else _NEARLY
-    return any(text.lower() in words for text in _readings(said.strip(" ?")))
+    """Whether a line that is no yes comes near one: it is said of many things as often as to a
+    question, or it asks back."""
+    return any(text.lower() in _NEARLY | _YES for text in _readings(said.strip(" ?")))
 
 
 def read_reply(

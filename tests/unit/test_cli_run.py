@@ -473,6 +473,38 @@ def test_the_spec_path_still_reads_the_source_and_checks_the_baseline(
     assert archived.read_bytes() == _THE_RUN_BEFORE
 
 
+@pytest.mark.parametrize("source", [True, False], ids=["a source", "no source"])
+def test_a_memory_no_run_can_use_ends_only_the_run_that_would_go_on_with_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: bool
+) -> None:
+    """A run on a source puts it aside and starts another."""
+    from iterate.core import reconstructor as reconstructor_module
+
+    class _Reconstructor:
+        def __init__(self, client: Any) -> None: ...
+
+        def reconstruct(self, **_: Any) -> Candidate:
+            return Candidate(description="the notes", changes={"model": "a.B"}, rationale="r")
+
+    monkeypatch.setattr(reconstructor_module, "Reconstructor", _Reconstructor)
+    _stub_run_orchestrator(monkeypatch)
+    _write_tiny_csv(tmp_path / "d.csv")
+    (tmp_path / "notes.md").write_text("we used a forest", encoding="utf-8")
+    mine = "my own notes. " * 300
+    (tmp_path / "mine.txt").write_text(mine, encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    flags = ["--metric", "f1", "--spec", "--memory", "mine.txt"]
+    flags += ["--source", "notes.md"] if source else []
+
+    result = runner.invoke(app, ["run", "--data", "d.csv", "--target", "churn", *flags])
+
+    refused = "this run could not keep its tries in mine.txt" in _plain(result.output)
+    assert (result.exit_code, refused) == ((0, False) if source else (2, True)), result.output
+    kept = {path.name for path in tmp_path.glob("mine*") if mine.encode() in path.read_bytes()}
+    assert len(kept) == 1
+    assert ("mine.txt" in kept) == (not source)
+
+
 def test_the_help_says_source_and_baseline_need_spec() -> None:
     text = _plain(runner.invoke(app, ["run", "--help"]).output)
     assert "Your reported baseline score (sanity check). Needs --spec and --source." in text
@@ -7788,6 +7820,48 @@ def test_a_stop_while_the_winner_is_rescored_still_shows_the_table(
     assert said.count("Run summary") == 1
     kept = "final re-score stopped by Ctrl-C; keeping the loop score" in said
     assert (kept, ">> stopped —" in said) == (how != "typed", how == "typed")
+
+
+@pytest.mark.parametrize("how", ["typed", "Ctrl-C", "Ctrl-C twice"])
+def test_a_stop_after_the_rescore_leaves_the_table_and_the_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    import signal
+
+    chats: list[Any] = []
+    handlers = _keys(monkeypatch)
+
+    def opened(loop: dict[str, Any], result: Any) -> None:
+        loop["operating"].at(result.run_id)
+        chats.append(loop["controller"])
+        chats[0].snapshot = lambda: result
+
+    def stop() -> None:
+        if how == "typed":
+            chats[0].submit_line("stop")
+            return
+        for _ in range(2 if "twice" in how else 1):
+            handlers[signal.SIGINT](signal.SIGINT, None)
+
+    _first(monkeypatch, cli_module, "_render_summary", stop)
+    result, built = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        _RESCORES,
+        env=_GROQ_KEY,
+        on_loop=opened,
+        winner_prompt=_TOKENS,
+        answer="toxic",
+    )
+
+    assert result.exit_code == 0, result.output
+    said = _said(result)
+    assert built["loop"]["target_calls"] > 0
+    assert said.count("Run summary") == 1
+    assert (">> stopped —" in said) == ("twice" in how)
+    # The file was there before the stop.
+    assert "stopped before" not in said
+    assert _prompts_yaml(tmp_path)["versions"]
 
 
 def test_what_a_stop_needs_is_loaded_before_the_first_try(

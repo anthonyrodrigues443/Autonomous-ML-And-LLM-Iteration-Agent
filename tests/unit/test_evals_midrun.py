@@ -93,6 +93,8 @@ _NUMBERS = f"The groups keep their numbers while a run goes. {_LATER}"
         ("", "main is rmse", _SCORE),
         ("", "to say 1 where Churn = 0 is worse", _SCORE),
         ("", "both are as bad", _SCORE),
+        # Two lines to type would be offered, and neither counts while a run goes.
+        ("", "the other mistake is worse", _SCORE),
         ("", "I use it to visit everyone it marks", _SCORE),
         ("", "Start over", _SCORE),
         ("", "1 means they left", f"What a label means helps to pick the main score. {_SCORE}"),
@@ -473,6 +475,21 @@ def test_a_line_that_would_not_stop_the_win_is_not_offered(monkeypatch: pytest.M
     assert judge.offer(None, tries[0]) is None
     monkeypatch.setattr(evals.Judge, "to_stop", lambda *_, **__: "no line at all")
     assert judge.offer(None, tries[0]) is None
+
+
+def test_where_a_bar_on_the_group_would_not_stop_the_win_the_whole_label_is_offered() -> None:
+    """In group 2 it wins 6 beside the 14 it loses, too many for a bar there to be clear."""
+    judge, _, _ = _run()
+    held, truth = look().dataset.test_features, look().dataset.test_target
+    year = (held["plan"] == "year").to_numpy()
+    said = moved(_base_said(), truth, "yes", won=30)
+    said = moved(said, truth, "no", won=6, lost=14, where=year)
+    said = moved(said, truth, "no", lost=2, where=~year)
+    one = tried(look().dataset, said, _F1)
+
+    (paid,) = (line for line in judge.who_paid(None, one) if "with y = no" in line)
+    assert "of them are in group 2" in paid
+    assert judge.offer(None, one) == "y = no must not get worse"
 
 
 def _wins_by(

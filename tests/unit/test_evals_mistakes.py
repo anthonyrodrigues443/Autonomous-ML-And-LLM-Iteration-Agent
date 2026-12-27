@@ -947,6 +947,16 @@ def test_a_change_is_said_in_the_lines_a_person_types(
         assert whole == want
 
 
+def test_the_bar_that_comes_with_a_score_is_no_change_of_its_own() -> None:
+    """Where no label is rare the evals of code have no bar."""
+    even = _based(90, 60, 30)
+    code, now = _code(even), _code(even, "to say yes where y = no is worse")
+    assert (code.bars, [bar.by for bar in now.bars]) == ((), ["code"])
+    assert evals.read_as(code, now, even) == (
+        "main is precision of y = yes. The worse mistake is then to say yes where y = no"
+    )
+
+
 def test_the_name_of_a_column_keeps_its_first_letter() -> None:
     code, typed = _code(look()), "yes means they took it, then no means they did not"
     now = _after(code, look(), typed)

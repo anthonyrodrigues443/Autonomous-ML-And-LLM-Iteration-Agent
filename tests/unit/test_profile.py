@@ -391,8 +391,8 @@ def test_a_row_there_three_times_repeats_an_earlier_one_twice() -> None:
             id="a number that is mostly 0",
         ),
         pytest.param(
-            [-0.0] * 161 + [at / 2 for at in range(1, 141)],
-            "y is a number: half are at most 0, 95 of 100 at most 62.5, the largest is 70."
+            [*[-0.0] * 160, *(at / 2 for at in range(1, 141))],
+            "y is a number: half are at most 0, 95 of 100 at most 62.53, the largest is 70."
             " x tells the most about it.",
             id="a rounded number that is mostly minus 0",
         ),

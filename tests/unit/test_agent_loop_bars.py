@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from iterate.core import evals
-from iterate.core.agent_loop import _TypedBars
+from iterate.core.agent_loop import _answered, _make_interpreter, _TypedBars
 from iterate.core.eval_words import Reading
 from iterate.core.interactive import RunController
 from iterate.core.memory import InMemoryMemory, SqliteMemory, saved_evals
@@ -363,6 +363,9 @@ def test_a_line_typed_during_the_last_try_still_counts(line: str, ran: int) -> N
 
     assert len(run.result.history) == ran
     assert run.result.stopped_because == "patience"
+    (done,) = (reply for reply in run.said if reply.startswith("Done: "))
+    assert ("That was the last try." in done) == (ran == 3)
+    assert ("(undo takes it back)" in done) == (ran > 3)
     late = "the run is over, so this came too late: prefer smaller models"
     assert (late in run.said) == (ran == 3)
     # What a full screen leaves behind is said by the run's last line only.
@@ -429,6 +432,22 @@ def test_a_bar_typed_just_before_ctrl_c_counts() -> None:
     assert evals.Bar("no", by="you") in judge.evals.bars
 
 
+def test_a_bar_typed_before_a_run_that_finished_no_try_moves_nothing() -> None:
+    said: list[str] = []
+    controller = RunController(reply=said.append)
+
+    class _CutOff:
+        def run(self, **given: Any) -> CodingResult:
+            controller.submit_line(_NO)
+            said.clear()
+            raise KeyboardInterrupt
+
+    result, *_ = _judged_loop(_one_bar(), _WINS, make_coder=_CutOff, controller=controller)
+
+    assert result.stopped_because == "interrupted"
+    assert said == [f"Done: {_NO}. No try has finished yet, so nothing moves."]
+
+
 def test_ctrl_c_while_the_tries_are_judged_again_waits_for_all_of_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -448,6 +467,49 @@ def test_ctrl_c_while_the_tries_are_judged_again_waits_for_all_of_it(
     assert said[-1].startswith(f"Done: {_NO}. Every try was judged again. Try 1 is thrown out")
     assert result.best is None
     assert controller.last_words == []
+
+
+def test_code_reads_no_line_once_the_end_is_written() -> None:
+    """The run can be cut off between two lines of one batch."""
+    read: list[str] = []
+    said: list[str] = []
+    controller = RunController()
+    lines = [_NO]
+
+    def take(line: str) -> str:
+        read.append(line)
+        return "Done."
+
+    assert _answered(take, lines, 0, controller, said.append)
+    assert (read, said, lines) == ([_NO], ["Done."], [])
+    controller.close()
+    lines.append(_NO)
+    assert not _answered(take, lines, 0, controller, said.append)
+    assert (read, said, lines) == ([_NO], ["Done."], [_NO])
+
+
+def test_an_answer_that_comes_after_the_end_is_not_shown() -> None:
+    """The table is on the screen by then."""
+    said: list[str] = []
+    controller = RunController(reply=said.append)
+
+    def answers(*_: Any, **__: Any) -> str:
+        controller.close()
+        return "two tries so far"
+
+    supervisor = SimpleNamespace(route_message=lambda *_, **__: "question", answer=answers)
+    controller.interpreter = _make_interpreter(
+        controller=controller,
+        supervisor=supervisor,  # type: ignore[arg-type]
+        experiments=[],
+        baseline=fx.base(fx.leavers().dataset, "f1 of 1"),
+        data_summary="d",
+    )
+    controller.submit_line("how many tries so far?")
+    said.clear()
+    controller.checkpoint(None)
+
+    assert said == [_late("how many tries so far?")]
 
 
 @pytest.mark.parametrize("ends_before_a_try", [False, True], ids=["after a try", "before a try"])
@@ -603,6 +665,26 @@ def test_without_a_yes_the_change_is_named_and_not_done() -> None:
     ]
     assert run.best == 1
     assert run.judge.evals == _one_bar().evals
+
+
+def test_a_run_that_is_cut_off_names_no_change_that_waited() -> None:
+    """Its table is out before the loop comes to its own end."""
+    said: list[str] = []
+    controller = RunController(reply=said.append)
+    controller.on_stop_now = controller.close
+
+    class _CutOff(_CarryingCoder):
+        def run(self, **given: Any) -> CodingResult:
+            controller.submit_line("stop")
+            return super().run(**given)
+
+    sessions = iter([_CarryingCoder(_finds(*_LOSES_NO)), _CutOff(_finds(*_WINS))])
+    typist = partial(_Typist, types={1: [_FREE]}, controller=controller, free=[_FREE])
+    given = {"make_coder": lambda: next(sessions), "read_words": _reads()}
+    _judged_loop(_one_bar(), _LOSES_NO, _WINS, supervisor=typist, controller=controller, **given)
+
+    assert _ASKED in said
+    assert not any("Not done" in line for line in said)
 
 
 def test_free_words_change_no_main_score_while_the_run_goes() -> None:

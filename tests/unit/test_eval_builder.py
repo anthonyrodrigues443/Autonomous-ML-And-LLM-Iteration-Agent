@@ -1401,6 +1401,12 @@ def test_of_names_that_differ_in_blanks_or_quotes_the_one_asked_for_is_shown(ask
     assert eval_builder._Table(evals.look_at(data)).column(asked) == asked
 
 
+def test_a_name_in_quotes_is_the_one_inside_them() -> None:
+    rows = pd.DataFrame({name: [f"in {name!r}"] * 40 for name in (" a", "a")})
+    data = dataset_from_frames(*[rows.assign(y=["yes", "no"] * 20)] * 2, "y")
+    assert eval_builder._Table(evals.look_at(data)).column("'a'") == "a"
+
+
 @pytest.mark.parametrize(
     ("labels", "said", "meant"),
     [

@@ -730,7 +730,7 @@ def test_these_words_are_a_yes_or_a_no(said: str, answer: bool | None) -> None:
     "said",
     [
         *("ok", "Okay.", "go", "looks good", "Looks  fine!", "sure"),
-        *("yes?", "Y ?", "ok??", "yes please?"),
+        *("yes?", "Y ?", "ok??", "yes please?", "? yes"),
     ],
 )
 def test_a_word_that_can_be_about_the_screen_or_asks_back_starts_no_run(said: str) -> None:
@@ -799,6 +799,16 @@ def test_undo_is_read_with_any_blanks_around_it(typed: str) -> None:
     assert pause.judge.evals == evals.by_code(look())
     first = "worked out by code in 1 s from 1,200 training rows"
     assert _heads(pause.output) == [first, f"{first}, with your changes", first]
+
+
+@pytest.mark.parametrize("typed", ["undo", "undo\t"])
+def test_a_second_undo_goes_on_back(typed: str) -> None:
+    """And a line that changed nothing is none of the changes."""
+    same = ("main is accuracy", "main is accuracy")
+    pause = _pause(look(), "drop group 1", *same, typed, typed, "yes")
+    assert pause.output.count("That changes nothing.") == 1
+    assert pause.judge is not None
+    assert pause.judge.evals == evals.by_code(look())
 
 
 def test_undo_goes_back_to_an_earlier_runs_evals(db: Path) -> None:

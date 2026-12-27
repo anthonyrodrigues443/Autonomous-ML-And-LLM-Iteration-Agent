@@ -188,8 +188,11 @@ class _Person:
         self._chats.append(chat)
         return chat
 
+    def types(self, line: str) -> None:
+        self._chats[0].submit_line(line)
+
     def stop(self) -> None:
-        self._chats[0].submit_line("stop")
+        self.types("stop")
 
     def ctrl_c(self) -> None:
         self._handlers[signal.SIGINT](signal.SIGINT, None)
@@ -998,6 +1001,23 @@ def test_a_bar_typed_during_the_last_try_leaves_no_winner(tmp_path: Path) -> Non
     assert ran.last[0].startswith("no try was kept. Try 1 beat the base on f1 of yes")
     _holds_the_winner(ran, None, "")
     assert _CHANGED in ran.output.splitlines()
+
+
+def test_a_bar_typed_just_before_a_stop_moves_nothing(tmp_path: Path) -> None:
+    """The table, the files and the memory name one winner, and the person reads why."""
+    person = _Person("yes")
+
+    def ends() -> None:
+        person.types(_BAR)
+        person.stop()
+
+    ran = _play(tmp_path / "run", "bold", [ends], person=person)
+
+    said = " ".join(ran.output.split())
+    assert f">> the run is over, so this came too late: {_BAR}" in said
+    assert "Every try was judged again" not in said
+    assert ran.last[0] == _won(1, "bold")[0]
+    assert [bar["by"] for bar in json.loads(ran.files["evals.json"])["bars"]] == ["code"]
 
 
 @pytest.mark.parametrize("notebooks", ["best", "none"])
