@@ -50,7 +50,7 @@ from iterate.deliver import saved_model
 
 if TYPE_CHECKING:
     import io
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Iterator, Mapping, Sequence
 
     from iterate.adapters.compute.kernel import StatefulKernel
     from iterate.adapters.data.images import OutsideDataError
@@ -2692,14 +2692,7 @@ def run(
 
             controller = _RunController()
             if not use_tui:
-                # Replies carry user/LLM text with brackets (code, lists) — print
-                # them literally, never through rich markup (which would eat
-                # "df[cols]" or raise on a stray closing tag).
-                def _reply(text: str) -> None:
-                    with _TABLE:
-                        console.print(f">> {text}", style="cyan", markup=False)
-
-                controller.bind_reply(_reply)
+                controller.bind_reply(_REPLIES.say)
                 # If the run is later backgrounded (Ctrl-Z + bg), the listener's
                 # tty read must fail with EIO (ending the thread quietly) instead
                 # of SIGTTIN-stopping the whole process mid-run.
@@ -12712,10 +12705,44 @@ def _whole_holdout_scores(
     return board.saved_row(leaders.final)
 
 
-# Held while the table is written, so that no reply to a typed line stands in the middle of it.
-_TABLE = threading.RLock()
+class _Replies:
+    """The answers to typed lines. While a run writes its last lines they wait, and come right
+    behind them."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.waiting: list[str] | None = None
+
+    def say(self, text: str) -> None:
+        with self._lock:
+            if self.waiting is None:
+                self._print(text)
+            else:
+                self.waiting.append(text)
+
+    @contextlib.contextmanager
+    def held(self) -> Iterator[None]:
+        with self._lock:
+            self.waiting = []
+        try:
+            yield
+        finally:
+            with self._lock:
+                late, self.waiting = self.waiting, None
+                for text in late or []:
+                    self._print(text)
+
+    @staticmethod
+    def _print(text: str) -> None:
+        # It carries the user's or a model's text with brackets (code, lists), which rich markup
+        # would eat ("df[cols]") or stumble over (a stray closing tag).
+        console.print(f">> {text}", style="cyan", markup=False)
 
 
+_REPLIES = _Replies()
+
+
+@_REPLIES.held()
 def _render_summary(
     result: RunResult,
     metric: str,
@@ -12754,13 +12781,12 @@ def _render_summary(
     except Exception as exc:
         logging.getLogger(__name__).debug("leaderboard: no table", exc_info=True)
         parts = [Text(f"the table of the tries could not be shown: {exc}", "dim")]
-    with _TABLE:
-        for part in parts:
-            try:
-                console.print(part, soft_wrap=isinstance(part, Text) and part.no_wrap)
-            except Exception as exc:
-                logging.getLogger(__name__).debug("leaderboard: a part of it", exc_info=True)
-                _dim(f"a part of the table could not be shown: {exc}")
+    for part in parts:
+        try:
+            console.print(part, soft_wrap=isinstance(part, Text) and part.no_wrap)
+        except Exception as exc:
+            logging.getLogger(__name__).debug("leaderboard: a part of it", exc_info=True)
+            _dim(f"a part of the table could not be shown: {exc}")
     if judge is not None and (changes := judge.said_of_changes):
         _dim(changes)
     if any(COMPARED_ON_COMMON in exp.candidate.changes for exp in result.history):

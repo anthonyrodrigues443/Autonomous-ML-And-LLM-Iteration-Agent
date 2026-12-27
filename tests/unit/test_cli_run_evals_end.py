@@ -268,11 +268,14 @@ def test_a_line_typed_while_the_table_is_written_is_answered_behind_it(
     person, render = _Person("yes"), leaderboard.render
 
     class _Slow:
-        """A part of the table that takes its time, while somebody types."""
+        """A part of the table that is not there before somebody has typed a line and the answer
+        to it waits."""
 
         def __rich_console__(self, *_: Any) -> Iterator[str]:
             threading.Thread(target=person.types, args=("no trees",), daemon=True).start()
-            time.sleep(0.3)
+            until = time.monotonic() + 60
+            while not cli_module._REPLIES.waiting and time.monotonic() < until:
+                time.sleep(0.01)
             yield "the slow part"
 
     monkeypatch.setattr(leaderboard, "render", lambda *x, **y: [_Slow(), *render(*x, **y)])
@@ -282,6 +285,7 @@ def test_a_line_typed_while_the_table_is_written_is_answered_behind_it(
     table = [n for n, line in enumerate(lines) if line.startswith(("the slow part", "beside it: "))]
     assert len(table) == 2
     assert late > max(table)
+    assert late == len(lines) - 1
 
 
 def _on_the_same_memory(folder: Path) -> tuple[str, str]:
