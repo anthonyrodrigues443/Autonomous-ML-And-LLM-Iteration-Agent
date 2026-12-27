@@ -1511,7 +1511,7 @@ def test_a_saved_bar_too_small_for_this_holdout_is_named_and_kept(
             "drop all bars",
             'only watch plan == "year"',
             [f"The group y = yes where plan is year: {_FEW_IN_YEAR}", _KEPT],
-            "drop all bars",
+            'drop all bars, then only watch plan == "year"',
         ),
         (look, _few_yes, "find at least 60% of y = yes", "start over", None, ""),
     ],
