@@ -276,7 +276,7 @@ class Screen:
     def told(self, reading: Reading) -> str:
         if reading.evals is None:
             return f"nothing changed: {reading.said}"
-        what = evals.read_as(self.now, reading.evals, self.look)
+        what = evals.read_as(self.now, reading.evals, self.look) or "the worse mistake stays"
         return " ".join(filter(None, [what, reading.said]))
 
 
