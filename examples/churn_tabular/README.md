@@ -24,7 +24,7 @@ iterate run --data examples/churn_tabular/data.clean.csv --target Churn \
             --model gemma4:12b --notebooks all --yes
 ```
 
-What a run prints, trimmed: three iterations (`--max-iterations 3`) on 2026-12-26, on the
+What a run prints, trimmed: three iterations (`--max-iterations 3`) on 2026-12-27, on the
 v0.8 code, with a local gemma4:12b on an Apple M5. The screen before that yes, how every try
 will be judged, is in the repo's `README.md`. Exact levers and scores vary run to run; the
 loop and its guards are what is deterministic.
@@ -32,64 +32,66 @@ loop and its guards are what is deterministic.
 ```
 yes to start, no to stop, or type a change (--yes skips this): yes
 ...
-agent loop: iteration 1 'Baseline HistGradientBoosting' -> f1 of 1 = 0.6243
+agent loop: iteration 1 'Baseline Model' -> f1 of 1 = 0.5651
 ...
-agent loop: iteration 2 'Balanced Weights for Imbalance' -> f1 of 1 = 0.6254
+agent loop: iteration 2 'Balanced Class Weights' -> f1 of 1 = 0.5965
 ...
-agent loop: iteration 3 'Feature Selection on Categoricals' -> f1 of 1 = 0.6254
+agent loop: iteration 3 'Feature Selection - High Signal' -> f1 of 1 = 0.5965
 ...
 Run summary, 1,409 holdout rows. main: f1 of 1 (Churn = 1), higher is better
 
-                                           main           important  measured
-                                             f1              recall        f1  precision
-iter  what was tried                       of 1  vs base       of 1      of 0       of 1  accuracy
-──────────────────────────────────────────────────────────────────────────────────────────────────
-base  baseline                           0.5676              0.5107    0.8643     0.6388    0.7935
-   1  Baseline HistGradientBoosting      0.6243  +0.0567     0.7487    0.8246     0.5354    0.7608
-   2  Balanced Weights for Imbalance     0.6254  +0.0578     0.7567    0.8228     0.5330    0.7594
-      ← best
-   3  Feature Selection on Categoricals  0.6254  +0.0578     0.7567    0.8228     0.5330    0.7594
+                                         main           important  measured
+                                           f1              recall        f1  precision
+iter  what was tried                     of 1  vs base       of 1      of 0       of 1  accuracy
+────────────────────────────────────────────────────────────────────────────────────────────────
+base  baseline                         0.5676              0.5107    0.8643     0.6388    0.7935
+   1  Baseline Model                   0.5651  -0.0025     0.5107    0.8627     0.6325    0.7913
+   2  Balanced Class Weights  ← best   0.5965  +0.0289     0.6364    0.8406     0.5613    0.7715
+   3  Feature Selection - High Signal  0.5965  +0.0289     0.6364    0.8406     0.5613    0.7715
 
       precision  recall
 iter       of 0    of 0
 ───────────────────────
 base     0.8351  0.8957
-   1     0.8939  0.7652
-   2     0.8964  0.7604
-   3     0.8964  0.7604
+   1     0.8347  0.8928
+   2     0.8619  0.8203
+   3     0.8619  0.8203
 
 only the baseline has roc_auc, average_precision of 1, log_loss, brier: no try wrote probabilities
 
 rows each try got right                          rows   base   try 1   try 2, best   try 3   vs base
 ────────────────────────────────────────────────────────────────────────────────────────────────────
-Churn = 1  (bar)                                  374    191     280           283     283       +92
-  1  Contract is One year or Two year              45      0       5             5       5        +5
-  2  OnlineSecurity is No internet service or      86     17      32            33      33       +16
+Churn = 1  (bar)                                  374    191     191           238     238       +47
+  1  customers with tenure over 10                171     52      50            78      78       +26
+  2  OnlineSecurity is No internet service or      86     17      14            20      20        +3
      Yes
-  3  tenure over 10                               171     52     105           106     106       +54
-Churn = 0                                       1,035    927     792           787     787      -140
-  4  Contract is Month-to-month                   444    338     220           215     215      -123
+  3  customers with DSL internet service           97     33      35            45      45       +12
+     (InternetService is DSL)
+Churn = 0                                       1,035    927     924           849     849       -78
+  4  customers with Month-to-month contracts      444    338     335           268     268       -70
+     (Contract is Month-to-month)
 
-Better: 92 more of the 374 with Churn = 1.
-Worse: 140 fewer of the 1,035 with Churn = 0. 123 of them are in group 4.
-Not fine with you? At your next run, type: group 4 must not get worse
+Better: 47 more of the 374 with Churn = 1.
+Worse: 78 fewer of the 1,035 with Churn = 0. 70 of them are in group 4.
+Not fine with you? At your next run, type: Churn = 0 where Contract is Month-to-month must not get worse
 
 every score of every try: .iterate/runs/<id>/leaderboard.csv
-beside it: leaderboard_by_label.csv, leaderboard_by_group.csv and evals.json
-...
+beside it: leaderboard_by_label.csv, leaderboard_by_group.csv, evals.json and eval_builder.ipynb
+
 stopped: max_iterations
-operating: no API fees on ollama gemma4:12b, 66 harness calls, 528k tokens in and 10k out, 27 min in calls; by role and experiment: iterate cost 352f44a8
-best: Balanced Weights for Imbalance (f1 of 1 = 0.6254, +0.0578 vs baseline)
-serving: about $6.13 a month at 1,000 requests an hour on aws t4g.micro, prices: aws refreshed 2026-12-25 (us-east-1), gcp shipped 2026-12-22 (us-central1)
+operating: no API fees on ollama gemma4:12b, 85 harness calls, 625k tokens in and 11k out, 35 min in calls; by role and experiment: iterate cost a41547aa
+best: Balanced Class Weights (f1 of 1 = 0.5965, +0.0289 vs baseline)
+serving: about $6.13 a month at 1,000 requests an hour on aws t4g.micro, prices: aws refreshed 2026-12-27 (us-east-1), gcp shipped 2026-12-22 (us-central1)
   basis: boosting pipeline (HistGradientBoostingClassifier) on 19 features
 ```
 
 The f1 is about `Churn = 1`, the customers who leave. The winner finds more of them
-(283 of 374, up from 191) and is right less often when it says one will leave
-(283 of 531, down from 191 of 299); its accuracy fell. What it costs is in the second table:
-140 more loyal customers are taken for leavers, 123 of them on a monthly contract. Every
+(238 of 374, up from 191) and is right less often when it says one will leave
+(238 of 424, down from 191 of 299); its accuracy fell. What it costs is in the second table:
+78 more loyal customers are taken for leavers, 70 of them on a monthly contract. Every
 number is in `leaderboard.csv`, `leaderboard_by_label.csv` and `leaderboard_by_group.csv` in
-the run's folder, and how the tries were judged in `evals.json` beside them.
+the run's folder, how the tries were judged in `evals.json` beside them, and what the Eval
+Builder ran in its own Python in `eval_builder.ipynb`.
 
 Then open `.iterate/runs/<run_id>/best.ipynb`: the winning session as a runnable
 notebook, with the hypothesis, every staged cell and its real output, the dead
