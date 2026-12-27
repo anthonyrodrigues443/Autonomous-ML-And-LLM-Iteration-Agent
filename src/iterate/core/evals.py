@@ -975,9 +975,7 @@ class Judge:
             with contextlib.suppress(groups.RuleError):
                 now = _change(text, evals, look, evals)
             if now is None and _with_meaning(text, evals, look) is not None:
-                if look.pair is None or evals.main_by != "agent":
-                    return f"What a label means changes nothing while a run goes. {_LATER}"
-                return f"What a label means helps to pick the main score. {_MAIN_STAYS}"
+                return self._of_a_meaning()
             if now is not None:
                 return self.stays(now) if isinstance(now, Evals) else now
         return None
@@ -990,8 +988,15 @@ class Judge:
         if now.groups[: len(old.groups)] != old.groups:
             return _NUMBERS_STAY
         if {*now.bars} == {*old.bars} and now.groups == old.groups:
-            return CHANGES_NOTHING
+            told, known = (() if one.notes is None else one.notes.means for one in (now, old))
+            return CHANGES_NOTHING if told == known else self._of_a_meaning()
         return now
+
+    def _of_a_meaning(self) -> str:
+        """What is said to somebody who types what a label means while the run goes."""
+        if self.look.pair is None or self.evals.main_by != "agent":
+            return f"What a label means changes nothing while a run goes. {_LATER}"
+        return f"What a label means helps to pick the main score. {_MAIN_STAYS}"
 
     def again(self, evals: Evals, tries: Sequence[Experiment]) -> tuple[Judge, list[Experiment]]:
         """The same answers held to other evals: a judge of its own, and copies of the tries

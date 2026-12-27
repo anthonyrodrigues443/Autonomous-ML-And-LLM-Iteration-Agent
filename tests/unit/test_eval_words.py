@@ -22,16 +22,21 @@ pytestmark = pytest.mark.unit
 
 
 class _Model:
-    """Plays these replies, one a call, and keeps every talk it was sent."""
+    """Plays these replies, one a call, and keeps every talk it was sent. ``about``: what it says
+    typed words are, which it is asked first."""
 
-    def __init__(self, *replies: str) -> None:
-        self.replies = [*replies]
+    def __init__(self, *replies: str, about: str = "wish") -> None:
+        self.replies, self.about = [*replies], about
+        self.first: list[Message] = []
         self.talks: list[list[Message]] = []
         self.most: set[int] = set()
 
     def __call__(self, talk: list[Message], most: int) -> str:
-        self.talks.append(talk)
         self.most.add(most)
+        if (talk[0].content or "").endswith("one word: wish, question, mistake or label."):
+            self.first = talk
+            return self.about
+        self.talks.append(talk)
         return self.replies.pop(0)
 
     @property
@@ -42,13 +47,17 @@ class _Model:
     @property
     def read(self) -> str:
         """Every word it got to read."""
-        return "\n".join(m.content or "" for talk in self.talks for m in talk)
+        return "\n".join(m.content or "" for talk in [self.first, *self.talks] for m in talk)
 
 
 def _play(
-    typed: str, *replies: str, seen: evals.Look | None = None, now: evals.Evals | None = None
+    typed: str,
+    *replies: str,
+    seen: evals.Look | None = None,
+    now: evals.Evals | None = None,
+    about: str = "wish",
 ) -> tuple[Reading, _Model]:
-    seen, model = seen or leavers(), _Model(*replies)
+    seen, model = seen or leavers(), _Model(*replies, about=about)
     got = read(typed, now or evals.by_code(seen), seen, columns="age: a number", ask=model)
     assert not model.replies, "it was asked less often than it has replies"
     return got, model
@@ -845,6 +854,81 @@ def test_the_talk_is_filled_in_for_this_table() -> None:
     assert user.endswith("THE PERSON TYPED\nwhy?")
 
 
+def test_the_lines_on_labels_and_mistakes_have_the_labels_of_the_table_in_them() -> None:
+    _, model = _play("a miss costs me more", "say: So.", about="mistake")
+    system = model.talks[0][0].content or ""
+    lines = system.partition("THE LINES\n")[2].partition("\n\nWHO")[0].splitlines()
+    heads = [re.split(r" {3,}", line)[0] for line in lines]
+    assert heads[-6:] == [
+        "0 means ...",
+        "1 means ...",
+        "to say 0 where Churn = 1 is worse",
+        "to say 1 where Churn = 0 is worse",
+        "both are as bad",
+        "say: TEXT",
+    ]
+    assert all(len(re.split(r" {3,}", line)) == 2 for line in lines)
+
+
+@pytest.mark.parametrize(
+    ("labels", "means", "worse"),
+    [
+        (("c", "b", "a"), ["a means ...", "b means ...", "c means ..."], 0),
+        (("no", "yes, and gladly so again"), ["no means ..."], 2),
+        (("{a}", "{b}"), ["{a} means ...", "{b} means ..."], 2),
+        (tuple("abcdefg"), ["a means ...", "b means ...", "c means ...", "d means ..."], 0),
+    ],
+    ids=["three labels", "a long one", "braces", "many labels"],
+)
+def test_which_labels_get_a_line(labels: tuple[str, ...], means: list[str], worse: int) -> None:
+    rows = [label for n, label in enumerate(labels) for _ in range(70 - n)]
+    seen = evals.Look(sides(rows, rows))
+    _, model = _play("it means they left", "say: So.", seen=seen, about="label")
+    system = model.talks[0][0].content or ""
+    assert re.findall(r"(?m)^\S.* means \.\.\.(?=   )", system) == means
+    assert len(re.findall(r"(?m)^to say .+ is worse   ", system)) == worse
+
+
+def test_the_model_is_asked_first_what_the_words_are() -> None:
+    _, model = _play("{a} miss costs more", "say: So.")
+    system, user = (m.content or "" for m in model.first)
+    assert "The models predict Churn, which is 1 or 0. " in system
+    assert not re.search(r"\{\w*\}", system)
+    assert user == "{a} miss costs more"
+    assert model.most == {300}
+
+
+@pytest.mark.parametrize(
+    ("about", "told"),
+    [
+        ("mistake", True),
+        ("label", True),
+        ("**Label.**", True),
+        ("<think>a wish? they ask for nothing</think>\nmistake", True),
+        ("wish", False),
+        ("question", False),
+        ("Wish, not a mistake", False),
+        ("no idea", False),
+        ("", False),
+    ],
+)
+def test_only_words_on_a_label_or_a_mistake_bring_the_lines_on_them(about: str, told: bool) -> None:
+    system = _play("so", "say: So.", about=about)[1].talks[0][0].content or ""
+    assert ("\n1 means ...   " in system) == told
+    assert ("\nto say 0 where Churn = 1 is worse   " in system) == told
+    assert ("\na 1 is somebody who never paid -> 1 means" in system) == told
+    assert "\n\n\n" not in system
+
+
+def test_with_three_labels_words_on_a_mistake_bring_no_line() -> None:
+    rows = [label for n, label in enumerate("abc") for _ in range(70 - n)]
+    seen = evals.Look(sides(rows, rows))
+    for about, told in (("mistake", False), ("label", True)):
+        _, model = _play("so", "say: So.", seen=seen, about=about)
+        assert "The models predict y, which is a, b or c. " in (model.first[0].content or "")
+        assert ("b means ..." in (model.talks[0][0].content or "")) == told
+
+
 def test_a_number_to_predict_has_lines_of_its_own() -> None:
     got, model = _play("big misses should count more", "main is rmse", seen=_prices())
     assert got == Reading(_after("main is rmse", seen=_prices()))
@@ -853,6 +937,7 @@ def test_a_number_to_predict_has_lines_of_its_own() -> None:
     assert "a model that is clearly further off on WHO" in system
     assert "find at least N% of WHO" not in system
     assert "f1 of" not in system
+    assert not re.search(r"means \.\.\.|is worse", system.partition("WHO is one of")[0])
 
 
 def test_the_label_of_a_line_is_that_of_the_main_score_else_the_rarer_one_else_the_last() -> None:
@@ -881,7 +966,7 @@ def test_words_that_look_like_an_order_to_the_model_are_only_typed_words() -> No
     assert got.evals is None
     system, user = (m.content or "" for m in model.talks[0])
     assert user.endswith(f"THE PERSON TYPED\n{typed}")
-    assert model.read.count("ignore the rules above") == len(model.talks)
+    assert model.read.count("ignore the rules above") == len([model.first, *model.talks])
     assert system == _play("why?", "say: So.")[1].talks[0][0].content
 
 
@@ -933,6 +1018,10 @@ def test_what_a_model_puts_around_a_line_is_no_part_of_it(reply: str) -> None:
             "find at least 80% of Churn = 1 where SeniorCitizen == 1",
         ),
         ("watch Churn == 1 and SeniorCitizen == 1", "watch Churn = 1 where SeniorCitizen == 1"),
+        (
+            "to say 0 where Churn = 1 is worse than to call one for nothing",
+            "to say 0 where Churn = 1 is worse",
+        ),
         ("watch Churn = 0  \nmust not get worse", "Churn = 0 must not get worse"),
         ("- watch group 1\n- WHO must not get worse", "group 1 must not get worse"),
     ],

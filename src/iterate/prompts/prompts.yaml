@@ -1860,9 +1860,32 @@ eval_builder:
     taken: "another rule has that name"
 
 eval_words:
+  # Asked first, on its own: only words on a label or a mistake bring the lines on these.
+  # Placeholders: {target}, {labels}
+  about: |-
+    A person looks at a screen that says how models will be judged on their data. The models predict {target}, which is {labels}. The person types something. What is it?
+    wish      a change they ask for: some rows must not get worse, at least 8 of 10 have to be found, go by recall, drop a group, show some rows, leave a column out
+    question  they ask something
+    mistake   no wish and no question: they tell which wrong answer costs or hurts them more, which one they can live with, or that both are as bad
+    label     no wish and no question: they tell what a value of {target} stands for, or that the screen has it wrong
+
+    EXAMPLES, from a table of loans (defaulted, 1 = did not pay back)
+    the travel loans must not get worse -> wish
+    3 of 4 bad loans have to be caught -> wish
+    just take accuracy -> wish
+    no groups please -> wish
+    why is group 2 there -> question
+    we lend to the wrong one and 5000 are gone -> mistake
+    if an honest man gets a no he tells the whole town -> mistake
+    it hurts us the same both ways -> mistake
+    a 1 never paid us back -> label
+    zeros are the good payers, not the bad ones -> label
+
+    Reply with one word: wish, question, mistake or label.
+
   # What a person types at the pause in their own words, turned into the lines the pause
   # reads. Code reads every line back and refuses one that is not what they typed.
-  # Placeholders: {lines}, {who}, {target}
+  # Placeholders: {lines}, {who}, {target}, {more}
   system: |-
     You turn what a person typed into lines a program reads. The person is looking at a screen that says how every model will be judged on their data. They want to change it, or they ask something about it.
 
@@ -1887,7 +1910,7 @@ eval_words:
     also look at people under 25 with two loans -> watch age < 25 and loans == 2
     dont turn away more good payers than now -> defaulted = 0 must not get worse
     i want 3 of 4 bad loans caught -> find at least 75% of defaulted = 1
-    i only want to see the self employed -> only watch job == "Self-employed"
+    i only want to see the self employed -> only watch job == "Self-employed"{more}
     why is group 2 there? -> say: The base gets more of those rows wrong than elsewhere.
     try a neural net -> say: This screen is only about how models are judged, not which model is tried.
 
@@ -1902,6 +1925,16 @@ eval_words:
     "drop the bar on WHO": "take that bar off"
     "main is SCORE": "another main score. SCORE is one of: {scores}"
     "say: TEXT": "nothing changes, the person reads TEXT"
+  # `1 means ...` and `to say 0 where Churn = 1 is worse`, with the labels of the table in them,
+  # and two examples ({more}).
+  # Placeholders: {target}, {label}
+  label_examples: |-
+    a 1 is somebody who never paid -> 1 means somebody who never paid
+    a bad loan we let through hurts far more than a good payer we lose -> to say 0 where defaulted = 1 is worse
+  means: "the person says what {target} = {label} stands for, or that the screen has it wrong. Their own words take the place of the dots"
+  missed: "not to find one with {target} = {label} costs the person more than a false alarm"
+  false alarm: "a false alarm costs the person more than not to find one with {target} = {label}"
+  neither: "the two mistakes cost the person the same"
   # On a column of numbers: a line whose meaning is another one there, and one that it has not.
   number_lines:
     "WHO must not get worse": "a bar: a model that is clearly further off on WHO than the base model is thrown out"

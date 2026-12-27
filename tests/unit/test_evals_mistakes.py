@@ -1058,8 +1058,11 @@ def test_what_a_label_means_is_answered_by_who_picked_the_main_score() -> None:
     helps = f"What a label means helps to pick the main score. {stays}"
     nothing = f"What a label means changes nothing while a run goes. {later}"
     yours = _after(_agents(), leavers(), "main is accuracy")
+    typed = "1 means they left"
     for now, says in ((_agents(), helps), (yours, nothing), (_code(leavers()), nothing)):
-        assert evals.Judge(now, leavers()).read("1 means they left") == says
+        judge = evals.Judge(now, leavers())
+        # Read by code, and read by a model.
+        assert judge.read(typed) == judge.stays(_after(now, leavers(), typed)) == says
 
 
 @pytest.mark.parametrize("typing", [True, False])
