@@ -446,6 +446,25 @@ def test_the_screen_loses_no_letter_at_any_width(
     assert max(map(cell_len, shown.get().splitlines())) <= columns
 
 
+@pytest.mark.parametrize(("columns", "breaks"), [(80, True), (100, True), (130, False)])
+def test_what_to_type_is_not_broken_where_it_fits_a_line(
+    monkeypatch: pytest.MonkeyPatch, columns: int, breaks: bool
+) -> None:
+    read = "I read y = 1 as: customers who left; 0 as: customers who stayed with us."
+    asks, one = "Is one of them worse?", "to say 0 where y = 1 is worse"
+    other = "to say 1 where the_target_column = 0 is worse"
+    rows = [("main", [f"{read} Wrong? Type: 1 means ...", f"{asks} Type: {one}   or: {other}"])]
+    monkeypatch.setenv("COLUMNS", str(columns))
+    with cli_module.console.capture() as shown:
+        cli_module._show_evals("worked out by code", rows)
+
+    lines = [line[12:].strip() for line in shown.get().splitlines() if line[:12] != _HEAD[:12]]
+    hints = ["Wrong? Type: 1 means ...", f"{asks} Type: {one}", f"or: {other}"]
+    assert [hint in lines for hint in hints] == [breaks] * 3
+    if not breaks:
+        assert lines[-2:] == rows[0][1]
+
+
 def _nth(call: int, home: Any, part: str, error: Exception) -> Callable[..., Any]:
     """``part`` as it is, but for this call of it."""
     real, calls = getattr(home, part), itertools.count(1)
@@ -1356,6 +1375,7 @@ def test_prompt_and_photo_runs_are_as_on_day_1(
     asked = _at_each_question(monkeypatch)
     looked: list[Any] = []
     monkeypatch.setattr(evals, "look_at", lambda *args: looked.append(args))
+    monkeypatch.setattr(cli_module, "_eval_builder", lambda *args, **given: looked.append(args))
     flags = ("--metric", "f1", *yes)
     if kind == "photo":
         result, folder = _a_picture_winner(tmp_path, monkeypatch, *flags)
@@ -1548,7 +1568,7 @@ def _in_india(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
             "y = no must not get worse\n",
             {"bars": [{}]},
             _BY_CODE,
-            "the evals of your last run here could not be read ('label'), so code wrote new ones",
+            "the evals of your last run here could not be read ('label'), so these are new",
         ),
     ],
     ids=["a change typed", "nothing typed", "code picks another score now", "nobody can read them"],
@@ -1614,5 +1634,7 @@ def test_a_spec_run_asks_for_a_starting_model_after_the_yes(
     assert models.tools[:2] == ["plan_queries", "choose_setup"]
     question = json.loads(models.asked[1][1])[0][-1]["content"]
     assert "Allowed metric names (choose exactly one, spelled exactly as here):\nf1\n\n" in question
+    # The papers it reads are looked for with the score that was settled.
+    assert "You are optimizing 'f1 of yes' (" in models.asked[0][1]
     assert "\nstarting model: sklearn.svm.SVC\n" in result.output
     assert "Running on tabular-model; target='y', metric=f1 of yes, mode=spec" in result.output

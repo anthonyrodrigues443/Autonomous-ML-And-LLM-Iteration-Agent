@@ -563,18 +563,24 @@ class Supervisor:
             block += " " + str(_PROMPTS["over_budget_unpriced_note"])
         return block
 
-    def route_message(self, text: str, *, live_session: bool) -> str:
+    def route_message(self, text: str, *, live_session: bool, evals: bool = False) -> str:
         """Classify ONE line the human typed mid-run: ``question`` | ``steer_now``
-        | ``steer_later`` | ``rule``. The harness executes the routing; this only
+        | ``steer_later`` | ``rule``, and ``evals`` where the run holds its tries to bars.
+        The harness executes the routing; this only
         labels intent. Never raises — the safest default is a steer for the work
         in front of us (plus next-brief visibility, applied by the caller)."""
+        kinds = (*_ROUTE_KINDS, "evals") if evals else _ROUTE_KINDS
+        fifth = "\n" + _PROMPTS["route_evals"] if evals else ""
+        nudge = _PROMPTS["route_retry_nudge"].format(
+            kinds=f"{', '.join(kinds[:-1])}, or {kinds[-1]}"
+        )
         situation = (
             "An experiment session is RUNNING right now."
             if live_session
             else "The loop is BETWEEN experiments right now."
         )
         messages = [
-            Message(role="system", content=_PROMPTS["route_system"]),
+            Message(role="system", content=_PROMPTS["route_system"].format(evals=fifth)),
             # Concatenation, not str.format — the user's text may contain braces.
             Message(role="user", content=situation + "\n\nThe message:\n" + text.strip()),
         ]
@@ -582,7 +588,7 @@ class Supervisor:
             try:
                 response = self._client.chat(
                     messages,
-                    tools=[ROUTE_MESSAGE],
+                    tools=[_build_route_tool(kinds)],
                     temperature=0.0,
                     max_tokens=256,
                 )
@@ -592,9 +598,9 @@ class Supervisor:
             call = next((c for c in response.tool_calls if c.name == ROUTE_MESSAGE.name), None)
             if call is not None:
                 kind = str(call.arguments.get("kind") or "").strip().lower()
-                if kind in _ROUTE_KINDS:
+                if kind in kinds:
                     return kind
-            messages.append(Message(role="user", content=_PROMPTS["route_retry_nudge"]))
+            messages.append(Message(role="user", content=nudge))
         log.info("supervisor: route_message unusable after retry; defaulting to a steer")
         return "steer_now"
 
@@ -678,7 +684,7 @@ class Supervisor:
         return "(no answer — the model did not produce one)"
 
 
-_ROUTE_KINDS = frozenset({"question", "steer_now", "steer_later", "rule"})
+_ROUTE_KINDS = ("question", "steer_now", "steer_later", "rule")
 # The controller clips each note to 200 chars and each rule to 90 BEFORE they
 # arrive here; these ceilings only bound the joined lines (3 notes / 3 rules)
 # so what the user was acked is exactly what the model sees — never a re-cut.
@@ -691,14 +697,15 @@ _INSPECTION_CHARS = 700  # facts are terser than prose, and this is the point of
 _RULES_SHOWN = 3
 
 
-def _build_route_tool() -> ToolSpec:
+def _build_route_tool(kinds: Sequence[str]) -> ToolSpec:
     tool = _PROMPTS["route_tool"]
+    kind = tool["fields"]["kind"].format(kinds=" | ".join(kinds))
     return ToolSpec(
         name=tool["name"],
         description=tool["description"],
         parameters={
             "type": "object",
-            "properties": {"kind": {"type": "string", "description": tool["fields"]["kind"]}},
+            "properties": {"kind": {"type": "string", "description": kind}},
             "required": ["kind"],
         },
     )
@@ -719,7 +726,7 @@ def _build_qa_tool() -> ToolSpec:
     )
 
 
-ROUTE_MESSAGE = _build_route_tool()
+ROUTE_MESSAGE = _build_route_tool(_ROUTE_KINDS)
 READ_NOTEBOOK = _build_qa_tool()
 
 

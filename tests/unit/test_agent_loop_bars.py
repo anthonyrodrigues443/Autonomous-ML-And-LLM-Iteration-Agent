@@ -55,9 +55,12 @@ class _Typist(_RoutingSupervisor):
         types: dict[int, Sequence[str]],
         controller: RunController,
         free: Sequence[str],
+        early: Sequence[str] = (),
     ) -> None:
         super().__init__(decisions)
         self.types, self.controller, self.free = types, controller, free
+        # Typed while a model reads the first of ``free``.
+        self.early = [*early]
         self.offered: list[dict[str, bool]] = []
 
     def decide(self, **given: Any) -> SupervisorDecision:
@@ -69,6 +72,8 @@ class _Typist(_RoutingSupervisor):
     def route_message(self, text: str, *, live_session: bool, **offered: bool) -> str:
         self.offered.append(offered)
         kind = super().route_message(text, live_session=live_session)
+        while text in self.free and self.early:
+            self.controller.submit_line(self.early.pop(0))
         return "evals" if text in self.free else kind
 
 
@@ -77,13 +82,14 @@ def _typed(
     *tries: tuple[int, int],
     judge: evals.Judge | None = None,
     free: Sequence[str] = (),
+    early: Sequence[str] = (),
     **given: Any,
 ) -> SimpleNamespace:
     """A run of these tries with lines typed into it: how it went, and what was said back."""
     said: list[str] = []
     controller = RunController(reply=said.append)
     judge = judge or _one_bar()
-    typist = partial(_Typist, types=types, controller=controller, free=free)
+    typist = partial(_Typist, types=types, controller=controller, free=free, early=early)
     result, supervisor, coders = _judged_loop(
         judge, *tries, supervisor=typist, controller=controller, **given
     )
@@ -393,6 +399,31 @@ def test_free_words_count_after_a_yes(yes: str) -> None:
     assert run.supervisor.routed == [_FREE]
 
 
+@pytest.mark.parametrize("while_it_reads", [False, True], ids=["with it", "while it reads"])
+def test_a_yes_typed_before_the_question_counts_for_nothing(while_it_reads: bool) -> None:
+    typed = {1: [_FREE] if while_it_reads else [_FREE, "yes"], 2: ["Yes."]}
+    given = {"free": [_FREE], "read_words": _reads(), "early": ["yes"][:while_it_reads]}
+    run = _typed(typed, _LOSES_NO, _MISSES, _WINS, **given)
+
+    assert run.said == [
+        _ASKED,
+        "Your yes came before that question, so it does not count. yes or no:",
+        "Done. Every try was judged again. Try 1 is thrown out, and the base is the best again. Up "
+        "to 1 more try can come.",
+    ]
+    assert run.carried == [None, 1, None]
+    assert run.supervisor.routed == [_FREE]
+
+
+def test_what_else_is_typed_while_it_reads_goes_its_way() -> None:
+    given = {"free": [_FREE], "read_words": _reads(), "early": ["prefer smaller models"]}
+    run = _typed({1: [_FREE], 2: ["yes"]}, _LOSES_NO, _MISSES, _WINS, **given)
+
+    assert run.supervisor.routed == [_FREE, "prefer smaller models"]
+    assert run.said[0] == _ASKED
+    assert run.said[-1].startswith("Done. Every try was judged again. Try 1 is thrown out")
+
+
 def test_a_no_leaves_all_as_it_was() -> None:
     given = {"free": [_FREE], "read_words": _reads()}
     run = _typed({1: [_FREE], 2: ["no", "yes"]}, _LOSES_NO, _MISSES, _MISSES, **given)
@@ -453,11 +484,32 @@ def test_free_words_no_change_was_read_from_reach_the_next_brief(read: Any) -> N
     run = _typed({1: [_FREE]}, _LOSES_NO, _MISSES, free=[_FREE], read_words=read)
 
     assert run.said == [
-        "I found no bar and no group in that, so it goes on as a hint",
+        "I found no bar and no group in that. It goes on as a hint.",
         "folding into the next experiment's brief",
     ]
     assert run.supervisor.seen_guidance == [None, _FREE]
     assert run.judge.evals == _one_bar().evals
+
+
+def test_why_free_words_change_nothing_is_told() -> None:
+    few = "The holdout has 5 rows where kind is van, and a bar needs 30."
+    given = {"free": [_FREE], "read_words": lambda *_: Reading(said=few, read=False)}
+    run = _typed({1: [_FREE]}, _LOSES_NO, _MISSES, **given)
+
+    assert run.said == [
+        f"{few} It goes on as a hint.",
+        "folding into the next experiment's brief",
+    ]
+    assert run.supervisor.seen_guidance == [None, _FREE]
+
+
+def test_a_question_taken_for_a_change_gets_its_answer() -> None:
+    asked = "is try 1 better than the base on the ones who stay?"
+    given = {"free": [asked], "read_words": lambda *_: Reading(said="It asks something.")}
+    run = _typed({1: [asked]}, _LOSES_NO, _MISSES, **given)
+
+    assert run.said == ["(questions are not supported on this run)"]
+    assert run.supervisor.seen_guidance == [None, None]
 
 
 @pytest.mark.parametrize("read", [None, _reads()], ids=["no reader", "a reader"])

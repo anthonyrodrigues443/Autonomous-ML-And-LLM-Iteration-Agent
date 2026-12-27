@@ -361,8 +361,14 @@ def test_an_unfinished_use_is_asked_for_again() -> None:
 
 
 @pytest.mark.parametrize("seen", [_three, _numbers, _texts])
-def test_a_use_that_can_move_no_score_is_left_to_the_free_words(seen: Seen) -> None:
-    assert evals.read_reply("I use it to plan", evals.by_code(seen()), seen()) is None
+def test_a_use_that_can_move_no_score_is_told_what_does(seen: Seen) -> None:
+    said = evals.read_reply("I use it to plan", evals.by_code(seen()), seen())
+    assert isinstance(said, str)
+    told, _, line = said.partition("To set it, type: ")
+    assert told == "Only with two labels does the worse mistake set the main score. "
+    now = evals.read_reply(line, evals.by_code(seen()), seen())
+    assert isinstance(now, evals.Evals)
+    assert f"main is {now.main}" == line
 
 
 def test_with_no_agent_the_line_back_names_two_that_work() -> None:
@@ -540,6 +546,14 @@ def test_a_model_is_told_no_count_of_the_holdout() -> None:
     )
     assert low.endswith(" Then a try needs 5 of the 45.")
     assert evals.without_counts(low) == low.removesuffix(" Then a try needs 5 of the 45.")
+
+
+def test_too_few_rows_of_a_number_are_named_as_rows() -> None:
+    rows = [float(n) for n in range(90)]
+    seen = evals.look_at(sides(rows, rows, kind=lambda n: ["van"] * 5 + ["car"] * (n - 5)))
+    said = evals.read_reply("kind is van must not get worse", evals.by_code(seen), seen)
+    assert said == "The holdout has 5 rows where kind is van, and a bar needs 30."
+    assert evals.without_counts(said) == "There are too few rows where kind is van for a bar."
 
 
 # ─── the evals of the Eval Builder ───────────────────────────────────────────
@@ -864,6 +878,58 @@ def test_a_change_is_said_in_the_lines_a_person_types(
     if spelled != "":
         want = (spelled or reads or typed).format("Contract is Month-to-month")
         assert whole == want
+
+
+def test_the_name_of_a_column_keeps_its_first_letter() -> None:
+    code, typed = _code(look()), "yes means they took it, then no means they did not"
+    now = _after(code, look(), typed)
+    said = "y = yes means they took it. y = no means they did not"
+    assert evals.read_as(code, now, look()) == said
+
+
+@pytest.mark.parametrize(
+    ("mistake", "why", "said"),
+    [
+        (
+            "missed",
+            "you never call the ones it misses",
+            "the worse mistake is still to say 0 where Churn = 1: you never call the ones it"
+            " misses",
+        ),
+        (
+            "neither",
+            "a call costs what a customer brings",
+            "either mistake is still as bad: a call costs what a customer brings",
+        ),
+    ],
+)
+def test_a_mistake_weighed_the_same_again_is_said_with_its_reason(
+    mistake: evals.Mistake, why: str, said: str
+) -> None:
+    first = evals.with_mistake(_agents(), leavers(), mistake, "of a guess", "agent")
+    now = evals.with_mistake(first, leavers(), mistake, why, "agent")
+    line = f"I read that as: {said}.   (undo takes it back)"
+    assert evals.read_back(first, now, leavers()) == line
+
+
+@pytest.mark.parametrize(
+    ("main_by", "by", "weighed"),
+    [
+        ("agent", "you", True),
+        ("code", "you", True),
+        ("you", "you", False),
+        ("command", "you", False),
+        ("agent", "agent", False),
+    ],
+)
+def test_only_what_you_say_of_a_label_has_the_mistake_weighed_again(
+    main_by: evals.By, by: evals.By, weighed: bool
+) -> None:
+    means = (evals.Meaning("1", "they cancelled", by),)
+    old = replace(_agents(), main_by=main_by)
+    new = replace(old, notes=replace(_NOTES, means=means))
+    assert evals.meaning_typed(old, new, leavers()) is weighed
+    assert not evals.meaning_typed(new, new, leavers())
 
 
 def test_the_agents_reason_is_said_with_the_mistake() -> None:

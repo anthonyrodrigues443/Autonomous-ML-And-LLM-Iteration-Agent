@@ -139,7 +139,11 @@ class _Pause(NamedTuple):
 
 
 def _pause(
-    seen: evals.Look, *typed: str, db: Path | None = None, metric: str | None = None
+    seen: evals.Look,
+    *typed: str,
+    db: Path | None = None,
+    metric: str | None = None,
+    builder: Any = None,
 ) -> _Pause:
     """The question as a run on a terminal asks it, with these lines typed there."""
     started: list[evals.Judge | None] = []
@@ -155,7 +159,12 @@ def _pause(
             patch.setattr(sys.stdout, "isatty", lambda: True)
             started.append(
                 cli_module._settle_evals(
-                    seen.dataset, metric=metric, average=seen.average, yes=False, memory=db
+                    seen.dataset,
+                    metric=metric,
+                    average=seen.average,
+                    yes=False,
+                    memory=db,
+                    builder=builder,
                 )
             )
 
@@ -173,9 +182,11 @@ def _heads(output: str) -> list[str]:
 _RUNS = itertools.count()
 
 
-def _run(db: Path, seen: evals.Look, *typed: str, metric: str | None = None) -> evals.Judge:
+def _run(
+    db: Path, seen: evals.Look, *typed: str, metric: str | None = None, builder: Any = None
+) -> evals.Judge:
     """A run with these lines and a yes at its pause, up to where it has kept its evals."""
-    judge = _pause(seen, *typed, "yes", db=db, metric=metric).judge
+    judge = _pause(seen, *typed, "yes", db=db, metric=metric, builder=builder).judge
     assert judge is not None
     kept = memory.SqliteMemory(db)
     not_run = ExperimentResult(experiment_id="baseline", error="not run here")

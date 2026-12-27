@@ -889,11 +889,17 @@ class _TypedBars:
     left: Callable[[], int | None]
     read_words: Callable[[str, Evals, Look], Reading] | None = None
     waits: Evals | None = None
+    # Whether the lines read now were typed before the question about ``waits`` was there.
+    early: bool = False
+    # Why the last free words changed nothing, as far as the model that read them said.
+    unread: str = ""
 
     def read(self, text: str) -> str | None:
         """The reply to a line about how tries are judged, None for any other line."""
         word = text.strip(" .!").lower()
         if self.waits is not None and word in ("yes", "y", "no", "n"):
+            if self.early:
+                return f"Your {word} came before that question, so it does not count. yes or no:"
             asked, self.waits = self.waits, None
             return f"Done. {self._take(asked)}" if word[0] == "y" else "Nothing changed."
         new = self.judge.read(text)
@@ -909,10 +915,12 @@ class _TypedBars:
     def understand(self, text: str) -> str | None:
         """What a model reads in free words and what that would move, for a yes to follow. None
         where it finds no change in them."""
+        self.unread = ""
         if self.read_words is None:
             return None
-        found = self.read_words(text, self.judge.evals, self.judge.look).evals
-        new = self.judge.stays(found) if found is not None else None
+        found = self.read_words(text, self.judge.evals, self.judge.look)
+        self.unread = found.said
+        new = self.judge.stays(found.evals) if found.evals is not None else None
         if not isinstance(new, Evals):
             return new
         if refused := self._cannot(new):
@@ -920,12 +928,13 @@ class _TypedBars:
         other, judged = self.judge.again(new, self.tries)
         best = self.best(), self._best_of(judged)
         moves = evals.what_moves(self.tries, judged, best, other.base, would=True)
-        self.waits = new
+        self.waits, self.early = new, True
         return f"I read that as: {self._in_words(new)}. {moves} yes or no:"
 
     def read_the_last(self, controller: RunController) -> list[str]:
         """Answer the lines about how tries are judged that came after the last safe point. The
         others, unread."""
+        self.early = False
         unread = []
         for line in controller.take_lines():
             if (said := _guarded(self.read, line)) is None:
@@ -1008,6 +1017,8 @@ def _make_interpreter(
     answer = getattr(supervisor, "answer", None)
 
     def interpret(batch: list[str], live_session: bool) -> None:
+        if bars is not None:
+            bars.early = False
         for text in batch:
             if tuning is not None and (raised := tuning.read(text)) is not None:
                 controller.reply(raised)
@@ -1032,8 +1043,14 @@ def _make_interpreter(
             if kind == "evals" and bars is not None:
                 if (said := _guarded(bars.understand, text)) is not None:
                     controller.reply(said)
+                    # Typed while the model read: before the question, like the rest of these.
+                    batch.extend(controller.take_lines())
                     continue
-                controller.reply("I found no bar and no group in that, so it goes on as a hint")
+                if text.rstrip().endswith("?"):
+                    kind = "question"
+                else:
+                    why = bars.unread or "I found no bar and no group in that."
+                    controller.reply(f"{why} It goes on as a hint.")
             if kind == "question":
                 if callable(answer):
                     try:

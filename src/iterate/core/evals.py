@@ -1511,6 +1511,8 @@ _NEARLY = {"ok", "okay", "go", "good", "fine", "sure", "looks good", "looks fine
 _OTHER_IS_WORSE = "the other mistake is worse"
 _NEITHER = {"both are as bad", "both mistakes are as bad", "neither is worse"}
 _OR_TYPE = "   or: "
+# Where a line of the screen that is too wide is broken first: before what it says to type.
+SEAMS = (" Wrong? Type: ", _OR_TYPE)
 _USE = re.compile(r"(?:i|we)\s+use\s+(?:it|this)\s+(?:to|for)\b(?P<use>.*)", re.I)
 _MEANS = re.compile(r"\s+(?:means|stands\s+for)\b\s*|\s*=+\s*", re.I)
 _WATCH = re.compile(r"(?:also\s+)?(?P<only>only\s+)?watch\s+(?P<who>.+)", re.I)
@@ -1589,7 +1591,9 @@ def read_line(
     # name another one: "a." without its full stop is "a".
     refused = asked = ""
     for typed in _readings(said):
-        if look.pair is not None and (use := _USE.fullmatch(typed)) is not None:
+        if (use := _USE.fullmatch(typed)) is not None:
+            if look.pair is None:
+                return _no_mistakes(look)
             told = bool(use["use"].strip(" .\u2026"))
             return Ask("use", typed) if told else f"Finish the line, such as: {_A_USE}"
         with contextlib.suppress(groups.RuleError):
@@ -1612,9 +1616,9 @@ def read_line(
 _A_USE = "I use it to decide who gets a call"
 
 
-def unasked(look: Look) -> str:
-    """The line back for what the answers are used for, where no model can weigh it."""
-    return f"No model can weigh that here. Type one of these: {', '.join(_both_mistakes(look))}"
+def unasked(look: Look, why: str = "No model can weigh that here.") -> str:
+    """The line back for what the answers are used for, where no model could weigh it."""
+    return f"{why} Type one of these: {', '.join(_both_mistakes(look))}"
 
 
 def why_not(said: str, evals: Evals, look: Look) -> str:
@@ -1639,7 +1643,9 @@ def read_as(old: Evals, new: Evals, look: Look, *, spelled: bool = False) -> str
             return named
         return f"group {number}" + f" ({old.groups[number - 1].who(look.target)})" * spelled
 
-    said = []
+    means = () if new.notes is None else new.notes.means
+    known = () if old.notes is None else old.notes.means
+    said = [f"{look.target} = {m.label} means {m.words}" for m in means if m not in known]
     if (old.main, old.mistake) != (new.main, new.mistake):
         name, label = split_name(new.main)
         main = f"main is {name if label is None else f'{name} of {look.target} = {label}'}"
@@ -1649,9 +1655,6 @@ def read_as(old: Evals, new: Evals, look: Look, *, spelled: bool = False) -> str
         elif new.mistake:
             main += f". Either mistake is then as bad{why}"
         said.append(main)
-    means = () if new.notes is None else new.notes.means
-    known = () if old.notes is None else old.notes.means
-    said += [f"{look.target} = {m.label} means {m.words}" for m in means if m not in known]
     gone = {group.on for group in old.groups} - {group.on for group in new.groups}
     said += [f"drop {who(on, '')}" for on in (g.on for g in old.groups) if on in gone]
     barred = {bar.on for bar in new.bars}
@@ -1679,7 +1682,30 @@ def read_as(old: Evals, new: Evals, look: Look, *, spelled: bool = False) -> str
         for bar in left
         if bar not in still and bar.on not in barred
     ]
-    return ". ".join(line[0].upper() + line[1:] if at else line for at, line in enumerate(said))
+    # The name of a column stays as it is written.
+    own = [line if line.startswith(look.target) else line[0].upper() + line[1:] for line in said]
+    return ". ".join([*said[:1], *own[1:]])
+
+
+def read_back(old: Evals, new: Evals, look: Look) -> str:
+    """The line that shows how a model read what the user typed at the pause."""
+    what = read_as(old, new, look)
+    if not what and new.mistake in ("missed", "false alarm"):
+        what = f"the worse mistake is still {to_say(new.mistake, look)}: {new.why}"
+    elif not what and new.mistake:
+        what = f"either mistake is still as bad: {new.why}"
+    said = f"I read that as: {what.rstrip('.')}." if what else "Done."
+    return f"{said}   (undo takes it back)"
+
+
+def meaning_typed(old: Evals, new: Evals, look: Look) -> bool:
+    """Whether the user has now said what one of two labels stands for, so that the worse
+    mistake is to be weighed again. A main score they picked themselves stays."""
+    if look.pair is None or new.notes is None or new.main_by in ("you", "command"):
+        return False
+    known = () if old.notes is None else old.notes.means
+    new_ones = (m for m in new.notes.means if m.by == "you" and m not in known)
+    return any(m.label in look.pair for m in new_ones)
 
 
 def _that_can(metric: str, look: Look) -> str:
@@ -1702,9 +1728,9 @@ def _works(line: str, evals: Evals, look: Look) -> bool:
     return isinstance(read_line(line, evals, look), Evals)
 
 
-def can_read(evals: Evals, look: Look, said: str = "", *, undo: bool = False) -> str:
-    """The line back for words code cannot read, with why not and with this run's own names in
-    it. Each of them works as it stands."""
+def can_read(evals: Evals, look: Look, said: str = "", *, undo: bool = False, why: str = "") -> str:
+    """The line back for words nobody could read, with this run's own names in it. Each of them
+    works as it stands. ``why``: what stood in the way of the Eval Builder, a whole sentence."""
     number = len(evals.groups)
     big = [label for label in look.labels if look.records(("", label)) >= FEWEST]
     whole = [f"group {number}"] if number else [f"{look.target} = {label}" for label in big]
@@ -1728,8 +1754,9 @@ def can_read(evals: Evals, look: Look, said: str = "", *, undo: bool = False) ->
         next((line for line in kind if line and _works(line, evals, look)), None) for kind in kinds
     )
     say = ", ".join(filter(None, ("yes", "no", *one_of_each, "undo" if undo else "")))
-    why = f": {because}" if (because := why_not(said, evals, look)) else ""
-    return f"I could not read that{why}. I can read: {say}, start over."
+    because = "" if why else why_not(said, evals, look)
+    not_read = f"I could not read that{f': {because}' if because else ''}."
+    return f"{f'{not_read} {why}'.rstrip()} I can read: {say}, start over."
 
 
 def example(
@@ -1860,19 +1887,21 @@ def _too_small(on: On, look: Look, what: str) -> str | None:
         if look.first is None:
             return f"The base could not be asked, so {what} on some of the rows has no number."
         return (
-            f"Of the rows the base was asked about, all or none are {who}, so {what} there"
+            f"Of the rows the base was asked about, all or none are {who.removeprefix('the ')},"
+            f" so {what} there"
             " tells nothing."
         )
     if (records := look.records(on)) < FEWEST:
         rows = "row" if records == 1 else "rows"
-        return f"The holdout has {records:,} {rows} with {who}, and {what} needs {FEWEST}."
+        those = f"with {who}" if label else who.removeprefix("the rows ")
+        return f"The holdout has {records:,} {rows} {those}, and {what} needs {FEWEST}."
     return None
 
 
 def without_counts(said: str) -> str:
     """A line back with no count of the holdout in it, for a model to read."""
     said = re.sub(r" Then a try needs [\d,]+ of the [\d,]+\.", "", said)
-    few = r"The holdout has [\d,]+ rows? (with .+), and (a \w+) needs \d+\."
+    few = r"The holdout has [\d,]+ rows? ((?:with|where) .+), and (a \w+) needs \d+\."
     return re.sub(few, r"There are too few rows \1 for \2.", said)
 
 

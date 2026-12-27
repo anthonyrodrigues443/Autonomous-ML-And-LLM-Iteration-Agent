@@ -73,6 +73,15 @@ def _no_key_is_checked_over_the_network(monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.setattr("iterate.llm.factory.count_tokens", counted_nowhere)
 
 
+@pytest.fixture(autouse=True)
+def _no_eval_builder(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A run on a table asks a model how its tries are judged, before the first of them. Few
+    tests script a reply to that: one that does is marked ``eval_builder``, and every other gets
+    the evals code writes."""
+    if request.node.get_closest_marker("eval_builder") is None:
+        monkeypatch.setattr("iterate.cli._eval_builder", lambda *args, **kwargs: None)
+
+
 class _EveryModel(list[str]):
     """An Ollama that has pulled whatever a test names."""
 

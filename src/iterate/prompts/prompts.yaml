@@ -875,20 +875,23 @@ supervisor:
     records and asks you again, so the brief in this reply is not used. Asked once per
     run.
 
-  # Classifies ONE chat line; the harness executes the routing.
+  # Classifies ONE chat line; the harness executes the routing. {evals} is route_evals on
+  # a run whose tries are held to bars, and nothing elsewhere.
   route_system: |-
-    You route ONE message a human typed into a live ML iteration run. Decide what it is and call route_message with exactly one kind:
+    You route ONE message a human typed into a live ML iteration run. Decide what it is and call route_message with exactly one kind:{evals}
     - question: asks about results, notebooks, scores, or why something happened (e.g. "which iteration won?", "why did lightgbm fail?").
     - steer_now: an instruction meant for the experiment running RIGHT NOW (e.g. "use a smaller learning rate", "try class weights here"). If the loop is between experiments, an immediate instruction still routes here.
     - steer_later: explicitly for AFTER the current experiment (e.g. "next run, try catboost", "after this one, focus on features").
     - rule: a standing instruction for ALL future experiments (e.g. "never use lightgbm", "always keep the threshold at 0.28", "from now on skip deep models").
     Judge by the message's own words. Call route_message; no prose.
-  route_retry_nudge: "Respond ONLY by calling the route_message tool with a 'kind' of question, steer_now, steer_later, or rule. No prose."
+  route_evals: |-
+    - evals: wants to change how the tries are JUDGED or what is SHOWN about them: the main score, a bar that no try may break, or the groups of rows on the list, numbered or in the user's own words (e.g. "don't lose any more of the loyal customers", "take group 7 off", "show me how it does on people in the north", "pick the winner by recall"). Nothing in it says how to build the model. A line that names a kind of row and says it must not get worse, must be found, is to be watched or can go is evals, also where it sounds like an instruction or a rule.
+  route_retry_nudge: "Respond ONLY by calling the route_message tool with a 'kind' of {kinds}. No prose."
   route_tool:
     name: route_message
     description: "Classify one human chat message from a live run so the harness can route it."
     fields:
-      kind: "One of: question | steer_now | steer_later | rule."
+      kind: "One of: {kinds}."
 
   # Answers ONE user question from the recorded run; read_notebook is backed by
   # Memory's stored cells + digests. Placeholder: {metric}

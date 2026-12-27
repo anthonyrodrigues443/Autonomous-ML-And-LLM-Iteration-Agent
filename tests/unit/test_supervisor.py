@@ -1613,6 +1613,53 @@ class _BoomLLM:
         raise RuntimeError("backend down")
 
 
+class _SortingLLM(_FakeLLM):
+    """Keeps the tools it was sent too."""
+
+    def __init__(self, *replies: ChatResponse) -> None:
+        super().__init__([*replies])
+        self.kinds: list[str] = []
+
+    def chat(self, messages: list[Message], **sent: Any) -> ChatResponse:
+        (tool,) = sent["tools"]
+        self.kinds.append(tool.parameters["properties"]["kind"]["description"])
+        return super().chat(messages, **sent)
+
+
+def test_a_change_of_the_evals_is_a_kind_only_where_it_is_offered() -> None:
+    without, offered = _SortingLLM(_route_reply("rule")), _SortingLLM(_route_reply("evals"))
+    Supervisor(without, metric="f1").route_message("hmm", live_session=True)
+    said = Supervisor(offered, metric="f1").route_message("hmm", live_session=True, evals=True)
+    assert said == "evals"
+    assert without.kinds == ["One of: question | steer_now | steer_later | rule."]
+    assert offered.kinds == ["One of: question | steer_now | steer_later | rule | evals."]
+
+    plain, fifth = (llm.calls[0][0].content or "" for llm in (without, offered))
+    assert "exactly one kind:\n- question: " in plain
+    assert "exactly one kind:\n- evals: wants to change how the tries are JUDGED" in fifth
+    assert "evals" not in plain
+    # The kinds of a run without evals to change are told in the same words in both.
+    assert fifth.endswith(plain.partition("exactly one kind:")[2])
+
+
+@pytest.mark.parametrize(
+    ("offered", "kinds"),
+    [(False, "steer_now, steer_later, or rule"), (True, "steer_now, steer_later, rule, or evals")],
+)
+def test_a_reply_with_no_kind_is_told_every_kind_it_can_be(offered: bool, kinds: str) -> None:
+    fake = _FakeLLM([_text(), _route_reply("rule")])
+    sup = Supervisor(fake, metric="f1")
+    assert sup.route_message("hmm", live_session=True, evals=offered) == "rule"
+    told = fake.calls[1][-1].content or ""
+    assert told.endswith(f"with a 'kind' of question, {kinds}. No prose.")
+
+
+def test_a_kind_that_was_not_offered_is_not_taken() -> None:
+    fake = _FakeLLM([_route_reply("evals"), _route_reply("evals")])
+    sup = Supervisor(fake, metric="f1")
+    assert sup.route_message("group 2 can go", live_session=True) == "steer_now"
+
+
 def test_route_message_survives_a_backend_error() -> None:
     kind = Supervisor(_BoomLLM(), metric="f1").route_message("do it", live_session=True)  # type: ignore[arg-type]
     assert kind == "steer_now"
