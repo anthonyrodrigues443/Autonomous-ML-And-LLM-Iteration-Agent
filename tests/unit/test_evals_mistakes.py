@@ -166,6 +166,9 @@ def test_the_screen_says_why_the_mistake_did_not_set_the_score(
 _MISS = "to say 0 where Churn = 1 is worse"
 _ALARM = "to say 1 where Churn = 0 is worse"
 _BOTH = f"The screen names no worse mistake. Type: {_MISS}   or: {_ALARM}"
+_NO_MISTAKE = (
+    f"To say 1 where Churn = 1 is right, so it is no mistake. Type: {_MISS}   or: {_ALARM}"
+)
 
 
 @pytest.mark.parametrize(
@@ -197,7 +200,9 @@ def test_a_typed_line_names_the_worse_mistake(
         ("", "the other mistake is worse", _BOTH),
         ("both are as bad", "the other mistake is worse", _BOTH),
         ("main is accuracy", "the other mistake is worse", _BOTH),
-        ("", "to say 1 where Churn = 1 is worse", None),
+        ("", "to say 1 where Churn = 1 is worse", _NO_MISTAKE),
+        ("", "say 1 where Churn is 1 is worse", _NO_MISTAKE),
+        ("", "to say 0 where Churn = 0 is worse", _NO_MISTAKE.replace("1", "0", 2)),
         ("", "a false alarm is worse", None),
         ("", "worse", None),
         ("", "neither", None),

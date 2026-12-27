@@ -2108,8 +2108,16 @@ def _mistake_named(typed: str, evals: Evals, look: Look) -> tuple[Mistake] | str
     both = _both_mistakes(look)
     if other:
         return f"The screen names no worse mistake. Type: {_OR_TYPE.join(both)}"
-    which = _nearest(re.sub(r"^\s*say\b", "to say", typed, flags=re.I), both)
-    return None if which is None else (("missed", "false alarm")[which],)
+    said = re.sub(r"^\s*say\b", "to say", typed, flags=re.I)
+    if (which := _nearest(said, both)) is not None:
+        return (("missed", "false alarm")[which],)
+    for label in look.pair:
+        if _nearest(said, [f"to say {label} where {look.target} = {label} is worse"]) is not None:
+            return (
+                f"To say {label} where {look.target} = {label} is right, so it is no mistake."
+                f" Type: {_OR_TYPE.join(both)}"
+            )
+    return None
 
 
 # With no label in it: a model gets to read this too.
