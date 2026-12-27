@@ -39,6 +39,12 @@ INTERRUPT_SETTLE_SECONDS = 10.0
 START_SECONDS = 60.0
 # How long a message to it may wait to be handed over. A live kernel takes one at once.
 SEND_SECONDS = 5.0
+# How long a cell may be silent before its process is looked at.
+SILENT_SECONDS = 1.0
+# The characters kept of what a cell puts out, its pictures too: an endless print fills the
+# memory of the run and its notebook.
+MOST_KEPT = 10_000_000
+LEFT_OUT = "\n(the rest of what this cell put out is left out)\n"
 # ipykernel 7.4 writes this in the middle of every start, so it is never why one failed.
 _UNENCRYPTED = "Kernel is running over TCP without encryption"
 
@@ -207,6 +213,9 @@ class CellResult:
     # The cell would not stop when it was interrupted, so the kernel was restarted
     # under it and the namespace is empty.
     restarted: bool = False
+    # Python itself was gone before the cell was done. It counts as timed out and
+    # restarted too.
+    ended: bool = False
 
     @property
     def ok(self) -> bool:
@@ -425,11 +434,13 @@ class LocalKernel:
     def run_cell(self, code: str, *, timeout: float) -> CellResult:
         if self._kc is None or self._km is None:
             raise RuntimeError("kernel not started")
-        msg_id = self._kc.execute(code)
+        # Nobody can type an answer, so input() has to fail and not to wait.
+        msg_id = self._kc.execute(code, allow_stdin=False)
         out: list[str] = []
         err: list[str] = []
         error: str | None = None
         outputs: list[dict[str, Any]] = []
+        kept = 0
         # `timeout` bounds the CELL. The per-message wait is what is left of the
         # cell's deadline, or a chatty cell resets the clock on every print.
         deadline = time.monotonic() + timeout
@@ -438,13 +449,24 @@ class LocalKernel:
             if remaining <= 0:
                 return self._stopped(msg_id, out, err, outputs)
             try:
-                msg = self._kc.get_iopub_msg(timeout=remaining)
+                msg = self._kc.get_iopub_msg(timeout=min(remaining, SILENT_SECONDS))
             except queue.Empty:
-                return self._stopped(msg_id, out, err, outputs)
+                if self._km.is_alive():
+                    continue
+                return self._stopped(msg_id, out, err, outputs, ended=True)
             if msg.get("parent_header", {}).get("msg_id") != msg_id:
                 continue  # a message from an earlier cell; ignore
             mtype = msg["msg_type"]
             content = msg["content"]
+            if mtype in ("stream", "execute_result", "display_data"):
+                if kept >= MOST_KEPT:
+                    continue
+                text = content.get("text", "")
+                room = MOST_KEPT - kept
+                kept += len(text) + sum(len(str(x)) for x in content.get("data", {}).values())
+                if kept >= MOST_KEPT:
+                    name = content.get("name", "stdout")
+                    mtype, content = "stream", {"name": name, "text": text[:room] + LEFT_OUT}
             if mtype == "stream":
                 (out if content.get("name") == "stdout" else err).append(content.get("text", ""))
                 outputs.append(
@@ -500,22 +522,35 @@ class LocalKernel:
             timed_out=result.timed_out,
             outputs=_without(_joined(result.outputs, key), key),
             restarted=result.restarted,
+            ended=result.ended,
         )
 
     def _stopped(
-        self, msg_id: str, out: list[str], err: list[str], outputs: list[dict[str, Any]]
+        self,
+        msg_id: str,
+        out: list[str],
+        err: list[str],
+        outputs: list[dict[str, Any]],
+        *,
+        ended: bool = False,
     ) -> CellResult:
         """End a cell that ran past its limit: interrupt it, and wait for it to stop.
+        ``ended``: there is no process left to interrupt.
 
         A cell that swallows the interrupt (a bare `except:` around a training loop) is
         still running, so every request behind it would be aborted unrun. Restarting is
         the only way to give the next cell a kernel that answers."""
-        restarted = not self._interrupt(msg_id)
+        restarted = ended or not self._interrupt(msg_id)
         if restarted:
             self.restart()
         return self._hidden(
             CellResult(
-                "".join(out), "".join(err), timed_out=True, outputs=outputs, restarted=restarted
+                "".join(out),
+                "".join(err),
+                timed_out=True,
+                outputs=outputs,
+                restarted=restarted,
+                ended=ended,
             )
         )
 

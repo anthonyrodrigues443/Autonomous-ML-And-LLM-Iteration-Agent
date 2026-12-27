@@ -126,6 +126,63 @@ def test_a_cell_that_swallows_the_interrupt_is_restarted_out_of_the_way(
     assert after.stdout.strip() == "False"  # the namespace is empty, as a restart leaves it
 
 
+def test_a_python_that_ends_is_seen_at_once_and_started_again(kernel: LocalKernel) -> None:
+    kernel.run_cell("first = 1", timeout=30)
+    started = time.monotonic()
+    result = kernel.run_cell("import os\nos._exit(1)", timeout=60)
+    assert time.monotonic() - started < 20
+    assert result.ended
+    assert result.restarted
+    assert not result.ok
+    after = kernel.run_cell("print('first' in dir())", timeout=30)
+    assert after.stdout.strip() == "False"
+
+
+def test_a_silent_cell_is_left_to_run(kernel: LocalKernel, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(compute_kernel, "SILENT_SECONDS", 0.05)
+    result = kernel.run_cell("import time\ntime.sleep(0.6)\nprint('done')", timeout=30)
+    assert result.ok
+    assert result.stdout.strip() == "done"
+
+
+def test_a_cell_that_asks_for_input_fails_and_does_not_wait(kernel: LocalKernel) -> None:
+    started = time.monotonic()
+    result = kernel.run_cell("name = input('which one? ')", timeout=60)
+    assert time.monotonic() - started < 20
+    assert result.error is not None
+    assert "StdinNotImplementedError" in result.error
+    assert kernel.run_cell("print('next')", timeout=30).stdout.strip() == "next"
+
+
+def test_an_endless_print_is_kept_in_part_and_the_error_after_a_long_one_is_there(
+    kernel: LocalKernel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(compute_kernel, "MOST_KEPT", 5_000)
+    endless = kernel.run_cell("while True: print('x' * 99)", timeout=1.0)
+    assert endless.timed_out
+    assert endless.stdout == ("x" * 99 + "\n") * 50 + compute_kernel.LEFT_OUT
+    assert "".join(o["text"] for o in endless.outputs) == endless.stdout
+    failed = kernel.run_cell("print('y' * 9_000)\nprint('z')\n1 / 0", timeout=30)
+    assert failed.stdout == "y" * 5_000 + compute_kernel.LEFT_OUT
+    assert failed.error is not None
+    assert "ZeroDivisionError" in failed.error
+
+
+def test_a_table_that_is_too_much_is_left_out_whole(
+    kernel: LocalKernel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(compute_kernel, "MOST_KEPT", 5_000)
+    result = kernel.run_cell(
+        "import pandas as pd\n"
+        "print('first')\n"
+        "display(pd.DataFrame({name: range(50) for name in 'abcdefgh'}))\n"
+        "'last'",
+        timeout=60,
+    )
+    assert [o["type"] for o in result.outputs] == ["stream", "stream"]
+    assert result.stdout == "first\n" + compute_kernel.LEFT_OUT
+
+
 # ─── install fallback (uv venvs ship without pip) ────────────────────────
 
 
