@@ -1764,6 +1764,8 @@ eval_builder:
   # Where the provider could not read a tool call: with tools at hand, and with none.
   malformed: "Your last tool call was rejected as malformed. Call one tool again, with valid JSON and a plain text in every field."
   no_tool_now: "Your last reply was rejected: it called a tool, and there is none now. Write the lines you were asked for as plain text."
+  # Where Ollama cut a reply off.
+  stuck: "Your last reply was cut off, because it repeated itself without end. Write it again, and shorter."
 
   # Step 3: which mistake is worse. Asked again after the owner's own words.
   question:

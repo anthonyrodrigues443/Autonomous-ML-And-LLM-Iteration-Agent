@@ -26,6 +26,7 @@ from iterate.core.evals import Evals, Look, Meaning, Notes
 from iterate.core.groups import read
 from iterate.schemas.llm import ChatResponse, Message, ToolCall, ToolSpec
 from tests.unit import evals_fixtures as fx
+from tests.unit.ollama_fixtures import body_of, error_of
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
@@ -729,9 +730,29 @@ def test_a_tool_call_the_provider_could_not_read_is_told_once() -> None:
     assert "it called a tool, and there is none now" in model.asked("question")[1].last
 
 
-def test_a_second_unreadable_tool_call_ends_the_job() -> None:
-    model = Model(look=[UNREADABLE, ("write_evals", {})], question=UNREADABLE)
-    with pytest.raises(Stopped, match=r"^gemma4:12b wrote two tool calls that could not be read$"):
+STUCK = error_of(body_of("prediction aborted, token repeat limit reached"))
+
+
+def test_a_model_that_was_cut_off_for_repeating_itself_is_told_and_goes_on() -> None:
+    for model in (
+        Model(look=[STUCK, ("write_evals", {})]),
+        Model(question=[STUCK, ANSWERS["question"]]),
+    ):
+        assert [group.by for group in written(model, table()).groups] == ["agent", "agent"]
+        (told,) = {sent.last for sent in model.sent if "cut off" in sent.last}
+        assert told == (
+            "Your last reply was cut off, because it repeated itself without end. Write it "
+            "again, and shorter."
+        )
+
+
+@pytest.mark.parametrize("first", [UNREADABLE, STUCK])
+@pytest.mark.parametrize("second", [UNREADABLE, STUCK])
+def test_a_second_reply_that_cannot_be_read_ends_the_job(
+    first: Exception, second: Exception
+) -> None:
+    model = Model(look=[first, ("write_evals", {})], question=second)
+    with pytest.raises(Stopped, match=r"^gemma4:12b wrote two replies that could not be read$"):
         written(model, table())
     assert [sent.step for sent in model.sent] == ["means", "look", "look", "question"]
 

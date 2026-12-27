@@ -245,10 +245,10 @@ class EvalBuilder:
         tools: Sequence[ToolSpec],
         held_with: Sequence[ToolSpec] = (),
     ) -> ChatResponse:
-        """One reply of the model. Where the provider could not read its tool call the model is
-        told so in ``talk`` and asked again, once in a job. ``held_with``: the tools of a talk
-        that has calls in it, sent where the provider takes no such talk without them."""
-        told = _WORDS["malformed" if tools else "no_tool_now"]
+        """One reply of the model. Where the provider could not read its tool call, or cut it
+        off, the model is told so in ``talk`` and asked again, once in a job. ``held_with``: the
+        tools of a talk that has calls in it, sent where the provider takes no such talk without
+        them."""
         while True:
             try:
                 return self._reply(talk, most, tools)
@@ -256,12 +256,14 @@ class EvalBuilder:
                 raise
             except Exception as exc:
                 log.debug("eval builder: a call failed", exc_info=True)
-                if _could_not_be_read(exc):
+                stuck = _STUCK in _said(exc)
+                if stuck or _could_not_be_read(exc):
                     if self._malformed:
-                        twice = f"{self._client.model} wrote two tool calls that could not be read"
+                        twice = f"{self._client.model} wrote two replies that could not be read"
                         raise Stopped(twice) from exc
                     self._malformed = True
-                    talk.append(Message(role="user", content=told))
+                    told = "stuck" if stuck else "malformed" if tools else "no_tool_now"
+                    talk.append(Message(role="user", content=_WORDS[told]))
                 elif held_with and "tool" in _said(exc).lower():
                     tools, held_with = held_with, ()
                 else:
@@ -1054,6 +1056,10 @@ def _told_by(exc: BaseException) -> str:
     for key in ("error", "message"):
         body = body.get(key, body) if isinstance(body, dict) else body
     return body if isinstance(body, str) else ""
+
+
+# How Ollama says that it cut a model off which wrote the same token over and over.
+_STUCK = "token repeat limit reached"
 
 
 def _could_not_be_read(exc: BaseException) -> bool:
