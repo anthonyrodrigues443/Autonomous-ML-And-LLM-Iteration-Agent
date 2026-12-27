@@ -1925,7 +1925,7 @@ def _change(typed: str, evals: Evals, look: Look, screen: Evals) -> Evals | str 
             now = _change(part, now, look, screen) if isinstance(now, Evals) else now
         return now
     if (mistake := _mistake_named(typed, evals, look)) is not None:
-        return mistake if isinstance(mistake, str) else _as_said(mistake[0], evals, look)
+        return mistake if isinstance(mistake, str) else mistake_as_said(mistake[0], evals, look)
     if typed.lower() in _DROP_BARS:
         if typed.lower() == "drop the bar" and len(evals.bars) > 1:
             on_each = (f"drop the bar on {screen.named(b, look.target)}" for b in evals.bars)
@@ -2092,8 +2092,8 @@ def with_mistake(evals: Evals, look: Look, mistake: Mistake, why: str, by: By) -
     return replace(now, mistake=mistake, main_by=by)
 
 
-def _as_said(mistake: Mistake, evals: Evals, look: Look) -> Evals:
-    """The worse mistake as a typed line names it."""
+def mistake_as_said(mistake: Mistake, evals: Evals, look: Look) -> Evals:
+    """The worse mistake as the user names it."""
     now = with_mistake(evals, look, mistake, AS_SAID, "you")
     return replace(now, notes=_without_the_guess(now.notes))
 

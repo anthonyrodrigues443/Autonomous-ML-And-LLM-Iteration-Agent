@@ -1860,14 +1860,15 @@ eval_builder:
     taken: "another rule has that name"
 
 eval_words:
-  # Asked first, on its own. Words on a mistake go into the one question on the two mistakes,
-  # and only words on a label bring the lines on these.
+  # Asked first, on its own. Words on the worse mistake go into the one question on the two
+  # mistakes, and only words on a label bring the lines on these.
   # Placeholders: {target}, {labels}
   about: |-
     A person looks at a screen that says how models will be judged on their data. The models predict {target}, which is {labels}. The person types something. What is it?
     wish      a change they ask for: some rows must not get worse, at least 8 of 10 have to be found, go by recall, drop a group, show some rows, leave a column out
     question  they ask something
-    mistake   no wish and no question: they tell which wrong answer costs or hurts them more, which one they can live with, or that both are as bad
+    mistake   no wish and no question: they tell which wrong answer costs or hurts them more, or which one they can live with
+    both      no wish and no question: they tell that both wrong answers are as bad
     label     no wish and no question: they tell what a value of {target} stands for, or that the screen has it wrong
 
     EXAMPLES, from a table of loans (defaulted, 1 = did not pay back)
@@ -1878,11 +1879,12 @@ eval_words:
     why is group 2 there -> question
     we lend to the wrong one and 5000 are gone -> mistake
     if an honest man gets a no he tells the whole town -> mistake
-    it hurts us the same both ways -> mistake
+    it hurts us the same both ways -> both
+    if its wrong its wrong -> both
     a 1 never paid us back -> label
     zeros are the good payers, not the bad ones -> label
 
-    Reply with one word: wish, question, mistake or label.
+    Reply with one word: wish, question, mistake, both or label.
 
   # What a person types at the pause in their own words, turned into the lines the pause
   # reads. Code reads every line back and refuses one that is not what they typed.

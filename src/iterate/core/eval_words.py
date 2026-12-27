@@ -45,10 +45,6 @@ _A_WISH = re.compile(
     r"|\bat\s+least\b",
     re.I,
 )
-# With none of these the words do not say that both mistakes are as bad.
-_ALIKE = re.compile(
-    r"\b(?:same|both|either|neither|equal\w*|alike|no\s+dif\w*|just\s+as|as\s+\w+\s+as)\b", re.I
-)
 TOKENS = 300
 # What the screen puts before a label where it does not name the target.
 _BEFORE_LABEL = "|".join(
@@ -94,9 +90,9 @@ class _No(NamedTuple):
 
 
 def about(typed: str, look: Look, ask: Callable[[list[Message], int], str]) -> str:
-    """What typed words are, by the model's own word: a wish, a question, about a mistake or
-    about a label. "" where nothing hangs on it: a wish in plain sight, or no label that could
-    be meant. ``ask``: as for ``read``."""
+    """What typed words are, by the model's own word: a wish, a question, that one mistake is
+    worse, that both are as bad, or what a label stands for. "" where nothing hangs on it: a
+    wish in plain sight, or no label that could be meant. ``ask``: as for ``read``."""
     named = [*(look.pair or _known(look))]
     plain = typed.rstrip().endswith("?") or _A_WISH.search(typed) is not None
     if plain or look.numbers or not named:
@@ -105,14 +101,9 @@ def about(typed: str, look: Look, ask: Callable[[list[Message], int], str]) -> s
     labels = f"{', '.join(others)} or {last}" if others else last
     system = _WORDS["about"].format(target=look.target, labels=labels)
     talk = [Message(role="system", content=system), Message(role="user", content=typed)]
-    word = re.search(r"wish|question|mistake|label", _THOUGHT.sub("", ask(talk, TOKENS)).lower())
+    said = _THOUGHT.sub("", ask(talk, TOKENS)).lower()
+    word = re.search(r"wish|question|mistake|both|label", said)
     return "" if word is None else word[0]
-
-
-def says_it(typed: str, decided: Evals) -> bool:
-    """Whether typed words can have named the worse mistake of these evals. A model that cannot
-    tell says ``neither`` too."""
-    return decided.mistake != "neither" or _ALIKE.search(typed) is not None
 
 
 def read(

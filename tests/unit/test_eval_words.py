@@ -906,6 +906,7 @@ def _labels(*labels: str) -> evals.Look:
         ("**Label.**", "label"),
         ("<think>a wish? they ask for nothing</think>\nmistake", "mistake"),
         ("Wish, not a mistake", "wish"),
+        ("both", "both"),
         ("question", "question"),
         ("no idea", ""),
         ("", ""),

@@ -30,6 +30,7 @@ from iterate.core.evals import (
     Meaning,
     Notes,
     by_agent,
+    mistake_as_said,
     too_many,
     with_mistake,
 )
@@ -224,9 +225,12 @@ class EvalBuilder:
             about = eval_words.about(typed, look, ask)
             # The words are read in a talk of its own, with a second chance of its own.
             self._malformed = False
+            if about == "both" and look.pair is not None:
+                return eval_words.Reading(mistake_as_said("neither", evals, look))
             if about == "mistake" and look.pair is not None:
                 now = self._decided(evals, look, typed)
-                if now is not None and eval_words.says_it(typed, now):
+                # A model that cannot tell says that both are as bad.
+                if now is not None and now.mistake != "neither":
                     return eval_words.Reading(now)
             columns, labels = _Table(look).columns, about == "label"
             return eval_words.read(typed, evals, look, columns=columns, ask=ask, labels=labels)

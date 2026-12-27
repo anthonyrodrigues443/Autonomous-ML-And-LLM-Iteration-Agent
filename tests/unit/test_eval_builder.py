@@ -83,7 +83,7 @@ ASKS = {
     "question": "\nTHE TWO MISTAKES ",
     "names": "\nTHE RULES\n",
 }
-ABOUT = "Reply with one word: wish, question, mistake or label."
+ABOUT = "Reply with one word: wish, question, mistake, both or label."
 ANSWERS: dict[str, Any] = {
     "about": "wish",
     "means": "A: they left\nB: they stayed",
@@ -2290,28 +2290,26 @@ def test_typed_words_are_read_by_what_they_are(about: str, steps: list[str], lin
     assert ("\n1 means ...   " in model.sent[-1].text) == lines
 
 
-@pytest.mark.parametrize(
-    ("typed", "counts"),
-    [
-        ("both cost the same", True),
-        ("one is as bad as the other", True),
-        ("wrong is wrong either way", True),
-        ("makes no diffrence", True),
-        ("hang on, the phone", False),
-    ],
-)
-def test_a_model_that_cannot_tell_moves_no_main_score(typed: str, counts: bool) -> None:
+def test_words_that_say_both_are_as_bad_need_no_weighing() -> None:
+    model = Model(about="both")
+    out = EvalBuilder(model).read("wrong is wrong", evals.by_code(table()), table()).evals
+    assert out is not None
+    assert (out.mistake, out.main, out.main_by) == ("neither", "f1_macro", "you")
+    assert [sent.step for sent in model.sent] == ["about"]
+
+
+def test_a_model_that_cannot_tell_which_is_worse_moves_no_main_score() -> None:
     said = "worse mistake: neither, because you have not said"
     model = Model(about="mistake", question=f"they use it to: call them\n{said}", look="say: Hm.")
-    out = EvalBuilder(model).read(typed, evals.by_code(table()), table())
-    assert (out.evals is not None) == counts
-    assert out.said == ("" if counts else "Hm.")
+    out = EvalBuilder(model).read("hang on, the phone", evals.by_code(table()), table())
+    assert out == eval_words.Reading(said="Hm.")
 
 
 def test_with_three_labels_no_mistake_is_weighed() -> None:
-    model = Model(about="mistake", look="say: So.")
-    EvalBuilder(model).read("a miss is worse", evals.by_code(three_labels()), three_labels())
-    assert [sent.step for sent in model.sent] == ["about", "look"]
+    for about in ("mistake", "both"):
+        model = Model(about=about, look="say: So.")
+        EvalBuilder(model).read("a miss is worse", evals.by_code(three_labels()), three_labels())
+        assert [sent.step for sent in model.sent] == ["about", "look"]
 
 
 def test_codes_own_evals_can_be_weighed_again_too() -> None:
