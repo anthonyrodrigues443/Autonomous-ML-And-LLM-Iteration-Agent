@@ -83,7 +83,9 @@ ASKS = {
     "question": "\nTHE TWO MISTAKES ",
     "names": "\nTHE RULES\n",
 }
+ABOUT = "Reply with one word: wish, question, mistake or label."
 ANSWERS: dict[str, Any] = {
+    "about": "wish",
     "means": "A: they left\nB: they stayed",
     "look": ("write_evals", {}),
     "question": "they use it to: call them\nworse mistake: neither, because both cost the same",
@@ -116,6 +118,7 @@ class Model:
     ) -> ChatResponse:
         asked = [message.content or "" for message in messages if message.role == "user"]
         step = next((s for s, words in ASKS.items() if any(words in x for x in asked)), "look")
+        step = "about" if (messages[0].content or "").endswith(ABOUT) else step
         self.sent.append(Sent(step, [*messages], [*(tools or [])], temperature, max_tokens))
         left = self.answers[step]
         said = left.pop(0) if len(left) > 1 else left[0]
@@ -2226,14 +2229,17 @@ def test_typed_words_are_read_with_the_columns_and_a_guarded_call(
 ) -> None:
     got: dict[str, Any] = {}
 
-    def reads(typed: str, now: Evals, look: Look, *, columns: str, ask: Any) -> eval_words.Reading:
+    def reads(
+        typed: str, now: Evals, look: Look, *, columns: str, ask: Any, labels: bool
+    ) -> eval_words.Reading:
         talk = (Message(role="user", content=typed),)
         got.update(columns=columns, now=now, said=[ask(talk, 300), ask(talk, 300)])
         return eval_words.Reading(said="done")
 
     monkeypatch.setattr(eval_words, "read", reads)
     code = evals.by_code(table())
-    model = Model(look=[UNREADABLE, " drop group 1 \n", "drop group 2"])
+    # Each of the two talks has a second chance of its own.
+    model = Model(about=[UNREADABLE, "wish"], look=[UNREADABLE, " drop group 1 \n", "drop group 2"])
     agent = EvalBuilder(model)
     assert agent.read("the first one can go", code, table()).said == "done"
     assert got["said"] == ["drop group 1", "drop group 2"]
@@ -2242,9 +2248,70 @@ def test_typed_words_are_read_with_the_columns_and_a_guarded_call(
     assert {(sent.temperature, sent.most, len(sent.tools)) for sent in model.sent} == {
         (0.0, 300, 0)
     }
-    assert agent.calls == 3
-    with pytest.raises(Stopped, match=r"^ConnectionError: down$"):
-        EvalBuilder(Model(look=ConnectionError("down"))).read("x", code, table())
+    assert agent.calls == 5
+    for step in ("about", "look"):
+        model = Model(**{step: ConnectionError("down")})
+        with pytest.raises(Stopped, match=r"^ConnectionError: down$"):
+            EvalBuilder(model).read("x", code, table())
+        monkeypatch.undo()
+
+
+def test_typed_words_on_the_worse_mistake_are_weighed() -> None:
+    said = "worse mistake: real 0, said 1, because a call costs a day"
+    model = Model(about="mistake", question=f"they use it to: call them\n{said}")
+    typed, code = "a wrong yes costs me a day", evals.by_code(table())
+    out = EvalBuilder(model).read(typed, code, table()).evals
+    assert out is not None
+    assert (out.mistake, out.main, out.why) == (
+        "false alarm",
+        "precision of 1",
+        "a call costs a day",
+    )
+    assert out.notes == Notes(use=typed, use_by="you")
+    assert [sent.step for sent in model.sent] == ["about", "question"]
+    assert f"THE PERSON WHO OWNS THIS DATA SAYS: {typed}\n" in model.sent[1].text
+
+
+@pytest.mark.parametrize(
+    ("about", "steps", "lines"),
+    [
+        ("mistake", ["about", "question", "question", "look"], False),
+        ("label", ["about", "look"], True),
+        ("wish", ["about", "look"], False),
+        ("question", ["about", "look"], False),
+        ("no idea", ["about", "look"], False),
+    ],
+)
+def test_typed_words_are_read_by_what_they_are(about: str, steps: list[str], lines: bool) -> None:
+    model = Model(about=about, question="It depends.", look="say: So.")
+    out = EvalBuilder(model).read("so", evals.by_code(table()), table())
+    assert out == eval_words.Reading(said="So.")
+    assert [sent.step for sent in model.sent] == steps
+    assert ("\n1 means ...   " in model.sent[-1].text) == lines
+
+
+@pytest.mark.parametrize(
+    ("typed", "counts"),
+    [
+        ("both cost the same", True),
+        ("one is as bad as the other", True),
+        ("wrong is wrong either way", True),
+        ("makes no diffrence", True),
+        ("hang on, the phone", False),
+    ],
+)
+def test_a_model_that_cannot_tell_moves_no_main_score(typed: str, counts: bool) -> None:
+    said = "worse mistake: neither, because you have not said"
+    model = Model(about="mistake", question=f"they use it to: call them\n{said}", look="say: Hm.")
+    out = EvalBuilder(model).read(typed, evals.by_code(table()), table())
+    assert (out.evals is not None) == counts
+    assert out.said == ("" if counts else "Hm.")
+
+
+def test_with_three_labels_no_mistake_is_weighed() -> None:
+    model = Model(about="mistake", look="say: So.")
+    EvalBuilder(model).read("a miss is worse", evals.by_code(three_labels()), three_labels())
+    assert [sent.step for sent in model.sent] == ["about", "look"]
 
 
 def test_codes_own_evals_can_be_weighed_again_too() -> None:

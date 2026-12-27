@@ -197,27 +197,39 @@ class EvalBuilder:
     def decide(self, evals: Evals, look: Look, use: str = "") -> Evals:
         """The evals with the worse mistake weighed again, after the owner said what a label
         stands for or, in ``use``, what the answers are for. Only for two labels."""
+        with self._job():
+            if (now := self._decided(evals, look, use)) is None:
+                raise Stopped(f"{self._client.model} gave no answer to that")
+            return now
+
+    def _decided(self, evals: Evals, look: Look, use: str) -> Evals | None:
+        """None where the model names no mistake."""
+        assert look.pair is not None
         notes = evals.notes or Notes()
         typed = use or (notes.use if notes.use_by == "you" else "")
-        with self._job():
-            assert look.pair is not None
-            mistake, why, guess = self._weigh(_Table(look), look.pair, notes.means, typed)
-            if not mistake:
-                raise Stopped(f"{self._client.model} gave no answer to that")
-            now = with_mistake(evals, look, mistake, why, "agent")
+        mistake, why, guess = self._weigh(_Table(look), look.pair, notes.means, typed)
+        if not mistake:
+            return None
         notes = replace(notes, use=typed or guess, use_by="you" if typed else "agent")
-        return replace(now, notes=notes)
+        return replace(with_mistake(evals, look, mistake, why, "agent"), notes=notes)
 
     def read(self, typed: str, evals: Evals, look: Look) -> eval_words.Reading:
-        """What words typed at the pause come to."""
+        """What words typed at the pause come to. Those on the worse mistake are weighed like
+        what the answers are used for."""
+
+        def ask(messages: Sequence[Message], most: int) -> str:
+            return self._text([*messages], most)
+
         with self._job():
-            return eval_words.read(
-                typed,
-                evals,
-                look,
-                columns=_Table(look).columns,
-                ask=lambda messages, most: self._text([*messages], most),
-            )
+            about = eval_words.about(typed, look, ask)
+            # The words are read in a talk of its own, with a second chance of its own.
+            self._malformed = False
+            if about == "mistake" and look.pair is not None:
+                now = self._decided(evals, look, typed)
+                if now is not None and eval_words.says_it(typed, now):
+                    return eval_words.Reading(now)
+            columns, labels = _Table(look).columns, about == "label"
+            return eval_words.read(typed, evals, look, columns=columns, ask=ask, labels=labels)
 
     # ─── A guarded call ────────────────────────────────────────────────────
 

@@ -1860,7 +1860,8 @@ eval_builder:
     taken: "another rule has that name"
 
 eval_words:
-  # Asked first, on its own: only words on a label or a mistake bring the lines on these.
+  # Asked first, on its own. Words on a mistake go into the one question on the two mistakes,
+  # and only words on a label bring the lines on these.
   # Placeholders: {target}, {labels}
   about: |-
     A person looks at a screen that says how models will be judged on their data. The models predict {target}, which is {labels}. The person types something. What is it?
@@ -1925,16 +1926,10 @@ eval_words:
     "drop the bar on WHO": "take that bar off"
     "main is SCORE": "another main score. SCORE is one of: {scores}"
     "say: TEXT": "nothing changes, the person reads TEXT"
-  # `1 means ...` and `to say 0 where Churn = 1 is worse`, with the labels of the table in them,
-  # and two examples ({more}).
+  # `1 means ...`, with the labels of the table in it, and an example ({more}).
   # Placeholders: {target}, {label}
-  label_examples: |-
-    a 1 is somebody who never paid -> 1 means somebody who never paid
-    a bad loan we let through hurts far more than a good payer we lose -> to say 0 where defaulted = 1 is worse
+  label_example: "a 1 is somebody who never paid -> 1 means somebody who never paid"
   means: "the person says what {target} = {label} stands for, or that the screen has it wrong. Their own words take the place of the dots"
-  missed: "not to find one with {target} = {label} costs the person more than a false alarm"
-  false alarm: "a false alarm costs the person more than not to find one with {target} = {label}"
-  neither: "the two mistakes cost the person the same"
   # On a column of numbers: a line whose meaning is another one there, and one that it has not.
   number_lines:
     "WHO must not get worse": "a bar: a model that is clearly further off on WHO than the base model is thrown out"
@@ -1980,4 +1975,5 @@ eval_words:
   number_on_the_target: "{target} is what the models predict, so no rule can use it. Answer with say: and tell them that."
   needs_label: "a label is missing: write {line}. LABEL can be {labels}: the one they mean, and {label} where they name none."
   no_line: "not a line: {line}"
+  no_words: "{line}: the person's own words belong in the place of the dots"
   no_reply: "There was no line in your reply."

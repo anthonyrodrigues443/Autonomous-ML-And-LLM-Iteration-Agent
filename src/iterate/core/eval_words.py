@@ -10,7 +10,7 @@ from dataclasses import dataclass, replace
 from math import isfinite
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from iterate.core.evals import FEW, Evals, lines, read_line, to_say, why_not, without_counts
+from iterate.core.evals import FEW, Evals, lines, read_line, why_not, without_counts
 from iterate.core.groups import Test, as_numbers, on_one_line, plain
 from iterate.core.profile import rounded
 from iterate.core.scoring import ONE_LABEL, split_name
@@ -37,6 +37,10 @@ REPLIES = 3
 MOST_MEANT = 4
 LONGEST_CODE = 20
 _SAYS = "say: TEXT"
+# With none of these the words do not say that both mistakes are as bad.
+_ALIKE = re.compile(
+    r"\b(?:same|both|either|neither|equal\w*|alike|no\s+dif\w*|just\s+as|as\s+\w+\s+as)\b", re.I
+)
 TOKENS = 300
 # What the screen puts before a label where it does not name the target.
 _BEFORE_LABEL = "|".join(
@@ -81,6 +85,26 @@ class _No(NamedTuple):
     person: str
 
 
+def about(typed: str, look: Look, ask: Callable[[list[Message], int], str]) -> str:
+    """What typed words are, by the model's own word: a wish, a question, about a mistake or
+    about a label. "" where no such word changes how they are read. ``ask``: as for ``read``."""
+    named = [*(look.pair or _known(look))]
+    if look.numbers or not named or typed.rstrip().endswith("?"):
+        return ""
+    *others, last = named if len(named) == len(look.shares) else [*named, "another"]
+    labels = f"{', '.join(others)} or {last}" if others else last
+    system = _WORDS["about"].format(target=look.target, labels=labels)
+    talk = [Message(role="system", content=system), Message(role="user", content=typed)]
+    word = re.search(r"wish|question|mistake|label", _THOUGHT.sub("", ask(talk, TOKENS)).lower())
+    return "" if word is None else word[0]
+
+
+def says_it(typed: str, decided: Evals) -> bool:
+    """Whether typed words can have named the worse mistake of these evals. A model that cannot
+    tell says ``neither`` too."""
+    return decided.mistake != "neither" or _ALIKE.search(typed) is not None
+
+
 def read(
     typed: str,
     evals: Evals,
@@ -88,13 +112,14 @@ def read(
     *,
     columns: str,
     ask: Callable[[list[Message], int], str],
+    labels: bool = False,
 ) -> Reading:
     """``columns``: what a model may know of each column. ``ask``: one guarded call of the
-    Eval Builder, the talk and the most tokens of the reply."""
+    Eval Builder, the talk and the most tokens of the reply. ``labels``: the words tell what a
+    label stands for. Only then the model gets lines for that: with a longer list a small one
+    reads any other wish less well."""
     pause = _Pause(typed, evals, look, _label(evals, look))
-    more = _of_the_labels(look)
-    if more and not _on_the_labels(typed, look, ask):
-        more = {}
+    more = _of_the_labels(look) if labels else {}
     shown = {"screen": screen(evals, look), "columns": columns, "typed": typed}
     talk = [
         Message(role="system", content=_system(look, pause.label, more)),
@@ -111,8 +136,10 @@ def read(
         each = _lines(reply, look.target)
         for line in each:
             if (answer := _SAY.fullmatch(line)) is not None:
-                said.append(answer["text"])
-                continue
+                if not more or (told := _told_as_an_answer(answer["text"], now, look)) is None:
+                    said.append(answer["text"])
+                    continue
+                line = told
             taken = _taken(line, each, now, pause)
             if isinstance(taken, _No):
                 refused.append(taken)
@@ -153,7 +180,7 @@ def _judged(evals: Evals) -> tuple[object, ...]:
         evals.main,
         {(bar.on, bar.floor) for bar in evals.bars},
         {group.on for group in evals.groups},
-        None if evals.notes is None else evals.notes.means,
+        None if evals.notes is None else {(m.label, m.words) for m in evals.notes.means},
         None if evals.aside is None else _judged(evals.aside),
     )
 
@@ -283,48 +310,48 @@ def _system(look: Look, label: str, more: dict[str, str]) -> str:
         lines="\n".join(reads),
         who=who,
         target=look.target,
-        more=f"\n{_WORDS['label_examples']}" if more else "",
+        more=f"\n{_WORDS['label_example']}" if more else "",
     )
     return system
 
 
 def _known(look: Look) -> list[str]:
-    """The labels that get a line on what they stand for."""
+    """The labels that get a line on what they stand for. One that a line cannot begin with
+    gets none: ``1. Yes`` begins like a list."""
     short = (x for x in map(str, look.shares.index) if len(x) <= LONGEST_CODE)
-    return sorted([x for x in short if can_be_told(x, look)][:MOST_MEANT])
+    each = (x for x in short if can_be_told(x, look) and "\n" not in x)
+    begins = [x for x in each if _bare_line(line := f"{x} means so", look.target) == line]
+    return sorted(begins[:MOST_MEANT])
 
 
 def _of_the_labels(look: Look) -> dict[str, str]:
-    """The lines on what a label stands for and on the worse mistake. The labels of the table
-    stand in them, since a small model copies a placeholder."""
+    """The lines on what a label stands for. The labels of the table stand in them, since a
+    small model copies a placeholder."""
     does: str = _WORDS["means"]
-    each = {f"{x} means ...": does.format(target=look.target, label=x) for x in _known(look)}
-    if look.pair is not None:
-        for mistake in ("missed", "false alarm"):
-            each[f"{to_say(mistake, look)} is worse"] = _WORDS[mistake].format(
-                target=look.target, label=look.pair[0]
-            )
-        each["both are as bad"] = _WORDS["neither"]
-    return each
+    return {f"{x} means ...": does.format(target=look.target, label=x) for x in _known(look)}
 
 
-def _on_the_labels(typed: str, look: Look, ask: Callable[[list[Message], int], str]) -> bool:
-    """Whether the words tell what a label stands for or which mistake is worse, by the model's
-    own word. With the lines on these always in the list a small model reads any other wish
-    less well."""
-    *others, last = look.pair or _known(look)
-    labels = f"{', '.join(others)} or {last}" if others else last
-    about = _WORDS["about"].format(target=look.target, labels=labels)
-    talk = [Message(role="system", content=about), Message(role="user", content=typed)]
-    word = re.search(r"wish|question|mistake|label", _THOUGHT.sub("", ask(talk, TOKENS)).lower())
-    told = ("label",) if look.pair is None else ("label", "mistake")
-    return word is not None and word[0] in told
+def _told_as_an_answer(answer: str, now: Evals, look: Look) -> str | None:
+    """The line in an answer that is one on what a label stands for: qwen3:14b writes ``say: 1
+    means high earners``."""
+    line = _bare_line(re.split(r"(?<=[.!])\s", answer, maxsplit=1)[0], look.target)
+    if len(line) > LONGEST:
+        return None
+    try:
+        got = read_line(line, now, look)
+    except Exception:  # a model can write anything
+        log.debug("eval_words: an answer could not be read", exc_info=True)
+        return None
+    return line if isinstance(got, Evals) and got.notes != now.notes else None
 
 
 def _for_a_model(said: str, line: str, look: Look) -> str:
     """What is said back to a line, without what no model may read: what only the holdout can
     tell, and a text that only a few rows have. Without the number it offers too, which nobody
     typed."""
+    if said.startswith("Finish the line"):
+        # Its example has words that nobody said of this label.
+        return str(_WORDS["no_words"].format(line=line))
     said = without_counts(on_one_line(said))
     said = said.partition(" You can ask for a number, such as: ")[0]
     if "most common" in line.lower():
@@ -388,8 +415,8 @@ _BEHIND_LINE = re.compile(r"(?:\s+#.*|\s+\([^()]*\)|\s*[,;:])+$")
 _DROP_MANY = re.compile(r"drop\s+groups?\s+(\d+(?:(?:\s*(?:,|&|\band\b))+\s*\d+)+)\W*", re.I)
 _SAY = re.compile(r"say\s*:\s*(?P<text>\S.*)", re.I)
 _ONLY = re.compile(r"only\s+(?=watch\s)", re.I)
-# What stands behind it says why, or than what.
-_WORSE = re.compile(r"(?P<line>to\s+say\s.+?\sis\s+worse)\b.*", re.I)
+# A small model copies the line up to its dots and then says the whole again.
+_HEAD_TWICE = re.compile(r"^(?P<head>\S.*?)\s+means\s+(?P=head)\s+(?:means|is|are)\s+", re.I)
 # qwen3:14b writes a bar in two lines.
 _BAR_BELOW = re.compile(
     r"^(?P<lead>[^\w\n]*)watch\s+(?P<who>\S.*?)[ \t]*\n"
@@ -447,11 +474,9 @@ def _bare_line(written: str, target: str) -> str:
         line = line.rpartition(" -> ")[2]
     if _SAY.match(line) is not None:
         return line
-    if (worse := _WORSE.fullmatch(line)) is not None:
-        return worse["line"]
     if (bar := _WHO_LAST.fullmatch(line)) is not None:
         line = f"{bar['who']} must not get worse"
-    return _label_first(line, target)
+    return _label_first(_HEAD_TWICE.sub(r"\g<head> means ", line), target)
 
 
 def _label_first(line: str, target: str) -> str:
@@ -489,7 +514,9 @@ def _taken(line: str, each: Sequence[str], now: Evals, pause: _Pause) -> Evals |
         answer = read_line(line, now, look, pause.screen)
         if isinstance(answer, str) and _SO_ALREADY.match(answer) is not None:
             return f"{_read_as(line)} {answer}"
-        if (no := _not_typed(line, each, pause)) is not None:
+        # What a label stands for can have any words in it.
+        told = isinstance(answer, Evals) and replace(answer, notes=now.notes, by=now.by) == now
+        if not told and (no := _not_typed(line, each, pause)) is not None:
             return no
         if not isinstance(answer, Evals) and (bare := _BEHIND_LINE.sub("", line)) != line:
             return _taken(bare, each, now, pause)
