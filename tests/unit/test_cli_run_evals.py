@@ -670,7 +670,7 @@ def test_a_script_is_never_asked(
     assert result.exit_code == 0, result.output
     assert asked == []
     assert _screens(result.output) == _screens(person.output)
-    says = "No terminal, so nobody is asked. To change how every try is judged, start it at one."
+    says = "Nobody can be asked here, so the run starts. At a terminal it waits for your yes."
     assert says in result.output.splitlines()
     assert "best: try 1 (f1 of yes = 1.0000" in result.output
 
@@ -700,9 +700,7 @@ def test_yes_skips_the_pause_on_a_csv(tmp_path: Path, monkeypatch: pytest.Monkey
     assert result.exit_code == 0, result.output
     assert asked == []
     assert _screens(result.output) == _screens(person.output)
-    says = (
-        "--yes starts the run as it stands. To change how every try is judged, start it without it."
-    )
+    says = "--yes starts the run as it stands. Leave it out to change how tries are judged."
     assert says in result.output.splitlines()
     out = f"1 thrown out: finds {found} of the {many} with y = yes, the base {found + 6}"
     assert out in result.output.splitlines()

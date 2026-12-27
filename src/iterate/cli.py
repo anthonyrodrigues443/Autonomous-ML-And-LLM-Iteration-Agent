@@ -11625,10 +11625,11 @@ class _Pause:
             _show_evals(self.now.head, ev.lines(evals, look))
             return
         _show_evals(self.now.head, ev.lines_unasked(evals, look, typing=typing))
-        why = "--yes starts the run as it stands" if typing else "No terminal, so nobody is asked"
-        how = "without it" if typing else "at one"
+        says = "Nobody can be asked here, so the run starts. At a terminal it waits for your yes."
+        if typing:
+            says = "--yes starts the run as it stands. Leave it out to change how tries are judged."
         console.print()
-        _dim(f"{why}. To change how every try is judged, start it {how}.")
+        _dim(says)
 
     def ask(self) -> None:
         """Ask until the user says yes. A line that cannot be read, or whose screen cannot be
