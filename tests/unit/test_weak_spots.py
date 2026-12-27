@@ -223,7 +223,13 @@ def test_a_group_is_big_and_clearly_worse_or_not_named(
     shares = np.where(year, missed / inside, elsewhere / (records - inside))
     wrong = _dealt(np.where(yes, shares, 0))
     assert (wrong[year].sum(), wrong[~year].sum()) == (missed, elsewhere)
-    assert _words(ws.find(data, _asked(data, wrong))) == ["plan is year"] * named
+    first = _asked(data, wrong)
+    assert _words(ws.find(data, first)) == ["plan is year"] * named
+
+    # The same of a group that somebody names, not only of one that is found.
+    spot = ws.measure(data, first, listed("plan", ["year"]), "yes", "")
+    assert spot is not None
+    assert ws.weak_test(data, first)(spot) is named
 
 
 def test_what_a_column_can_name() -> None:
@@ -655,6 +661,50 @@ def test_a_kept_group_is_weighed_as_a_found_one() -> None:
             assert again == replace(spot, cause="", there=0.0, overall=0.0)
     for nobody in (listed("Contract", ["Weekly"]), listed("Contract", ["Weekly"], out=True)):
         assert ws.measure(look.dataset, look.first, nobody, "1", "") is None
+
+
+def test_a_found_group_passes_the_test_of_one_that_somebody_names() -> None:
+    look, (prices, off) = fx.churn_look(), _prices(1.6)
+    assert look.first is not None
+    for data, first, spots in (
+        (look.dataset, look.first, look.spots),
+        (prices, off, ws.find(prices, off)),
+    ):
+        is_weak = ws.weak_test(data, first)
+        assert spots
+        assert all(map(is_weak, spots))
+        assert is_weak(replace(spots[0], holdout=30))
+        assert not is_weak(replace(spots[0], holdout=29))
+    # A number has to be a fifth further off, and here it is 15 in 100.
+    prices, off = _prices(1.15)
+    new = ws.measure(prices, off, listed("seller", ["new"]), "", "")
+    assert new is not None
+    assert new.clear > 5
+    assert not ws.weak_test(prices, off)(new)
+
+
+def test_the_shuffles_run_once_for_the_groups_somebody_names(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    look, ran = fx.churn_look(), []
+    assert look.first is not None
+    spot, other = look.spots[:2]
+
+    def luck(looks: Sequence[ws._Look]) -> float:
+        ran.append([one.label for one in looks])
+        return min(spot.clear, other.clear)
+
+    monkeypatch.setattr(ws, "_luck", luck)
+    is_weak = ws.weak_test(look.dataset, look.first)
+    assert not is_weak(replace(spot, holdout=0))
+    assert ran == []
+    assert is_weak(spot)
+    assert is_weak(other)
+    # What luck finds anywhere in the table is the bar, whatever label the group is of.
+    assert [sorted(labels) for labels in ran] == [["0", "1"]]
+
+    monkeypatch.setattr(ws, "_luck", lambda looks: spot.clear + 0.01)
+    assert not ws.weak_test(look.dataset, look.first)(spot)
 
 
 # ─── the worst part of a group ───────────────────────────────────────────────

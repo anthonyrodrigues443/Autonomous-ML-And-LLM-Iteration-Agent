@@ -6,6 +6,7 @@ saw it. The holdout is only counted here: is a group big enough to be measured t
 
 from __future__ import annotations
 
+import functools
 import itertools
 import math
 from dataclasses import dataclass, field, replace
@@ -19,7 +20,7 @@ from pandas.api.types import is_bool_dtype, is_float_dtype, is_numeric_dtype
 from iterate.core.groups import Rule, Test, as_numbers, by_count, in_words, listed
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from iterate.adapters.data.tabular import TabularDataset
 
@@ -496,6 +497,19 @@ def _luck(looks: Sequence[_Look]) -> float:
     return max(CLEAR, float(np.quantile(np.max(best, axis=0), 1 - LUCK))) if best else CLEAR
 
 
+def _worse(marks: _Marks, got: _Weighed, measured: np.ndarray, bar: float) -> np.ndarray:
+    """Which groups are weak as a whole: enough records in training and in the holdout, not
+    most of them, and worse than the rest by enough and clearly. ``bar``: how clearly."""
+    everyone = len(marks.missed)
+    return np.asarray(
+        (got.records >= max(FEWEST, SMALLEST * everyone))
+        & (got.records <= LARGEST * everyone)
+        & (measured >= FEWEST)
+        & (got.gap >= marks.lift)
+        & (got.clear >= bar)
+    )
+
+
 def _weak(look: _Look, bar: float) -> list[tuple[Rule, str, int, int, float, float, float, float]]:
     """The weak groups, each looked for only among the records no earlier one holds."""
     marks, holdout, groups, held = look.marks, look.holdout, look.groups, look.held
@@ -513,13 +527,7 @@ def _weak(look: _Look, bar: float) -> list[tuple[Rule, str, int, int, float, flo
     groups, held, an_end = [groups[i] for i in keep], held[keep], an_end[keep]
     measured = np.array([int(rule.mask(holdout).sum()) for rule, _ in groups])
     whole = marks.weigh(held)
-    fair = (
-        (whole.records >= max(FEWEST, SMALLEST * everyone))
-        & (whole.records <= LARGEST * everyone)
-        & (measured >= FEWEST)
-        & (whole.gap >= marks.lift)
-        & (whole.clear >= bar)
-    )
+    fair = _worse(marks, whole, measured, bar)
     left = np.ones(everyone, dtype=bool)
     picks: list[int] = []
     columns = [rule.ways[0][0].column for rule, _ in groups]
@@ -560,10 +568,8 @@ def _weak(look: _Look, bar: float) -> list[tuple[Rule, str, int, int, float, flo
     ]
 
 
-def find(dataset: TabularDataset, first: First) -> list[Spot]:
-    """The groups the first model is clearly worse on, the surest gap first. On labels the
-    records of each label are looked at by themselves, so a group is a rule and one true
-    label: leavers on a yearly contract and stayers on a monthly one are different groups."""
+def _looks(dataset: TabularDataset, first: First) -> list[_Look]:
+    """The records of each label, or all rows of a number, where a group can be named there."""
     frame = dataset.train_features.iloc[first.rows].reset_index(drop=True)
     columns = _columns(dataset.train_features)
     if first.odds is None:
@@ -578,7 +584,15 @@ def find(dataset: TabularDataset, first: First) -> list[Spot]:
             held = dataset.test_features[truth == label]
             its = frame.iloc[rows].reset_index(drop=True)
             looks.append(_Look(label, its, _marks(first, rows), held, columns))
-    looks = [look for look in looks if look.groups]
+    return [look for look in looks if look.groups]
+
+
+def find(dataset: TabularDataset, first: First) -> list[Spot]:
+    """The groups the first model is clearly worse on, the surest gap first. On labels the
+    records of each label are looked at by themselves, so a group is a rule and one true
+    label: leavers on a yearly contract and stayers on a monthly one are different groups."""
+    frame = dataset.train_features.iloc[first.rows].reset_index(drop=True)
+    looks = _looks(dataset, first)
     bar = _luck(looks)
     spots = []
     for look in looks:
@@ -631,6 +645,23 @@ def measure(
     got, elsewhere = marks.weigh(inside[None]), marks.elsewhere(inside)
     many, here, clear = int(inside.sum()), float(got.here[0]), float(got.clear[0])
     return Spot(rule, label, words, many, int(held.sum()), here, elsewhere, clear)
+
+
+def weak_test(dataset: TabularDataset, first: First) -> Callable[[Spot], bool]:
+    """Tells of a measured group whether it is weak, by the rules ``find`` goes by. The shuffles
+    that show what luck alone finds run once, for the first group that passes all the rest."""
+    luck = functools.cache(lambda: _luck(_looks(dataset, first)))
+
+    def is_weak(spot: Spot) -> bool:
+        inside, rows = spot.rule.mask(dataset.train_features.iloc[first.rows]), None
+        if first.odds is not None:
+            rows = np.flatnonzero(first.truth == spot.label)
+            inside = inside[rows]
+        marks = _marks(first, rows)
+        got, measured = marks.weigh(inside[None]), np.array([spot.holdout])
+        return bool(_worse(marks, got, measured, CLEAR)[0]) and spot.clear >= luck()
+
+    return is_weak
 
 
 def worst_part(dataset: TabularDataset, first: First, spot: Spot) -> Spot | None:

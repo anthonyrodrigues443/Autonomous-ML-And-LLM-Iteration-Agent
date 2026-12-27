@@ -1609,3 +1609,323 @@ linker:
       why: >-
         ONE sentence naming the measured share or the column meaning that drove
         the choice. Shown to the person.
+
+eval_builder:
+  # The Eval Builder. Before the first try it decides how every try will be judged: what the
+  # labels stand for, which of two mistakes costs the owner more, which groups of rows are
+  # watched, and their names. Each is a step of its own. Code measures what it names, makes the
+  # main score out of the worse mistake and refuses what cannot be right. Nothing here may hold
+  # a word or a count of the holdout, or a text that few rows share.
+
+  # What each step is told of the data. Placeholders: {data}, {target}, {columns}
+  seen: |-
+    THE DATA
+    {data}
+
+    THE COLUMNS (target: {target})
+    {columns}
+  # The data in one line where a number is predicted, and where the rows could not be studied.
+  data_of_a_number: "{target} is {number}. {tells}"
+  data_unstudied: "{rows} training rows."
+  # What stands behind the name of a column.
+  columns:
+    number: "a number, mostly {low} to {high}, half at most {middle}"
+    texts: "{many} different texts, such as {values}"
+    no_common_text: "{many} different texts, none of them common"
+    nothing: "empty on every row"
+    rare_ones: " and {many} rare ones"
+  # In a rule, in place of texts that few rows share.
+  rare_value: "a rare value"
+  most_common: "is one of its {many} most common values"
+  not_most_common: "is not one of its {many} most common values"
+
+  # Step 1: what a label that is a mere code stands for. Its system message is that of `names`.
+  meanings:
+    # Placeholders: {seen}, {said}, {target}, {values}
+    user: |-
+      {seen}
+
+      {said}THE VALUES OF {target}
+      {values}
+
+      Your whole reply is one line for each letter: the letter, a colon, what you think that value stands for. Read the column's name and the other columns, and say it as the owner would, such as `the flight left late` for late = 1, in three to nine words.
+    value: "{letter}. {target} = {label} ({share} of 100 rows)"
+    # Sent back once. Placeholders: {lines}, {why}, {facts}, {target}
+    again: "Not taken: {lines}. {why}. {facts}Say what the value says about `{target}` itself, in real life, not what else those rows have in common. Make your best guess: the owner sees it and can put it right. Write all the lines again."
+    line_missing: "a line is missing"
+    borrowed: "That describes other columns"
+    says_nothing: "That only says the column and the value again"
+    # Placeholders: {target}, {label}, {facts}
+    facts: |
+      This may help you see which value stands for what:
+      HOW ROWS WITH {target} = {label} DIFFER FROM THE REST
+      {facts}
+    fact_of_a_number: "- {column}: typically {here}, elsewhere {elsewhere}"
+    fact: "- {column} is {value}: {here} of 100, elsewhere {elsewhere}"
+
+  # Step 2: the look, with tools.
+  look:
+    # Placeholders: {calls}
+    system: |-
+      You are the Eval Builder. Before any model is tried on this data, you decide how every model will be judged: which mistake costs the owner most, and the groups of rows every model is watched on. You do not build models. Code measures everything you name.
+
+      A plain first model, the base, was asked about every training row. A WEAK GROUP is a kind of row where the base is wrong MORE often than elsewhere. Code found the weak groups on the list. It does not know what the columns mean. You do.
+
+      First look: open a column that puzzles you, and test one or two ideas of your own that the list does not hold, such as two columns together that mean something. One tool call at a time, at most {calls}, and about one minute in all. Call write_evals when you have seen enough.
+    # Placeholders: {seen}, {groups}
+    user: |-
+      {seen}
+
+      THE WEAK GROUPS CODE FOUND
+      {groups}
+    no_groups: "none"
+    label: "Rows with {target} = {label}, where the base is wrong on {missed} of 100:"
+    group: "  group {number}: {rule}: wrong on {here} of 100, elsewhere {elsewhere}. It holds {share} of 100 of these mistakes"
+    group_of_a_number: "  group {number}: {rule}: off by {here}, elsewhere {elsewhere}. It holds {share} of 100 of the whole error"
+  tools:
+    look_at_column:
+      description: "How often the base is wrong in each part of one column."
+      fields:
+        column: "its name"
+        label: &its_label "the true label the rows have, one of {labels}"
+    test_group:
+      description: "Measure one group of rows: how often the base is wrong there and elsewhere."
+      fields:
+        rule: 'a test on the columns, such as: tenure > 10 and Contract == "One year"'
+        label: *its_label
+    # Placeholders: {rows}, {target}, {values}, {said}, {missed}, {missed_is}
+    run_cell:
+      description: "Run Python on `train`, a pandas DataFrame with {rows}: the columns above, the target `{target}` ({values}), `{said}` (the base's answer) and `{missed}` ({missed_is}). Print what you want to see. At most 12 lines, no comments. Variables stay."
+      fields:
+        code: "the cell"
+    write_evals:
+      description: "You are done looking and want to write the evals."
+      fields: {}
+  # How the rows, the target and the column of the base's misses are put in `run_cell`.
+  cell:
+    all_rows: "every training row"
+    some_rows: "{some} of the training rows, picked at random"
+    number: "a number"
+    values: "its values: {values}"
+    wrong: "1 where the base is wrong, else 0"
+    off_by: "how far the base's number is from the true one"
+  # What stands beside what a cell printed, or in its place.
+  python:
+    no_more: "There are no more cells. Go on without Python."
+    not_there: "Python is not there. Go on without it."
+    empty: "(not run: there is no code in the cell.)"
+    unreadable: "(not run: the cell holds a character that cannot be read. Send it again without it.)"
+    cut: "(not run: the cell stops in the middle: {error}. Send the whole cell again.)"
+    installer: "(not run: a cell never runs pip, uv or conda. Use pandas, numpy or what else can be imported.)"
+    again: "(not run: you ran this cell just now, and what it printed is above. Send another one or go on.)"
+    too_long: "(the cell was stopped after {seconds} s. Do less in one cell.)"
+    ended: "(Python ended before the cell was done. Do not call exit().)"
+    restarted: "(Python had to start again: your variables are gone, and `train` is as it was at first.)"
+    nothing: "(nothing printed)"
+    cut_here: "(cut here: print less)"
+  # What the tools answer.
+  answers:
+    measured: "{records} training rows with {target} = {label}; the base gets {here} of 100 wrong, {elsewhere} elsewhere. {verdict}"
+    measured_of_a_number: "{records} training rows; off by {here} on average, {elsewhere} on rows with about the same prediction. {verdict}"
+    verdicts:
+      better: "The base does BETTER here than elsewhere, so this is NOT a weak group"
+      too_few: "too few rows to judge a model by"
+      too_big: "too big: more than half of these rows"
+      weak: "WEAK: clearly worse here"
+      unclear: "no clear difference"
+    no_rows: "it holds none of these rows, or all of them"
+    no_rule: "That rule cannot be read: {why}"
+    no_value: "{column} has no value {value}; it has {values}"
+    no_such_value: "{column} has no value {value}; none of its texts is common"
+    on_the_list: "That is group {number} of the list, measured already. Test an idea of your own, or call write_evals."
+    label: "Rows with {target} = {label}, the base gets {missed} of 100 wrong overall."
+    part: "{part}: {rows} rows, {missed} of 100 wrong"
+    part_of_a_number: "{part}: {rows} rows, off by {missed}"
+    no_column: "There is no such column. The columns: {columns}"
+    no_tool: "There is no tool {name}. Use: {tools}"
+  no_call: "Call one tool."
+  done_already: "You did this already, the answer is above. Try another idea or call write_evals."
+  # Where a refused call comes again. Placeholders: {tool}, {fields}
+  refused_already: "The same call was refused already. A call that works looks like this: {tool} with {fields}"
+  # At the end of an answer that is too long, and in place of an old one in a talk that is.
+  cut: "(cut)"
+  old_answer: "(an earlier answer, left out to save room)"
+  # Where the provider could not read a tool call: with tools at hand, and with none.
+  malformed: "Your last tool call was rejected as malformed. Call one tool again, with valid JSON and a plain text in every field."
+  no_tool_now: "Your last reply was rejected: it called a tool, and there is none now. Write the lines you were asked for as plain text."
+
+  # Step 3: which mistake is worse. Asked again after the owner's own words.
+  question:
+    system: "You are the Eval Builder. Before any model is tried on this data, you decide how every model will be judged. You do not build models."
+    # The two mistakes by name, the false alarm first. Placeholders: {seen}, {said}, {first},
+    # {first_is}, {second}, {second_is}, {judge}, {use}, {to_them}
+    user: |-
+      {seen}
+
+      {said}THE TWO MISTAKES A MODEL CAN MAKE
+      - {first}: {first_is}
+      - {second}: {second_is}
+
+      WHICH ONE COSTS THE PERSON WHO OWNS THIS DATA MORE? {judge} Your whole reply is four lines like these, with your own words in place of the capitals:
+      they use it to: {use}, in a few everyday words
+      {first}: WHAT THEN HAPPENS, AND WHO PAYS, in a few everyday words
+      {second}: WHAT THEN HAPPENS, AND WHO PAYS, in a few everyday words
+      worse mistake: {first} OR {second} OR neither, because WHY, in one short sentence of everyday words{to_them}
+    mistake: "real {true}, said {said}"
+    mistake_is: "really {true}, and the model says {said}"
+    # Where nobody said what the answers are for, and where the owner did.
+    judge_by_a_guess: "You cannot ask that person, so think of what they most likely do with the model's answer, and judge by that."
+    judge_by_their_words: "Judge by what that person said, not by what others do with such data."
+    use_by_a_guess: "WHAT THEY MOST LIKELY DO WITH THE ANSWER"
+    use_by_their_words: "WHAT THAT PERSON DOES WITH THE ANSWER"
+    to_them: ", said to that person as `you`"
+    # Placeholders: {first}, {second}
+    again: "Not taken: the reply needs a line that starts with `they use it to:` and one that starts with `worse mistake: {first}`, `worse mistake: {second}` or `worse mistake: neither`. Write all four lines again."
+  # The owner's own words, a line each, and what they said a label stands for.
+  owner_says: "THE PERSON WHO OWNS THIS DATA SAYS: {line}"
+  owner_means: "{target} = {label} means: {words}"
+
+  # Step 4: the groups to watch, asked at the end of the look.
+  groups:
+    # Placeholders: {form}, {which}
+    user: |-
+      Now pick the groups to watch.
+
+      Your whole reply is lines like these, with your own words in place of the capitals:
+      {form}
+
+      {which}
+    from_the_list: "watch: group 1"
+    own: 'watch: {target} = {label} where COLUMN > 10 and COLUMN == "VALUE"'
+    own_of_a_number: 'watch: COLUMN > 10 and COLUMN == "VALUE"'
+    pick: "Write 2 to {most} watch lines, no names and no comments on them. `watch: group N` takes a group of the list. The other form is a rule of your own that a test called WEAK. Take groups that hold many of the mistakes and differ from each other{each}."
+    each_label: ", at least one for each label on the list"
+    # Where the list has more labels than lines that can be written.
+    other_labels: ", each for another label"
+    none_found: "Code found no weak group. Write a watch line only for a rule that a test of yours called WEAK, and none if there is none."
+    again: "Not taken:\n- {why}\nWrite all the lines again, without these mistakes."
+    refused: "{line}: {why}"
+    no_line: "this is none of the lines"
+    no_group: "there is no group {number} on the list"
+    no_form: "write `watch: group 1` for one on the list, or `watch: {target} = LABEL where RULE` for a rule of your own"
+    no_label: "there is no label {label}"
+    near_copy: "these are nearly the same rows as another of your lines. Take one that differs"
+    too_many: "at most {most} watch lines"
+    label_left_out: "no watch line is about {target} = {label}, and the list has a weak group of it. A model that wins on one label often pays for it on the other, so add one"
+    none_left: "no watch line of yours can be used"
+
+  # Step 5: a name for each group, in the owner's words.
+  names:
+    system: "You name kinds of rows in a table, for the person who owns the data. A name says WHO or WHAT these rows are, the way that person would say it at work, such as `flights that leave after 6 pm`, `orders above 50 euros` or `houses without a garden`. It says what the rule says and nothing else: no guess at why and no word about another column. A number in the rule stands in the name as it is (`orders above 50 euros`), never `above the limit`, and no other number comes in. A rule that lists several values holds every one of them, so the name has to fit them all. Three to nine words."
+    # Placeholders: {seen}, {rules}
+    user: |-
+      {seen}
+
+      THE RULES
+      {rules}
+
+      Your whole reply is `one row is:` and what one row of this table is, in one or two everyday words, such as `a flight`, `an order` or `a house`. Then one line for each rule: its number, a colon, its name, which says that word.
+    rule: "{number}. {rule} ({share} of 100 rows)"
+    again: "Not taken:\n{lines}\nWrite only those lines again."
+    refused: "{number}: {name}: {why}"
+    # What code holds against a name.
+    the_rule_again: "that is the rule again. Say WHO or WHAT these rows are{start}"
+    start_with: ": start with what one row is ({row})"
+    start: ", starting with what one row of this table is"
+    a_column_name: "say {word} in everyday words"
+    another_column: "it says {word} ({where}), which the rule does not"
+    value_of: "{column} is {value}"
+    another_number: "it says {number}, which the rule does not"
+    other_way: "it says {word} and the rule goes the other way"
+    some_values: "it names {value} only, and the rule holds {others} too"
+    neither: "it reads as if they had neither. Say first what they do have"
+    no_number: "say the rule's own number or values instead of that"
+    not_true: "it says {word} and the rule holds {share} of 100 rows, so that word is not true. Write the rule's own number in the name"
+    taken: "another rule has that name"
+
+eval_words:
+  # What a person types at the pause in their own words, turned into the lines the pause
+  # reads. Code reads every line back and refuses one that is not what they typed.
+  # Placeholders: {lines}, {who}, {target}
+  system: |-
+    You turn what a person typed into lines a program reads. The person is looking at a screen that says how every model will be judged on their data. They want to change it, or they ask something about it.
+
+    THE LINES
+    {lines}
+
+    WHO is one of
+    {who}
+    RULE is a test on the columns of the data: column == "value", column != "value", column in ["a", "b"], column > 10, column <= 10. Join tests with and / or. Use only columns and values from the list you get.
+
+    HOW TO READ THEM
+    - Write only what they asked for. One wish is one line. Never add a bar, a score or a group they did not ask for.
+    - "must not get worse", "as good as today", "do not lose more", "not more mistakes than now" ask for a bar. "watch", "also look at", "I care about" do not: they ask to watch.
+    - A percentage or "8 in 10" they want found is a "find at least" line.
+    - "the tenure one" means the group on the screen that is about tenure. If the screen has no such group, say so with "say:".
+    - A question is never a change: answer it with "say:" in one or two short sentences, from what is on the screen.
+    - If the lines cannot do it, write "say:" and why in one sentence. They cannot choose a model, change the data, or make a rule on {target} itself, because no model sees that column.
+    - Your whole reply is the lines, one under the other, and nothing else.
+
+    EXAMPLES, from another table (target defaulted, 1 = did not pay back; group 2 is defaulted = 1 where purpose is Holiday)
+    the travel loans must not get worse -> group 2 must not get worse
+    also look at people under 25 with two loans -> watch age < 25 and loans == 2
+    dont turn away more good payers than now -> defaulted = 0 must not get worse
+    i want 3 of 4 bad loans caught -> find at least 75% of defaulted = 1
+    i only want to see the self employed -> only watch job == "Self-employed"
+    why is group 2 there? -> say: The base gets more of those rows wrong than elsewhere.
+    try a neural net -> say: This screen is only about how models are judged, not which model is tried.
+
+  # Each line the program reads, with what it does. Placeholders: {scores}
+  lines:
+    "WHO must not get worse": "a bar: a model that finds clearly fewer of WHO than the base model is thrown out"
+    "find at least N% of WHO": "a bar with the person's own number"
+    "watch WHO": "count WHO for every model and show it; it decides nothing"
+    "only watch WHO": "the same, and take the other groups off the screen"
+    "drop group N": "take that group off the screen"
+    "drop all groups": "take all of them off"
+    "drop the bar on WHO": "take that bar off"
+    "main is SCORE": "another main score. SCORE is one of: {scores}"
+    "say: TEXT": "nothing changes, the person reads TEXT"
+  # On a column of numbers: a line whose meaning is another one there, and one that it has not.
+  number_lines:
+    "WHO must not get worse": "a bar: a model that is clearly further off on WHO than the base model is thrown out"
+    "find at least N% of WHO": ""
+  scores: "f1 of {label} (finding {label} and being right about it), recall of {label} (how many of them are found), precision of {label} (how many called {label} are), each also of another label, f1_macro (every label counts the same), accuracy (how many rows are right, whatever the label), roc_auc or log_loss"
+  number_scores: "mae (how far off on average), rmse (big misses count more) or r2"
+  who: |-
+    - group N, a group on the screen
+    - {target} = LABEL, every row with that label
+    - {target} = LABEL where RULE, those of them the rule holds for
+    - RULE alone, only after watch: the rows of every label. A bar needs its label: where the person names none, take {target} = {label}
+  number_who: |-
+    - group N, a group on the screen
+    - RULE, the rows it holds for
+
+  # Placeholders: {screen}, {columns}, {typed}
+  user_template: |-
+    THE SCREEN
+    {screen}
+
+    THE COLUMNS
+    {columns}
+
+    THE PERSON TYPED
+    {typed}
+
+  # Sent back with what code holds against the lines. Placeholders: {why}
+  not_taken: "Not taken: {why} Write the lines again, all of them."
+  # What code can hold against a line, each filled into `not_taken`.
+  no_such_group: "There is no group {number} on the screen, only {those}. If they mean rows, write those rows as a rule, for example {rule}. If they mean a group that is not there, answer with say:"
+  no_groups: "There is no group on the screen. If they mean rows, write those rows as a rule, for example {rule}. If they mean a group, answer with say:"
+  holds_more: "Group {number} holds more than they named: {rule}. They named only {named}. Write those rows as a rule."
+  other_rows: "Group {number} is about something else: {rule}. They named {named}. Write those rows as a rule."
+  other_group: "They named group {named}, not {number}."
+  no_number: "They did not name that share, so this is no `find at least`."
+  only_watch: "They asked to see these rows, not to protect them. Write a watch line."
+  no_drop: "They asked for no bar to go. Leave the bars that are on."
+  # On a column of labels, and on one of numbers.
+  on_the_target: "{target} is what the models predict, so no rule can use it. A label goes before the rule: {target} = LABEL where RULE. If they mean something else, answer with say: and tell them that no rule can use it."
+  number_on_the_target: "{target} is what the models predict, so no rule can use it. Answer with say: and tell them that."
+  needs_label: "a bar needs its label: write {target} = {label} where {rule} must not get worse."
+  no_line: "not a line: {line}"
+  no_reply: "There was no line in your reply."

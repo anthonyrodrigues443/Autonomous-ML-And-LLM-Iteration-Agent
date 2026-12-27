@@ -5,26 +5,36 @@ at a try thrown out. The loop around it has its tests in test_agent_loop."""
 from __future__ import annotations
 
 import copy
+import functools
 import logging
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import pytest
 
 from iterate.core import evals
 from iterate.core.supervisor import best_of_run
-from tests.unit.evals_fixtures import base, judged, leavers, look, moved, tried
+from tests.unit.evals_fixtures import base, beside, judged, leavers, moved, table, tried
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
-
-    import numpy as np
 
     from iterate.schemas.experiment import Experiment, ExperimentResult
 
 pytestmark = pytest.mark.unit
 
 _F1 = "f1 of yes"
+
+
+@functools.cache
+def look() -> evals.Look:
+    """What code sees beside a base that is often wrong on a yearly plan, on either label."""
+    dataset = table()
+    year = dataset.train_features["plan"] == "year"
+    yes = dataset.train_target.astype(str) == "yes"
+    says = np.where(yes, np.where(year, 0.4, 0.95), np.where(year, 0.3, 0.05))
+    return beside(dataset, says)
 
 
 # ─── what a typed line makes of them ─────────────────────────────────────────
