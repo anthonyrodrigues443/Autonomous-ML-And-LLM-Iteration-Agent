@@ -21,7 +21,6 @@ from typing import TYPE_CHECKING
 
 from iterate.core import evals
 from iterate.core.evals import REACHED, STAMP
-from iterate.core.proposer import ProposerError
 from iterate.core.scoring import equals
 from iterate.core.terminator import AttemptOutcome, LoopState
 from iterate.schemas.experiment import Experiment
@@ -162,7 +161,7 @@ class Orchestrator:
                     current_model=current_model,
                     history=self._memory.history(self._target.name, run_id),
                 )
-            except ProposerError as exc:
+            except Exception as exc:  # a server that is gone costs this try, never the run
                 log.warning("orchestrator: iteration %d proposer failed: %s", iteration, exc)
                 self._memory.record_proposer_failure(run_id, iteration, current_model, str(exc))
                 outcome = "proposer_error"

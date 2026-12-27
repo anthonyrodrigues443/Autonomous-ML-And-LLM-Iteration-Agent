@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import sqlite3
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
@@ -294,6 +295,31 @@ CREATE TABLE IF NOT EXISTS run_evals (
 """
 
 
+def cannot_keep(db_path: Path, *, anew: bool = False) -> str:
+    """Why a run could not write its tries to this file, "" where it can. The file stays as it
+    is. ``anew``: the run puts it aside and starts another."""
+    parents = db_path.absolute().parents
+    folder = next(parent for parent in parents if os.path.exists(parent))
+    if not (folder.is_dir() and os.access(folder, os.W_OK | os.X_OK)):
+        return f"{folder} cannot be written to"
+    if anew or not os.path.exists(db_path):
+        return ""
+    try:
+        with contextlib.closing(
+            sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=rw", uri=True)
+        ) as conn:
+            # A write that is taken back: a file that can only be read opens like any other.
+            conn.execute("BEGIN IMMEDIATE")
+            (version,) = conn.execute("PRAGMA user_version").fetchone()
+            conn.execute(f"PRAGMA user_version = {version}")
+            conn.rollback()
+    except sqlite3.Error as exc:
+        # Another run may be writing to it right now, which the run itself waits out.
+        code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+        return "" if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) else str(exc)
+    return ""
+
+
 def saved_evals(db_path: Path, kept_for: str) -> tuple[datetime, dict[str, object]] | None:
     """The evals an earlier run on the same data kept. Read only: a run that has not started
     yet must leave the file as it is."""
@@ -314,13 +340,17 @@ def saved_evals(db_path: Path, kept_for: str) -> tuple[datetime, dict[str, objec
         return None
 
 
+# How long a write waits for another process that holds the file: a try cost far more.
+_WAIT_SECONDS = 60.0
+
+
 class SqliteMemory:
     """File-backed Memory (a single sqlite file). Persists across processes."""
 
     def __init__(self, db_path: Path | str) -> None:
         self._path = Path(db_path)
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(self._path)
+        self._conn = sqlite3.connect(self._path, timeout=_WAIT_SECONDS)
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(_SCHEMA)
         self._conn.commit()

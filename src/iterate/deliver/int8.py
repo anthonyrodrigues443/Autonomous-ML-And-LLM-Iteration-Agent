@@ -372,8 +372,8 @@ def clear_stale(copy: Path, *, writing: Path) -> tuple[str, ...]:
 def stop_by_hand() -> bool:
     """A typed stop. While the step runs, its child is stopped now, and the step ends as
     a stop by hand on the main thread, which then finishes the run. With no step running
-    it returns False, so the caller quits as it would have, and a step that has not
-    started by then never starts."""
+    it returns False, and one that has not started by then ends as stopped by hand,
+    with nothing started."""
     with _LOCK:
         if not _STATE.get("live"):
             _STATE["quitting"] = True
@@ -419,10 +419,9 @@ def make(
     stop stops the child, and the step ends as a stop by hand at its next check and
     keeps the run going. SIGTERM or SIGHUP, where they would end the run, stop the child
     too, and the outcome carries the signal for the run to send again once best.json is
-    written; a kill that comes once the copy is in place leaves it kept. A typed stop
-    that found no step running is quitting the run, and the step then starts nothing.
-    The step raises nothing but what `record` raises: a failure is one line and no
-    copy."""
+    written; a kill that comes once the copy is in place leaves it kept. After a typed
+    stop that found no step running, the step starts nothing. The step raises nothing but
+    what `record` raises: a failure is one line and no copy."""
     if not step.on or recipe.get("model"):
         return off(removed)
     with _LOCK:
@@ -434,8 +433,7 @@ def make(
             quitting = bool(_STATE.get("quitting"))
             _STATE["live"] = not quitting
         if quitting:
-            # os._exit is on its way on the input thread: nothing here is worth racing it.
-            outcome = off(removed)
+            outcome = _stopped(step, say, removed)
         else:
             outcome = _make(
                 fp32,

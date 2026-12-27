@@ -7,6 +7,7 @@ import time
 
 import pytest
 
+from iterate.core import interactive
 from iterate.core.interactive import RunController
 
 pytestmark = pytest.mark.unit
@@ -258,7 +259,7 @@ def test_taken_lines_are_gone_until_they_are_given_back() -> None:
 
     ctrl.give_back(taken)
     ctrl.checkpoint(None)
-    assert ctrl.take_brief_notes() == taken
+    assert ctrl.take_brief_notes() == ["prefer smaller models", "watch the older people"]
 
 
 def test_a_reader_that_raises_leaves_the_note_as_typed() -> None:
@@ -437,3 +438,183 @@ def test_stop_outside_a_wait_still_quits_at_once() -> None:
 
     assert quit_at_once == [1]
     assert not ctrl.quit_now
+
+
+# ─── a stop in a pause, and the end of a run ─────────────────────────────────
+
+
+def _quits(ctrl: RunController) -> list[int]:
+    """One more each time the run is quit at once."""
+    quit_at_once: list[int] = []
+    ctrl.on_stop_now = lambda: quit_at_once.append(1)
+    return quit_at_once
+
+
+def _paused(ctrl: RunController, then: str, kernel: _FakeKernel | None = None) -> None:
+    """A pause into which this line is typed."""
+    ctrl.submit_line("pause")
+    threading.Timer(0.2, lambda: ctrl.submit_line(then)).start()
+    ctrl.checkpoint(kernel)
+
+
+def test_stop_typed_while_the_run_is_paused_between_two_tries_winds_it_down() -> None:
+    """The stop wakes the loop, which ends the run. Quitting too would end it twice."""
+    ctrl = RunController()
+    quit_at_once = _quits(ctrl)
+
+    _paused(ctrl, "stop")
+
+    assert (ctrl.abort_requested, ctrl.quit_now, quit_at_once) == (True, True, [])
+
+
+def test_stop_typed_while_a_session_is_paused_quits_at_once() -> None:
+    ctrl = RunController()
+    quit_at_once = _quits(ctrl)
+
+    _paused(ctrl, "stop", _FakeKernel())
+
+    assert (ctrl.quit_now, quit_at_once) == (False, [1])
+
+
+def test_stop_typed_while_a_line_is_read_in_a_pause_quits_at_once() -> None:
+    """A model may read for a minute."""
+    ctrl = RunController()
+    quit_at_once = _quits(ctrl)
+    ctrl.interpreter = lambda batch, live_session: ctrl.submit_line("stop")
+
+    _paused(ctrl, "what is going on?")
+
+    assert (ctrl.quit_now, quit_at_once) == (False, [1])
+
+
+def test_ctrl_c_ends_a_pause_for_good() -> None:
+    def presses(batch: list[str], live_session: bool) -> None:
+        raise KeyboardInterrupt
+
+    ctrl = RunController()
+    quit_at_once = _quits(ctrl)
+    ctrl.interpreter = presses
+    with pytest.raises(KeyboardInterrupt):
+        _paused(ctrl, "what is going on?")
+
+    ctrl.submit_line("stop")
+
+    assert (ctrl.quit_now, quit_at_once) == (False, [1])
+
+
+def _late(*lines: str) -> list[str]:
+    return [f"the run is over, so this came too late: {line}" for line in lines]
+
+
+def test_the_lines_nobody_answered_are_said_back_at_the_end() -> None:
+    """The first was answered, a Ctrl-C cut the second off, and the third was never read."""
+
+    def answers_one(batch: list[str], live_session: bool) -> None:
+        del batch[0]
+        raise KeyboardInterrupt
+
+    said: list[str] = []
+    ctrl = RunController(reply=said.append)
+    ctrl.interpreter = answers_one
+    ctrl.submit_line("first")
+    ctrl.submit_line("second")
+    with pytest.raises(KeyboardInterrupt):
+        ctrl.checkpoint(None)
+    ctrl.submit_line("third")
+    said.clear()
+
+    ctrl.close()
+    assert said == ctrl.last_words == _late("second", "third")
+
+    ctrl.close()
+    assert said == _late("second", "third")
+
+
+def test_a_line_that_was_read_or_given_back_is_not_said_back_twice() -> None:
+    ctrl = RunController()
+    ctrl.submit_line("prefer smaller models")
+    ctrl.checkpoint(None)
+    ctrl.submit_line("no trees")
+    ctrl.give_back(ctrl.take_lines())
+
+    ctrl.close()
+
+    assert ctrl.last_words == _late("no trees")
+
+
+def test_once_the_run_is_over_a_line_is_answered_so_and_read_by_nobody() -> None:
+    said: list[str] = []
+    ctrl = RunController(reply=said.append)
+    quit_at_once = _quits(ctrl)
+    ctrl.close()
+
+    ctrl.submit_line("prefer smaller models")
+    ctrl.submit_line("pause")
+    ctrl.checkpoint(None)
+
+    assert said == _late("prefer smaller models", "pause")
+    assert ctrl.take_brief_notes() == []
+    # What comes after the last try can take a while too.
+    ctrl.submit_line("stop")
+    assert quit_at_once == [1]
+
+
+def test_the_end_of_a_run_waits_for_what_a_line_moves() -> None:
+    ctrl = RunController()
+    closing = threading.Thread(target=ctrl.close)
+
+    with ctrl.moving() as goes:
+        closing.start()
+        closing.join(0.2)
+        assert (goes, ctrl.over) == (True, False)
+    closing.join(5)
+
+    assert ctrl.over
+    with ctrl.moving() as goes:
+        assert not goes
+
+
+def test_the_end_of_a_run_does_not_wait_for_good(monkeypatch: pytest.MonkeyPatch) -> None:
+    """What moves can hang itself, on a screen that is gone."""
+    monkeypatch.setattr(interactive, "_MOVE_SECONDS", 0.1)
+    ctrl = RunController()
+    closing = threading.Thread(target=ctrl.close)
+
+    with ctrl.moving():
+        closing.start()
+        closing.join(5)
+        assert ctrl.over
+
+
+def test_a_stop_after_the_last_try_does_not_say_that_the_run_quits() -> None:
+    said: list[str] = []
+    ctrl = RunController(reply=said.append)
+    ctrl.on_stop_now = lambda: said.append("(told)")
+    ctrl.close()
+    ctrl.submit_line("stop")
+    assert said == ["stopping — the run ends with its best so far", "(told)"]
+
+
+def test_ctrl_c_waits_until_what_a_line_moves_has_moved() -> None:
+    """The first press raises, and the second one still quits at once."""
+    ctrl = RunController()
+    seen: list[str] = []
+
+    def press() -> None:
+        seen.append("pressed")
+        raise KeyboardInterrupt
+
+    def moves() -> None:
+        with ctrl.moving():
+            assert ctrl.after_the_move(press)
+            assert ctrl.after_the_move(lambda: seen.append("quit"))
+            seen.append("moved")
+
+    assert not ctrl.after_the_move(press)
+    with pytest.raises(KeyboardInterrupt):
+        moves()
+
+    assert seen == ["moved", "pressed", "quit"]
+    with ctrl.moving():
+        pass
+    assert len(seen) == 3

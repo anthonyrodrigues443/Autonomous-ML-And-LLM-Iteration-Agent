@@ -49,6 +49,7 @@ from iterate.deliver import saved_model
 # sklearn+pandas import cost on every invocation.
 
 if TYPE_CHECKING:
+    import io
     from collections.abc import Callable, Mapping, Sequence
 
     from iterate.adapters.compute.kernel import StatefulKernel
@@ -60,6 +61,7 @@ if TYPE_CHECKING:
     from iterate.core.call_settings import AskedSettings, CallSettings, ModelRules, Thinks
     from iterate.core.candidates import Candidate as ModelCandidate
     from iterate.core.candidates import Found
+    from iterate.core.eval_builder import EvalBuilder
     from iterate.core.eval_cells import Cells
     from iterate.core.eval_words import Reading
     from iterate.core.evals import Evals, Judge, Look, Notes, Row
@@ -110,6 +112,10 @@ console = Console(emoji=False)
 @app.callback()
 def _root() -> None:
     """Root callback — its presence keeps subcommands as real subcommands."""
+    # A model or a table can hold a sign this output has no bytes for.
+    for stream in (sys.stdout, sys.stderr):
+        with contextlib.suppress(Exception):
+            cast("io.TextIOWrapper", stream).reconfigure(errors="replace")
 
 
 @app.command()
@@ -1523,7 +1529,9 @@ def run(
         3, "--patience", min=1, help="Stop after N consecutive non-improvements."
     ),
     until: str | None = typer.Option(
-        None, "--until", help='Wall-clock deadline, e.g. "30m" or "2h".'
+        None,
+        "--until",
+        help='Wall-clock deadline, e.g. "30m" or "2h", counted from the first try.',
     ),
     fresh: bool = typer.Option(
         False,
@@ -1631,7 +1639,7 @@ def run(
     from iterate.core.agent_loop import run_supervised
     from iterate.core.coder import CodingAgent
     from iterate.core.critic import Critic
-    from iterate.core.memory import SqliteMemory
+    from iterate.core.memory import SqliteMemory, cannot_keep
     from iterate.core.orchestrator import Orchestrator
     from iterate.core.prompt_runtime import TUNING_RUN_ENV
     from iterate.core.proposer import Proposer, summarize_dataset
@@ -1725,6 +1733,13 @@ def run(
 
     # ─── Cloud backend? API key required wherever a client is built. ───────
     settings = get_settings()
+    # Before any call is paid for: a run that can keep no try would end at its first one.
+    resolved_memory_path = memory_path or Path(settings.iterate_memory_db)
+    if cannot := cannot_keep(resolved_memory_path, anew=fresh or source is not None):
+        raise typer.BadParameter(
+            f"this run could not keep its tries in {resolved_memory_path}: {cannot}. "
+            "--memory FILE keeps them in another file"
+        )
     harness_address = _harness_address(backend, base_url, settings)
     key_from = "--api-key"
     if backend != "ollama" and not api_key:
@@ -1849,7 +1864,6 @@ def run(
         data, train, holdout, target = None, ws.train_csv, ws.holdout_csv, "label"
     assert target is not None  # a CSV run was checked above
 
-    resolved_memory_path = memory_path or Path(settings.iterate_memory_db)
     tally.set_memory_path(resolved_memory_path)
 
     # The TUI installs its own log handler; a stdout handler would vanish into the
@@ -2230,6 +2244,9 @@ def run(
                 builder=builder,
             )
         except (typer.Exit, typer.Abort, KeyboardInterrupt):
+            # A key held down sends more of them, which would cut the way out.
+            with contextlib.suppress(ValueError):
+                signal.signal(signal.SIGINT, signal.SIG_IGN)
             if builder is not None:
                 builder.no_run()
             raise
@@ -2594,6 +2611,10 @@ def run(
 
     # Set when the TUI hands back the loop's snapshot on a hard quit.
     hard_quit = False
+    # Set while a prompt run's winner is scored again, the one step after the loop that a stop
+    # cuts, for the int8 step takes its own stops; and once the user asked for the end after the
+    # loop was over, so that neither of the two is begun.
+    rescoring, enough = threading.Event(), threading.Event()
     int8_deadline: float | None = None
     int8_on_stop: Callable[[], None] | None = None
     if code:
@@ -2698,7 +2719,7 @@ def run(
                     "safe point[/dim]"
                 )
 
-                def _stop_now(ctrl: RunController = controller) -> None:
+                def _stop_now(ctrl: RunController = controller, *, pressed: bool = False) -> None:
                     # A typed stop quits NOW but still shows the scoreboard:
                     # render whatever the loop finished, then leave. os._exit,
                     # deliberately — the main thread is blocked inside the loop
@@ -2717,9 +2738,17 @@ def run(
                             # The int8 step ends as a stop by hand on the main thread,
                             # which then finishes the run: an os._exit here would race it.
                             return
+                    if ctrl.over and not pressed and not rescoring.is_set():
+                        # The run ends by itself, its table on the way.
+                        enough.set()
+                        return
                     if ledger is not None:
                         with contextlib.suppress(Exception):
                             ledger.stop(_STOPPED_BY_HAND, _STOPPED_BY_HAND_WHY)
+                    # No typed line moves the best from here on, so the table, the files and
+                    # the memory name the same winner.
+                    with contextlib.suppress(Exception):
+                        ctrl.close()
                     # os._exit skips the command's close, which would flush it, and the
                     # loop's own record of the run's end.
                     with contextlib.suppress(Exception):
@@ -2727,6 +2756,7 @@ def run(
                     _end_stopped_run(tally)
                     snap = ctrl.snapshot
                     result = snap() if callable(snap) else None
+                    folder = Path(settings.iterate_runs_dir) / (tally.run_id or "run")
                     if result is not None:
                         with contextlib.suppress(Exception):
                             _render_summary(
@@ -2736,7 +2766,7 @@ def run(
                                     cast("RunResult", result),
                                     dataset,
                                     metric,
-                                    Path(settings.iterate_runs_dir) / (tally.run_id or "run"),
+                                    folder,
                                     prompt=is_prompt_run,
                                     judge=judge,
                                     cells=ran_first(),
@@ -2759,32 +2789,43 @@ def run(
                                 operating=tally,
                             )
                             won = cast("RunResult", result).best is not None
-                            if won or is_prompt_run:
-                                left = "prompts.yaml" if is_prompt_run else "best.json"
+                            left = "prompts.yaml" if is_prompt_run else "best.json"
+                            if (won or is_prompt_run) and not (folder / left).exists():
                                 kept = "best.ipynb" if notebooks != "none" else resolved_memory_path
                                 where = f"; the winner is in {kept}" if won else ""
                                 _dim(f"stopped before {left} was written{where}")
                     if ledger is not None:
                         with contextlib.suppress(Exception):
                             ledger.close()
-                    console.print(
-                        ">> stopped — everything already saved is under .iterate/",
-                        style="cyan",
-                        markup=False,
-                    )
+                    # A Ctrl-C can come in the middle of a line, which no other may cut.
+                    with contextlib.suppress(Exception):
+                        console.print(
+                            ">> stopped — everything already saved is under .iterate/",
+                            style="cyan",
+                            markup=False,
+                        )
                     os._exit(0)
 
                 controller.on_stop_now = _stop_now
+                # What the stop above needs. A Ctrl-C can cut an import in two, and the next
+                # one would find half of it.
+                from iterate.deliver import cases, leaderboard, notebook  # noqa: F401
 
                 _sigint_presses: list[int] = []
 
-                def _sigint(signum: int, frame: object) -> None:
+                def _sigint(signum: int, frame: object, ctrl: RunController = controller) -> None:
                     # First Ctrl-C: the existing graceful interrupt (floor banked,
-                    # memory finalized). Second Ctrl-C: quit immediately.
+                    # memory finalized), which a loop that is over no longer needs.
+                    # Second Ctrl-C: quit immediately.
+                    if ctrl.after_the_move(lambda: _sigint(signum, None)):
+                        return
                     if _sigint_presses:
-                        _stop_now()
+                        _stop_now(pressed=True)
                         return
                     _sigint_presses.append(1)
+                    if ctrl.over and not rescoring.is_set():
+                        enough.set()
+                        return
                     raise KeyboardInterrupt
 
                 with contextlib.suppress(ValueError, OSError):
@@ -3038,6 +3079,9 @@ def run(
                     ),
                     configure_logging=_configure_logging,
                 )
+                _let_the_table_come(rescoring, enough)
+                for last in controller.last_words:
+                    console.print(f">> {last}", style="cyan", markup=False)
                 if result is None:
                     # Hard stop before the loop recorded anything: nothing to show.
                     console.print("stopped — the run ended before anything finished.")
@@ -3113,6 +3157,8 @@ def run(
             judge=judge,
         )
         result = orchestrator.run()
+        if interactive_tty:
+            _let_the_table_come(rescoring, enough)
 
     # ─── Sanity check on user-reported baseline ────────────────────────────
     if baseline is not None and result.baseline.metrics is not None:
@@ -3151,9 +3197,9 @@ def run(
         assert ledger is not None
         assert tuning_plan is not None
         final_score: dict[str, Any] | None = None
-        if hard_quit:
-            # The loop's thread may still be inside a cell: the money stops first, for
-            # its kernel too, and no re-score is sent beside it.
+        if hard_quit or enough.is_set():
+            # After a hard quit the loop's thread may still be inside a cell: the money
+            # stops first, for its kernel too, and no re-score is sent beside it.
             ledger.stop(_STOPPED_BY_HAND, _STOPPED_BY_HAND_WHY)
             if dataset.n_test < full_dataset.n_test:
                 console.print(
@@ -3170,6 +3216,7 @@ def run(
                 console=console,
                 ledger=ledger,
                 tuning=_plan_at(tuning_plan, switcher, switch_hooks),
+                scoring=rescoring,
             )
         tuning_spend = _tuning_spend(
             ledger,
@@ -3235,6 +3282,8 @@ def run(
         if prepared is not None:
             from iterate.deliver import int8 as int8_module
 
+            if enough.is_set():
+                int8_module.stop_by_hand()
             kept = run_dir / saved_model.BEST_MODEL
             int8_outcome = _save_best_model(
                 model_target,
@@ -3310,6 +3359,19 @@ def run(
     )
     if lost:
         raise typer.Exit(1)
+
+
+def _let_the_table_come(rescoring: threading.Event, enough: threading.Event) -> None:
+    """The run is over and its table comes next, so the first Ctrl-C cuts nothing. A second one
+    ends what is left, and so does one while the winner is scored again."""
+
+    def press(signum: int, frame: object) -> None:
+        if enough.is_set() or rescoring.is_set():
+            raise KeyboardInterrupt
+        enough.set()
+
+    with contextlib.suppress(ValueError, OSError):
+        signal.signal(signal.SIGINT, press)
 
 
 def _written(
@@ -4071,8 +4133,9 @@ def _rescore_winner_on_full_holdout(
     console: Any,
     ledger: SpendLedger | None = None,
     tuning: _TuningPlan | None = None,
+    scoring: threading.Event | None = None,
 ) -> dict[str, Any] | None:
-    """Measure the winning prompt once on the WHOLE holdout.
+    """Measure the winning prompt once on the WHOLE holdout. ``scoring`` is set while it does.
 
     The search scored every candidate on a cheap slice so the comparison could be
     paired and affordable. That slice carries real sampling error — at 100 records
@@ -4115,7 +4178,9 @@ def _rescore_winner_on_full_holdout(
         f"[dim]re-scoring the winning prompt on all {full_dataset.n_test} holdout "
         f"records for the final number[/dim]"
     )
+    scoring = scoring or threading.Event()
     try:
+        scoring.set()
         final = full_target.baseline()
     except KeyboardInterrupt:
         _dim("final re-score stopped by Ctrl-C; keeping the loop score")
@@ -4125,6 +4190,8 @@ def _rescore_winner_on_full_holdout(
             f"[dim]final re-score failed ({type(exc).__name__}); keeping the loop score[/dim]"
         )
         return None
+    finally:
+        scoring.clear()
     if final.metrics is None:
         console.print(
             f"[dim]final re-score {escape(final.error or 'gave no score')}; "
@@ -11456,7 +11523,7 @@ def _first_evals(
         _dim,
         (
             f"looking at {rows:,} training rows to work out how every try will be judged. A big "
-            "file can take a minute.",
+            "file can take a few minutes.",
         ),
     )
     slow.daemon = True
@@ -11497,8 +11564,7 @@ def _first_evals(
         if wrote is not None:
             now = None
             if saved is not None and (mine := ev.again(saved, wrote.evals, look)) != wrote.evals:
-                head = f"{wrote.head}, with your changes of {day}"
-                now = _Shown(mine, head, head)
+                now = _Shown(mine, wrote.head, f"{wrote.head}, with your changes of {day}")
     now = now or fresh or code
     _show_evals(now.head, ev.lines(now.evals, look))
     return _Pause(ev.Judge(now.evals, look, kept_for=kept_for), now, fresh, code, builder)
@@ -11512,15 +11578,19 @@ def _came_back(saved: Evals, code: _Shown, look: Look, day: str) -> _Shown | Non
     evals = ev.again(saved, code.evals, look)
     if saved.by == "code" and saved != code.evals:
         return None
-    head = f"as in your run of {day}"
+    head = first = f"as in your run of {day}"
     if saved.writer:
-        yours = " with your changes" if saved.by == "you" else ""
-        head = f"by the Eval Builder ({saved.writer}){yours}, {head}"
-    return _Shown(evals, head, head)
+        name, yours = f"by the Eval Builder ({saved.writer})", " with your changes"
+        head = f"{name}{yours if saved.by == 'you' else ''}, {first}"
+        first = f"{name}, {first}"
+    elif [group.on for group in evals.groups] != [group.on for group in saved.groups]:
+        head, first = f"worked out by code, with your changes of {day}", code.head
+    return _Shown(evals, first, head)
 
 
 class _Shown(NamedTuple):
-    """Evals on the screen, the head they started under and the head the screen has."""
+    """Evals on the screen, the head they have without a change of the user's, and the head the
+    screen has."""
 
     evals: Evals
     first: str
@@ -11580,7 +11650,7 @@ class _Pause:
         if isinstance(answer, bool):
             return answer
         # A start over can give the very evals an undo would.
-        if last is not None and said.strip(" .!").lower() == "undo":
+        if last is not None and " ".join(said.split()).strip(" .!").lower() == "undo":
             self._show(last)
             del self.before[-2:]
             return None
@@ -11604,13 +11674,18 @@ class _Pause:
                 answer, by_a_model = again, True
             else:
                 told = again
+        if answer == self.now.evals and not by_a_model:
+            answer = ev.CHANGES_NOTHING
         if isinstance(answer, ev.Evals):
             if by_a_model:
                 _say(ev.read_back(self.now.evals, answer, look))
             _say(told)
-            self._show(_Shown(answer, self.now.first, f"{self.now.first}, with your changes"))
+            first = self.now.first
+            self._show(_Shown(answer, first, f"{first}, with your changes"))
         else:
             _say(answer)
+            # A yes pasted behind a line that changed nothing was typed for the change.
+            _forget_typed_ahead()
         return None
 
     def _show(self, new: _Shown) -> None:
@@ -11660,7 +11735,12 @@ class _Pause:
 
 def _say(line: str) -> None:
     if line:
-        console.print(line, highlight=False, markup=False)
+        console.print(_unbroken(line), highlight=False, markup=False)
+
+
+def _unbroken(line: str) -> str:
+    """The line with no break and no tab in it: a column's name can hold one."""
+    return re.sub(r"\s*[\r\n\t\v\f]\s*", " ", line)
 
 
 def _stopped(exc: Exception) -> str:
@@ -11673,11 +11753,22 @@ def _stopped(exc: Exception) -> str:
 
 
 def _forget_typed_ahead() -> None:
-    """Drop what was typed before the question was there: an early yes answers nothing."""
+    """Drop what was typed before the question was there: an early yes answers nothing. A line
+    that was finished is named."""
     with contextlib.suppress(Exception):
+        import select
         import termios
 
-        termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
+        typed, waits = b"", sys.stdin.fileno()
+        # A terminal hands over finished lines only, so no read waits for the end of one.
+        while os.isatty(waits) and select.select([waits], [], [], 0)[0]:
+            if not (more := os.read(waits, 4096)):
+                break
+            typed += more
+        termios.tcflush(waits, termios.TCIFLUSH)
+        for line in typed.decode(errors="replace").splitlines():
+            if early := "".join(filter(str.isprintable, line)).strip():
+                _say(f"Typed too early, so it does not count: {early}")
 
 
 class _Builder:
@@ -11688,6 +11779,8 @@ class _Builder:
         self, client: Any, tally: OperatingTally, kernel: Callable[[], StatefulKernel] | None
     ) -> None:
         self._client, self._tally, self._kernel = client, tally, kernel
+        # One for each job.
+        self._agents: list[EvalBuilder] = []
         self.name = f"the Eval Builder ({client.model})"
         # What its Python ran, where its evals stand.
         self.cells: Cells | None = None
@@ -11705,9 +11798,7 @@ class _Builder:
 
         _dim(f"asking {self.name} how every try should be judged. This can take 3 minutes.")
         cells = None if self._kernel is None else Cells(look, self._kernel)
-        agent = eval_builder.EvalBuilder(
-            self._client, python=cells, say=lambda line: _dim(f"  {line}")
-        )
+        agent = self._agent(python=cells, say=lambda line: _dim(f"  {line}"))
         before = self._usd()
         try:
             evals = agent.write(look, code, told)
@@ -11735,19 +11826,21 @@ class _Builder:
 
     def weigh(self, evals: Evals, look: Look, use: str) -> Evals:
         """The evals with the worse mistake weighed again."""
-        from iterate.core.eval_builder import EvalBuilder
-
         _dim(f"{self.name} weighs that")
-        return EvalBuilder(self._client).decide(evals, look, use)
+        return self._agent().decide(evals, look, use)
 
     def read(self, typed: str, evals: Evals, look: Look, *, quiet: bool = True) -> Reading:
         """What a line in the user's own words asks for. ``quiet``: while a run goes the screen
         is not ours."""
-        from iterate.core.eval_builder import EvalBuilder
-
         if not quiet:
             _dim(f"{self.name} reads that")
-        return EvalBuilder(self._client).read(typed, evals, look)
+        return self._agent().read(typed, evals, look)
+
+    def _agent(self, **given: Any) -> EvalBuilder:
+        from iterate.core.eval_builder import EvalBuilder
+
+        self._agents.append(EvalBuilder(self._client, **given))
+        return self._agents[-1]
 
     def reader(self, judge: Judge | None) -> Callable[[str, Evals, Look], Reading] | None:
         """What reads the user's own words while the run goes. It says why where it cannot."""
@@ -11762,10 +11855,20 @@ class _Builder:
         return read if judge is not None and self.can_ask(judge.look) else None
 
     def no_run(self) -> None:
-        """What its calls came to, where no run starts that would keep the count."""
-        if (counts := self._counts()) is not None and counts.calls:
-            made = f"The Eval Builder made {_cost_calls(counts.calls)}"
-            _dim(f"no run started. {made}, {self._money(counts.usd)}")
+        """What its calls came to, where no run starts that would keep the count. One that was
+        cut off is counted too, for a provider may charge for it."""
+        if not (sent := sum(agent.calls for agent in self._agents)):
+            return
+        counts = self._counts()
+        lost = sent - (0 if counts is None else counts.calls)
+        made, usd = f"The Eval Builder made {_cost_calls(sent)}", self._usd()
+        cost = f", {self._money(usd)}"
+        if lost > 0:
+            made += ", with no answer" if lost == sent else f", {lost} of them with no answer"
+            # Nobody tells what a call that was cut off came to.
+            if self._tally.harness.price.state == "priced":
+                cost = f", at least {self._money(usd)}" if usd else ""
+        _dim(f"no run started. {made}{cost}")
 
     def _counts(self) -> CallCounts | None:
         from iterate.core.operating import EVAL_BUILDER
@@ -11846,7 +11949,10 @@ def _show_evals(head: str, rows: Sequence[tuple[str, Sequence[str | Row]]]) -> N
         f"How every try will be judged      {head}", style="bold", highlight=False, markup=False
     )
     console.print()
-    for name, lines in rows:
+    for name, said in rows:
+        lines = [
+            Row(*map(_unbroken, x)) if isinstance(x, Row) else fits(_unbroken(x)) for x in said
+        ]
         groups = [line for line in lines if isinstance(line, Row)]
         words = max((cell_len(group.words) for group in groups), default=0)
         beside = max((cell_len(group.number + group.counts) for group in groups), default=0)
@@ -11860,7 +11966,7 @@ def _show_evals(head: str, rows: Sequence[tuple[str, Sequence[str | Row]]]) -> N
                 table.add_column(overflow="fold")
             else:
                 table.add_column(ratio=1, overflow="fold")
-            cells = line if isinstance(line, Row) else (fits(line),)
+            cells = line if isinstance(line, Row) else (line,)
             table.add_row(name if not number else "", *map(Text, cells))
             console.print(table)
 

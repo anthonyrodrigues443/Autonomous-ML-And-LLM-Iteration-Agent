@@ -177,8 +177,11 @@ class EvalBuilder:
             why = use = ""
             if look.pair is not None and code.main_by != "command":
                 mistake, why, use = self._weigh(table, look.pair, means, typed)
+                mistake = mistake or "neither"
             picked = self._pick(table, listed, talk, tools) if watch else []
             picks = _with_codes(picked, own, table)
+            if watch:
+                self._say(_picked([by for _, by in picks]))
             names = self._names(table, [spot for spot, _ in picks])
             watched = [
                 Group(str(spot.rule), spot.label, spot.words, names.get(number, ""), by)
@@ -197,6 +200,8 @@ class EvalBuilder:
         with self._job():
             assert look.pair is not None
             mistake, why, guess = self._weigh(_Table(look), look.pair, notes.means, typed)
+            if not mistake:
+                raise Stopped(f"{self._client.model} gave no answer to that")
             now = with_mistake(evals, look, mistake, why, "agent")
         notes = replace(notes, use=typed or guess, use_by="you" if typed else "agent")
         return replace(now, notes=notes)
@@ -260,7 +265,7 @@ class EvalBuilder:
                 elif held_with and "tool" in _said(exc).lower():
                     tools, held_with = held_with, ()
                 else:
-                    raise Stopped(_reason(exc)) from exc
+                    raise Stopped(_reason(exc, call=True)) from exc
 
     def _reply(self, talk: Sequence[Message], most: int, tools: Sequence[ToolSpec]) -> ChatResponse:
         """The call runs in a thread that is left behind once its time is over: a client can
@@ -446,8 +451,8 @@ class EvalBuilder:
     def _weigh(
         self, table: _Table, pair: tuple[str, str], means: Sequence[Meaning], typed: str
     ) -> tuple[Mistake, str, str]:
-        """The mistake that costs the owner more, why, and what they do with the answers.
-        ``typed``: the owner's own line on that."""
+        """The mistake that costs the owner more, "" where no reply says one, why, and what they
+        do with the answers. ``typed``: the owner's own line on that."""
         ask, target, (rarer, other) = _WORDS["question"], table.target, pair
         words = {m.label: m.words for m in means}
         stands = {x: words.get(x) or f"{target} = {x}" for x in pair}
@@ -490,7 +495,7 @@ class EvalBuilder:
                 break
             talk += _back(text, ask["again"].format(first=first, second=second))
         self._say("weighed the two mistakes")
-        return mistake or "neither", why, use
+        return mistake, why, use
 
     # ─── The groups to watch ───────────────────────────────────────────────
 
@@ -522,7 +527,6 @@ class EvalBuilder:
             if not why:
                 break
             talk += _back(text, ask["again"].format(why="\n- ".join(why)))
-        self._say(f"picked {len(best)} group{'s' * (len(best) != 1)}")
         return best
 
     # ─── Their names ───────────────────────────────────────────────────────
@@ -703,10 +707,11 @@ class _Table:
         """The label a text names, None where it is none a group can have."""
         if self.look.numbers:
             return ""
-        for text in (_bare(said), _bare(said.rpartition("=")[2])):
-            near = [x for x in self.labels if re.fullmatch(_spelled(_bare(x)), text, re.I)]
+        for text in (said, said.rpartition("=")[2].removeprefix(" ")):
+            bare = _bare(text)
+            near = [x for x in self.labels if re.fullmatch(_spelled(_bare(x)), bare, re.I)]
             if near:
-                return text if text in near else near[0]
+                return _as_said(text, near)
         return None
 
     def column(self, said: str) -> str:
@@ -715,7 +720,7 @@ class _Table:
         if not near:
             columns = ", ".join(map(on_one_line, self.shown))
             raise _No(_WORDS["answers"]["no_column"].format(columns=columns))
-        return _bare(said) if _bare(said) in near else near[0]
+        return _as_said(said, near)
 
     def read(self, said: str) -> Rule:
         """The rule a text spells. Its refusal names no value that few rows share."""
@@ -997,7 +1002,7 @@ def _rounded(numbers: Sequence[float]) -> list[float]:
 
 
 def _figure(number: float) -> str:
-    return f"{number:.10g}"
+    return f"{number + 0.0:.10g}"
 
 
 def _off(size: float) -> str:
@@ -1024,12 +1029,31 @@ def _plain(text: str) -> str:
     return _NO_SIGN.sub("", re.sub(r"(?s)^.*</think>", "", text))[:ANSWER]
 
 
-def _reason(exc: BaseException) -> str:
-    """An error in a line of the screen, with no key in it and no query of an address."""
-    first = next(iter(str(exc).strip().splitlines()), "")
+def _reason(exc: BaseException, *, call: bool = False) -> str:
+    """An error in a line of the screen, with no key in it and no query of an address. Of a
+    ``call``: in the provider's own words where it sent some."""
+    if call and isinstance(exc, _NO_ANSWER):
+        return "the server's answer could not be read"
+    told = (_told_by(exc) if call else "") or str(exc)
+    first = next(iter(told.strip().splitlines()), "")
     line = re.sub(r"(?<=://)[^\s/]*@", "", f"{type(exc).__name__}: {first}")
     line = re.sub(r"(://[^\s?'\"]+)\?[^\s'\"]*", r"\1", line)
     return _short(_KEY.sub(r"\1...", line).rstrip(": "), 120)
+
+
+# What a client raises over an answer that is not in the form it knows.
+_NO_ANSWER = (json.JSONDecodeError, AttributeError, TypeError, LookupError)
+
+
+def _told_by(exc: BaseException) -> str:
+    """What the provider says of a call it refused, "" where it says nothing."""
+    body = getattr(exc, "body", None)
+    if body is None:
+        with contextlib.suppress(Exception):
+            body = getattr(exc, "response", None).json()  # type: ignore[union-attr]
+    for key in ("error", "message"):
+        body = body.get(key, body) if isinstance(body, dict) else body
+    return body if isinstance(body, str) else ""
 
 
 def _could_not_be_read(exc: BaseException) -> bool:
@@ -1185,6 +1209,11 @@ def _bare(said: str) -> str:
     return on_one_line(said).strip("\"'`").strip()
 
 
+def _as_said(said: str, near: Sequence[str]) -> str:
+    """Of names that are the same but for capitals, blanks and quotes, the one that was said."""
+    return next((name for name in (said, _bare(said)) if name in near), near[0])
+
+
 def _spelled(words: str) -> str:
     """A pattern of words with labels in them. 1.0 is written as 1 too, and the other way."""
     return re.sub(r"(?<!\.)\b(\d+)(?:\\\.0)?\b", r"\1(?:\\.0)?", re.escape(words))
@@ -1222,7 +1251,9 @@ def _weighed(text: str, names: Mapping[Mistake, str]) -> tuple[Mistake, str, str
     ask, why, text = _WORDS["question"], "", _behind_keys(text)
     mistake: Mistake = ""
     each: list[tuple[Mistake, str]] = [*names.items(), ("neither", "neither")]
-    if (line := _WORSE.search(text)) is not None:
+    # Of labels that differ in a blank alone no reply tells which one it means.
+    told_apart = len({*names.values()}) == len(names)
+    if told_apart and (line := _WORSE.search(text)) is not None:
         # Two labels can differ in their capitals alone, so those count at first.
         for flag, (what, name) in product((re.NOFLAG, re.I), each):
             end = rf"\W*{_spelled(name)}(?!\w)\W*(?:[Bb]ecause\s+)?(.*)$"
@@ -1284,7 +1315,7 @@ def _group_named(who: str, table: _Table, listed: list[Spot]) -> Spot:
     # A label can hold a `where` or an `and` itself.
     own = "|".join(_spelled(_bare(x)) for x in sorted(table.labels, key=len, reverse=True))
     form = (
-        rf"(?:rows with )?{re.escape(target)}\s*=+\s*"
+        rf"(?:rows with )?{_spelled(_bare(target))}\s*=+\s*"
         rf"[\"']?({own}|.+?)[\"']?\s+(?:where|and)\s+(.+)"
     )
     its = re.match(form, who, re.I)
@@ -1304,6 +1335,13 @@ def _group_named(who: str, table: _Table, listed: list[Spot]) -> Spot:
         said = table.measured(spot)
         raise _No(said.partition("; ")[2] or said)
     return spot
+
+
+def _picked(by: Sequence[By]) -> str:
+    """How many groups the agent picked, and how many code added to them."""
+    its = by.count("agent")
+    added = f", code added {len(by) - its}" if len(by) > its else ""
+    return f"picked {its or 'no'} group{'s' * (its > 1)}{added}"
 
 
 def _breadth(spots: list[Spot]) -> tuple[int, int]:

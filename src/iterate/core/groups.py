@@ -39,9 +39,19 @@ _NUMBER_IN = re.compile(r"^\s*[^\d\-+.]{0,3}\s*([-+]?\d+(?:[.,]\d+)*(?:e[-+]?\d+
 # A number as it is typed: with commas, a currency or a unit, and nothing else around it.
 _TYPED = re.compile(
     r"[$€£¥₹]?\s*([-+]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d*)?|\.\d+)(?:e[-+]?\d+)?)"
-    r"\s*[^\d\s<>=!&|,;#]{0,12}",
+    r"\s*(?P<unit>[^\d\s<>=!&|,;#]{0,12})",
     re.I,
 )
+# What a number is multiplied by where one of these stands behind it.
+_TIMES = (
+    dict.fromkeys(("k", "thousand"), 1e3)
+    | dict.fromkeys(("lakh", "lakhs", "lac", "lacs"), 1e5)
+    | dict.fromkeys(("mn", "million"), 1e6)
+    | dict.fromkeys(("cr", "crore", "crores"), 1e7)
+    | dict.fromkeys(("bn", "billion"), 1e9)
+)
+# These can be a unit too: 5m is five metres, 5l is five litres.
+_CAN_BE = {"l": 1e5, "m": 1e6, "b": 1e9}
 _OF = re.compile(r"(length|words)\s*\(\s*", re.I)
 # A comparison in words, the first of each sign as a screen writes it.
 _IN_WORDS = {
@@ -154,6 +164,7 @@ class Test:
 
 def _written(number: float) -> str:
     """The number in few digits where that is still the same number, else in all of them."""
+    number += 0.0  # A rounded column holds minus zeros.
     short = f"{number:.10g}"
     return short if float(short) == number else repr(float(number))
 
@@ -258,7 +269,7 @@ def _one(text: str, frame: pd.DataFrame, left: Iterator[None]) -> tuple[_Ways, s
         return ways, rest.lstrip()[1:]
     _spend(left)
     of = ""
-    if (function := _OF.match(text)) is not None:
+    if (function := _function(text, frame)) is not None:
         of, text = function[1].lower(), text[function.end() :]
     column, text = _column(text, frame)
     if of:
@@ -306,9 +317,19 @@ def _one(text: str, frame: pd.DataFrame, left: Iterator[None]) -> tuple[_Ways, s
     return (tuple(tests),), text
 
 
+def _function(text: str, frame: pd.DataFrame) -> re.Match[str] | None:
+    """The start of ``length(column)``. A column of its own can be called "length (cm)"."""
+    found = _OF.match(text)
+    if found is not None:
+        with contextlib.suppress(RuleError):
+            rest = _column(text, frame)[1]
+            return None if _OP.match(rest) is not None else found
+    return found
+
+
 def _a_test(text: str, frame: pd.DataFrame) -> bool:
     """Whether a condition of its own starts here."""
-    if text.startswith("(") or _OF.match(text) is not None:
+    if text.startswith("(") or _function(text, frame) is not None:
         return True
     with contextlib.suppress(RuleError):
         rest = _column(text, frame)[1]
@@ -323,13 +344,18 @@ def _column(text: str, frame: pd.DataFrame) -> tuple[str, str]:
     bare = re.match(r"\w+", text)
     if bare is not None and bare[0] in names and _WRITTEN.match(text, bare.end()):
         return bare[0], text[bare.end() :]
-    # Of two names that differ in their capitals alone, the one as it is written.
-    for name in sorted(names, key=lambda n: (-len(n), body[: len(n)] != n)):
-        for shown in dict.fromkeys((name, on_one_line(name))):
-            rest = body[len(shown) :]
-            fits = rest.startswith(quote) if quote else not re.match(r"\w", rest)
-            if fits and body[: len(shown)].lower() == shown.lower():
-                return name, rest[1:] if quote else rest
+    written = dict.fromkeys((shown, name) for name in names for shown in (name, on_one_line(name)))
+
+    def order(one: tuple[str, str]) -> tuple[int, bool, bool]:
+        """The longest first. Of names that differ in capitals or blanks alone, the one typed."""
+        shown, name = one
+        return -len(shown), body[: len(shown)] != shown, shown != name
+
+    for shown, name in sorted(filter(all, written), key=order):
+        rest = body[len(shown) :]
+        fits = rest.startswith(quote) if quote else not re.match(r"\w", rest)
+        if fits and body[: len(shown)].lower() == shown.lower():
+            return name, rest[1:] if quote else rest
     said = body.split(quote)[0] if quote else re.split(r"[\s=<>!)]", body, maxsplit=1)[0]
     near = get_close_matches(said, names, n=1)
     known = f"did you mean {near[0]}?" if near else f"the columns are {', '.join(names[:12])}"
@@ -425,8 +451,7 @@ def _checked(column: str, op: str, said: list[str], of: str, frame: pd.DataFrame
             raise RuleError(f"{column} holds words, so it has no order; use == or length({column})")
         numbers = []
         for value in said:
-            found = _TYPED.fullmatch(value)
-            number = float(found[1].replace(",", "")) if found else float("inf")
+            number = _typed_number(value, in_full=numeric)
             if not isfinite(number):
                 raise RuleError(f"{name} {op} needs a number, not {value!r}")
             numbers.append(number if of or op in _ORDER else _as_held(number, cells))
@@ -443,6 +468,19 @@ def _checked(column: str, op: str, said: list[str], of: str, frame: pd.DataFrame
     return Test(column, op, tuple(dict.fromkeys(values)))
 
 
+def _typed_number(value: str, *, in_full: bool) -> float:
+    """The number these words name, infinity where they name none. ``in_full``: 5k is 5,000,
+    and not the 5 that a column of texts like "5k" is read as."""
+    found = _TYPED.fullmatch(value)
+    if found is None:
+        return float("inf")
+    number, unit = float(found[1].replace(",", "")), found["unit"].lower()
+    if in_full and unit in _CAN_BE:
+        both = f"{plain(number)} or {plain(round(number * _CAN_BE[unit], 6))}"
+        raise RuleError(f"{value!r} can be {both}; write the number in full")
+    return round(number * _TIMES[unit], 6) if in_full and unit in _TIMES else number
+
+
 def _as_held(number: float, cells: pd.Series) -> float:
     """The number of the column that a screen writes as this one: 1/3 for 0.333333."""
     if float(plain(number, year=True)) != number or (cells == number).any():
@@ -457,6 +495,7 @@ def by_count(cells: pd.Series) -> list[str] | list[float]:
     filled = cells.dropna()
     if number:
         filled = filled[np.isfinite(filled)]
+        filled = filled.mask(filled == 0, 0)  # a minus zero, too
     text = filled.astype(str).str.strip()
     counts = text[text != ""].value_counts()
     return [float(value) for value in counts.index] if number else list(counts.index)
@@ -489,6 +528,7 @@ def plain(value: str | float, year: bool = False) -> str:
     figures, a year with no comma."""
     if not isinstance(value, float):
         return str(value)
+    value += 0.0
     in_full = (value.is_integer() or abs(value) >= 1e5) and abs(value) < 1e21
     text = f"{value:,.0f}" if in_full else f"{value:,.6g}"
     return text.replace(",", "") if year else text

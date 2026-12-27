@@ -354,6 +354,71 @@ def test_what_the_answers_are_used_for_goes_to_the_agent_as_typed(typed: str) ->
     assert evals.read_reply(typed, _code(leavers()), leavers()) == evals.Ask("use", typed)
 
 
+_ONE, _OTHER = "I use it to call them", "group 1 must not get worse"
+
+
+@pytest.mark.parametrize("joint", [", and ", ". ", "; ", " and ", " but also "])
+def test_a_second_wish_behind_a_use_is_asked_for_on_its_own(joint: str) -> None:
+    """The whole line would go to a model, and the bar in it nowhere."""
+    said = evals.read_reply(f"{_ONE}{joint}{_OTHER}", _code(leavers()), leavers())
+    assert said == f"Type them one at a time: {_ONE}   then: {_OTHER}"
+
+
+@pytest.mark.parametrize(
+    "typed",
+    [
+        "I use it to call people, 10 dollars a call",
+        "I use it to call them. A call costs 5 dollars, and a lost customer 100",
+        "I use it to watch my budget, then score by risk",
+    ],
+)
+def test_words_behind_a_comma_are_part_of_the_use(typed: str) -> None:
+    assert evals.read_reply(typed, _code(leavers()), leavers()) == evals.Ask("use", typed)
+
+
+def test_two_meanings_on_one_line_are_both_taken() -> None:
+    for joint in (", ", " and ", "; "):
+        now = _code(leavers(), f"1 means they left{joint}0 means they stayed")
+        assert now.notes is not None
+        assert [(m.label, m.words) for m in now.notes.means] == [
+            ("1", "they left"),
+            ("0", "they stayed"),
+        ]
+
+
+def test_a_bar_behind_a_meaning_is_taken_with_it() -> None:
+    now = _code(leavers(), f"1 means they left, and {_OTHER}")
+    assert now.notes is not None
+    assert [m.words for m in now.notes.means] == ["they left"]
+    assert now.groups[0].on in {bar.on for bar in now.bars}
+
+
+def test_a_use_behind_a_meaning_is_asked_for_on_its_own() -> None:
+    said = evals.read_reply(f"1 means they left, and {_ONE}", _code(leavers()), leavers())
+    assert said == f"Type them one at a time: 1 means they left   then: {_ONE}"
+
+
+def test_a_comma_inside_a_meaning_ends_nothing() -> None:
+    now = _code(leavers(), "1 means they left, for good, and never came back")
+    assert now.notes is not None
+    assert [m.words for m in now.notes.means] == ["they left, for good, and never came back"]
+
+
+@pytest.mark.parametrize(
+    ("words", "says"),
+    [
+        ("nothing given", "I read y =   as: nothing given."),
+        ("", "I can't tell what y =   stands for."),
+    ],
+)
+def test_no_hint_names_a_label_nobody_can_type(words: str, says: str) -> None:
+    """A label of one space."""
+    seen = evals.Look(sides([" "] * 150 + ["x"] * 90, [" "] * 90 + ["x"] * 60))
+    means = (evals.Meaning(" ", words), evals.Meaning("x", "marked", "you"))
+    now = replace(_code(seen), notes=evals.Notes("m", means=means))
+    assert _screen(now, seen)["your data"] == ["You said y = x means: marked.", says]
+
+
 def test_an_unfinished_use_is_asked_for_again() -> None:
     for typed in ("I use it to ...", "I use it to", "i use this for …"):
         said = evals.read_reply(typed, _code(leavers()), leavers())
@@ -422,6 +487,8 @@ def test_a_rule_adds_a_group_for_each_label_after_the_others() -> None:
             "Every try is measured on Churn = 0 already. For a bar, type: Churn = 0 must not get"
             " worse",
         ),
+        # Code put a bar on it.
+        ("watch Churn = 1", "Every try is measured on Churn = 1 already."),
         (
             "watch tenure over 500",
             "Of the rows the base was asked about, all or none are Churn = 1 where tenure over 500,"

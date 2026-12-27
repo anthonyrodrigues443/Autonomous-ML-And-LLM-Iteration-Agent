@@ -83,8 +83,8 @@ def _no_int8_child_unless_a_test_brings_one(monkeypatch: pytest.MonkeyPatch) -> 
 
 @pytest.fixture(autouse=True)
 def _no_int8_stop_outlives_its_test() -> Iterator[None]:
-    """A stop typed with no step running marks the run as quitting, for os._exit to
-    follow; a test that stubs os._exit would carry the mark into the next one."""
+    """A stop typed with no step running is kept for the step, which would carry it into the
+    next test."""
     int8._STATE.clear()
     yield
     int8._STATE.clear()
@@ -686,7 +686,7 @@ def _run_with_a_winner(
 ) -> tuple[Any, Path]:
     """The real `iterate run` around a loop that stages `network` the way a session's
     coder does, calls the hook, and returns one finished try. `on_loop` is handed what
-    the loop was called with, before it returns."""
+    the loop was called with, before it reads no more typed lines and returns."""
     from iterate.core import agent_loop
     from iterate.core import coder as coder_module
     from iterate.core.orchestrator import RunResult
@@ -721,6 +721,8 @@ def _run_with_a_winner(
         )
         if on_loop is not None:
             on_loop(kw)
+        if kw["controller"] is not None:
+            kw["controller"].close()
         return RunResult(
             baseline=scored("baseline", 0.5),
             history=[tried],
@@ -1907,24 +1909,31 @@ def test_a_stop_typed_as_the_step_begins_starts_no_child(
     assert json.loads((run_dir / "best.json").read_text())["int8"]["why"] == "stopped by hand"
 
 
-def test_a_stop_typed_before_the_step_is_live_quits_and_the_step_starts_nothing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("stops", ["a typed stop", "a Ctrl-C"])
+@pytest.mark.parametrize("when", ["as the loop ends", "as its network is delivered"])
+def test_a_stop_between_the_loop_and_the_step_starts_no_child_and_the_run_finishes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stops: str, when: str
 ) -> None:
-    """The stop finds no step running, so the run quits through os._exit while the main
-    thread may still be on its way into the step: the step then makes no temp folder and
-    starts no child for os._exit to leave behind."""
+    """The tries are done, so the run ends by itself. It makes no temp folder and starts no
+    child, and best.json says why there is no copy."""
     monkeypatch.setattr(cli_module, "_stdin_owns_tty", lambda: True)
     exited: list[int] = []
     monkeypatch.setattr(os, "_exit", exited.append)
     log = _fake_child(monkeypatch, tmp_path)
     controllers: list[Any] = []
-    real_deliver = saved_model.deliver
+    home, name = (
+        (cli_module, "_leaderboard") if when == "as the loop ends" else (saved_model, "deliver")
+    )
+    real = getattr(home, name)
 
-    def stop_then_deliver(*args: Any, **kwargs: Any) -> Path | None:
-        controllers[0].submit_line("stop")
-        return real_deliver(*args, **kwargs)
+    def stop_first(*args: Any, **kwargs: Any) -> Any:
+        if stops == "a typed stop":
+            controllers[0].submit_line("stop")
+        else:
+            signal.raise_signal(signal.SIGINT)
+        return real(*args, **kwargs)
 
-    monkeypatch.setattr(saved_model, "deliver", stop_then_deliver)
+    monkeypatch.setattr(home, name, stop_first)
     handlers = {sig: signal.getsignal(sig) for sig in _TERMINAL_HANDLERS}
     try:
         result, _ = _run_with_a_winner(
@@ -1937,12 +1946,19 @@ def test_a_stop_typed_before_the_step_is_live_quits_and_the_step_starts_nothing(
         for sig, handler in handlers.items():
             signal.signal(sig, handler)
     assert result.exit_code == 0, result.output
-    assert exited == [0]
-    assert _children(log) == []
+    assert exited == []
     run_dir = tmp_path / _RUN
+    said = _plain(result.output)
+    assert said.count("Run summary") == 1
+    if stops == "a Ctrl-C" and when == "as its network is delivered":
+        # Too late to keep the step from starting. One more press stops it.
+        assert len(_children(log)) == 1
+        return
+    assert _children(log) == []
     assert not list(run_dir.glob(".iterate-int8-*"))
     assert not (run_dir / "best_model.int8.pt").exists()
-    assert "int8" not in json.loads((run_dir / "best.json").read_text())
+    assert json.loads((run_dir / "best.json").read_text())["int8"]["why"] == "stopped by hand"
+    assert said.rindex("int8 copy skipped: stopped by hand") > said.index("Run summary")
 
 
 @pytest.mark.parametrize("when", ["as the step says it stopped", "as its temp folder goes"])

@@ -15,10 +15,19 @@ import pytest
 
 from iterate.core import evals
 from iterate.core.supervisor import best_of_run
-from tests.unit.evals_fixtures import base, beside, judged, leavers, moved, table, tried
+from tests.unit.evals_fixtures import (
+    base,
+    beside,
+    judged,
+    leavers,
+    moved,
+    sides,
+    table,
+    tried,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from iterate.schemas.experiment import Experiment, ExperimentResult
 
@@ -100,19 +109,36 @@ _NUMBERS = f"The groups keep their numbers while a run goes. {_LATER}"
             "There are 2 bars. Type one of these: drop the bar on Churn = 1, drop the bar on group"
             " 4, drop all bars",
         ),
-        ("group 4 must not get worse", "group 4 must not get worse", "That is on already."),
+        ("group 4 must not get worse", "group 4 must not get worse", "That changes nothing."),
         (
             "group 4 must not get worse, then find at least 1 in 2 of Churn = 1",
             "group 4 must not get worse",
-            "That is on already.",
+            "That changes nothing.",
         ),
-        ("drop all bars", "drop all bars", "That is on already."),
+        ("drop all bars", "drop all bars", "That changes nothing."),
     ],
 )
 def test_a_line_about_the_evals_that_changes_none_is_answered(
     before: str, typed: str, says: str
 ) -> None:
     assert _judge(before).read(typed) == says
+
+
+@pytest.mark.parametrize("typed", ["the other mistake is worse", "both are as bad"])
+@pytest.mark.parametrize(
+    "labels",
+    [["a", "b", "c"], [float(n) for n in range(60)]],
+    ids=["three labels", "a number"],
+)
+def test_a_worse_mistake_named_where_there_is_none_is_no_hint(
+    labels: list[Any], typed: str
+) -> None:
+    """The pause says what sets the score there. No line can while the run goes."""
+    seen = evals.Look(sides(labels * 100, labels * 100))
+    now = evals.by_code(seen)
+    why = "Only with two labels does the worse mistake set the main score."
+    assert str(evals.read_reply(typed, now, seen)).startswith(f"{why} To set it, type: ")
+    assert evals.Judge(now, seen).read(typed) == why
 
 
 @pytest.mark.parametrize(
@@ -310,12 +336,14 @@ def test_the_table_says_when_the_bars_changed() -> None:
     judge, tries, _ = _run()
     assert judge.said_of_changes == ""
     _type(judge, [], _NO_WORSE)
-    assert judge.said_of_changes.startswith("You changed the bars before the first try. ")
+    # No try was judged by the ones before.
+    assert judge.said_of_changes == "You changed the bars before the first try."
     _type(judge, tries[:2], "drop all bars")
     _type(judge, tries[:2], "y = no must not get worse")
     _type(judge, tries, "drop all bars")
-    assert judge.said_of_changes.startswith(
-        "You changed the bars before the first try and after try 2 and after try 4. "
+    assert judge.said_of_changes == (
+        "You changed the bars before the first try and after try 2 and after try 4. Every try here"
+        " was judged again by the new ones."
     )
 
 
@@ -424,35 +452,69 @@ def test_a_new_best_names_the_line_that_takes_the_win_back(
     judge, tries, start = _run()
     caplog.set_level(logging.INFO)
     evals.say_who_paid(judge, None, tries[0])
-    without = _said(caplog)
-    evals.say_who_paid(judge, None, tries[0], can_type=True)
-    assert _said(caplog) == [*without, f"evals: Not fine with you? Type: {_NO_WORSE}"]
-    assert without
+    assert [line.partition(" than")[0] for line in _said(caplog)] == [
+        "evals: Better",
+        "evals: Worse",
+    ]
+    evals.say_how_to_refuse(judge, None, tries[0])
+    assert _said(caplog) == [f"evals: Not fine with you? Type: {_NO_WORSE}"]
 
     _type(judge, tries, _NO_WORSE)
     assert best_of_run(tries, start) is not tries[0]
     # It is on now, and a try that gives nothing up has nothing to offer.
-    assert judge.offer(None, tries[0]) is None
-    evals.say_who_paid(judge, None, tries[2], can_type=True)
-    assert not any("Not fine with you" in line for line in _said(caplog))
+    for by, one in ((judge, tries[0]), (judge, tries[2]), (None, tries[0])):
+        evals.say_how_to_refuse(by, None, one)
+    assert _said(caplog) == []
 
 
 def test_a_line_that_would_not_stop_the_win_is_not_offered(monkeypatch: pytest.MonkeyPatch) -> None:
     judge, tries, _ = _run()
-    monkeypatch.setattr(evals.Judge, "to_stop", lambda *_: "y = yes must not get worse")
+    monkeypatch.setattr(evals.Judge, "to_stop", lambda *_, **__: "y = yes must not get worse")
     assert judge.offer(None, tries[0]) is None
-    monkeypatch.setattr(evals.Judge, "to_stop", lambda *_: "no line at all")
+    monkeypatch.setattr(evals.Judge, "to_stop", lambda *_, **__: "no line at all")
     assert judge.offer(None, tries[0]) is None
+
+
+def _wins_by(
+    judge: evals.Judge, tries: list[Experiment], start: ExperimentResult
+) -> Callable[[str], Experiment | None]:
+    """The try that is the best by a line."""
+
+    def winner(line: str) -> Experiment | None:
+        now = judge.read(line)
+        assert isinstance(now, evals.Evals)
+        best = best_of_run(judge.again(now, tries)[1], start)
+        return next((one for one in tries if best is not None and one.id == best.id), None)
+
+    return winner
 
 
 def test_a_thrown_out_try_names_the_line_that_lets_it_win(caplog: pytest.LogCaptureFixture) -> None:
     judge, tries, start = _run(_NO_WORSE)
+    winner = _wins_by(judge, tries, start)
     caplog.set_level(logging.INFO)
-    evals.say_how_to_let_in(judge, tries[0])
+    evals.say_how_to_let_in(judge, tries[0], winner)
     assert _said(caplog) == ["evals: To let it win, type: drop the bar on group 2"]
-    evals.say_how_to_let_in(judge, tries[2])
-    evals.say_how_to_let_in(None, tries[0])
+    # The second would not win by its line either, and the third was never thrown out.
+    for by, one in ((judge, tries[1]), (judge, tries[2]), (None, tries[0])):
+        evals.say_how_to_let_in(by, one, winner)
     assert _said(caplog) == []
+    _type(judge, tries, "drop the bar on group 2")
+    assert best_of_run(tries, start) is tries[0]
+
+
+def test_a_line_that_lets_a_better_try_in_names_that_one(caplog: pytest.LogCaptureFixture) -> None:
+    judge, tries, start = _run(_NO_WORSE)
+    held, truth = look().dataset.test_features, look().dataset.test_target
+    year = (held["plan"] == "year").to_numpy()
+    less = moved(moved(_base_said(), truth, "yes", won=30), truth, "no", lost=12, where=year)
+    tries.append(tried(look().dataset, less, _F1, iteration=5))
+    evals.hold(judge, tries[-1])
+    caplog.set_level(logging.INFO)
+
+    evals.say_how_to_let_in(judge, tries[-1], _wins_by(judge, tries, start))
+
+    assert _said(caplog) == ["evals: To let try 1 win, type: drop the bar on group 2"]
     _type(judge, tries, "drop the bar on group 2")
     assert best_of_run(tries, start) is tries[0]
 
@@ -460,17 +522,20 @@ def test_a_thrown_out_try_names_the_line_that_lets_it_win(caplog: pytest.LogCapt
 def test_an_offer_that_fails_costs_no_run(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    judge, tries, _ = _run(_NO_WORSE)
+    judge, tries, start = _run(_NO_WORSE)
 
-    def boom(*_: Any) -> str:
+    def boom(*_: Any, **__: Any) -> str:
         raise KeyError("gone")
 
     monkeypatch.setattr(evals.Judge, "to_drop", boom)
     monkeypatch.setattr(evals.Judge, "offer", boom)
-    evals.say_how_to_let_in(judge, tries[0])
-    evals.say_who_paid(judge, None, tries[0], can_type=True)
+    evals.say_how_to_let_in(judge, tries[0], _wins_by(judge, tries, start))
+    evals.say_how_to_refuse(judge, None, tries[0])
+    monkeypatch.setattr(evals.Judge, "who_paid", boom)
+    evals.say_who_paid(judge, None, tries[0])
     said = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
     assert said == [
         "evals: how to let iteration 1 win is not known (KeyError: 'gone')",
+        "evals: how to take back the win of iteration 1 is not known (KeyError: 'gone')",
         "evals: what iteration 1 gives up is not known (KeyError: 'gone')",
     ]

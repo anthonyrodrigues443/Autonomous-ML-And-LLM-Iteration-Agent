@@ -923,8 +923,8 @@ def _stub_run_supervised(
     prompt with these fields beside it, so the run re-scores it. ``answer`` is what the
     model under test answers every record with, billed at ``answer_usage`` tokens in and
     out; with none, a call to it fails the test. ``on_loop`` is called with the loop's
-    keyword arguments and its result as the loop returns. What the local kernel was built
-    with is kept, never started."""
+    keyword arguments and its result as the loop returns, before it reads no more typed
+    lines. What the local kernel was built with is kept, never started."""
     from iterate.schemas.llm import ChatResponse, ToolCall, Usage
 
     captured: dict[str, Any] = {"target_calls": 0}
@@ -1060,6 +1060,8 @@ def _stub_run_supervised(
         )
         if on_loop is not None:
             on_loop({"controller": controller, "target": target, **kwargs}, result)
+        if controller is not None:
+            controller.close()
         return result
 
     # run() imports these lazily — patch at the source modules.
@@ -7569,6 +7571,253 @@ def test_a_ctrl_c_while_the_winner_is_rescored_keeps_the_loops_score(
     written = _prompts_yaml(tmp_path)
     assert written["versions"]
     assert not {"best_score_on_full_holdout", "full_holdout"} & set(written)
+
+
+class _Exited(SystemExit):
+    pass
+
+
+def _keys(monkeypatch: pytest.MonkeyPatch, *, screen: bool = False) -> dict[int, Any]:
+    """A run on a terminal whose signal handlers are kept here, and which leaves by raising
+    where it would end the process. ``screen``: it opens the full screen, stood in for by one
+    that only runs the loop."""
+    import os
+    import signal
+    import sys
+
+    from iterate.ui import tui
+
+    handlers: dict[int, Any] = {}
+
+    def owns() -> bool:
+        # The runner puts its own stdout in place once the command has started.
+        monkeypatch.setattr(sys.stdout, "isatty", lambda: screen)
+        return True
+
+    def exit_now(code: int) -> None:
+        raise _Exited(code)
+
+    monkeypatch.setattr(cli_module, "_stdin_owns_tty", owns)
+    monkeypatch.setattr(cli_module, "_offer_setup_on_a_first_run", lambda: None)
+    monkeypatch.setattr(tui, "run_in_tui", lambda loop, chat, **_: loop())
+    monkeypatch.setattr(signal, "signal", handlers.__setitem__)
+    monkeypatch.setattr(os, "_exit", exit_now)
+    return handlers
+
+
+def _first(monkeypatch: pytest.MonkeyPatch, home: Any, name: str, does: Any) -> None:
+    """``does`` comes right before the first call of a function."""
+    real = getattr(home, name)
+
+    def called(*args: Any, **kwargs: Any) -> Any:
+        monkeypatch.setattr(home, name, real)
+        does()
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(home, name, called)
+
+
+@pytest.mark.parametrize("presses", [1, 2])
+@pytest.mark.parametrize("step", ["_leaderboard", "_serving_profile", "_render_summary"])
+@pytest.mark.parametrize("how", ["--plain", "the full screen", "--spec"])
+def test_a_ctrl_c_once_the_tries_are_done_leaves_the_table_whole(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str, step: str, presses: int
+) -> None:
+    """A second one is the way out, under --plain with the table."""
+    import signal
+
+    monkeypatch.chdir(tmp_path)
+    _write_tiny_csv(tmp_path / "d.csv")
+    if how == "--spec":
+        _stub_run_orchestrator(monkeypatch)
+    else:
+        _stub_run_supervised(
+            monkeypatch,
+            on_loop=lambda loop, result: setattr(loop["controller"], "snapshot", lambda: result),
+        )
+    handlers = _keys(monkeypatch, screen=how == "the full screen")
+
+    def press() -> None:
+        for _ in range(presses):
+            handlers[signal.SIGINT](signal.SIGINT, None)
+
+    _first(monkeypatch, cli_module, step, press)
+    flags = ["--metric", "f1", "--no-research", "--yes", "--memory", "m.db"]
+    flags += [how] if how.startswith("--") else []
+
+    result = runner.invoke(app, ["run", "--data", "d.csv", "--target", "churn", *flags])
+
+    tables = _plain(result.output).count("Run summary")
+    quits = presses == 2 and how != "--plain"
+    assert (result.exit_code, tables) == ((130, 0) if quits else (0, 1)), result.output
+    assert (">> stopped" in result.output) == (presses == 2 and how == "--plain")
+
+
+def test_what_was_typed_too_late_is_answered_under_the_full_screen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The screen is gone with every answer it showed."""
+    monkeypatch.chdir(tmp_path)
+    _write_tiny_csv(tmp_path / "d.csv")
+    chats: list[Any] = []
+    _stub_run_supervised(monkeypatch, on_loop=lambda loop, _: chats.append(loop["controller"]))
+    _keys(monkeypatch, screen=True)
+    _first(monkeypatch, cli_module, "_let_the_table_come", lambda: chats[0].submit_line("more"))
+    flags = ["--metric", "f1", "--no-research", "--yes", "--memory", "m.db"]
+
+    result = runner.invoke(app, ["run", "--data", "d.csv", "--target", "churn", *flags])
+
+    said = _plain(result.output)
+    late = ">> the run is over, so this came too late: more"
+    assert said.count(late) == 1
+    assert said.index(late) < said.index("Run summary")
+
+
+def test_a_ctrl_c_waits_for_what_a_typed_line_moves(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cut in two, the tries would be judged by two sets of evals."""
+    import signal
+
+    handlers = _keys(monkeypatch)
+    seen: list[str] = []
+
+    def moves(loop: dict[str, Any], _: Any) -> None:
+        with contextlib.suppress(KeyboardInterrupt), loop["controller"].moving():
+            handlers[signal.SIGINT](signal.SIGINT, None)
+            seen.append("moved")
+
+    monkeypatch.chdir(tmp_path)
+    _write_tiny_csv(tmp_path / "d.csv")
+    _stub_run_supervised(monkeypatch, on_loop=moves)
+    flags = ["--metric", "f1", "--no-research", "--yes", "--plain", "--memory", "m.db"]
+
+    result = runner.invoke(app, ["run", "--data", "d.csv", "--target", "churn", *flags])
+
+    assert result.exit_code == 0, result.output
+    assert seen == ["moved"]
+
+
+def test_after_the_full_screen_the_first_press_only_asks_for_the_end(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import signal
+    import threading
+
+    handlers, rescoring, enough = _keys(monkeypatch), threading.Event(), threading.Event()
+    cli_module._let_the_table_come(rescoring, enough)
+    press = handlers[signal.SIGINT]
+    press(signal.SIGINT, None)
+    assert enough.is_set()
+    with pytest.raises(KeyboardInterrupt):
+        press(signal.SIGINT, None)
+    enough.clear()
+    rescoring.set()
+    with pytest.raises(KeyboardInterrupt):
+        press(signal.SIGINT, None)
+    assert not enough.is_set()
+
+
+_RESCORES = [*_QWEN, "--loop-holdout", "2", "--tuning-budget", "5"]
+_TOKENS = {"tokens_in_per_record": 1000, "tokens_out_per_record": 10}
+
+
+@pytest.mark.parametrize("how", ["typed", "Ctrl-C"])
+def test_a_stop_after_the_last_try_sends_no_rescore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    import signal
+
+    chats: list[Any] = []
+    handlers = _keys(monkeypatch)
+
+    def stop() -> None:
+        if how == "typed":
+            chats[0].submit_line("stop")
+        else:
+            handlers[signal.SIGINT](signal.SIGINT, None)
+
+    _first(monkeypatch, cli_module, "_leaderboard", stop)
+    result, built = _prompt_run(
+        tmp_path,
+        monkeypatch,
+        _RESCORES,
+        env=_GROQ_KEY,
+        on_loop=lambda loop, _: chats.append(loop["controller"]),
+        winner_prompt=_TOKENS,
+        answer="toxic",
+    )
+
+    assert result.exit_code == 0, result.output
+    said = _said(result)
+    assert "final re-score skipped: the run was stopped by hand; keeping the loop score" in said
+    assert "re-scoring the winning prompt" not in said
+    assert built["loop"]["target_calls"] == 0
+    assert said.count("Run summary") == 1
+    assert _prompts_yaml(tmp_path)["versions"]
+
+
+@pytest.mark.parametrize("how", ["typed", "Ctrl-C"])
+def test_a_stop_while_the_winner_is_rescored_still_shows_the_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    """The last try is done, and this step is the one thing left that a stop cuts."""
+    import signal
+
+    from iterate.targets.prompt import PromptTarget
+
+    chats: list[Any] = []
+    handlers = _keys(monkeypatch)
+
+    def stops(self: Any) -> Any:
+        if how == "typed":
+            chats[0].submit_line("stop")
+        handlers[signal.SIGINT](signal.SIGINT, None)
+
+    def opened(loop: dict[str, Any], result: Any) -> None:
+        chats.append(loop["controller"])
+        chats[0].snapshot = lambda: result
+
+    monkeypatch.setattr(PromptTarget, "baseline", stops)
+    result, _ = _prompt_run(
+        tmp_path, monkeypatch, _RESCORES, env=_GROQ_KEY, on_loop=opened, winner_prompt=_TOKENS
+    )
+
+    assert result.exit_code == 0, result.output
+    said = _said(result)
+    assert said.count("Run summary") == 1
+    kept = "final re-score stopped by Ctrl-C; keeping the loop score" in said
+    assert (kept, ">> stopped —" in said) == (how != "typed", how == "typed")
+
+
+def test_what_a_stop_needs_is_loaded_before_the_first_try(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Ctrl-C can cut an import in two, and the next one would find half of it."""
+    import sys
+    from importlib import import_module
+
+    from iterate import deliver
+
+    names = ["cases", "leaderboard", "notebook"]
+    for name in names:
+        import_module(f"iterate.deliver.{name}")
+        monkeypatch.delattr(deliver, name)
+        monkeypatch.delitem(sys.modules, f"iterate.deliver.{name}")
+    there: list[str] = []
+    _keys(monkeypatch)
+    _stub_run_supervised(
+        monkeypatch,
+        on_loop=lambda *_: there.extend(x for x in names if f"iterate.deliver.{x}" in sys.modules),
+    )
+    monkeypatch.chdir(tmp_path)
+    _write_tiny_csv(tmp_path / "d.csv")
+    flags = ["--metric", "f1", "--no-research", "--yes", "--plain", "--memory", "m.db"]
+
+    result = runner.invoke(app, ["run", "--data", "d.csv", "--target", "churn", *flags])
+
+    assert result.exit_code == 0, result.output
+    assert there == names
 
 
 def _stopped_by_a_word(

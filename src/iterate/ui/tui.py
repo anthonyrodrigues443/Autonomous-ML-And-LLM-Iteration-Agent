@@ -197,8 +197,11 @@ class IterateTUI(App[Any]):
     # ── text in ───────────────────────────────────────────────────────────
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
-        text = event.value.strip()
         event.input.value = ""
+        self.send(event.value)
+
+    def send(self, line: str) -> None:
+        text = line.strip()
         if not text:
             return
         # "bold blue" reads as violet-magenta on common dark terminal palettes —
@@ -404,6 +407,22 @@ class ChatInput(Input):
             return
         await super()._on_key(event)
 
+    def _on_paste(self, event: events.Paste) -> None:
+        """Several pasted lines are sent one by one, as a plain terminal does. The last one
+        waits in the box unless it ends in a line break."""
+        app, lines = self.app, event.text.splitlines()
+        if len(lines) < 2 or not isinstance(app, IterateTUI):
+            return
+        event.stop()
+        event.prevent_default()
+        left = "" if event.text.endswith(("\n", "\r")) else lines.pop()
+        self.insert_text_at_cursor(lines[0])
+        app.send(self.value)
+        for line in lines[1:]:
+            app.send(line)
+        self.value = left
+        self.cursor_position = len(left)
+
 
 def run_in_tui(
     run_fn: Callable[[], Any],
@@ -433,8 +452,10 @@ def run_in_tui(
         controller.on_stop_now = None
     if app.quit_requested:
         # Hard quit: hand back the loop's live snapshot so the CLI still prints
-        # the summary table of everything that finished before the stop.
+        # the summary table of everything that finished before the stop. No typed line
+        # may move the best once it is taken.
         controller.quit_now = True
+        controller.close()
         snapshot = controller.snapshot
         return snapshot() if callable(snapshot) else None
     if app.error is not None:

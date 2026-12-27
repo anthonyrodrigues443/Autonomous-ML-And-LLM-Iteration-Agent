@@ -12,6 +12,7 @@ are stored on the candidate so the notebook deliverable can render the real sess
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import math
@@ -340,8 +341,10 @@ def run_supervised(
         except KeyboardInterrupt:
             raised, spend_stop = False, "interrupted"
         if not raised:
-            if controller is not None and controller.abort_requested:
-                spend_stop = "stopped-by-user"
+            if controller is not None:
+                if controller.abort_requested:
+                    spend_stop = "stopped-by-user"
+                _read_no_more(controller)
             memory.finish_run(run_id, spend_stop)
             return RunResult(
                 baseline=baseline, history=[], best=None, stopped_because=spend_stop, run_id=run_id
@@ -363,6 +366,7 @@ def run_supervised(
                 guidance = controller.take_brief_notes()
                 rules = controller.rules
             outcome: AttemptOutcome
+            before = best
             last_experiment: Experiment | None = None
             planned = switcher.next(best, iteration) if switcher is not None else None
             if planned is not None:
@@ -595,11 +599,8 @@ def run_supervised(
                             on_experiment=on_experiment,
                             operating=operating,
                         )
-                        can_type = controller is not None and controller.input_open
                         if best is experiment:
-                            evals.say_who_paid(judge, before, experiment, can_type=can_type)
-                        elif can_type and _beats(experiment, best, baseline):
-                            evals.say_how_to_let_in(judge, experiment)
+                            evals.say_who_paid(judge, before, experiment)
             if switcher is not None and planned is None:
                 switcher.after_session(
                     last_experiment,
@@ -639,16 +640,19 @@ def run_supervised(
             if reason is not None and controller is not None and bars is not None:
                 # What was typed after the last cell still counts, and a run that only its
                 # patience ends goes on where that moved the best.
-                was = best
-                unread = bars.read_the_last(controller)
-                if best is not was and alone and reason == "patience":
+                was, patient = best, alone and reason == "patience"
+                controller.give_back(bars.read_the_last(controller, patient=patient))
+                if patient and best is not was:
                     reason = None
-                    controller.give_back(unread)
-                for line in unread if reason is not None else ():
-                    controller.reply(f"the run is over, so this came too late: {line}")
+                    controller.last_words.clear()
             if reason is not None:
                 stopped_because = reason
                 break
+            if bars is not None and controller is not None and controller.input_open:
+                if last_experiment is not None and best is last_experiment:
+                    evals.say_how_to_refuse(judge, before, best)
+                elif last_experiment is not None and _beats(last_experiment, best, baseline):
+                    evals.say_how_to_let_in(judge, last_experiment, bars.winner)
 
     except KeyboardInterrupt:
         # Ctrl-C: keep what the run already earned. Memory still gets finalized and the
@@ -659,8 +663,8 @@ def run_supervised(
         )
         stopped_because = "interrupted"
 
-    if controller is not None and bars is not None and (said := bars.not_done()):
-        controller.reply(said)
+    if controller is not None:
+        _read_no_more(controller, bars)
     memory.finish_run(run_id, stopped_because)
     return RunResult(
         baseline=baseline,
@@ -894,23 +898,28 @@ class _TypedBars:
     # Why the last free words changed nothing, as far as the model that read them said.
     unread: str = ""
 
-    def read(self, text: str) -> str | None:
-        """The reply to a line about how tries are judged, None for any other line."""
-        word = text.strip(" .!").lower()
+    def read(self, text: str, goes_on: Callable[[], bool] = lambda: True) -> str | None:
+        """The reply to a line about how tries are judged, None for any other line. ``goes_on``:
+        whether the run does, once the line has moved what it moves."""
+        word = " ".join(text.split()).strip(" .!").lower()
         if self.waits is not None and word in ("yes", "y", "no", "n"):
             if self.early:
                 return f"Your {word} came before that question, so it does not count. yes or no:"
             asked, self.waits = self.waits, None
-            return f"Done. {self._take(asked)}" if word[0] == "y" else "Nothing changed."
+            return f"Done. {self._take(asked, goes_on)}" if word[0] == "y" else "Nothing changed."
+        if self.waits is not None and evals.nearly_yes(text):
+            return "To do it, type: yes"
         new = self.judge.read(text)
         if not isinstance(new, Evals):
             return new
         if refused := self._cannot(new):
             return refused
         undone = bool(self.judge.before) and new is self.judge.before[-1]
-        what = self._in_words(new)
-        said = [f"Done: {what}." if what else "Done.", self._take(new)]
-        return " ".join(filter(None, [*said, "" if undone else "(undo takes it back)"]))
+        what = self._in_words(new).rstrip(".")
+        let_go = self._let_go(what)
+        said = [f"Done: {what}." if what else "Done.", self._take(new, goes_on), let_go]
+        back = "" if undone or not goes_on() else "(undo takes it back)"
+        return " ".join(filter(None, [*said, back]))
 
     def understand(self, text: str) -> str | None:
         """What a model reads in free words and what that would move, for a yes to follow. None
@@ -928,20 +937,34 @@ class _TypedBars:
         other, judged = self.judge.again(new, self.tries)
         best = self.best(), self._best_of(judged)
         moves = evals.what_moves(self.tries, judged, best, other.base, would=True)
+        what = self._in_words(new).rstrip(".")
+        said = [f"I read that as: {what}.", moves, self._let_go(what), "yes or no:"]
         self.waits, self.early = new, True
-        return f"I read that as: {self._in_words(new)}. {moves} yes or no:"
+        return " ".join(filter(None, said))
 
-    def read_the_last(self, controller: RunController) -> list[str]:
+    def _let_go(self, what: str) -> str:
+        """The change that waited for a yes, where the change ``what`` takes its place."""
+        waited = "" if self.waits is None else self._in_words(self.waits).rstrip(".")
+        same = not waited or waited == what
+        return "" if same else f"The change before it was not done: {waited}."
+
+    def read_the_last(self, controller: RunController, *, patient: bool = False) -> list[str]:
         """Answer the lines about how tries are judged that came after the last safe point. The
-        others, unread."""
-        self.early = False
-        unread = []
-        for line in controller.take_lines():
-            if (said := _guarded(self.read, line)) is None:
-                unread.append(line)
-            else:
-                controller.reply(said)
-        return unread
+        others, unread. ``patient``: the run goes on where the best moves, as one does that only
+        its patience ends."""
+        self.early, was, at = False, self.best(), 0
+        lines = controller.unread()
+        read = partial(self.read, goes_on=lambda: patient and self.best() is not was)
+        while at < len(lines):
+            at += not _answered(read, lines, at, controller, controller.say_last)
+        return lines
+
+    def winner(self, line: str) -> Experiment | None:
+        """The try that would be the best, were this line typed now."""
+        new = self.judge.read(line)
+        if not isinstance(new, Evals):
+            return None
+        return self._best_of(self.judge.again(new, self.tries)[1])
 
     def not_done(self) -> str:
         """For the end of the run: the change that still waits for a yes, "" where none does."""
@@ -962,7 +985,7 @@ class _TypedBars:
         best = best_of_run(judged, self.baseline)
         return next((one for one in self.tries if best is not None and one.id == best.id), None)
 
-    def _take(self, new: Evals) -> str:
+    def _take(self, new: Evals, goes_on: Callable[[], bool]) -> str:
         """Judge the run by these evals from here on, and say what moved."""
         same = {*new.bars} == {*self.judge.evals.bars}
         more = len(new.groups) > len(self.judge.evals.groups)
@@ -979,10 +1002,45 @@ class _TypedBars:
             return "That decides nothing; the table at the end shows it." if more else ""
         if self.tries:
             said = f"Every try was judged again. {said}"
-        left = self.left()
-        if left:
+        if not goes_on():
+            return f"{said} That was the last try." if self.tries else said
+        if left := self.left():
             said += f" Up to {left} more {'try' if left == 1 else 'tries'} can come."
-        return said if left != 0 else f"{said} That was the last try."
+        return said
+
+
+def _read_no_more(controller: RunController, bars: _TypedBars | None = None) -> None:
+    """At the end of the run: answer what was typed and nobody read, and read nothing more."""
+    with contextlib.suppress(KeyboardInterrupt):
+        if bars is not None:
+            bars.read_the_last(controller)
+    with contextlib.suppress(KeyboardInterrupt):
+        ended_at_once = controller.over
+        controller.close()
+        if bars is not None and not ended_at_once and (said := bars.not_done()):
+            controller.say_last(said)
+
+
+def _answered(
+    read: Callable[[str], str | None],
+    lines: list[str],
+    at: int,
+    controller: RunController,
+    say: Callable[[str], None],
+) -> bool:
+    """Whether ``read`` has a reply to one of the typed lines. It is said, and the line is out
+    of the list."""
+    said = None
+    try:
+        with controller.moving() as goes:
+            said = _guarded(read, lines[at]) if goes else None
+            if said is not None:
+                del lines[at]
+    finally:
+        # A Ctrl-C kept until here goes on now, and what the line moved has moved.
+        if said is not None:
+            say(said)
+    return said is not None
 
 
 def _guarded(read: Callable[[str], str | None], text: str) -> str | None:
@@ -991,7 +1049,7 @@ def _guarded(read: Callable[[str], str | None], text: str) -> str | None:
     try:
         return read(text)
     except Exception:
-        log.warning("agent loop: a typed line was not read as a bar", exc_info=True)
+        log.warning("agent loop: a typed line could not be read by code", exc_info=True)
         return None
 
 
@@ -1016,77 +1074,82 @@ def _make_interpreter(
     route = getattr(supervisor, "route_message", None)
     answer = getattr(supervisor, "answer", None)
 
+    def by_code(text: str) -> str | None:
+        if tuning is not None and (raised := tuning.read(text)) is not None:
+            return raised
+        if wall is not None and (moved := _move_the_wall(text, wall)) is not None:
+            # Only the user moves the wall, and this is how: the new budget holds
+            # from the next brief on, and nothing already recorded is re-judged.
+            return moved
+        return None if bars is None else bars.read(text)
+
     def interpret(batch: list[str], live_session: bool) -> None:
         if bars is not None:
             bars.early = False
-        for text in batch:
-            if tuning is not None and (raised := tuning.read(text)) is not None:
-                controller.reply(raised)
-                continue
-            if wall is not None and (moved := _move_the_wall(text, wall)) is not None:
-                # Only the user moves the wall, and this is how: the new budget holds
-                # from the next brief on, and nothing already recorded is re-judged.
-                controller.reply(moved)
-                continue
-            if bars is not None and (said := _guarded(bars.read, text)) is not None:
-                controller.reply(said)
-                continue
-            kind = "steer_now"
-            if callable(route):
-                offers = {"evals": True} if bars is not None and bars.read_words else {}
+        while batch and not controller.over:
+            if not (_answered(by_code, batch, 0, controller, controller.reply) or controller.over):
+                hand_on(batch, live_session)
+                del batch[0]
+
+    def hand_on(batch: list[str], live_session: bool) -> None:
+        """The first line, to whom it is for as the Supervisor says."""
+        text, kind = batch[0], "steer_now"
+        if callable(route):
+            offers = {"evals": True} if bars is not None and bars.read_words else {}
+            try:
+                kind = route(text, live_session=live_session, **offers)
+            except Exception:  # classification degrades, never crashes
+                log.warning("agent loop: route_message failed; treating as a steer", exc_info=True)
+        if kind == "evals" and bars is not None:
+            if (said := _guarded(bars.understand, text)) is not None:
+                tell(said)
+                # Typed while the model read: before the question, like the rest of these.
+                controller.take_lines(batch)
+                return
+            if text.rstrip().endswith("?"):
+                kind = "question"
+            else:
+                why = bars.unread or "I found no bar and no group in that."
+                tell(f"{why} It goes on as a hint.")
+        if kind == "question":
+            if callable(answer):
                 try:
-                    kind = route(text, live_session=live_session, **offers)
-                except Exception:  # classification degrades, never crashes
-                    log.warning(
-                        "agent loop: route_message failed; treating as a steer", exc_info=True
+                    live = (
+                        render_live_cells(controller.live_cells) if controller.live_cells else None
                     )
-            if kind == "evals" and bars is not None:
-                if (said := _guarded(bars.understand, text)) is not None:
-                    controller.reply(said)
-                    # Typed while the model read: before the question, like the rest of these.
-                    batch.extend(controller.take_lines())
-                    continue
-                if text.rstrip().endswith("?"):
-                    kind = "question"
-                else:
-                    why = bars.unread or "I found no bar and no group in that."
-                    controller.reply(f"{why} It goes on as a hint.")
-            if kind == "question":
-                if callable(answer):
-                    try:
-                        live = (
-                            render_live_cells(controller.live_cells)
-                            if controller.live_cells
-                            else None
-                        )
-                        reply = answer(
-                            text,
-                            history=experiments,
-                            baseline=baseline,
-                            data_summary=data_summary,
-                            live_session=live,
-                        )
-                    except Exception as exc:
-                        reply = f"(could not answer: {exc})"
-                else:
-                    reply = "(questions are not supported on this run)"
-                controller.reply(reply)
-            elif kind == "rule":
-                controller.add_rule(text)
-                controller.reply("standing rule added — every future brief will carry it")
-            elif kind == "steer_later":
-                controller.add_brief_note(text)
-                controller.reply("noted for the NEXT experiment's brief")
-            else:  # steer_now, or any fallback: the least-destructive route
-                controller.add_brief_note(text)
-                if live_session:
-                    controller.add_session_note(text)
-                    controller.reply(
-                        "delivering to the running session at its next cell "
-                        "(also visible when the next experiment is planned)"
+                    reply = answer(
+                        text,
+                        history=experiments,
+                        baseline=baseline,
+                        data_summary=data_summary,
+                        live_session=live,
                     )
-                else:
-                    controller.reply("folding into the next experiment's brief")
+                except Exception as exc:
+                    reply = f"(could not answer: {exc})"
+            else:
+                reply = "(questions are not supported on this run)"
+            tell(reply)
+        elif kind == "rule":
+            controller.add_rule(text)
+            tell("standing rule added — every future brief will carry it")
+        elif kind == "steer_later":
+            controller.add_brief_note(text)
+            tell("noted for the NEXT experiment's brief")
+        else:  # steer_now, or any fallback: the least-destructive route
+            controller.add_brief_note(text)
+            if live_session:
+                controller.add_session_note(text)
+                tell(
+                    "delivering to the running session at its next cell "
+                    "(also visible when the next experiment is planned)"
+                )
+            else:
+                tell("folding into the next experiment's brief")
+
+    def tell(reply: str) -> None:
+        # A model may have read for a while, and the end of the run stands on the screen then.
+        if not controller.over:
+            controller.reply(reply)
 
     return interpret
 

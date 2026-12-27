@@ -6,6 +6,7 @@ from __future__ import annotations
 import _thread
 import asyncio
 import functools
+import json
 import re
 import signal
 import threading
@@ -13,6 +14,7 @@ import time
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, NamedTuple
 
+import httpx
 import numpy as np
 import pandas as pd
 import pytest
@@ -389,6 +391,23 @@ def test_each_step_is_said_in_one_short_line_with_the_numbers_that_count() -> No
     ]
 
 
+@pytest.mark.parametrize(
+    ("kinds", "said"),
+    [
+        ("abcf", "picked 4 groups"),
+        ("af", "picked 2 groups, code added 2"),
+        ("a", "picked 1 group, code added 3"),
+        ("", "picked no group, code added 4"),
+    ],
+)
+def test_the_step_on_the_groups_counts_as_many_as_the_screen_shows(kinds: str, said: str) -> None:
+    steps = list[str]()
+    lines = [f"watch: y = {int(kind != 'f')} where {on(kind)}" for kind in kinds]
+    out = written(Model(groups="\n".join(lines) or "Sorry."), many_kinds(), say=steps.append)
+    assert said in steps
+    assert len(out.groups) == 4
+
+
 def test_a_step_keeps_its_numbers_where_the_rule_is_too_long_for_the_line() -> None:
     look, steps = table(), list[str]()
     rule = 'plan == "year" and z > -1.5 and x > -1.5 and colour in ["red", "green"] and z <= 2.5'
@@ -431,6 +450,26 @@ def test_every_call_leaves_nothing_to_chance_and_has_room_for_its_answer() -> No
 
 # ─── a model that is down, slow or talks nonsense ────────────────────────────
 
+_BAD, _NO_WAY = "HTTPStatusError", "the server's answer could not be read"
+
+
+def refused(status: int, body: str) -> httpx.HTTPStatusError:
+    """What Ollama's client raises over an answer of the server's own."""
+    asked = httpx.Request("POST", "http://127.0.0.1:1/api/chat")
+    answer = httpx.Response(status, text=body, request=asked)
+    return httpx.HTTPStatusError(f"{status} at {asked.url}", request=asked, response=answer)
+
+
+def sent_back(body: Any) -> Exception:
+    """The same as the OpenAI library has it, which hands over the error in the body."""
+
+    class Refused(Exception):  # noqa: N818
+        pass
+
+    error = Refused("Error code: 400")
+    error.body = body  # type: ignore[attr-defined]
+    return error
+
 
 @pytest.mark.parametrize("step", ["means", "look", "question", "groups"])
 def test_a_model_that_is_down_is_told_in_one_reason_and_not_asked_again(step: str) -> None:
@@ -465,6 +504,20 @@ def test_a_model_that_is_down_is_told_in_one_reason_and_not_asked_again(step: st
         ),
         (TimeoutError(), "TimeoutError"),
         (OSError("x" * 500), f"OSError: {'x' * 108}..."),
+        (
+            refused(400, '{"error": "x does not support tools"}'),
+            f"{_BAD}: x does not support tools",
+        ),
+        (refused(404, '{"error": {"message": "no model x"}}'), f"{_BAD}: no model x"),
+        (refused(401, '{"error": "wrong key sk-abcdef123456"}'), f"{_BAD}: wrong key ..."),
+        (refused(500, "<html>busy</html>"), f"{_BAD}: 500 at http://127.0.0.1:1/api/chat"),
+        (refused(500, '{"error": null}'), f"{_BAD}: 500 at http://127.0.0.1:1/api/chat"),
+        (sent_back({"message": "no tools", "type": "x"}), "Refused: no tools"),
+        (sent_back("model x is not found"), "Refused: model x is not found"),
+        (sent_back(None), "Refused: Error code: 400"),
+        (json.JSONDecodeError("Expecting value", "<html>", 0), _NO_WAY),
+        (AttributeError("'str' object has no attribute 'choices'"), _NO_WAY),
+        (IndexError("list index out of range"), _NO_WAY),
     ],
 )
 def test_an_error_is_one_short_line_with_no_key_in_it(error: Exception, told: str) -> None:
@@ -1331,6 +1384,41 @@ def test_two_labels_that_differ_in_their_capitals_alone_are_told_apart(
     assert (out.mistake, out.why) == (mistake, "it hurts")
 
 
+@pytest.mark.parametrize("worse", ["real a, said a", "real  a, said a", "neither"])
+def test_no_reply_tells_two_labels_apart_that_differ_in_a_blank_alone(worse: str) -> None:
+    """Whichever mistake it names, it could be the other one."""
+    said = f"they use it to: call them\nworse mistake: {worse}, because it hurts"
+    out = written(Model(question=said), table(" a", "a"))
+    assert out.notes is not None
+    assert (out.main, out.mistake, out.why) == ("f1_macro", "neither", "")
+    assert out.notes.use == "call them"
+
+
+@pytest.mark.parametrize("asked", ["a", " a", "'a'", '"a"'])
+def test_of_names_that_differ_in_blanks_or_quotes_the_one_asked_for_is_shown(asked: str) -> None:
+    rows = pd.DataFrame({name: [f"in {name!r}"] * 40 for name in ("a", " a", "'a'", '"a"')})
+    data = dataset_from_frames(*[rows.assign(y=["yes", "no"] * 20)] * 2, "y")
+    assert eval_builder._Table(evals.look_at(data)).column(asked) == asked
+
+
+@pytest.mark.parametrize(
+    ("labels", "said", "meant"),
+    [
+        ((" a", "a"), "a", "a"),
+        ((" a", "a"), " a", " a"),
+        ((" a", "a"), "y = a", "a"),
+        ((" a", "b"), "a", " a"),
+        (("1", "0"), "y = 1.0", "1"),
+        (('"A"', "B"), '"A"', '"A"'),
+        (('"A"', "B"), "A", '"A"'),
+        (("ok", "OK"), "ok", "ok"),
+        (("ok", "OK"), "y = OK", "OK"),
+    ],
+)
+def test_a_label_is_known_by_its_name(labels: tuple[str, str], said: str, meant: str) -> None:
+    assert eval_builder._Table(table(*labels)).label(said) == meant
+
+
 def test_a_label_with_a_line_break_stands_on_one_line_in_the_question() -> None:
     said = "they use it to: call them\nworse mistake: real left us, said stayed, because it hurts"
     out = written(model := Model(question=said), table("left\nus", "stayed"))
@@ -1909,6 +1997,11 @@ def test_the_largest_number_of_a_short_column_is_not_mixed_into_its_ends() -> No
     assert eval_builder._mostly(cells) == "a number, mostly 1000 to 1047, half at most 1024"
 
 
+def test_a_minus_zero_is_told_as_a_zero() -> None:
+    cells = pd.Series([-0.0] * 60 + [5.0] * 40)
+    assert eval_builder._mostly(cells) == "a number, mostly 0 to 5, half at most 0"
+
+
 def test_a_number_that_few_rows_have_is_told_without_its_values() -> None:
     def paid(rows: pd.DataFrame) -> pd.DataFrame:
         few = np.where(np.arange(len(rows)) < 11, 4321.0 + np.arange(len(rows)), np.nan)
@@ -2052,7 +2145,7 @@ def test_typed_words_are_read_with_the_columns_and_a_guarded_call(
 
 def test_codes_own_evals_can_be_weighed_again_too() -> None:
     code = evals.by_code(table())
-    out = EvalBuilder(Model(question="nothing to read")).decide(
+    out = EvalBuilder(Model(question="worse mistake: neither")).decide(
         code, table(), "I use it to call them"
     )
     assert (out.mistake, out.why, out.main) == ("neither", "", "f1_macro")
@@ -2060,10 +2153,61 @@ def test_codes_own_evals_can_be_weighed_again_too() -> None:
     assert out.groups == code.groups
 
 
+@pytest.mark.parametrize("use", ["", "I use it to call them"])
+@pytest.mark.parametrize("said", ["", "It depends on what you do.", ("no_such_tool", {})])
+def test_an_answer_that_names_no_mistake_changes_nothing(said: Any, use: str) -> None:
+    model = Model(question=said)
+    before = replace(evals.by_code(table()), notes=Notes("m", means=(Meaning("1", "they left"),)))
+    with pytest.raises(Stopped, match=r"^gemma4:12b gave no answer to that$"):
+        EvalBuilder(model).decide(before, table(), use)
+    assert len(model.asked("question")) == 2
+
+
 # ─── names and labels of any shape ───────────────────────────────────────────
 
 
 @functools.cache
+def spaced() -> Look:
+    """A file with a blank after each comma: every name and every word starts with one."""
+
+    def change(rows: pd.DataFrame) -> pd.DataFrame:
+        words = {name: " " + rows[name].astype(str) for name in ("y", "plan")}
+        return rows.assign(**words).rename(columns={"y": " y", "plan": " plan"})
+
+    data = dataset_from_frames(change(fx.frame(1200)), change(fx.frame(600, seed=1)), " y")
+    truth = data.train_target.astype(str)
+    wrong = np.random.default_rng(3).random(len(truth)) < np.where(
+        data.train_features[" plan"] == " year", 0.6, 0.05
+    )
+    return beside(data, np.where(wrong, truth.map({" yes": " no", " no": " yes"}), truth))
+
+
+def test_a_file_with_a_blank_after_each_comma_is_read_like_any_other() -> None:
+    model = Model(
+        look=[
+            ("look_at_column", {"column": "plan"}),
+            ("test_group", {"rule": 'plan == "year" and z > 0', "label": "yes"}),
+            ("write_evals", {}),
+        ],
+        question="they use it to: call them\nworse mistake: real yes, said no, because it costs us",
+        groups="watch: y = yes where plan is year\nwatch:  y =  no where  plan is  year",
+    )
+    out = written(model, spaced())
+    looked, tested = (m.content for m in model.asked("groups")[0].messages if m.role == "tool")
+    assert looked == (
+        "Rows with  y =  yes, the base gets 28 of 100 wrong overall.\n"
+        "plan month: 197 rows, 4 of 100 wrong\n"
+        "plan year: 146 rows, 60 of 100 wrong"
+    )
+    assert str(tested).startswith("73 training rows with  y =  yes; the base gets 58 of 100 wrong")
+    assert (out.main, out.mistake, out.why) == ("f1 of  yes", "missed", "it costs us")
+    assert {(group.label, group.by) for group in out.groups} == {
+        (" yes", "agent"),
+        (" no", "agent"),
+    }
+    assert len(model.asked("groups")) == 1
+
+
 def odd() -> Look:
     """A table with names and values that mean something in a template or a pattern, and a
     target of 1.0 and 0.0, as pandas writes a column that once had an empty cell."""

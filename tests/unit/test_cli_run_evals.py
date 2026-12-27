@@ -252,7 +252,7 @@ def test_a_slow_look_says_what_it_is_doing(
     the run waits for it, or once something else is on the screen."""
     slow = (
         "looking at 1,200 training rows to work out how every try will be judged. A big file"
-        " can take a minute."
+        " can take a few minutes."
     )
     screen = f"{_HEAD}worked out by code in 4 s from a random 100 of 1,200 training rows"
     broke = (
@@ -302,6 +302,69 @@ def test_a_slow_look_says_what_it_is_doing(
     said = [line.rstrip() for line in capsys.readouterr().out.splitlines() if line.strip()]
     assert said[: len(first)] == first
     assert (judge is None) == (ends == "badly")
+
+
+@pytest.mark.parametrize("ends", ["no", "Ctrl-C"])
+def test_a_ctrl_c_held_down_does_not_cut_the_way_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ends: str
+) -> None:
+    """What the question came to is said as the run leaves, and one more press would end that."""
+    _terminal(monkeypatch)
+    handled: list[tuple[Any, ...]] = []
+    monkeypatch.setattr(signal, "signal", lambda *args: handled.append(args))
+
+    def pressed(*args: Any, **kwargs: Any) -> str:
+        raise KeyboardInterrupt
+
+    if ends == "Ctrl-C":
+        monkeypatch.setattr(typer, "prompt", pressed)
+    result = _run(tmp_path, monkeypatch, _Roles(), *_yes_and_no(tmp_path), typed="no\n")
+
+    assert result.exit_code == (1 if ends == "no" else 130), result.output
+    assert handled[-1] == (signal.SIGINT, signal.SIG_IGN)
+
+
+@pytest.mark.parametrize("flags", [(), ("--fresh",)], ids=["as it is", "put aside"])
+def test_a_memory_that_can_keep_no_try_is_said_before_a_model_is_asked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flags: tuple[str, ...]
+) -> None:
+    mine = tmp_path / "mine.txt"
+    mine.write_text("my own notes. " * 300)
+    models = _Roles([_submits("said")])
+    files = ["--memory", "mine.txt", *_yes_and_no(tmp_path), *flags]
+    before = _everything(tmp_path)
+
+    result = _run(tmp_path, monkeypatch, models, *files)
+
+    if flags:
+        assert result.exit_code == 0, result.output
+        assert before["mine.txt"] in _everything(tmp_path).values()
+        return
+    assert result.exit_code == 2, result.output
+    assert (
+        "this run could not keep its tries in mine.txt: file is not a database. --memory FILE"
+        " keeps them in another file"
+    ) in result.output
+    assert (_everything(tmp_path), models.tools) == (before, [])
+
+
+def test_a_sign_the_output_has_no_bytes_for_ends_no_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from typer.testing import CliRunner
+
+    monkeypatch.setitem(globals(), "runner", CliRunner(charset="ascii"))
+    train, held = (
+        side.assign(y=side["y"].replace("yes", "s\u00ed"))
+        for side in (made.frame(400), made.frame(200, seed=1))
+    )
+    files = _files(tmp_path, train, held)
+
+    result = _run(tmp_path, monkeypatch, _Roles([_submits("said")]), *files)
+
+    assert result.exit_code == 0, result.output
+    assert "y = s?" in result.output
+    assert "Run summary" in result.output
 
 
 @pytest.mark.parametrize("word", ["no", "n", "stop", "quit", "exit", " No. ", None])
@@ -446,6 +509,22 @@ def test_the_screen_loses_no_letter_at_any_width(
     assert max(map(cell_len, shown.get().splitlines())) <= columns
 
 
+def test_a_name_with_a_line_break_breaks_no_line(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("COLUMNS", "200")
+    row = evals.Row("  1  ", "price\nin euros over 40", "  60 (elsewhere 20)")
+    rows = [("main", ["f1 of left\r\n us = 1"]), ("groups", ["with left\n\tus = 1", row])]
+    cli_module._show_evals("worked out by code", rows)
+    cli_module._say("Done: left\nus = 1 must not get worse.")
+    assert capsys.readouterr().out.splitlines()[3:] == [
+        "main        f1 of left us = 1",
+        "groups      with left us = 1",
+        "              1  price in euros over 40  60 (elsewhere 20)",
+        "Done: left us = 1 must not get worse.",
+    ]
+
+
 @pytest.mark.parametrize(("columns", "breaks"), [(80, True), (100, True), (130, False)])
 def test_what_to_type_is_not_broken_where_it_fits_a_line(
     monkeypatch: pytest.MonkeyPatch, columns: int, breaks: bool
@@ -453,16 +532,21 @@ def test_what_to_type_is_not_broken_where_it_fits_a_line(
     read = "I read y = 1 as: customers who left; 0 as: customers who stayed with us."
     asks, one = "Is one of them worse?", "to say 0 where y = 1 is worse"
     other = "to say 1 where the_target_column = 0 is worse"
-    rows = [("main", [f"{read} Wrong? Type: 1 means ...", f"{asks} Type: {one}   or: {other}"])]
+    add, stop = "To add one, type: y = no must not get worse", "To stop that, type: watch y = yes"
+    none, wins = "No bar, because no label is rare.", "A try that finds no y = yes at all can win."
+    rows = [
+        ("main", [f"{read} Wrong? Type: 1 means ...", f"{asks} Type: {one}   or: {other}"]),
+        ("important", [f"{none} So only the main score decides. {add}", f"{none} {wins} {stop}"]),
+    ]
     monkeypatch.setenv("COLUMNS", str(columns))
     with cli_module.console.capture() as shown:
         cli_module._show_evals("worked out by code", rows)
 
     lines = [line[12:].strip() for line in shown.get().splitlines() if line[:12] != _HEAD[:12]]
-    hints = ["Wrong? Type: 1 means ...", f"{asks} Type: {one}", f"or: {other}"]
-    assert [hint in lines for hint in hints] == [breaks] * 3
+    hints = ["Wrong? Type: 1 means ...", f"{asks} Type: {one}", f"or: {other}", add, stop]
+    assert [hint in lines for hint in hints] == [breaks] * 5
     if not breaks:
-        assert lines[-2:] == rows[0][1]
+        assert lines[-4:] == [line for _, said in rows for line in said]
 
 
 def _nth(call: int, home: Any, part: str, error: Exception) -> Callable[..., Any]:

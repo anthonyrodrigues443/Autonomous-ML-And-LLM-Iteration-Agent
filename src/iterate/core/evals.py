@@ -594,18 +594,16 @@ def _own_bars(main: str, look: Look, off: Iterable[On] = ()) -> tuple[Bar, ...]:
     )
 
 
-def _to_watch(look: Look, spots: Sequence[Spot], barred: Collection[On] = ()) -> tuple[Group, ...]:
+def _to_watch(look: Look, spots: Sequence[Spot]) -> tuple[Group, ...]:
     """The groups with the most mistakes, one of each label before a second of any: a win on
-    one label is often paid for by the other. One in ``barred`` comes before all. They stand by
-    label, the most mistakes first."""
+    one label is often paid for by the other. They stand by label, the most mistakes first."""
     spots = sorted(spots, key=lambda spot: -too_many(spot))
     seen: Counter[str] = Counter()
     turn = []
-    for own, at in sorted((_on(spot) not in barred, at) for at, spot in enumerate(spots)):
-        seen[spots[at].label] += 1
-        turn.append((own, seen[spots[at].label], at))
-    many = max(MOST_GROUPS, len(barred))
-    picked = [spots[at] for at in sorted(at for *_, at in sorted(turn)[:many])]
+    for at, spot in enumerate(spots):
+        seen[spot.label] += 1
+        turn.append((seen[spot.label], at))
+    picked = [spots[at] for at in sorted(at for _, at in sorted(turn)[:MOST_GROUPS])]
     if look.labels:
         picked.sort(key=lambda spot: look.labels.index(spot.label))
     return tuple(Group(str(spot.rule), spot.label, spot.words) for spot in picked)
@@ -664,13 +662,12 @@ def again(saved: Evals, fresh: Evals, look: Look) -> Evals:
     barred = {bar.on for bar in yours}
     watched = tuple(group for group in saved.groups if fits(group.on))
     if not saved.writer:
+        # As at that pause: code's own stand first, whatever the user added behind them.
         typed = {group.on: group for group in watched if group.by == "you"}
         now = {group.on: group for group in fresh.groups if group.on not in saved.off}
-        shown = barred | typed.keys() | now.keys()
-        each = dict.fromkeys((*map(_on, look.spots), *now, *(group.on for group in watched)))
-        spots = [spot for on in each if on in shown and (spot := look.spot(on)) is not None]
-        by_now = _to_watch(look, spots, barred | typed.keys())
-        watched = tuple((now | typed).get(group.on, group) for group in by_now)
+        added = {group.on: group for group in watched if group.on in barred} | typed
+        each = (now | added | now | typed).values()
+        watched = tuple(group for group in each if look.spot(group.on) is not None)
     elif look.labels:
         # One that was left out goes back to the others of its label, the typed ones stay last.
         typed_last = len(look.labels)
@@ -903,7 +900,7 @@ class Judge:
         new = answers_of(after.result) if after.result is not None else None
         if old is None or new is None:
             return None
-        line = self.to_stop(self.paid(old, new), new)
+        line = self.to_stop(self.paid(old, new), new, now=True)
         return line if line is not None and self.stops(line, after) else None
 
     def paid(self, old: np.ndarray, new: np.ndarray) -> list[Paid]:
@@ -914,28 +911,34 @@ class Judge:
         held, whole = self.dataset.test_features, self.dataset.train_features
         return weak_spots.who_paid(held, self._truth, list(old), list(new), watched, whole)
 
-    def to_drop(self, experiment_id: str) -> str:
-        """What to type at the next pause so that a try like this one can win."""
-        bars = [self.evals.named(v.bar, self.look.target) for v in self.broken[experiment_id]]
-        line = ", then ".join(f"drop the bar on {bar}" for bar in bars)
-        return line if _works(line, self.evals, self.look) else "drop all bars"
+    def to_drop(self, experiment_id: str, *, now: bool = False) -> str:
+        """What to type at the next pause so that a try like this one can win. ``now``: while
+        the run goes, where a group still has its number."""
+        evals, target = self.evals, self.look.target
+        bars = [verdict.bar for verdict in self.broken[experiment_id]]
+        each = [evals.named(bar, target) if now else bar.who(target) for bar in bars]
+        line = ", then ".join(f"drop the bar on {who}" for who in each)
+        return line if _works(line, evals, self.look) else "drop all bars"
 
-    def to_stop(self, paid: list[Paid], said: np.ndarray | None = None) -> str | None:
+    def to_stop(
+        self, paid: list[Paid], said: np.ndarray | None = None, *, now: bool = False
+    ) -> str | None:
         """What to type at the next pause so that a win like this one is none, for the label
         that lost most: its group where a bar there throws ``said``, the winner's answers, out,
-        else the whole label. None where a bar is on it already."""
+        else the whole label. None where a bar is on it already. ``now``: while the run goes,
+        where a group still has its number."""
         lost = [p for p in paid if p.fell]
         if not lost:
             return None
         most = max(lost, key=lambda p: p.before - p.after)
-        rule = self.evals.groups[most.number - 1].rule if most.number else ""
-        if rule and said is not None and self._broken(Bar(most.label, rule), said) is None:
-            rule = ""
-        on = (rule, most.label)
-        if any(bar.on == on for bar in self.evals.bars):
+        whole = Group("", most.label)
+        group = self.evals.groups[most.number - 1] if most.number else whole
+        if said is not None and self._broken(Bar(most.label, group.rule), said) is None:
+            group = whole
+        if any(bar.on == group.on for bar in self.evals.bars):
             return None
-        who = f"group {most.number}" if rule else f"{self.look.target} = {most.label}"
-        return _ask_for(who) if self.look.at_the_floor(on) else f"{who} must not get worse"
+        who = f"group {most.number}" if now and group.rule else group.who(self.look.target)
+        return _ask_for(who) if self.look.at_the_floor(group.on) else f"{who} must not get worse"
 
     def stops(self, line: str, winner: Experiment) -> bool:
         """Whether this line, typed now, would have kept the winner from winning."""
@@ -951,7 +954,10 @@ class Judge:
                 return self.before[-1] if self.before else "There is nothing to undo."
             named = split_name(_main_named(text, look) or "")[0] in REGISTRY
             use = look.pair is not None and _USE.fullmatch(text) is not None
-            if named or use or text.lower() == "start over":
+            worse = _mistake_named(text, evals, look) is not None
+            if worse and look.pair is None:
+                return _ONLY_TWO
+            if named or use or worse or text.lower() == "start over":
                 return _MAIN_STAYS
             now: Evals | str | None = None
             with contextlib.suppress(groups.RuleError):
@@ -970,7 +976,7 @@ class Judge:
         if now.groups[: len(old.groups)] != old.groups:
             return _NUMBERS_STAY
         if {*now.bars} == {*old.bars} and now.groups == old.groups:
-            return "That is on already."
+            return CHANGES_NOTHING
         return now
 
     def again(self, evals: Evals, tries: Sequence[Experiment]) -> tuple[Judge, list[Experiment]]:
@@ -1016,7 +1022,8 @@ class Judge:
             return ""
         after = [f"after try {n}" if n else "before the first try" for n in at]
         when = " and ".join(dict.fromkeys(after))
-        return f"You changed the bars {when}. Every try here was judged again by the new ones."
+        again = " Every try here was judged again by the new ones." if any(at) else ""
+        return f"You changed the bars {when}.{again}"
 
     def _broken(self, bar: Bar, said: np.ndarray) -> Verdict | None:
         assert self._base is not None
@@ -1069,6 +1076,7 @@ class Judge:
 # ─── The steps both loops take, none of which may cost a run ───────────────
 
 
+CHANGES_NOTHING = "That changes nothing."
 _LATER = "Type that at the pause of your next run."
 _MAIN_STAYS = f"The main score stays while a run goes, for every try was picked by it. {_LATER}"
 _NUMBERS_STAY = f"The groups keep their numbers while a run goes. {_LATER}"
@@ -1120,29 +1128,41 @@ def hold(judge: Judge | None, experiment: Experiment) -> None:
         log.info("evals: iteration %d is thrown out: it %s", experiment.iteration, why)
 
 
-def say_who_paid(
-    judge: Judge | None, before: Experiment | None, after: Experiment, *, can_type: bool = False
-) -> None:
-    """For the user, at a new best: what it clearly gives up beside the one before it, and
-    where a line can be typed, the one that takes the win back."""
+def say_who_paid(judge: Judge | None, before: Experiment | None, after: Experiment) -> None:
+    """For the user, at a new best: what it clearly gives up beside the one before it."""
     if judge is None:
         return
     try:
-        lines = judge.who_paid(before, after)
-        for line in lines:
+        for line in judge.who_paid(before, after):
             log.info("evals: %s", line)
-        if lines and can_type and (offer := judge.offer(before, after)) is not None:
-            log.info("evals: Not fine with you? Type: %s", offer)
     except Exception as exc:
         _went_on(exc, f"what iteration {after.iteration} gives up is not known")
 
 
-def say_how_to_let_in(judge: Judge | None, thrown_out: Experiment) -> None:
-    """For the user, at a try that would be the best but for a bar: the line that lets it."""
+def say_how_to_refuse(judge: Judge | None, before: Experiment | None, after: Experiment) -> None:
+    """For the user, at a new best that gives something up: the line that takes the win back."""
+    if judge is None:
+        return
+    try:
+        if judge.who_paid(before, after) and (line := judge.offer(before, after)) is not None:
+            log.info("evals: Not fine with you? Type: %s", line)
+    except Exception as exc:
+        _went_on(exc, f"how to take back the win of iteration {after.iteration} is not known")
+
+
+def say_how_to_let_in(
+    judge: Judge | None, thrown_out: Experiment, winner: Callable[[str], Experiment | None]
+) -> None:
+    """For the user, at a try that would be the best but for a bar: the line that lets it.
+    ``winner``: the try that is the best by a line, which another one can be."""
     if judge is None or thrown_out.id not in judge.broken:
         return
     try:
-        log.info("evals: To let it win, type: %s", judge.to_drop(thrown_out.id))
+        line = judge.to_drop(thrown_out.id, now=True)
+        best = winner(line)
+        if best is not None and best.id in judge.broken:
+            who = "it" if best.id == thrown_out.id else f"try {best.iteration}"
+            log.info("evals: To let %s win, type: %s", who, line)
     except Exception as exc:
         _went_on(exc, f"how to let iteration {thrown_out.iteration} win is not known")
 
@@ -1236,7 +1256,8 @@ def _means(evals: Evals, look: Look) -> list[str]:
     each = [] if evals.notes is None else [m for m in evals.notes.means if m.label in look.labels]
 
     def right(label: str, asks: str) -> str:
-        named = _label_named(f"{look.target} = {label}", look) is not None
+        # Nobody can type a label of one space.
+        named = label.strip() and _label_named(f"{look.target} = {label}", look) is not None
         return f"{asks} Type: {label} means ..." if named else ""
 
     out = [f"You said {look.target} = {m.label} means: {m.words}." for m in each if m.by == "you"]
@@ -1510,13 +1531,18 @@ _YES = {"yes", "y", "start"}
 _NO = {"no", "n", "stop", "quit", "exit"}
 # Said of the screen as often as of the run, so it starts nothing.
 _NEARLY = {"ok", "okay", "go", "good", "fine", "sure", "looks good", "looks fine", "yes please"}
+_NEARLY |= {"start"}
 _OTHER_IS_WORSE = "the other mistake is worse"
 _NEITHER = {"both are as bad", "both mistakes are as bad", "neither is worse"}
 _OR_TYPE = "   or: "
 # Where a line of the screen that is too wide is broken first: before what it says to type.
-SEAMS = (" Wrong? Type: ", _OR_TYPE)
+SEAMS = (" Wrong? Type: ", _OR_TYPE, " To add one, type: ", " To stop that, type: ")
 _USE = re.compile(r"(?:i|we)\s+use\s+(?:it|this)\s+(?:to|for)\b(?P<use>.*)", re.I)
 _MEANS = re.compile(r"\s+(?:means|stands\s+for)\b\s*|\s*=+\s*", re.I)
+# Where a second wish can begin on the same line.
+_JOINT = re.compile(
+    r"(?:\s*[,;&+]\s*|\s*\.\s+|\s+(?=(?:and|but|then|also)\s))(?:(?:and|but|then|also)\s+)*", re.I
+)
 _WATCH = re.compile(r"(?:also\s+)?(?P<only>only\s+)?watch\s+(?P<who>.+)", re.I)
 _WHERE = re.compile(r"\s+where\s+", re.I)
 _ROWS_WHERE = re.compile(r"(?:(?:the\s+)?rows\s+)?where\s+", re.I)
@@ -1556,6 +1582,14 @@ def _readings(said: str) -> Iterator[str]:
             yield text
 
 
+def nearly_yes(said: str) -> bool:
+    """Whether a line is said of many things as often as to a question, or asks back, so that it
+    is no yes."""
+    asks = said.strip().endswith("?")
+    words = _NEARLY | _YES if asks else _NEARLY
+    return any(text.lower() in words for text in _readings(said.strip(" ?")))
+
+
 def read_reply(
     said: str,
     evals: Evals,
@@ -1574,13 +1608,11 @@ def read_reply(
             return True
         if text in _NO:
             return False
-        if text in _NEARLY:
-            return "To start, type: yes"
         if text == "undo":
             return "There is nothing to undo." if before is None else before
         if text == "start over":
             return Ask("afresh") if fresh is None else fresh
-    return read_line(said, evals, look)
+    return "To start, type: yes" if nearly_yes(said) else read_line(said, evals, look)
 
 
 def read_line(
@@ -1596,8 +1628,12 @@ def read_line(
         if (use := _USE.fullmatch(typed)) is not None:
             if look.pair is None:
                 return _no_mistakes(look)
-            told = bool(use["use"].strip(" .\u2026"))
-            return Ask("use", typed) if told else f"Finish the line, such as: {_A_USE}"
+            if not use["use"].strip(" .\u2026"):
+                return f"Finish the line, such as: {_A_USE}"
+            for joint in _JOINT.finditer(typed, use.start("use")):
+                if _behind(rest := typed[joint.end() :], evals, look) is not None:
+                    return _one_at_a_time(typed[: joint.start()], rest)
+            return Ask("use", typed)
         with contextlib.suppress(groups.RuleError):
             if (answer := _change(typed, evals, look, screen or evals)) is not None:
                 return answer
@@ -1616,6 +1652,19 @@ def read_line(
 
 
 _A_USE = "I use it to decide who gets a call"
+
+
+def _behind(said: str, evals: Evals, look: Look) -> Evals | Ask | str | None:
+    """What a line comes to that stands behind another one on the same line, None where its
+    words are no line of their own."""
+    answer = read_line(said, evals, look)
+    # "score by risk" can be what the answers are used for.
+    of_a_score = isinstance(answer, str) and _main_named(said, look) is not None
+    return None if of_a_score else answer
+
+
+def _one_at_a_time(first: str, then: str) -> str:
+    return f"Type them one at a time: {first}   then: {then}"
 
 
 def unasked(look: Look, why: str = "No model can weigh that here.") -> str:
@@ -1857,7 +1906,8 @@ def _watching(whom: Sequence[On], only: bool, evals: Evals, look: Look) -> Evals
         if only:
             return _unwatched(evals, [g.on for g in evals.groups if g.label != whom[0][1]])
         held = f"{who} must not get worse"
-        ask = f" For a bar, type: {held}" if _works(held, evals, look) else ""
+        can = whom[0] not in {bar.on for bar in evals.bars} and _works(held, evals, look)
+        ask = f" For a bar, type: {held}" if can else ""
         return f"Every try is measured on {who} already.{ask}"
     new = [on for on in whom if not evals.number(on)]
     for on in new:
@@ -1917,7 +1967,10 @@ def _with_bar(on: On, floor: float | None, evals: Evals, look: Look, screen: Eva
         words = screen.groups[number - 1].words
     who = f"group {number}" if number else _who(look.target, on, words)
     if floor is not None and not label:
-        return f"That is for labels. For a number, type: {who} must not get worse"
+        held = f"For a number, type: {who} must not get worse"
+        if any(bar.on == on for bar in evals.bars):
+            held = f"A number has the other bar, and {who} has it already."
+        return f"That is for labels. {held}"
     records = look.records(on)
     if floor is None and look.at_the_floor(on):
         finds = profile.of_100(look.finds(on) or 0)
@@ -1964,11 +2017,12 @@ def _mistake_named(typed: str, evals: Evals, look: Look) -> tuple[Mistake] | str
     return None if which is None else (("missed", "false alarm")[which],)
 
 
+_ONLY_TWO = "Only with two labels does the worse mistake set the main score."
+
+
 def _no_mistakes(look: Look) -> str:
     best = "main is rmse" if look.numbers else "main is accuracy"
-    return (
-        f"Only with two labels does the worse mistake set the main score. To set it, type: {best}"
-    )
+    return f"{_ONLY_TWO} To set it, type: {best}"
 
 
 def _with_meaning(typed: str, evals: Evals, look: Look) -> Evals | str | None:
@@ -1985,11 +2039,23 @@ def _with_meaning(typed: str, evals: Evals, look: Look) -> Evals | str | None:
             continue
         if not words:
             return f"Finish the line, such as: {label} means they came back"
-        notes = evals.notes or Notes()
-        means = tuple(m for m in notes.means if m.label != label)
-        notes = replace(notes, means=(*means, Meaning(label, words, "you")))
-        return replace(evals, notes=notes, by="you")
+        for joint in _JOINT.finditer(words):
+            first = _told(evals, label, words[: joint.start()])
+            more = _behind(rest := words[joint.end() :], first, look)
+            if isinstance(more, Ask):
+                return _one_at_a_time(f"{label} means {words[: joint.start()]}", rest)
+            if more is not None:
+                return more
+        return _told(evals, label, words)
     return None
+
+
+def _told(evals: Evals, label: str, words: str) -> Evals:
+    """The evals with what the user says a label stands for."""
+    notes = evals.notes or Notes()
+    means = tuple(m for m in notes.means if m.label != label)
+    notes = replace(notes, means=(*means, Meaning(label, words, "you")))
+    return replace(evals, notes=notes, by="you")
 
 
 def _with_main(evals: Evals, main: str, why: str, look: Look) -> Evals:

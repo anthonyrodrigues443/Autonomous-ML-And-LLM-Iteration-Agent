@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -50,13 +51,18 @@ def beside(dataset: TabularDataset, says: np.ndarray) -> evals.Look:
 
 
 @functools.cache
-def leavers() -> evals.Look:
-    """Churn, beside a base that misses most who leave a long contract, and some of the others."""
-    rows, leaves = churn().train_features, churn().train_target.astype(str) == "1"
+def leavers(held: int | None = None) -> evals.Look:
+    """Churn, beside a base that misses most who leave a long contract, and some of the others.
+    ``held``: with so many rows of its holdout alone."""
+    data = churn()
+    data = dataclasses.replace(
+        data, test_features=data.test_features[:held], test_target=data.test_target[:held]
+    )
+    rows, leaves = data.train_features, data.train_target.astype(str) == "1"
     monthly = rows["Contract"] == "Month-to-month"
     secure, old = rows["OnlineSecurity"] != "No", rows["tenure"] > 10
     finds = np.select([~monthly, secure, old], [0.01, 0.3, 0.5], 0.8)
-    return beside(churn(), np.where(leaves, finds, np.where(monthly, 0.24, 0.01)))
+    return beside(data, np.where(leaves, finds, np.where(monthly, 0.24, 0.01)))
 
 
 def frame(rows: int, *, share: float = 0.3, seed: int = 0) -> pd.DataFrame:

@@ -20,6 +20,7 @@ from iterate.core.terminator import Composite, MaxIterations, Patience
 from tests.unit import evals_fixtures as fx
 from tests.unit.test_agent_loop import (
     _WHO_PAID,
+    _CarryingCoder,
     _finds,
     _judged_loop,
     _KeptTarget,
@@ -186,10 +187,10 @@ def test_a_line_that_changes_nothing_is_answered_and_not_handed_on(line: str, sa
     assert run.judge.evals == _one_bar().evals
 
 
-def test_the_same_bar_typed_twice_is_on_already() -> None:
+def test_the_same_bar_typed_twice_changes_nothing() -> None:
     run = _typed({1: [_NO, _NO]}, _LOSES_NO, _WINS)
 
-    assert run.said[1:] == ["That is on already."]
+    assert run.said[1:] == ["That changes nothing."]
 
 
 def _on_churn(*, kept: bool = True, **given: Any) -> _TypedBars:
@@ -335,6 +336,9 @@ def test_a_line_typed_during_the_last_try_still_counts(line: str, ran: int) -> N
     assert run.result.stopped_because == "patience"
     late = "the run is over, so this came too late: prefer smaller models"
     assert (late in run.said) == (ran == 3)
+    # What a full screen leaves behind is said by the run's last line only.
+    assert (late in run.controller.last_words) == (ran == 3)
+    assert bool(run.controller.last_words) == (ran == 3)
     # Where the run goes on, the other line reaches the next brief.
     assert run.supervisor.seen_guidance[3:] == (["prefer smaller models", None] if ran > 3 else [])
 
@@ -357,11 +361,82 @@ def test_the_most_tries_hold_whatever_is_typed() -> None:
     assert run.best is None
     assert run.said == [
         f"Done: {_NO}. Every try was judged again. Try 1 is thrown out, and the base is the best "
-        "again. That was the last try. (undo takes it back)"
+        "again. That was the last try."
     ]
     assert run.judge.said_of_changes == (
         "You changed the bars after try 2. Every try here was judged again by the new ones."
     )
+
+
+# ─── what is typed as the run ends ───────────────────────────────────────────
+
+
+def _late(line: str) -> str:
+    return f"the run is over, so this came too late: {line}"
+
+
+def test_a_bar_typed_just_before_ctrl_c_counts() -> None:
+    said: list[str] = []
+    controller = RunController(reply=said.append)
+
+    class _CutOff:
+        def run(self, **given: Any) -> CodingResult:
+            controller.submit_line("prefer smaller models")
+            controller.submit_line(_NO)
+            said.clear()
+            raise KeyboardInterrupt
+
+    judge, sessions = _one_bar(), iter([_CarryingCoder(_finds(*_LOSES_NO)), _CutOff()])
+    given = {"supervisor": _RoutingSupervisor, "controller": controller}
+    result, *_ = _judged_loop(judge, _LOSES_NO, _WINS, make_coder=lambda: next(sessions), **given)
+
+    assert result.stopped_because == "interrupted"
+    assert said == [
+        f"Done: {_NO}. Every try was judged again. Try 1 is thrown out, and the base is the best "
+        "again. That was the last try.",
+        _late("prefer smaller models"),
+    ]
+    assert result.best is None
+    assert evals.Bar("no", by="you") in judge.evals.bars
+
+
+def test_ctrl_c_while_the_tries_are_judged_again_waits_for_all_of_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Else the table, the files and the memory could name different tries as the best."""
+    said: list[str] = []
+    controller = RunController(reply=said.append)
+
+    def press() -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(evals, "write_again", lambda *_: controller.after_the_move(press))
+    judge, typist = _one_bar(), partial(_Typist, types={1: [_NO]}, controller=controller, free=())
+    result, *_ = _judged_loop(judge, _LOSES_NO, _WINS, supervisor=typist, controller=controller)
+
+    assert result.stopped_because == "interrupted"
+    assert len(result.history) == 1
+    assert said[-1].startswith(f"Done: {_NO}. Every try was judged again. Try 1 is thrown out")
+    assert result.best is None
+    assert controller.last_words == []
+
+
+@pytest.mark.parametrize("ends_before_a_try", [False, True], ids=["after a try", "before a try"])
+def test_a_run_without_evals_names_what_it_no_longer_read(ends_before_a_try: bool) -> None:
+    said: list[str] = []
+    controller = RunController(reply=said.append)
+    given: dict[str, Any] = {}
+    if ends_before_a_try:
+        controller.submit_line("prefer smaller models")
+        given["tuning_check"] = lambda: "the tuning budget is spent"
+    types = {1: ["prefer smaller models"]}
+    typist = partial(_Typist, types=types, controller=controller, free=())
+
+    result, *_ = _judged_loop(None, _WINS, supervisor=typist, controller=controller, **given)
+
+    assert len(result.history) == (0 if ends_before_a_try else 1)
+    assert said[-1] == _late("prefer smaller models")
+    assert controller.over
 
 
 # ─── free words wait for a yes ───────────────────────────────────────────────
@@ -452,6 +527,38 @@ def test_another_change_closes_the_question() -> None:
 
     assert run.supervisor.routed == [_FREE, "yes"]
     assert run.judge.evals.bars == ()
+    assert run.said[1].endswith(f" The change before it was not done: {_NO}. (undo takes it back)")
+
+
+def test_other_free_words_close_the_question_too() -> None:
+    more = "forget about all of those limits"
+
+    def read(typed: str, now: evals.Evals, look: evals.Look) -> Reading:
+        return _reads("drop all bars" if typed == more else _NO)(typed, now, look)
+
+    given = {"free": [_FREE, more], "read_words": read}
+    run = _typed({1: [_FREE, _FREE, more, "yes"], 2: ["yes"]}, _LOSES_NO, _MISSES, _WINS, **given)
+
+    # The same change asked twice takes nothing's place.
+    assert run.said[:2] == [_ASKED, _ASKED]
+    assert run.said[2].endswith(f" The change before it was not done: {_NO}. yes or no:")
+    assert run.judge.evals.bars == ()
+
+
+@pytest.mark.parametrize("nearly", ["ok", "Yes please!", "start", "yes?", "y ?"])
+def test_a_word_that_is_nearly_a_yes_is_told_which_one_counts(nearly: str) -> None:
+    given = {"free": [_FREE], "read_words": _reads()}
+    run = _typed({1: [_FREE], 2: [nearly, "yes"]}, _LOSES_NO, _MISSES, _WINS, **given)
+
+    assert run.said[:2] == [_ASKED, "To do it, type: yes"]
+    assert run.said[2].startswith("Done. Every try was judged again.")
+    assert run.supervisor.routed == [_FREE]
+
+
+def test_such_a_word_with_no_question_open_goes_its_way() -> None:
+    run = _typed({1: ["ok"]}, _LOSES_NO, _MISSES)
+
+    assert run.supervisor.routed == ["ok"]
 
 
 def test_without_a_yes_the_change_is_named_and_not_done() -> None:
@@ -565,9 +672,9 @@ def test_a_bar_that_cannot_be_judged_changes_nothing(monkeypatch: pytest.MonkeyP
 # ─── the line to type, said while it can be typed ────────────────────────────
 
 
-def _said(caplog: pytest.LogCaptureFixture, **given: Any) -> list[str]:
+def _said(caplog: pytest.LogCaptureFixture, *tries: tuple[int, int], **given: Any) -> list[str]:
     with caplog.at_level(logging.INFO, logger="iterate.core.evals"):
-        _judged_loop(_one_bar(), *_WHO_PAID, **given)
+        _judged_loop(_one_bar(), *(tries or _WHO_PAID), **given)
     said = [record.getMessage() for record in caplog.records if record.name.endswith("evals")]
     return [line for line in said if "ype: " in line]
 
@@ -598,3 +705,22 @@ def test_nobody_is_told_to_type_where_nobody_can(caplog: pytest.LogCaptureFixtur
 
     assert _said(caplog) == []
     assert _said(caplog, controller=closed) == []
+
+
+@pytest.mark.parametrize("last", [_LOSES_NO, (45, 0)], ids=["a new best", "a thrown out try"])
+def test_nothing_to_type_is_named_after_the_last_try(
+    last: tuple[int, int], caplog: pytest.LogCaptureFixture
+) -> None:
+    assert _said(caplog, last, controller=RunController()) == []
+    assert len(_said(caplog, last, _MISSES, controller=RunController())) == 1
+
+
+def test_a_line_that_would_let_another_try_win_names_that_one(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.INFO, logger="iterate.core.evals"):
+        run = _typed({1: [_NO], 3: ["drop the bar on y = no"]}, _LOSES_NO, (75, 95), *[_WINS] * 2)
+
+    said = [record.getMessage() for record in caplog.records]
+    assert "evals: To let try 1 win, type: drop the bar on y = no" in said
+    assert run.best == 1

@@ -47,7 +47,9 @@ pytestmark = pytest.mark.unit
 _METRIC = "f1 of yes"
 _BAR = "group 2 must not get worse"
 _FIND = "find at least 70% of y = yes"
-_FEWER = "finds clearly fewer with y = no where plan is year than the base"
+# A group has its number only in the run that shows it.
+_GROUP = "y = no where plan is year"
+_FEWER = f"finds clearly fewer with {_GROUP} than the base"
 _FEWER_NO = "finds clearly fewer with y = no than the base"
 _WHY = "It is kept because it finds at least 70 of 100 with y = yes, which the base does not."
 _THROWN_OUT = "thrown-out.ipynb"
@@ -319,7 +321,7 @@ def _rows(text: str, *names: str) -> list[tuple[str, ...]]:
             2,
             1,
             f"Try 1 scored higher ({{bold:.4f}}) and broke a bar: it {_FEWER}.",
-            "drop the bar on group 2",
+            f"drop the bar on {_GROUP}",
         ),
         (
             ["shy", "bold", "fewer"],
@@ -328,7 +330,7 @@ def _rows(text: str, *names: str) -> list[tuple[str, ...]]:
             2,
             "no try was kept. 2 tries beat the base on f1 of yes and broke a bar. The highest,"
             f" try 2 ({{bold:.4f}}), {_FEWER}.",
-            "drop the bar on group 2",
+            f"drop the bar on {_GROUP}",
         ),
         (
             ["bold"],
@@ -337,7 +339,7 @@ def _rows(text: str, *names: str) -> list[tuple[str, ...]]:
             1,
             "no try was kept. Try 1 beat the base on f1 of yes ({bold:.4f}) and broke 2 bars: it"
             f" {_FEWER} and {_FEWER_NO}.",
-            "drop the bar on group 2, then drop the bar on y = no",
+            f"drop the bar on {_GROUP}, then drop the bar on y = no",
         ),
         (
             ["bold"],
@@ -346,7 +348,7 @@ def _rows(text: str, *names: str) -> list[tuple[str, ...]]:
             1,
             "no try was kept. Try 1 beat the base on f1 of yes ({bold:.4f}) and broke 3 bars: it"
             f" finds under 95 of 100 with y = yes and {_FEWER} and {_FEWER_NO}.",
-            "drop the bar on y = yes, then drop the bar on group 2, then drop the bar on y = no",
+            f"drop the bar on y = yes, then drop the bar on {_GROUP}, then drop the bar on y = no",
         ),
         (
             ["shy", "reach"],
@@ -364,7 +366,7 @@ def _rows(text: str, *names: str) -> list[tuple[str, ...]]:
             1,
             "no try was kept. Try 1 finds at least 70 of 100 with y = yes, and broke another bar:"
             f" it {_FEWER}.",
-            "drop the bar on group 2",
+            f"drop the bar on {_GROUP}",
         ),
         # Both are under the base. With its bar gone the first still finds 70 of 100.
         (
@@ -373,7 +375,7 @@ def _rows(text: str, *names: str) -> list[tuple[str, ...]]:
             2,
             1,
             f"Try 1 scored higher ({{costly:.4f}}) and broke a bar: it {_FEWER}.",
-            "drop the bar on group 2",
+            f"drop the bar on {_GROUP}",
         ),
     ],
     ids=[
@@ -430,7 +432,7 @@ def test_a_run_that_saves_no_notebook_names_none(tmp_path: Path) -> None:
 
     assert ran.last == [
         f"no try was kept. Try 1 beat the base on f1 of yes ({_f1('bold'):.4f}) and broke a bar:"
-        f" it {_FEWER}. To let it win, at your next run type: drop the bar on group 2"
+        f" it {_FEWER}. To let it win, at your next run type: drop the bar on {_GROUP}"
     ]
     assert not [name for name in ran.files if name.endswith(".ipynb")]
 
@@ -563,7 +565,7 @@ def test_a_narrow_screen_breaks_neither_the_path_nor_the_words_to_type(
 
     assert said[-1].endswith(
         f" and broke a bar: it {_FEWER}. Its notebook: {notebook}. To let it win, at your next"
-        " run type: drop the bar on group 2"
+        f" run type: drop the bar on {_GROUP}"
     )
 
 
@@ -733,8 +735,8 @@ def test_your_number_beside_two_broken_bars(monkeypatch: pytest.MonkeyPatch) -> 
 
     assert _ends_on(monkeypatch, judge, _tried(judge, "low")) == [
         "no try was kept. Try 1 finds at least 70 of 100 with y = yes, and broke 2 other bars: it"
-        f" {_FEWER} and {_FEWER_NO}. To let it win, at your next run type: drop the bar on group"
-        " 2, then drop the bar on y = no"
+        f" {_FEWER} and {_FEWER_NO}. To let it win, at your next run type: drop the bar on"
+        f" {_GROUP}, then drop the bar on y = no"
     ]
 
 
@@ -861,7 +863,7 @@ def test_the_line_that_stops_a_win_stops_it(tmp_path: Path) -> None:
     lines = ran.output.splitlines()
     better = f"Better: {yes.right[1] - yes.right[0]} more of the {yes.records} with y = yes."
     worse = f"Worse: {lost} fewer of the {no.records} with y = no. All of them are in group 2."
-    stop = f"Not fine with you? At your next run, type: {_BAR}"
+    stop = f"Not fine with you? At your next run, type: {_GROUP} must not get worse"
     at = lines.index(better)
     assert lines[at + 1 : at + 3] == [worse, stop]
 
@@ -880,7 +882,7 @@ _YES = weak_spots.Paid("yes", 182, 124, 104, -4.0)
 @pytest.mark.parametrize(
     ("typed", "paid", "line"),
     [
-        ([], [dataclasses.replace(_NO, number=2)], "group 2 must not get worse"),
+        ([], [dataclasses.replace(_NO, number=2)], f"{_GROUP} must not get worse"),
         ([], [_NO], "y = no must not get worse"),
         (
             ["drop all bars"],
@@ -909,6 +911,17 @@ def test_the_line_that_stops_a_win_names_what_paid(
         assert len(settled.bars) == len(judge.evals.bars) + 1
 
 
+def test_a_group_has_its_number_while_the_run_goes() -> None:
+    """The next run can show other groups, or these in another order."""
+    judge = _judge(_BAR)
+    bold, paid = _tried(judge, "bold"), [dataclasses.replace(_YES, number=1)]
+
+    assert judge.to_drop(bold.id, now=True) == "drop the bar on group 2"
+    assert judge.to_drop(bold.id) == f"drop the bar on {_GROUP}"
+    assert judge.to_stop(paid, now=True) == "group 1 must not get worse"
+    assert judge.to_stop(paid) == "y = yes where plan is year must not get worse"
+
+
 def test_a_group_the_base_finds_nobody_in_asks_for_a_number() -> None:
     """A bar that holds a try to the base there could never break, so one is refused."""
     judge = _judge()
@@ -917,7 +930,7 @@ def test_a_group_the_base_finds_nobody_in_asks_for_a_number() -> None:
 
     line = judge.to_stop([dataclasses.replace(_YES, number=1)])
 
-    assert line == "find at least 1 in 10 of group 1"
+    assert line == "find at least 1 in 10 of y = yes where plan is year"
     settled = evals.read_reply(line, judge.evals, judge.look)
     assert isinstance(settled, evals.Evals)
     assert [bar.floor for bar in settled.bars] == [None, 0.1]
@@ -978,7 +991,10 @@ def test_a_bar_typed_after_a_try_moves_the_winner_and_its_files(tmp_path: Path) 
 def test_a_bar_typed_during_the_last_try_leaves_no_winner(tmp_path: Path) -> None:
     ran = _play(tmp_path / "run", "bold", person=_Person("yes", asks=_BAR))
 
-    assert "That was the last try. (undo takes it back)" in " ".join(ran.output.split())
+    said = " ".join(ran.output.split())
+    assert "and the base is the best again. That was the last try." in said
+    # Nothing reads an undo any more.
+    assert "undo takes it back" not in said
     assert ran.last[0].startswith("no try was kept. Try 1 beat the base on f1 of yes")
     _holds_the_winner(ran, None, "")
     assert _CHANGED in ran.output.splitlines()
@@ -1032,7 +1048,7 @@ def test_every_end_of_a_run_says_the_same(
         *_won(2, "better"),
         f"Try 1 scored higher ({_f1('bold'):.4f}) and broke a bar: it {_FEWER}. Its notebook:"
         f" {ran.folder / _THROWN_OUT}. To let it win, at your next run type: drop the bar on"
-        " group 2",
+        f" {_GROUP}",
         *["stopped before best.json was written; the winner is in best.ipynb"][:by_hand],
     ]
 

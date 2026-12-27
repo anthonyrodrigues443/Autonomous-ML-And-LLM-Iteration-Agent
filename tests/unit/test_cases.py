@@ -383,7 +383,8 @@ def test_the_end_of_a_churn_run_reads_as_planned() -> None:
         "",
         "Better: 80 more of the 374 with Churn = 1.",
         "Worse: 131 fewer of the 1,035 with Churn = 0. 114 of them are in group 4.",
-        "Not fine with you? At your next run, type: group 4 must not get worse",
+        "Not fine with you? At your next run, type: Churn = 0 where Contract is Month-to-month must"
+        " not get worse",
     ]
 
 
@@ -644,6 +645,10 @@ def test_nothing_got_worse_is_said_only_where_it_is_true(moves: list[_Move], sta
     assert (_NOT_WORSE in " ".join(found.changed)) is stands
 
 
+# A group has its number only in the run that shows it.
+_HELD = "where plan is year must not get worse"
+
+
 @pytest.mark.parametrize(
     ("moves", "words"),
     [
@@ -652,7 +657,7 @@ def test_nothing_got_worse_is_said_only_where_it_is_true(moves: list[_Move], sta
             [
                 "Better: 18 more of the 182 with y = yes.",
                 "Worse: 12 fewer of the 63 in group 1.",
-                "Not fine with you? At your next run, type: group 1 must not get worse",
+                f"Not fine with you? At your next run, type: y = yes {_HELD}",
             ],
             id="under a label that rose",
         ),
@@ -660,7 +665,7 @@ def test_nothing_got_worse_is_said_only_where_it_is_true(moves: list[_Move], sta
             [("yes", 13, 0, "month"), ("yes", 0, 12, "year")],
             [
                 "Worse: 12 fewer of the 63 in group 1.",
-                "Not fine with you? At your next run, type: group 1 must not get worse",
+                f"Not fine with you? At your next run, type: y = yes {_HELD}",
             ],
             id="under a label that stayed",
         ),
@@ -714,7 +719,7 @@ def test_a_group_with_under_30_rows_is_not_called_worse() -> None:
 @pytest.mark.parametrize(
     ("moves", "line"),
     [
-        pytest.param([("no", 0, 30, "year")], "group 2 must not get worse", id="in one group"),
+        pytest.param([("no", 0, 30, "year")], f"y = no {_HELD}", id="in one group"),
         pytest.param([("no", 0, 60, None)], "y = no must not get worse", id="all over a label"),
         pytest.param(
             [("no", 28, 40, "year"), ("no", 0, 10, "month")],
@@ -748,7 +753,7 @@ def test_the_offered_line_throws_this_win_out_at_the_next_run(
 def test_no_line_is_offered_that_would_not_stop_the_win(
     line: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(Judge, "to_stop", lambda *_: line)
+    monkeypatch.setattr(Judge, "to_stop", lambda *_, **__: line)
     start = _base()
 
     found = _won(start, _after(start, [("yes", 40, 0, None)]), _EVALS, _seen())
@@ -759,7 +764,7 @@ def test_no_line_is_offered_that_would_not_stop_the_win(
 def test_the_words_to_type_stay_in_one_piece() -> None:
     start = _base()
     found = _won(start, _after(start, [("no", 0, 30, "year")]), _EVALS, _seen())
-    offer = "Not fine with you? At your next run, type: group 2 must not get worse"
+    offer = f"Not fine with you? At your next run, type: y = no {_HELD}"
     assert found.changed[-1] == offer
 
     assert _printed(cases.render(found, 40), 40)[-1] == offer

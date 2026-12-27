@@ -218,6 +218,17 @@ def test_a_slip_is_refused_or_read_as_meant(text: str) -> None:
         # In a list a comma parts two values.
         ([1, 200, 1200], "size in [1,200]", [1, 200]),
         ([950, 1200, 15000], 'size in ["15,000", 950]', [950, 15000]),
+        # Short for a big number, which a column of numbers never holds itself.
+        ([950, 1200, 15000], "size over 5k", [15000]),
+        ([950, 1200, 15000], "size over $1.1 K", [1200, 15000]),
+        ([950, 1200, 15000], "size at least 15 thousand", [15000]),
+        ([2e5, 3e6, 4e7], "size under 3 lakh", [2e5]),
+        ([2e5, 3e6, 4e7], "size over 3 million", [4e7]),
+        ([2e5, 3e6, 4e7], "size at least 4 Crore", [4e7]),
+        ([2e5, 3e6, 4e9], "size at least 4bn", [4e9]),
+        ([0.5, 12.0, 90.0], "size over 24 hours", [90.0]),
+        # Here the letter is one of the column's own, on every row of it.
+        (["2k", "16k", "8k"], "size over 5k", ["16k", "8k"]),
     ],
 )
 def test_numbers_with_units_and_commas_are_numbers(
@@ -225,6 +236,37 @@ def test_numbers_with_units_and_commas_are_numbers(
 ) -> None:
     frame = pd.DataFrame({"size": cells})
     assert frame["size"][read(text, frame).mask(frame)].tolist() == held
+
+
+@pytest.mark.parametrize(
+    ("typed", "both"),
+    [("5m", "5 or 5,000,000"), ("1.5 L", "1.5 or 150,000"), ("$2b", "2 or 2,000,000,000")],
+)
+def test_a_letter_that_can_be_a_unit_or_a_big_number_is_asked_about(typed: str, both: str) -> None:
+    frame = pd.DataFrame({"size": [950, 1200, 15000]})
+    with pytest.raises(RuleError) as refused:
+        read(f"size over {typed}", frame)
+    assert str(refused.value) == f"{typed!r} can be {both}; write the number in full"
+
+
+def test_a_length_in_thousands_is_one() -> None:
+    frame = pd.DataFrame({"note": ["a" * 900, "a" * 1100]})
+    assert read("length(note) over 1k", frame).mask(frame).tolist() == [False, True]
+
+
+@pytest.mark.parametrize("text", ["length (cm) over 60", "x over 1 and length (cm) at most 70"])
+def test_a_column_can_be_called_like_a_length(text: str) -> None:
+    frame = pd.DataFrame({"x": [1, 2, 3], "length (cm)": [50, 70, 80]})
+    over = "over 60" in text
+    assert read(text, frame).mask(frame).tolist() == (
+        [False, True, True] if over else [False, True, False]
+    )
+
+
+def test_the_length_of_a_column_is_still_its_length() -> None:
+    frame = pd.DataFrame({"note": ["ab", "abcd"], "length": [9, 1]})
+    assert read("length(note) > 3", frame).mask(frame).tolist() == [False, True]
+    assert read("length > 3", frame).mask(frame).tolist() == [True, False]
 
 
 @pytest.mark.parametrize(
@@ -431,6 +473,14 @@ def test_a_number_shown_short_is_the_one_the_column_holds() -> None:
     assert not read(saved, rounded, saved=True).mask(rounded).any()
     # A number the column does not hold is not the one beside it.
     assert not read("share is 0.33333", frame).mask(frame).any()
+
+
+def test_a_zero_has_no_minus_and_counts_once() -> None:
+    """A rounded column holds minus zeros beside the others."""
+    change = pd.Series([-0.0, 0.0, -0.0, 0.0, 1.0, 1.0, 1.0])
+    assert [str(value) for value in groups.by_count(change)] == ["0.0", "1.0"]
+    rule = groups.listed("change", [-0.0])
+    assert (str(rule), groups.in_words(rule)) == ("change == 0", "change is 0")
 
 
 @pytest.mark.parametrize("letters", [10, 60])
@@ -662,6 +712,27 @@ def test_a_line_break_in_a_name_or_a_value_can_be_typed_as_a_blank() -> None:
     ):
         assert read(text, table) == wanted
     assert read("plan > 1", table) == Rule(((Test("plan", ">", (1.0,)),),))
+
+
+@pytest.mark.parametrize(
+    ("names", "typed", "meant"),
+    [
+        ((" lead", "lead"), "lead over 5", "lead"),
+        (("lead", " lead"), " lead over 5", "lead"),
+        (("lead", " lead"), "` lead` over 5", " lead"),
+        ((" lead", "Lead"), "lead over 5", " lead"),
+        ((" lead", "Lead"), "Lead over 5", "Lead"),
+        ((" lead",), "LEAD over 5", " lead"),
+        (("lead", "lead\ntime"), "lead time over 5", "lead\ntime"),
+        (("lead", "Lead"), "lead over 5", "lead"),
+        (("Lead", "lead"), "lead over 5", "lead"),
+    ],
+)
+def test_of_two_columns_that_differ_in_a_blank_or_capitals_the_one_typed_is_meant(
+    names: tuple[str, ...], typed: str, meant: str
+) -> None:
+    table = pd.DataFrame({name: [1.0, 9.0] for name in names})
+    assert read(typed, table) == Rule(((Test(meant, ">", (5.0,)),),))
 
 
 def test_any_text_is_a_rule_or_a_refusal() -> None:

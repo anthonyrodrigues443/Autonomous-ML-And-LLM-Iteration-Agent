@@ -66,6 +66,9 @@ class _Agent:
         self.jobs: list[tuple[Any, ...]] = []
         # What it runs in its own Python before it writes its evals.
         self.cell = ""
+        # The calls of each job that got an answer, and how many more got none.
+        self.steps: tuple[str, ...] = ("looked at Contract", "picked 4 groups")
+        self.lost = 0
         price = operating.HarnessPrice.priced(0.1, 0.4, source="x", read_on="2026-12-27")
         harness = operating.Harness("openai", "openai", "gpt-6-luna", price)
         self.tally = operating.OperatingTally(harness)
@@ -83,10 +86,11 @@ class _Hired:
 
     def _job(self, *job: Any) -> Any:
         self._agent.jobs.append(job)
-        for line in ("looked at Contract", "picked 4 groups"):
+        for line in self._agent.steps:
             self._client.chat([], tools=[_LOOKS_AT])
             self.calls, self.seconds = self.calls + 1, self.seconds + 4.5
             self._say(line)
+        self.calls += self._agent.lost
         play = self._agent.plays.pop(0)
         if isinstance(play, BaseException):
             raise play
@@ -236,21 +240,48 @@ def test_ctrl_c_while_it_works_starts_nothing_and_says_what_it_cost(
 
 
 @pytest.mark.parametrize(
-    ("typed", "line"),
+    ("typed", "lost", "line"),
     [
-        ((), "no run started. The Eval Builder made 2 calls, $0.002"),
-        ((_USE,), "no run started. The Eval Builder made 4 calls, $0.004"),
+        ((), 0, "no run started. The Eval Builder made 2 calls, $0.002"),
+        ((_USE,), 0, "no run started. The Eval Builder made 4 calls, $0.004"),
+        # A provider can charge for a call that was cut off, and does not say how much.
+        (
+            (),
+            1,
+            "no run started. The Eval Builder made 3 calls, 1 of them with no answer,"
+            " at least $0.002",
+        ),
+        (
+            (_USE,),
+            1,
+            "no run started. The Eval Builder made 6 calls, 2 of them with no answer,"
+            " at least $0.004",
+        ),
     ],
 )
 def test_a_no_says_what_its_calls_came_to(
     hire: Callable[..., _Agent],
     capsys: pytest.CaptureFixture[str],
     typed: tuple[str, ...],
+    lost: int,
     line: str,
 ) -> None:
     agent = hire(_writes, _visits)
+    agent.lost = lost
     assert _pause(leavers(), *typed, "no", builder=agent.builder).exit_code == 1
     agent.builder.no_run()
+    assert " ".join(capsys.readouterr().out.split()) == line
+
+
+def test_a_call_that_was_cut_off_is_counted_too(
+    hire: Callable[..., _Agent], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Ctrl-C while its first answer is on the way. A provider may charge for that call."""
+    agent = hire(KeyboardInterrupt())
+    agent.steps, agent.lost = (), 1
+    assert _pause(leavers(), "yes", builder=agent.builder).exit_code == 130
+    agent.builder.no_run()
+    line = "no run started. The Eval Builder made 1 call, with no answer"
     assert capsys.readouterr().out == f"{line}\n"
 
 
@@ -473,11 +504,15 @@ def test_the_next_run_brings_them_back_without_asking(
     kept = _run(db, leavers(), _USE, "drop group 1", builder=first.builder)
 
     agent = hire(_writes)
-    paused = _pause(leavers(), "start over", "undo", "yes", db=db, builder=agent.builder)
-    back = r"by the Eval Builder \(gpt-6-luna\) with your changes, as in your run of \w+ \d+"
+    typed = ("start over", "undo", "drop group 1", "undo", "yes")
+    paused = _pause(leavers(), *typed, db=db, builder=agent.builder)
+    mine, run_of = " with your changes", r", as in your run of \w+ \d+"
+    back = rf"by the Eval Builder \(gpt-6-luna\){mine}{run_of}"
     heads = _heads(paused.output)
-    assert [bool(re.fullmatch(back, head)) for head in heads] == [True, False, True]
+    assert [bool(re.fullmatch(back, head)) for head in heads] == [True, False, True, False, True]
     assert heads[1] == _BY
+    # A change of today is no change of that run's.
+    assert re.fullmatch(rf"by the Eval Builder \(gpt-6-luna\){run_of},{mine}", heads[3])
     assert agent.jobs == [("write", None)]
     assert paused.judge is not None
     assert paused.judge.evals == kept.evals
@@ -494,6 +529,18 @@ def test_a_run_with_nothing_typed_comes_back_as_its_own(
     assert paused.judge.evals == kept.evals
 
 
+def test_evals_of_its_own_stay_its_own_beside_a_smaller_holdout(
+    hire: Callable[..., _Agent], db: Path
+) -> None:
+    """Some of its groups have too few rows there to be scored."""
+    kept = _run(db, leavers(), builder=hire(_writes).builder)
+    paused = _pause(leavers(held=300), "yes", db=db, builder=hire().builder)
+    assert paused.judge is not None
+    assert 0 < len(paused.judge.evals.groups) < len(kept.evals.groups)
+    (head,) = _heads(paused.output)
+    assert re.fullmatch(r"by the Eval Builder \(gpt-6-luna\), as in your run of \w+ \d+", head)
+
+
 def test_what_was_typed_on_code_s_evals_is_laid_over_its_own(
     hire: Callable[..., _Agent], db: Path
 ) -> None:
@@ -502,11 +549,12 @@ def test_what_was_typed_on_code_s_evals_is_laid_over_its_own(
     _run(db, leavers(), *typed)
 
     agent = hire(_writes)
-    paused = _pause(leavers(), "start over", "undo", "yes", db=db, builder=agent.builder)
+    typed = ("start over", "undo", "drop group 1", "undo", "yes")
+    paused = _pause(leavers(), *typed, db=db, builder=agent.builder)
     mine = re.escape(_BY) + r", with your changes of \w+ \d+"
     heads = _heads(paused.output)
     assert re.fullmatch(mine, heads[0])
-    assert heads == [heads[0], _BY, heads[0]]
+    assert heads == [heads[0], _BY, heads[0], f"{_BY}, with your changes", heads[0]]
     ((job, told),) = agent.jobs
     assert job == "write"
     assert told.means == (evals.Meaning("1", "left this month", "you"),)
@@ -520,8 +568,9 @@ def test_what_was_typed_on_code_s_evals_is_laid_over_its_own(
 def test_a_yes_typed_before_its_answer_starts_nothing(
     hire: Callable[..., _Agent], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """What was typed ahead is dropped before the first question and after each of its jobs,
-    never between two other questions: pasted lines come in one after the other."""
+    """What was typed ahead is dropped before the first question, after each of its jobs and
+    after a line that changed nothing, never behind a change that code made: pasted lines come
+    in one after the other."""
     dropped: list[int] = []
     asked: list[str] = []
     prompt = typer.prompt
@@ -535,27 +584,42 @@ def test_a_yes_typed_before_its_answer_starts_nothing(
     monkeypatch.setattr(cli_module, "_forget_typed_ahead", lambda: dropped.append(len(asked)))
     agent = hire(_writes, _visits, Reading(said="No."), _alarms)
     typed = (_USE, "drop group 1", "is that so?", "undo", "1 means left", "watch tenure over 60")
-    _pause(leavers(), *typed, "yes", builder=agent.builder)
-    assert len(asked) == 7
-    assert dropped == [0, 1, 3, 5]
+    _pause(leavers(), *typed, "group 9 must not get worse", "yes", builder=agent.builder)
+    assert len(asked) == 8
+    assert [*dict.fromkeys(dropped)] == [0, 1, 3, 5, 7]
 
 
-def test_the_keys_pressed_too_early_are_gone(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_lines_typed_too_early_are_gone_and_named(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     pty = pytest.importorskip("pty")
     ours, theirs = pty.openpty()
     with os.fdopen(ours, "wb", 0) as keys, os.fdopen(theirs) as stdin:
         monkeypatch.setattr(sys, "stdin", stdin)
-        keys.write(b"yes\n")
+        keys.write(b"group 1 must not get worse\n\n\x1b[A yes\nhalf a li")
         assert select.select([stdin], [], [], 5)[0]
         cli_module._forget_typed_ahead()
         assert not select.select([stdin], [], [], 0)[0]
+        keys.write(b"ne\n")
+        assert stdin.readline() == "ne\n"
+    assert capsys.readouterr().out.splitlines() == [
+        "Typed too early, so it does not count: group 1 must not get worse",
+        "Typed too early, so it does not count: [A yes",
+    ]
 
 
 def test_where_nothing_can_be_dropped_nothing_happens(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Windows has no termios, and a pipe is no terminal."""
+    """Windows has no termios, and what waits in a pipe was not typed."""
     monkeypatch.setattr(sys, "stdin", io.StringIO("yes\n"))
     cli_module._forget_typed_ahead()
     assert sys.stdin.read() == "yes\n"
+
+    out, into = os.pipe()
+    with os.fdopen(into, "wb", 0) as pipe, os.fdopen(out) as stdin:
+        pipe.write(b"yes\n")
+        monkeypatch.setattr(sys, "stdin", stdin)
+        cli_module._forget_typed_ahead()
+        assert stdin.readline() == "yes\n"
 
 
 # ─── whole runs ──────────────────────────────────────────────────────────────

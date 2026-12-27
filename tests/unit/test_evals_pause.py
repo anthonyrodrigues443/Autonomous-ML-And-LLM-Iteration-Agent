@@ -7,6 +7,7 @@ from __future__ import annotations
 import functools
 import itertools
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -718,14 +719,21 @@ def test_no_line_is_offered_on_two_labels_that_differ_in_a_space() -> None:
         *((word, False) for word in ("no", "n", "stop", "quit", "exit", "No.", "  STOP ")),
         *((word, None) for word in ("", "  ", ".", "ye", "yes to all", "not yet", "no way")),
         *((word, None) for word in ("go away", "start again", "1", "true", "maybe", "worse")),
+        *((word, None) for word in ("no?", "yes or no?")),
     ],
 )
 def test_these_words_are_a_yes_or_a_no(said: str, answer: bool | None) -> None:
     assert evals.read_reply(said, _after(_two()), _two()) is answer
 
 
-@pytest.mark.parametrize("said", ["ok", "Okay.", "go", "looks good", "Looks  fine!", "sure"])
-def test_a_word_that_can_be_about_the_screen_starts_no_run(said: str) -> None:
+@pytest.mark.parametrize(
+    "said",
+    [
+        *("ok", "Okay.", "go", "looks good", "Looks  fine!", "sure"),
+        *("yes?", "Y ?", "ok??", "yes please?"),
+    ],
+)
+def test_a_word_that_can_be_about_the_screen_or_asks_back_starts_no_run(said: str) -> None:
     assert evals.read_reply(said, _after(_two()), _two()) == "To start, type: yes"
 
 
@@ -782,6 +790,15 @@ def test_undo_goes_back_one_change_at_a_time() -> None:
     assert pause.output.count("There is nothing to undo.") == 1
     assert pause.judge is not None
     assert pause.judge.evals == _CHURN
+
+
+@pytest.mark.parametrize("typed", ["undo\t", "\t undo", "Undo !", "undo  ."])
+def test_undo_is_read_with_any_blanks_around_it(typed: str) -> None:
+    pause = _pause(look(), "drop group 1", typed, "yes")
+    assert pause.judge is not None
+    assert pause.judge.evals == evals.by_code(look())
+    first = "worked out by code in 1 s from 1,200 training rows"
+    assert _heads(pause.output) == [first, f"{first}, with your changes", first]
 
 
 def test_undo_goes_back_to_an_earlier_runs_evals(db: Path) -> None:
@@ -920,6 +937,12 @@ def test_a_label_or_a_group_at_the_floor_asks_for_a_number(
 )
 def test_a_bar_that_cannot_be_says_why(seen: Seen, typed: str, says: str) -> None:
     assert evals.read_reply(typed, _after(seen()), seen()) == says
+
+
+def test_the_bar_a_number_can_have_is_not_offered_where_it_is_on() -> None:
+    held = _after(_prices(), "group 1 must not get worse")
+    says = "That is for labels. A number has the other bar, and group 1 has it already."
+    assert evals.read_reply("find at least 1 in 10 of group 1", held, _prices()) == says
 
 
 @pytest.mark.parametrize(
@@ -1530,10 +1553,10 @@ def _watched(judge: evals.Judge) -> list[int]:
 @pytest.mark.parametrize(
     ("typed", "there", "left"),
     [
-        # Code's own there are 1, 3 and 4 of yes and 91 of no. Yours takes the last one's place.
-        (("group 3 must not get worse",), [1, 3, 2, 91], [0, 90]),
-        (("group 3 must not get worse", "drop group 2"), [3, 4, 2, 91], [0, 90]),
-        (("group 3 must not get worse", "drop group 1"), [1, 3, 2, 91], [90]),
+        # Code's own there are 1, 3 and 4 of yes and 91 of no. Yours stands behind them.
+        (("group 3 must not get worse",), [1, 3, 4, 91, 2], [0, 90]),
+        (("group 3 must not get worse", "drop group 2"), [3, 4, 91, 2], [0, 90]),
+        (("group 3 must not get worse", "drop group 1"), [1, 3, 4, 91, 2], [90]),
         (("drop group 2",), [3, 4, 91], [0, 90]),
         (("group 1 must not get worse",), [1, 3, 4, 91], [0, 90]),
     ],
@@ -1559,29 +1582,52 @@ def test_another_holdout_shows_codes_own_groups_beside_the_ones_you_barred(
 @pytest.mark.parametrize(
     ("spots", "there"),
     [
-        ((("yes", 1), ("no", 91), ("yes", 3), ("no", 92), ("yes", 2)), [1, 2, 91, 92]),
+        ((("yes", 1), ("no", 91), ("yes", 3), ("no", 92), ("yes", 2)), [1, 3, 91, 92, 2]),
         ((("yes", 2), ("no", 91), ("no", 92), ("no", 93), ("yes", 1)), [2, 1, 91, 92]),
     ],
-    ids=["yours comes last", "yours comes first"],
+    ids=["code has others", "code has it too"],
 )
-def test_a_group_you_barred_is_one_of_its_label(
+def test_a_group_you_barred_is_there_beside_those_of_code(
     db: Path, spots: tuple[tuple[str, int], ...], there: list[int]
 ) -> None:
-    """Two of each label are watched, and yours is one of the two."""
     _run(db, _watching(*_over("yes", 2)), "group 1 must not get worse")
     seen = _watching(*(each for label, n in spots for each in _over(label, n)))
     assert _watched(_run(db, seen)) == there
+
+
+def test_your_changes_beside_other_groups_of_code_are_not_called_the_earlier_runs(
+    db: Path,
+) -> None:
+    """That run showed one group, and this one shows two. A change more is said once."""
+    _run(db, _watching(*_over("yes", 2)), "group 1 must not get worse")
+    same = _pause(_watching(*_over("yes", 2)), "no", db=db)
+    assert _heads(same.output)[0].startswith("as in your run of ")
+
+    other = _pause(_watching(*_over("yes", 1, 2)), "drop group 1", "no", db=db)
+    head, then = _heads(other.output)
+    assert re.fullmatch(r"worked out by code, with your changes of \w+ \d+", head)
+    # They are of this run now, too.
+    now = r"worked out by code in \d+ s from [\d,]+ training rows, with your changes"
+    assert re.fullmatch(now, then)
 
 
 def test_all_the_groups_you_barred_are_watched_however_many(db: Path) -> None:
     first, more = _over("yes", 0, 1, 2, 3), _over("no", 10, 11, 12, 13)
     each = [f"group {n} must not get worse" for n in range(1, 5)]
     _run(db, _watching(*first), *each)
-    assert _watched(_run(db, _watching(*more, *first))) == [0, 1, 2, 3]
+    # Code's own four, two of each label, and the two of yours it does not have.
+    assert _watched(_run(db, _watching(*more, *first))) == [0, 1, 10, 11, 2, 3]
     _run(db, _watching(*more), *each)
     both = _run(db, _watching(*_over("yes", 7), *first, *more))
-    assert _watched(both) == [0, 1, 2, 3, 10, 11, 12, 13]
+    assert _watched(both) == [7, 0, 10, 11, 12, 13, 1, 2, 3]
     assert {bar.group for bar in both.evals.bars if bar.group} == {rule for rule, _ in first + more}
+
+
+def test_a_group_you_added_is_there_in_the_next_run_beside_all_of_codes(db: Path) -> None:
+    """The same rows and the same base, so the screen is the one you said yes to."""
+    first = _run(db, leavers(), "watch Churn = 1 where SeniorCitizen is 1")
+    assert [group.by for group in first.evals.groups] == [*["code"] * 4, "you"]
+    assert _run(db, leavers()).evals.groups == first.evals.groups
 
 
 def test_a_group_left_out_once_is_watched_again_beside_its_bar(db: Path) -> None:

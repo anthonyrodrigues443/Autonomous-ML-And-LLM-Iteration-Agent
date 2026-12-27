@@ -14,7 +14,7 @@ import logging
 import queue
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from typing import Protocol
 
 log = logging.getLogger(__name__)
@@ -29,10 +29,19 @@ _RULES_LIMIT = 3  # standing rules shown to the supervisor — lean context, dea
 _NOTE_CHARS = 200  # cap on one steer note; what is stored is exactly what the model sees
 _RULE_CHARS = 90  # cap on one standing rule (dead-ends style) — stored = stamped = shown
 _WAIT_SLICE = 1.0  # a wait re-checks this often even when no typed line pokes it
+_MOVE_SECONDS = 10.0  # the longest a stop waits for a typed line to finish what it moves
 
 
 class _Keepalive(Protocol):
     def keepalive(self) -> None: ...
+
+
+def too_late(line: str) -> str:
+    """What is said of a line the run ended before."""
+    return f"the run is over, so this came too late: {line}"
+
+
+_ENDS = "stopping — the run ends with its best so far"
 
 
 def _clip(text: str, limit: int = _NOTE_CHARS) -> str:
@@ -55,7 +64,17 @@ class RunController:
     ) -> None:
         self._reply_fn = reply
         self._keepalive_interval = keepalive_interval
-        self._lines: queue.Queue[str] = queue.Queue()
+        # A simple queue, for a Ctrl-C handler may empty it in the middle of any step.
+        self._lines: queue.SimpleQueue[str] = queue.SimpleQueue()
+        # The lines the loop reads now. Its reader takes each out once it is answered.
+        self._in_hand: list[str] = []
+        # The run's end is written from what stands now, so no typed line counts any more.
+        self.over = False
+        # What was said as it ended, for a full screen, which closes over it.
+        self.last_words: list[str] = []
+        self._moving = threading.RLock()
+        self._midway = False
+        self._presses: list[Callable[[], None]] = []
         self._running = threading.Event()  # set = running; cleared = pause requested
         self._running.set()
         self._poke = threading.Event()
@@ -64,9 +83,10 @@ class RunController:
         self._input_closed = False  # set by every typed line and stop; a wait re-checks
         self._lock = threading.Lock()
         self._abort = False
-        # True while the loop waits between experiments for a budget: no cell is in
-        # flight, so a typed stop winds the run down instead of quitting at once.
+        # True while the loop waits between experiments for a budget, or sits paused there: no
+        # cell is in flight, so a typed stop winds the run down instead of quitting at once.
         self._waiting = False
+        self._parked = False
         self._session_notes: list[str] = []  # for the LIVE coding session
         self._brief_notes: list[str] = []  # for the next supervisor planning turn
         self._rules: list[str] = []  # standing, every future planning turn
@@ -123,6 +143,9 @@ class RunController:
             else:
                 self.reply(f"unknown command: {text} — commands are /pause, /resume, /stop")
                 return
+        if self.over and word != "stop":
+            self.say_last(too_late(text))
+            return
         if word == "pause":
             if self.abort_requested:
                 self.reply("already stopping — the run is winding down")
@@ -141,14 +164,19 @@ class RunController:
         elif word == "stop":
             with self._lock:
                 self._abort = True
+            idle = self._waiting or self._parked
             self._running.set()  # a paused loop must wake to see the abort
-            if self._waiting:
+            if idle:
                 # Nothing is running, so the run ends the way a finished one does,
                 # its record written, with no re-score sent.
                 self.quit_now = True
-                self.reply("stopping — the run ends with its best so far")
+                self.reply(_ENDS)
             elif self.on_stop_now is not None:
-                self.reply("stopped — quitting now; everything already saved is kept")
+                self.reply(
+                    _ENDS
+                    if self.over
+                    else "stopped — quitting now; everything already saved is kept"
+                )
                 with contextlib.suppress(Exception):
                     self.on_stop_now()
             else:
@@ -243,18 +271,74 @@ class RunController:
         notes, self._brief_notes = self._brief_notes, []
         return notes
 
-    def take_lines(self) -> list[str]:
-        """What was typed since the last safe point and nobody has read."""
-        lines: list[str] = []
+    def take_lines(self, onto: list[str] | None = None) -> list[str]:
+        """What was typed since the last safe point and nobody has read, behind the lines
+        ``onto``, which are being read. Their reader takes each out once it is answered."""
+        lines: list[str] = [] if onto is None else onto
         with contextlib.suppress(queue.Empty):
             while True:
                 lines.append(self._lines.get_nowait())
+        self._in_hand = lines
         return lines
+
+    def unread(self) -> list[str]:
+        """Every typed line with no answer yet, those first whose reading was cut off."""
+        return self.take_lines(self._in_hand)
 
     def give_back(self, lines: Sequence[str]) -> None:
         """Leave taken lines for the next safe point."""
         for line in lines:
             self._lines.put(line)
+        self._in_hand = []
+
+    @contextlib.contextmanager
+    def moving(self) -> Iterator[bool]:
+        """Around a typed line that may move the evals, the best, its files and the memory:
+        the run's end is written before all of it or after. Yields whether the run still
+        goes, and nothing may move where it does not."""
+        try:
+            with self._moving:
+                self._midway = True
+                try:
+                    yield not self.over
+                finally:
+                    self._midway = False
+        finally:
+            self._press()
+
+    def after_the_move(self, press: Callable[[], None]) -> bool:
+        """Keep a Ctrl-C, whose handler runs in the middle of any step, until what moves now
+        has moved. False where nothing does."""
+        if self._midway:
+            self._presses.append(press)
+        return self._midway
+
+    def _press(self) -> None:
+        if self._presses:
+            try:
+                self._presses.pop(0)()
+            finally:
+                # The first raises. A second one quits at once.
+                self._press()
+
+    def say_last(self, text: str) -> None:
+        """Say a line of the run's end."""
+        self.last_words.append(text)
+        self.reply(text)
+
+    def close(self) -> None:
+        """No typed line counts from here on, though the loop's thread may go on: the run's end
+        is written from what stands now. A line that nobody had answered is said back."""
+        # Never for good: the thread that moves something may wait for a screen that is gone.
+        held = self._moving.acquire(timeout=_MOVE_SECONDS)
+        try:
+            self.over = True
+            unread, self._in_hand = [*self.unread()], []
+        finally:
+            if held:
+                self._moving.release()
+        for line in unread:
+            self.say_last(too_late(line))
 
     def checkpoint(self, kernel: _Keepalive | None = None) -> float:
         """The boundary: interpret queued messages, honor a pause, return the
@@ -278,16 +362,20 @@ class RunController:
         prior_status, self.status = self.status, "paused"
         started = time.monotonic()
         last_keepalive = started
-        while not self._running.wait(timeout=min(1.0, self._keepalive_interval)):
-            if self.abort_requested:  # stop typed after pause must never park forever
-                break
-            now = time.monotonic()
-            if kernel is not None and now - last_keepalive >= self._keepalive_interval:
-                self._tick(kernel)
-                last_keepalive = now
-            if self._drain(live_session=kernel is not None):  # chatting while paused works
-                self._tick(kernel)
-                last_keepalive = time.monotonic()
+        self._parked = kernel is None
+        try:
+            while not self._running.wait(timeout=min(1.0, self._keepalive_interval)):
+                if self.abort_requested:  # stop typed after pause must never park forever
+                    break
+                now = time.monotonic()
+                if kernel is not None and now - last_keepalive >= self._keepalive_interval:
+                    self._tick(kernel)
+                    last_keepalive = now
+                if self._drain(live_session=kernel is not None):  # chatting while paused works
+                    self._tick(kernel)
+                    last_keepalive = time.monotonic()
+        finally:
+            self._parked = False
         paused = time.monotonic() - started
         self.paused_seconds_total += paused
         self.status = prior_status
@@ -348,17 +436,24 @@ class RunController:
 
     def _drain(self, *, live_session: bool) -> bool:
         """Route everything queued; returns whether any message was processed."""
+        if self.over:
+            return False
         batch = self.take_lines()
         if not batch:
             return False
-        if self.interpreter is None:
-            self._default_route(batch, live_session)
-            return True
+        # A model may read for a minute, and a stop typed meanwhile does not wait for it.
+        parked, self._parked = self._parked, False
         try:
-            self.interpreter(batch, live_session)
+            if self.interpreter is None:
+                self._default_route(batch, live_session)
+            else:
+                self.interpreter(batch, live_session)
         except Exception:  # interpretation degrades, it never crashes the run
             log.warning("interactive: interpreter failed; treating messages as steers", exc_info=True)
             self._default_route(batch, live_session)
+        finally:
+            self._parked = parked
+        self._in_hand = []
         return True
 
     def _default_route(self, batch: list[str], live_session: bool) -> None:
