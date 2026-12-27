@@ -370,7 +370,7 @@ def _screen(now: evals.Evals) -> list[tuple[str, list[Any]]]:
             reads={
                 "important": [
                     "Churn = 1 has a bar, as you asked: a try must find at least 40 of 100. The"
-                    " base finds 52 of 100."
+                    " base finds 52 of 100. So a try may find fewer than the base."
                 ]
             },
         ),
@@ -533,7 +533,6 @@ def _screen(now: evals.Evals) -> list[tuple[str, list[Any]]]:
             gives=_CHURN,
         ),
         *_types(
-            "",
             "group 4 can get worse",
             "group 4 must get worse",
             "group 4 must not get better",
@@ -584,9 +583,8 @@ def test_what_you_can_type(
         (
             leavers,
             "group 4 must not get worse, then main is f1_macro",
-            "yes, no, group 1 must not get worse, Churn = 0 must not get worse, find at least 1 in"
-            " 10 of group 4, drop group 4, drop the bar on Churn = 1, main is accuracy, to say 0"
-            " where Churn = 1 is worse, start over",
+            "yes, no, group 1 must not get worse, Churn = 0 must not get worse, drop group 4, drop"
+            " the bar on Churn = 1, main is accuracy, to say 0 where Churn = 1 is worse, start over",
         ),
         (
             leavers,
@@ -699,10 +697,7 @@ def test_no_line_is_offered_on_two_labels_that_differ_in_a_space() -> None:
     assert evals.can_read(now, seen) == f"I could not read that. I can read: {offers}."
 
     held = replace(now, bars=tuple(evals.Bar(label) for label in ("no", "no ", "yes")))
-    offers = (
-        "yes, no, find at least 1 in 10 of y = yes, drop the bar on y = yes, main is accuracy,"
-        " start over"
-    )
+    offers = "yes, no, drop the bar on y = yes, main is accuracy, start over"
     assert evals.can_read(held, seen) == f"I could not read that. I can read: {offers}."
     assert evals.read_reply("drop the bar", held, seen) == (
         "There are 3 bars. Type one of these: drop the bar on y = yes, drop all bars"
@@ -727,8 +722,8 @@ def test_the_bars_to_pick_from_have_the_numbers_of_the_screen_after_a_group_is_d
     ("said", "answer"),
     [
         *((word, True) for word in ("yes", "y", "start", "YES", " Yes. ", "Start!", "yes!!!!!!!")),
-        *((word, False) for word in ("no", "n", "stop", "quit", "exit", "No.", "  STOP ")),
-        *((word, None) for word in ("", "  ", ".", "ye", "yes to all", "not yet", "no way")),
+        *((word, False) for word in ("no", "n", "stop", "/stop", "quit", "exit", "No.", " STOP ")),
+        *((word, None) for word in ("ye", "yes to all", "not yet", "no way", "help me")),
         *((word, None) for word in ("go away", "start again", "1", "true", "maybe", "worse")),
         *((word, None) for word in ("no?", "yes or no?")),
     ],
@@ -737,10 +732,45 @@ def test_these_words_are_a_yes_or_a_no(said: str, answer: bool | None) -> None:
     assert evals.read_reply(said, _after(_two()), _two()) is answer
 
 
+@pytest.mark.parametrize("said", ["", "  ", ".", "?", "help", "Help!", "/help"])
+def test_whoever_asks_for_help_gets_the_lines_code_reads(said: str) -> None:
+    now, before = _after(leavers(), "drop group 1"), evals.by_code(leavers())
+    offers = evals.can_read(now, leavers(), undo=True).partition("I can read: ")[2]
+    assert offers.startswith("yes, no, ")
+    assert offers.endswith(", undo, start over.")
+    answer = evals.read_reply(said, now, leavers(), before=before)
+    assert answer == f"I can read: {offers}"
+
+
+def test_only_watch_stays_in_the_line_it_offers(monkeypatch: pytest.MonkeyPatch) -> None:
+    truth = np.array(list("abcde") * 60, dtype=object)
+    odds = pd.DataFrame({label: np.full(len(truth), 0.2) for label in "abcde"})
+    first = weak_spots.First(np.roll(truth, 1), truth, odds, np.arange(len(truth)))
+    monkeypatch.setattr(weak_spots, "first_answers", lambda dataset: first)
+    seen = evals.look_at(sides(truth, truth))
+    said = evals.read_reply("only watch a > 50", _after(seen), seen)
+    assert isinstance(said, str)
+    offered = said.removeprefix("Of which label? Type, for example: ")
+    assert re.fullmatch(r"only watch y = [a-e] where a over 50", offered)
+    also = evals.read_reply("watch a > 50", _after(seen), seen)
+    assert also == f"Of which label? Type, for example: {offered.removeprefix('only ')}"
+    first = _after(seen, f"watch y = {offered[15]} where a < 200")
+    now = evals.read_reply(offered, first, seen)
+    assert isinstance(now, evals.Evals)
+    assert [group.words for group in now.groups] == ["a over 50"]
+
+
+def test_the_question_has_the_line_editor_of_the_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("readline")
+    monkeypatch.delitem(sys.modules, "readline")
+    _pause(leavers(), "yes")
+    assert "readline" in sys.modules
+
+
 @pytest.mark.parametrize(
     "said",
     [
-        *("ok", "Okay.", "go", "looks good", "Looks  fine!", "sure"),
+        *("ok", "Okay.", "go", "looks good", "Looks  fine!", "sure", "--yes"),
         *("yes?", "Y ?", "ok??", "yes please?", "? yes"),
     ],
 )
@@ -1352,7 +1382,7 @@ def test_a_score_typed_at_the_pause_comes_back_with_the_same_command(db: Path) -
         then = _run(db, _two(), metric="f1_macro")
         assert (then.evals.main, then.evals.bars) == ("accuracy", first.evals.bars)
         assert dict(evals.lines(then.evals, then.look))["main"][0] == (
-            "accuracy, as you asked at the pause of that run, in place of f1_macro."
+            "accuracy, as you asked in that run, in place of f1_macro."
         )
     assert _run(db, _two()).evals == evals.by_code(_two())
     fresh = _run(db, _two(), "start over", metric="f1_macro").evals
@@ -1364,7 +1394,7 @@ def test_a_score_typed_over_an_average_names_the_score_it_stands_in_for(db: Path
     _run(db, seen, "main is accuracy")
     then = _run(db, seen)
     assert dict(evals.lines(then.evals, then.look))["main"][0] == (
-        "accuracy, as you asked at the pause of that run, in place of f1_macro."
+        "accuracy, as you asked in that run, in place of f1_macro."
     )
 
 

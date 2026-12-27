@@ -170,7 +170,7 @@ class EvalBuilder:
         told = told or Notes()
         with self._job():
             table = _Table(look)
-            typed = told.use if told.use_by == "you" else ""
+            typed, yours = told.typed, told.use_by == "you"
             means = self._meanings(table, tuple(m for m in told.means if m.by == "you"))
             own = [spot for group in code.groups if (spot := look.spot(group.on)) is not None]
             listed = table.weak_groups(own)
@@ -190,28 +190,34 @@ class EvalBuilder:
                 Group(str(spot.rule), spot.label, spot.words, names.get(number, ""), by)
                 for number, (spot, by) in enumerate(picks, 1)
             ]
-            notes = Notes(
-                self._client.model, typed or use, "you" if typed else "agent", means, tuple(seen)
-            )
+            use = told.use if yours else "" if typed else use
+            by: By = "you" if yours else "agent"
+            notes = Notes(self._client.model, use, by, means, tuple(seen), told.said)
             return by_agent(code, look, watched, notes, mistake=mistake, why=why)
 
     def decide(self, evals: Evals, look: Look, use: str = "") -> Evals:
         """The evals with the worse mistake weighed again, after the owner said what a label
         stands for or, in ``use``, what the answers are for. Only for two labels."""
         with self._job():
-            if (now := self._decided(evals, look, use)) is None:
+            if (now := self._decided(evals, look, use=use)) is None:
                 raise Stopped(f"{self._client.model} gave no answer to that")
             return now
 
-    def _decided(self, evals: Evals, look: Look, use: str) -> Evals | None:
-        """None where the model names no mistake."""
+    def _decided(self, evals: Evals, look: Look, *, use: str = "", said: str = "") -> Evals | None:
+        """None where the model names no mistake. ``said``: the owner's words on the mistakes,
+        weighed with what they use the answers for. A new ``use`` takes the place of both."""
         assert look.pair is not None
         notes = evals.notes or Notes()
-        typed = use or (notes.use if notes.use_by == "you" else "")
+        if use:
+            notes = replace(notes, use=use, use_by="you", said="")
+        elif said:
+            notes = replace(notes, said=said)
+        typed = notes.typed
         mistake, why, guess = self._weigh(_Table(look), look.pair, notes.means, typed)
         if not mistake:
             return None
-        notes = replace(notes, use=typed or guess, use_by="you" if typed else "agent")
+        if notes.use_by != "you":
+            notes = replace(notes, use="" if typed else guess)
         return replace(with_mistake(evals, look, mistake, why, "agent"), notes=notes)
 
     def read(self, typed: str, evals: Evals, look: Look) -> eval_words.Reading:
@@ -228,12 +234,13 @@ class EvalBuilder:
             if about == "both" and look.pair is not None:
                 return eval_words.Reading(mistake_as_said("neither", evals, look))
             if about == "mistake" and look.pair is not None:
-                now = self._decided(evals, look, typed)
+                now = self._decided(evals, look, said=typed)
                 # A model that cannot tell says that both are as bad.
                 if now is not None and now.mistake != "neither":
                     return eval_words.Reading(now)
             columns, labels = _Table(look).columns, about == "label"
-            return eval_words.read(typed, evals, look, columns=columns, ask=ask, labels=labels)
+            come = eval_words.read(typed, evals, look, columns=columns, ask=ask, labels=labels)
+            return replace(come, on_a_mistake=about in ("mistake", "both"))
 
     # ─── A guarded call ────────────────────────────────────────────────────
 

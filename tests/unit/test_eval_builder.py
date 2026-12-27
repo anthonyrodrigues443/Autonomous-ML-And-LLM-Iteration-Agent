@@ -2267,15 +2267,38 @@ def test_typed_words_on_the_worse_mistake_are_weighed() -> None:
         "precision of 1",
         "a call costs a day",
     )
-    assert out.notes == Notes(use=typed, use_by="you")
+    assert out.notes == Notes(said=typed)
     assert [sent.step for sent in model.sent] == ["about", "question"]
     assert f"THE PERSON WHO OWNS THIS DATA SAYS: {typed}\n" in model.sent[1].text
+
+
+def test_words_on_the_mistakes_are_weighed_with_what_the_answers_are_used_for() -> None:
+    said = "worse mistake: real 0, said 1, because a coupon costs money"
+    model = Model(about="mistake", question=f"they use it to: send coupons\n{said}")
+    agent, seen, now = EvalBuilder(model), table(), evals.by_code(table())
+    use = "I use it to send everyone it marks a coupon"
+    now = agent.decide(now, seen, use)
+    for typed in ("a wrong one costs 2 euros", "a wrong one costs 3 euros"):
+        read = agent.read(typed, now, seen).evals
+        assert read is not None
+        now = read
+        assert now.notes == Notes(use=use, use_by="you", said=typed)
+        assert f"THIS DATA SAYS: {use}. {typed}\n" in model.sent[-1].text
+    # Asked anew it still knows both, and a new use takes the place of both.
+    again = agent.write(seen, evals.by_code(seen), now.notes).notes
+    assert again is not None
+    assert (again.use, again.use_by, again.said) == (use, "you", typed)
+    assert f"THIS DATA SAYS: {use}. {typed}\n" in model.asked("question")[-1].text
+    assert agent.decide(now, seen, "I use it to call them").notes == Notes(
+        use="I use it to call them", use_by="you"
+    )
 
 
 @pytest.mark.parametrize(
     ("about", "steps", "lines"),
     [
         ("mistake", ["about", "question", "question", "look"], False),
+        ("both", ["about", "look"], False),
         ("label", ["about", "look"], True),
         ("wish", ["about", "look"], False),
         ("question", ["about", "look"], False),
@@ -2283,9 +2306,10 @@ def test_typed_words_on_the_worse_mistake_are_weighed() -> None:
     ],
 )
 def test_typed_words_are_read_by_what_they_are(about: str, steps: list[str], lines: bool) -> None:
+    seen = three_labels() if about == "both" else table()
     model = Model(about=about, question="It depends.", look="say: So.")
-    out = EvalBuilder(model).read("so", evals.by_code(table()), table())
-    assert out == eval_words.Reading(said="So.")
+    out = EvalBuilder(model).read("so", evals.by_code(seen), seen)
+    assert out == eval_words.Reading(said="So.", on_a_mistake=about in ("mistake", "both"))
     assert [sent.step for sent in model.sent] == steps
     assert ("\n1 means ...   " in model.sent[-1].text) == lines
 
@@ -2302,7 +2326,7 @@ def test_a_model_that_cannot_tell_which_is_worse_moves_no_main_score() -> None:
     said = "worse mistake: neither, because you have not said"
     model = Model(about="mistake", question=f"they use it to: call them\n{said}", look="say: Hm.")
     out = EvalBuilder(model).read("hang on, the phone", evals.by_code(table()), table())
-    assert out == eval_words.Reading(said="Hm.")
+    assert out == eval_words.Reading(said="Hm.", on_a_mistake=True)
 
 
 def test_with_three_labels_no_mistake_is_weighed() -> None:

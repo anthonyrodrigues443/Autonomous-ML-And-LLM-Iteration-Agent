@@ -79,11 +79,11 @@ def test_a_bar_or_one_more_group_is_taken_as_at_the_pause(typed: str) -> None:
     assert now.groups[:4] == judge.evals.groups
 
 
-_LATER = "Type that at the pause of your next run."
+_LATER = "At your next run, type that before you say yes."
 _SCORE = f"The main score stays while a run goes, for every try was picked by it. {_LATER}"
 _NUMBERS = (
-    "The groups keep their numbers while a run goes. Take them off at the pause of your next run,"
-    " by the numbers they have there."
+    "The groups keep their numbers while a run goes. Take them off at your next run, before you"
+    " say yes, by the numbers they have there."
 )
 
 

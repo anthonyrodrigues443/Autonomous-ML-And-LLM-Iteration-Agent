@@ -1336,7 +1336,7 @@ def run(
         "Omit it and a table run works it out from your training rows and from which mistake "
         "costs you more, and shows it with the reason before the first try; on other runs the "
         "agent picks one from your data profile and the literature, then states why. What you "
-        "name here wins over both. Only what you type at the pause takes its place, also when "
+        "name here wins over both. Only what you type before your yes takes its place, also when "
         "the same command runs again: another main score, which mistake is worse, or what you "
         "use the answers for. f1, precision, recall, jaccard and average_precision can name the "
         "label they score: "
@@ -2250,6 +2250,8 @@ def run(
                 signal.signal(signal.SIGINT, signal.SIG_IGN)
             if builder is not None:
                 builder.no_run()
+            else:
+                _dim(_NO_RUN)
             raise
         if judge is not None:
             run_setup = run_setup_mod.resolve(dataset, explicit=judge.evals.main)
@@ -11461,6 +11463,7 @@ def _trained(exp: Experiment) -> str:
 
 # How long the look at the data may take before a line says what the run is doing.
 _SLOW_LOOK = 3.0
+_NO_RUN = "no run started"
 
 
 def _settle_evals(
@@ -11516,14 +11519,8 @@ def _first_evals(
     from iterate.core.memory import saved_evals
 
     rows = len(dataset.train_target)
-    slow = threading.Timer(
-        _SLOW_LOOK,
-        _dim,
-        (
-            f"looking at {rows:,} training rows to work out how every try will be judged. A big "
-            "file can take a few minutes.",
-        ),
-    )
+    _dim(f"looking at your {rows:,} training rows to work out how every try will be judged")
+    slow = threading.Timer(_SLOW_LOOK, _dim, ("a big file can take a few minutes",))
     slow.daemon = True
     slow.start()
     began = time.monotonic()
@@ -11628,6 +11625,10 @@ class _Pause:
         """Ask until the user says yes. A line that cannot be read, or whose screen cannot be
         drawn, changes nothing and is asked for again."""
         console.print()
+        # The line editor of a terminal. Without it an arrow key is typed into the answer, and a
+        # Mac takes no line of more than 1,023 letters.
+        with contextlib.suppress(ImportError):
+            import readline  # noqa: F401
         _forget_typed_ahead()
         while True:
             try:
@@ -11738,7 +11739,10 @@ class _Pause:
                 if reading.evals is not None:
                     return reading.evals, reading.said
                 if reading.read:
-                    return reading.said, ""
+                    way = ""
+                    if reading.on_a_mistake:
+                        way = ev.of_the_mistakes(self.now.evals, self.judge.look)
+                    return f"{reading.said} {way}".strip(), ""
                 why = reading.said
             finally:
                 _forget_typed_ahead()
@@ -11874,6 +11878,7 @@ class _Builder:
         """What its calls came to, where no run starts that would keep the count. One that was
         cut off is counted too, for a provider may charge for it."""
         if not (sent := sum(agent.calls for agent in self._agents)):
+            _dim(_NO_RUN)
             return
         counts = self._counts()
         lost = sent - (0 if counts is None else counts.calls)
@@ -11884,7 +11889,7 @@ class _Builder:
             # Nobody tells what a call that was cut off came to.
             if self._tally.harness.price.state == "priced":
                 cost = f", at least {self._money(usd)}" if usd else ""
-        _dim(f"no run started. {made}{cost}")
+        _dim(f"{_NO_RUN}. {made}{cost}")
 
     def _counts(self) -> CallCounts | None:
         from iterate.core.operating import EVAL_BUILDER
@@ -12369,6 +12374,9 @@ def _render_experiment(
             )
         else:
             note = None
+        if told := exp.candidate.changes.get("failed_eval"):
+            out = f"thrown out, so it could not win: it {told}"
+            note = f"{out}; {note}" if note else out
         started_from = exp.candidate.changes.get("started_from")
         return build_session_notebook(
             cells,

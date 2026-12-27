@@ -159,6 +159,10 @@ def test_the_screen_says_why_the_mistake_did_not_set_the_score(
         f"{name} of y = yes would be won too easily, because {because}, so both labels count."
         in main
     )
+    # Typed all the same it says so again. With precision comes the bar that stops it.
+    typed = _after(now, seen, f"main is {name} of yes")
+    careful = [line for line in _screen(typed, seen)["main"] if line.startswith("Careful: ")]
+    assert careful[-1:] == [f"Careful: {because}."]
 
 
 # ─── the mistake, typed ──────────────────────────────────────────────────────
@@ -468,10 +472,58 @@ def test_a_use_that_can_move_no_score_is_told_what_does(seen: Seen) -> None:
     assert f"main is {now.main}" == line
 
 
-def test_with_no_agent_the_line_back_names_two_that_work() -> None:
+def test_with_no_agent_the_line_back_names_three_that_work() -> None:
     said = evals.unasked(leavers())
     ways = said.partition(": ")[2].split(", ")
-    assert [_code(leavers(), way).main for way in ways] == ["f1 of 1", "precision of 1"]
+    mains = [_code(leavers(), way).main for way in ways]
+    assert mains == ["f1 of 1", "precision of 1", "f1_macro"]
+
+
+def test_words_on_a_mistake_that_came_to_nothing_get_lines_that_work() -> None:
+    said = evals.of_the_mistakes(evals.by_code(leavers()), leavers())
+    assert said.startswith("I could not tell which mistake that calls worse. Type one of these: ")
+    assert said.endswith(evals.unasked(leavers()).partition(": ")[2])
+    three = evals.of_the_mistakes(evals.by_code(_three()), _three())
+    assert three.endswith(" To set it, type: main is accuracy")
+
+
+@pytest.mark.parametrize(
+    "typed",
+    [
+        "The other mistake is worse!",
+        "no, the other mistake is worse",
+        "No the other one is worse for us",
+        "other mistake is much worse",
+        "the other mistake is the worse one",
+        "the other mistake costs us more",
+        "the other one hurts far more",
+        "the other mistake is worse, a visit costs us a day",
+        "the other mistake is worse. We pay for each call",
+        "the other mistake is worse because every call costs money",
+    ],
+)
+def test_the_other_mistake_is_read_with_a_word_more_or_less(typed: str) -> None:
+    now = _code(leavers(), "to say 0 where Churn = 1 is worse")
+    turned = _after(now, leavers(), typed)
+    assert (turned.mistake, turned.main) == ("false alarm", "precision of 1")
+    assert _after(turned, leavers(), typed).mistake == "missed"
+
+
+@pytest.mark.parametrize(
+    "typed",
+    [
+        "the other one must not get worse",
+        "the other group is worse",
+        "the other mistake is worse and group 1 must not get worse",
+        "the other mistake is worse, and drop group 1",
+        "the other mistake is worse, a call is worse than a lost one",
+        "the other mistake is worse, find 80% of them",
+        "the other one is worse than the first",
+    ],
+)
+def test_the_other_mistake_is_not_read_into_other_words(typed: str) -> None:
+    now = _code(leavers(), "to say 0 where Churn = 1 is worse")
+    assert evals.read_reply(typed, now, leavers()) is None
 
 
 def test_a_start_over_with_nothing_to_go_back_to_asks_the_agent_anew() -> None:
@@ -881,8 +933,21 @@ def test_the_agents_evals_are_kept_and_read_back_whole() -> None:
             {"label": "0", "means": "they stayed", "by": "you"},
         ],
         "seen": list(_NOTES.seen),
+        "said": "",
     }
     assert "eval_builder" not in evals.by_code(leavers()).kept()
+
+
+def test_what_was_said_of_the_mistakes_stands_beside_the_use_and_is_kept() -> None:
+    use, said = "I use it to send everyone it marks a coupon", "a wrong one costs 2 euros"
+    now = _agents()
+    assert now.notes is not None
+    notes = replace(now.notes, use=use, use_by="you", said=said)
+    now = replace(now, notes=notes)
+    assert f"You said: {use}. {said}." in dict(evals.lines(now, leavers()))["main"]
+    assert evals.Evals.read(json.loads(json.dumps(now.kept()))) == now
+    alone = replace(notes, use="a guess", use_by="agent")
+    assert alone.typed == said
 
 
 def test_the_evals_of_day_2_still_open() -> None:
@@ -1057,7 +1122,7 @@ def test_the_reason_of_a_mistake_comes_back_as_it_was_and_not_as_a_score_you_typ
     saved = evals.with_mistake(fresh, leavers(), "false alarm", "a visit costs a day", "agent")
     back = evals.again(saved, fresh, leavers())
     assert (back.main, back.why) == ("precision of 1", "a visit costs a day")
-    says = "as you asked at the pause of that run, in place of accuracy"
+    says = "as you asked in that run, in place of accuracy"
     for line in ("main is f1_macro", "to say 1 where Churn = 0 is worse"):
         assert evals.again(_after(fresh, leavers(), line), fresh, leavers()).why == says
 
@@ -1072,7 +1137,7 @@ def test_the_agents_guess_does_not_stand_beside_a_mistake_you_named_before(use_b
 
 
 def test_what_a_label_means_is_answered_by_who_picked_the_main_score() -> None:
-    later = "Type that at the pause of your next run."
+    later = "At your next run, type that before you say yes."
     stays = f"The main score stays while a run goes, for every try was picked by it. {later}"
     helps = f"What a label means helps to pick the main score. {stays}"
     nothing = f"What a label means changes nothing while a run goes. {later}"

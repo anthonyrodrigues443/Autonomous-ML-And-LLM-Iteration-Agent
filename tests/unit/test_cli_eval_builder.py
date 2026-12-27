@@ -178,7 +178,8 @@ def test_its_evals_are_the_first_screen(hire: Callable[..., _Agent]) -> None:
     assert paused.judge is not None
     assert paused.judge.evals == _writes(leavers(), evals.by_code(leavers()))
     assert _heads(paused.output) == [_BY]
-    assert _lines(paused.output) == [_ASKED, "looked at Contract", "picked 4 groups", "yes"]
+    rows = "looking at your 5,634 training rows to work out how every try will be judged"
+    assert _lines(paused.output) == [rows, _ASKED, "looked at Contract", "picked 4 groups", "yes"]
     assert "I read Churn = 1 as: people who 1; 0 as: people who 0." in paused.output
     assert "a customer who goes is gone" in paused.output
     assert agent.jobs == [("write", None)]
@@ -300,11 +301,11 @@ def test_a_call_that_was_cut_off_is_counted_too(
     assert capsys.readouterr().out == f"{line}\n"
 
 
-def test_a_no_says_nothing_where_it_was_not_asked(
+def test_a_no_says_of_no_call_where_it_was_not_asked(
     hire: Callable[..., _Agent], capsys: pytest.CaptureFixture[str]
 ) -> None:
     hire().builder.no_run()
-    assert capsys.readouterr().out == ""
+    assert capsys.readouterr().out == "no run started\n"
 
 
 def _free_text() -> evals.Look:
@@ -332,7 +333,7 @@ def test_what_the_answers_are_used_for_is_weighed(hire: Callable[..., _Agent]) -
     paused = _pause(leavers(), _USE, "yes", builder=agent.builder)
 
     assert agent.jobs == [("write", None), ("decide", _USE)]
-    assert _lines(paused.output)[3:] == [
+    assert _lines(paused.output)[4:] == [
         _USE,
         _WEIGHS,
         "I read that as: main is precision of Churn = 1. The worse mistake is then to say 1 where"
@@ -365,7 +366,7 @@ def test_a_use_beats_a_typed_metric(hire: Callable[..., _Agent]) -> None:
 
 
 @pytest.mark.parametrize("fails", [True, False], ids=["it stopped", "there is none"])
-def test_a_use_nobody_can_weigh_names_two_lines_that_work(
+def test_a_use_nobody_can_weigh_names_three_lines_that_work(
     hire: Callable[..., _Agent], fails: bool
 ) -> None:
     agent = hire(_writes, eval_builder.Stopped("it took over 3 minutes"))
@@ -379,7 +380,8 @@ def test_a_use_nobody_can_weigh_names_two_lines_that_work(
     assert paused.judge is not None
     now = paused.judge.evals
     picked = [evals.read_line(way, now, leavers()) for way in ways.split(", ")]
-    assert [getattr(new, "main", new) for new in picked] == ["f1 of 1", "precision of 1"]
+    mains = [getattr(new, "main", new) for new in picked]
+    assert mains == ["f1 of 1", "precision of 1", "f1_macro"]
     assert len(_heads(paused.output)) == 1
 
 
@@ -430,7 +432,7 @@ def test_own_words_change_the_evals_at_once(hire: Callable[..., _Agent]) -> None
     paused = _pause(leavers(), typed, "yes", builder=agent.builder)
 
     assert agent.jobs[1:] == [("read", typed)]
-    assert _lines(paused.output)[3:] == [
+    assert _lines(paused.output)[4:] == [
         typed,
         _READS,
         "I read that as: group 4 must not get worse.   (undo takes it back)",
@@ -447,6 +449,18 @@ def test_an_answer_to_a_question_changes_nothing(hire: Callable[..., _Agent]) ->
     paused = _pause(leavers(), "how big is group 1?", "yes", builder=agent.builder)
     assert _lines(paused.output)[-2:] == ["Group 1 holds 583 rows.", "yes"]
     assert len(_heads(paused.output)) == 1
+
+
+def test_words_on_the_mistakes_that_change_nothing_get_the_lines_that_would(
+    hire: Callable[..., _Agent],
+) -> None:
+    agent = hire(_writes, Reading(said="Both cost you.", on_a_mistake=True))
+    paused = _pause(leavers(), "we get paid per right answer", "yes", builder=agent.builder)
+    assert _lines(paused.output)[-2:] == [
+        "Both cost you. I could not tell which mistake that calls worse. Type one of these: to say"
+        " 0 where Churn = 1 is worse, to say 1 where Churn = 0 is worse, both are as bad",
+        "yes",
+    ]
 
 
 @pytest.mark.parametrize(

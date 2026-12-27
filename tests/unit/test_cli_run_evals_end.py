@@ -299,8 +299,10 @@ def test_the_last_lines_never_wait_for_an_answer_that_is_being_printed(
     def last_lines() -> None:
         with replies.held():
             replies.say("late")
-            replies.say("later")
-            printed.append("the table")
+            # A second Ctrl-C in the middle of the table has it written once more.
+            with replies.held():
+                replies.say("later")
+                printed.append("the table")
         done.set()
 
     def printing(text: str) -> None:
@@ -1047,6 +1049,12 @@ def test_a_bar_typed_after_a_try_moves_the_winner_and_its_files(tmp_path: Path) 
     assert [line for line in ran.output.splitlines() if line == _CHANGED] == [_CHANGED]
     assert _cells(ran.files["best.ipynb"]) == [_submits("better")]
     assert _cells(ran.files[_THROWN_OUT]) == [_submits("bold")]
+    heads = {
+        name: nbformat.reads(ran.files[name], as_version=4).cells[0].source
+        for name in ("best.ipynb", _THROWN_OUT)
+    }
+    assert "thrown out, so it could not win: it finds clearly fewer" in heads[_THROWN_OUT]
+    assert "thrown out" not in heads["best.ipynb"]
     # The next run starts from the bars as they were in the end.
     bars = json.loads(ran.files["evals.json"])["bars"]
     assert [(bar["label"], bar["by"]) for bar in bars] == [("yes", "code"), ("no", "you")]

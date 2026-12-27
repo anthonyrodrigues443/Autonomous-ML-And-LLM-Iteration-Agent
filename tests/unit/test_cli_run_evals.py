@@ -250,10 +250,8 @@ def test_a_slow_look_says_what_it_is_doing(
 ) -> None:
     """A slow look ends while the line about it is still being written. That line goes on once
     the run waits for it, or once something else is on the screen."""
-    slow = (
-        "looking at 1,200 training rows to work out how every try will be judged. A big file"
-        " can take a few minutes."
-    )
+    looks = "looking at your 1,200 training rows to work out how every try will be judged"
+    slow = "a big file can take a few minutes"
     screen = f"{_HEAD}worked out by code in 4 s from a random 100 of 1,200 training rows"
     broke = (
         "the evals could not be worked out (MemoryError: too many rows), so only the main score"
@@ -298,7 +296,8 @@ def test_a_slow_look_says_what_it_is_doing(
     judge = cli_module._settle_evals(made.table(), metric=None, average=None, yes=True, memory=None)
 
     assert set(threading.enumerate()) <= running
-    first = {"well": [slow, screen], "badly": [slow, broke], "at once": [screen]}[ends]
+    then = {"well": [slow, screen], "badly": [slow, broke], "at once": [screen]}[ends]
+    first = [looks, *then]
     said = [line.rstrip() for line in capsys.readouterr().out.splitlines() if line.strip()]
     assert said[: len(first)] == first
     assert (judge is None) == (ends == "badly")

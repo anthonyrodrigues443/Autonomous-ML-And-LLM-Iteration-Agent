@@ -942,7 +942,20 @@ def test_it_is_told_the_labels_there_are(labels: tuple[str, ...], named: str) ->
         "a wrong no costs me more than a wrong yes",
         "id rather miss a few than annoy them",
         "we did not see it coming, that costs more than a call",
+        "not catching a leaver is worse than a wasted call",
+        "bothering people who would not have left is worse",
+        "I don't care about false alarms but missing one is worse",
+        "a missed one costs us at least ten times a wasted call",
+        "9 of 10 calls are for nothing and nobody minds",
+        "watch out, a missed one costs ten calls",
+        "drop the wrong client once and we get sued",
+        "a call that annoys must not be worse than a loss",
         "0 is under 50k a year",
+        "1 is somebody who is not with us any more",
+        "0 is the control group",
+        "1 is a bar that had to close",
+        "the ones are our top 10% of spenders",
+        "find 8 of 10 leavers",
     ],
 )
 def test_words_with_no_plain_wish_in_them_are_asked_about(typed: str) -> None:
@@ -963,13 +976,18 @@ def test_nothing_is_asked_where_no_word_of_it_would_count() -> None:
         ("is a miss worse? ", leavers()),
         ("a 5 is cheap", often),
         ("a miss hurts most, and the first ones must not get worse", leavers()),
-        ("dont lose any more of them than now", leavers()),
+        ("they should never do any worse", leavers()),
+        ("it cant go much worse with them", leavers()),
+        ("they mustn\u2019t be worse than today", leavers()),
         ("group 1 is nobody", leavers()),
-        ("1 is gone, find 8 of 10", leavers()),
-        ("find 80% of the leavers", leavers()),
+        ("i dont care, drop the bar", leavers()),
+        ("no thanks, drop all the groups", leavers()),
+        ("please also watch the old ones", leavers()),
+        ("only watch the old ones", leavers()),
+        ("find at least half of the leavers", leavers()),
     ):
         got, model = _about(typed, "label", seen)
-        assert (got, model.talks) == ("", [])
+        assert (typed, got, model.talks) == (typed, "", [])
 
 
 # ─── what a label stands for ─────────────────────────────────────────────────

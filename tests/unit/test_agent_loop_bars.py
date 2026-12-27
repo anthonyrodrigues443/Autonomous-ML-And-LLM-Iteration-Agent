@@ -230,7 +230,7 @@ def test_what_was_not_done_can_be_typed_as_it_stands() -> None:
     """The next run can number its groups in another way."""
     asked = _on_churn(read_words=_reads("group 4 must not get worse"))
     asked.understand("keep the monthly ones")
-    begins = "Not done, for no yes came. Type it at the pause of your next run: "
+    begins = "Not done, for no yes came. At your next run, type it before you say yes: "
     assert asked.not_done() == (
         f"{begins}Churn = 0 where Contract is Month-to-month must not get worse"
     )
@@ -238,7 +238,7 @@ def test_what_was_not_done_can_be_typed_as_it_stands() -> None:
     two = _on_churn(read_words=_reads("group 4 must not get worse", "drop the bar on Churn = 1"))
     two.understand("keep the monthly ones, and forget the leavers")
     said, _, lines = two.not_done().partition(": ")
-    assert said.endswith("Type these, one at a time, at the pause of your next run")
+    assert said.endswith("At your next run, type these, one at a time, before you say yes")
     look, later = fx.leavers(), evals.by_code(fx.leavers())
     for line in lines.split("   then: "):
         now = evals.read_reply(line, later, look)
@@ -584,6 +584,15 @@ def test_a_yes_typed_before_the_question_counts_for_nothing(while_it_reads: bool
     assert run.supervisor.routed == [_FREE]
 
 
+@pytest.mark.parametrize("no", ["No, never mind", "nope", "nah", "forget it.", "not now"])
+def test_a_no_in_other_words_reaches_no_coder(no: str) -> None:
+    given = {"free": [_FREE], "read_words": _reads()}
+    run = _typed({1: [_FREE], 2: [no]}, _LOSES_NO, _MISSES, _WINS, **given)
+
+    assert run.said == [_ASKED, "Nothing changed."]
+    assert run.supervisor.routed == [_FREE]
+
+
 def test_what_else_is_typed_while_it_reads_goes_its_way() -> None:
     given = {"free": [_FREE], "read_words": _reads(), "early": ["prefer smaller models"]}
     run = _typed({1: [_FREE], 2: ["yes"]}, _LOSES_NO, _MISSES, _WINS, **given)
@@ -661,7 +670,7 @@ def test_without_a_yes_the_change_is_named_and_not_done() -> None:
 
     assert run.said == [
         _ASKED,
-        f"Not done, for no yes came. Type it at the pause of your next run: {_NO}",
+        f"Not done, for no yes came. At your next run, type it before you say yes: {_NO}",
     ]
     assert run.best == 1
     assert run.judge.evals == _one_bar().evals

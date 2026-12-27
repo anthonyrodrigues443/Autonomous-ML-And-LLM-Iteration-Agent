@@ -37,12 +37,14 @@ REPLIES = 3
 MOST_MEANT = 4
 LONGEST_CODE = 20
 _SAYS = "say: TEXT"
-# Asks for a bar, for a share to be found, or names a group.
+# Asks for a bar or a share, or names a group, beyond all doubt. People tell which mistake is
+# worse with "not", "never" and "at least" too.
 _A_WISH = re.compile(
-    r"\b(?:(?:do|does|did|wo|would|ca|could|should|must)n['\u2019]?t|cannot|not|never"
-    r"|(?<!\ba )(?<!wrong )no)\b[^,.;:!?]{0,90}\b(?:worse|fewer|less|more)\b"
-    r"|\b(?:groups?|bars?|watch|drop)\b|\d\s*(?:%|per\s?cent\b)|\b\d+\s+(?:of|in|out\s+of)\s+\d"
-    r"|\bat\s+least\b",
+    r"\b(?:not|never|cannot|\w+n['\u2019]?t)\s+(?:(?:get|do|go|perform)\s+(?:any\s+|much\s+)?worse"
+    r"|be\s+(?:any\s+)?worse\s+than\s+(?:now|today|before|it\s+is|they\s+are))\b"
+    r"|\bgroups?\s*#?\d|\bdrop\s+(?:all\s+|the\s+|both\s+)*(?:bars?|groups?)\b"
+    r"|^\W*(?:(?:please|also|only|just)\s+)*watch\s+(?!out\b)"
+    r"|\b(?:find|catch)\s+at\s+least\b",
     re.I,
 )
 TOKENS = 300
@@ -66,6 +68,8 @@ class Reading:
     # For the person: the model's answer, what is so already, or why the words were not read.
     said: str = ""
     read: bool = True
+    # Whether they tell which mistake is worse, or that both are as bad.
+    on_a_mistake: bool = False
 
 
 class _Pause(NamedTuple):

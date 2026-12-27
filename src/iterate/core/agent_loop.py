@@ -875,6 +875,11 @@ def _stamped(
     return "over_budget" in changes or STAMP in changes
 
 
+# To a question that waits for a yes. Read on, they would go to the coder as a wish.
+_NO_IN_OTHER_WORDS = {"nope", "nah", "no thanks", "never mind", "no never mind", "cancel"}
+_NO_IN_OTHER_WORDS |= {"forget it", "no forget it", "not now", "leave it", "no leave it"}
+
+
 @dataclass
 class _TypedBars:
     """The bars and groups typed while the run goes. They judge every finished try again, with
@@ -901,8 +906,8 @@ class _TypedBars:
     def read(self, text: str, goes_on: Callable[[], bool] = lambda: True) -> str | None:
         """The reply to a line about how tries are judged, None for any other line. ``goes_on``:
         whether the run does, once the line has moved what it moves."""
-        word = " ".join(text.split()).strip(" .!").lower()
-        if self.waits is not None and word in ("yes", "y", "no", "n"):
+        word = " ".join(text.replace(",", " ").split()).strip(" .!").lower()
+        if self.waits is not None and word in {"yes", "y", "no", "n", *_NO_IN_OTHER_WORDS}:
             if self.early:
                 return f"Your {word} came before that question, so it does not count. yes or no:"
             asked, self.waits = self.waits, None
@@ -973,7 +978,8 @@ class _TypedBars:
         each = evals.for_later(self.judge.evals, self.waits, self.judge.look)
         these = "it" if len(each) == 1 else "these, one at a time,"
         lines = "   then: ".join(each)
-        return f"Not done, for no yes came. Type {these} at the pause of your next run: {lines}"
+        head = f"Not done, for no yes came. At your next run, type {these} before you say yes"
+        return f"{head}: {lines}"
 
     def _in_words(self, new: Evals) -> str:
         return evals.read_as(self.judge.evals, new, self.judge.look, spelled=True)

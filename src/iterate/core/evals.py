@@ -170,6 +170,14 @@ class Notes:
     means: tuple[Meaning, ...] = ()
     # In numbers of the training rows, never one of the holdout.
     seen: tuple[str, ...] = ()
+    # The user's words on the two mistakes, beside that line.
+    said: str = ""
+
+    @property
+    def typed(self) -> str:
+        """All that the user said of what the answers are for."""
+        use = self.use if self.use_by == "you" else ""
+        return f"{_ended(use)} {self.said}" if use and self.said else use or self.said
 
     def kept(self) -> dict[str, Any]:
         return {
@@ -178,12 +186,14 @@ class Notes:
             "use_by": self.use_by,
             "labels": [{"label": m.label, "means": m.words, "by": m.by} for m in self.means],
             "seen": list(self.seen),
+            "said": self.said,
         }
 
     @classmethod
     def read(cls, kept: dict[str, Any]) -> Notes:
         means = tuple(Meaning(m["label"], m["means"], m["by"]) for m in kept["labels"])
-        return cls(kept["model"], kept["use"], kept["use_by"], means, tuple(kept["seen"]))
+        seen = tuple(kept["seen"])
+        return cls(kept["model"], kept["use"], kept["use_by"], means, seen, kept.get("said", ""))
 
 
 @dataclass(frozen=True)
@@ -658,7 +668,7 @@ def again(saved: Evals, fresh: Evals, look: Look) -> Evals:
         except ValueError:
             cannot = saved.main
         if main_by == "you" and fresh.main_by == "command" and main != fresh.main:
-            why = f"as you asked at the pause of that run, in place of {fresh.main}"
+            why = f"as you asked in that run, in place of {fresh.main}"
 
     def fits(on: On) -> bool:
         return look.records(on) >= FEWEST
@@ -1098,11 +1108,11 @@ class Judge:
 
 
 CHANGES_NOTHING = "That changes nothing."
-_LATER = "Type that at the pause of your next run."
+_LATER = "At your next run, type that before you say yes."
 _MAIN_STAYS = f"The main score stays while a run goes, for every try was picked by it. {_LATER}"
 _NUMBERS_STAY = (
-    "The groups keep their numbers while a run goes. Take them off at the pause of your next"
-    " run, by the numbers they have there."
+    "The groups keep their numbers while a run goes. Take them off at your next run, before you"
+    " say yes, by the numbers they have there."
 )
 
 
@@ -1357,8 +1367,8 @@ def _worse(evals: Evals, look: Look) -> list[str]:
     that make it another one."""
     notes, mistake, yours = evals.notes or Notes(), evals.mistake, evals.main_by == "you"
     out = []
-    if notes.use and notes.use_by == "you":
-        out.append(f"You said: {_ended(notes.use)}")
+    if notes.typed:
+        out.append(f"You said: {_ended(notes.typed)}")
     elif notes.use:
         out.append(f"I assume you use this to {notes.use}.")
     because = f": {evals.why}." if evals.why else "."
@@ -1384,7 +1394,7 @@ def _worse(evals: Evals, look: Look) -> list[str]:
     asks, how = "Something else?", [_OTHER_IS_WORSE, "I use it to ..."]
     if mistake == "neither":
         asks, how = "Is one of them worse?", [*_both_mistakes(look)]
-    elif notes.use_by == "you":
+    elif notes.typed:
         asks, how = "Read you wrong?", [_OTHER_IS_WORSE]
     return [*out, f"{asks} Type: {_OR_TYPE.join(how)}"]
 
@@ -1416,6 +1426,8 @@ def _careful(evals: Evals, look: Look) -> list[str]:
     if best > EASY:
         gets = "over 0.99" if 0.995 <= best < 1 else f"{best:.2f}"
         out.append(f"Careful: a model that gives every row the same answer gets {gets} on it.")
+    elif not out and (why := _won_easily(main, look)):
+        out.append(f"Careful: {why}.")
     return out
 
 
@@ -1445,6 +1457,8 @@ def _bar(bar: Bar, evals: Evals, look: Look) -> str:
         if found is None or found < bar.floor:
             base += " If the base misses it, a try that reaches it wins, even with a lower main"
             base += " score."
+        else:
+            base += " So a try may find fewer than the base."
         least = f"at least {_in_100(bar.floor)}{there}"
         return f"{head}, {AS_ASKED}: a try must find {least}.{base}"
     line = f"{head}, {AS_ASKED}."
@@ -1592,11 +1606,25 @@ class Ask:
 
 
 _YES = {"yes", "y", "start"}
-_NO = {"no", "n", "stop", "quit", "exit"}
+_NO = {"no", "n", "stop", "/stop", "quit", "exit"}
 # Said of the screen as often as of the run, so it starts nothing.
 _NEARLY = {"ok", "okay", "go", "good", "fine", "sure", "looks good", "looks fine", "yes please"}
+_NEARLY |= {"--yes"}
+_HELP = {"", "help", "/help"}
 _OTHER_IS_WORSE = "the other mistake is worse"
-_NEITHER = {"both are as bad", "both mistakes are as bad", "neither is worse"}
+_BOTH_AS_BAD = "both are as bad"
+_NEITHER = {_BOTH_AS_BAD, "both mistakes are as bad", "neither is worse"}
+# The screen offers the line, so people type it with a word more or less, or with a reason
+# behind it. Words that could ask for something else are not taken for one.
+_THE_OTHER = re.compile(
+    r"(?:no\b\W*)?(?:(?:it\s+is|it['\u2019]?s)\s+)?(?:the\s+)?other\s+(?:mistake|one)\s+"
+    r"(?:is\s+(?:(?:far|much|the)\s+)?worse(?:\s+(?:one|mistake))?"
+    r"|(?:costs?|hurts?)\s+(?:us\s+|me\s+)?(?:(?:far|much)\s+)?more)"
+    r"(?:\s+(?:for|to)\s+(?:us|me))?"
+    r"(?:(?:\s*[,.;:(-]+\s*|\s+(?:because|since|as)\s+)"
+    r"(?:(?!\b(?:worse|groups?|bars?|watch|drop|least|main|score)\b|%).)*)?",
+    re.I,
+)
 _OR_TYPE = "   or: "
 # Where a line of the screen that is too wide is broken first: before what it says to type.
 SEAMS = (
@@ -1666,6 +1694,8 @@ def read_reply(
     Eval Builder can act on, or None for words code cannot read. ``fresh``: the first ones of
     this pause, for a start over; None where they are to be asked for anew. ``before``: the
     evals the last change was made to, for an undo."""
+    if said.strip(" \t.!?").lower() in _HELP:
+        return can_read(evals, look, undo=before is not None).removeprefix(f"{_NOT_READ}. ")
     for typed in _readings(said):
         text = typed.lower()
         if text in _YES:
@@ -1733,7 +1763,14 @@ def _one_at_a_time(first: str, then: str) -> str:
 
 def unasked(look: Look, why: str = "No model can weigh that here.") -> str:
     """The line back for what the answers are used for, where no model could weigh it."""
-    return f"{why} Type one of these: {', '.join(_both_mistakes(look))}"
+    return f"{why} Type one of these: {', '.join((*_both_mistakes(look), _BOTH_AS_BAD))}"
+
+
+def of_the_mistakes(evals: Evals, look: Look) -> str:
+    """What to type about the two mistakes, for words on them that came to nothing."""
+    if look.pair is None:
+        return _no_mistakes(evals, look)
+    return unasked(look, "I could not tell which mistake that calls worse.")
 
 
 def why_not(said: str, evals: Evals, look: Look) -> str:
@@ -1864,12 +1901,18 @@ def _works(line: str, evals: Evals, look: Look) -> bool:
     return isinstance(read_line(line, evals, look), Evals)
 
 
+_NOT_READ = "I could not read that"
+
+
 def can_read(evals: Evals, look: Look, said: str = "", *, undo: bool = False, why: str = "") -> str:
     """The line back for words nobody could read, with this run's own names in it. Each of them
     works as it stands. ``why``: what stood in the way of the Eval Builder, a whole sentence."""
     number = len(evals.groups)
     big = [label for label in look.labels if look.records(("", label)) >= FEWEST]
-    whole = [f"group {number}"] if number else [f"{look.target} = {label}" for label in big]
+    barred = {bar.on for bar in evals.bars}
+    whole = [(f"{look.target} = {label}", ("", label)) for label in big]
+    if number:
+        whole = [(f"group {number}", evals.groups[-1].on)]
     named = {group.on for group in evals.groups}
     found = [f"{_who(look.target, _on(s), s.words)}" for s in look.spots if _on(s) not in named]
     mistakes: Sequence[str] = () if look.pair is None else _both_mistakes(look)
@@ -1878,7 +1921,7 @@ def can_read(evals: Evals, look: Look, said: str = "", *, undo: bool = False, wh
     kinds: tuple[Sequence[str | None], ...] = (
         [example(evals, look, only="group")],
         [example(evals, look, only="label")],
-        [_ask_for(who) for who in whole],
+        [_ask_for(who) for who, on in whole if on not in barred],
         [f"drop group {number}"],
         [f"drop the bar on {evals.named(bar, look.target)}" for bar in evals.bars],
         [f"watch {who}" for who in found[:MOST_GROUPS]],
@@ -1890,7 +1933,7 @@ def can_read(evals: Evals, look: Look, said: str = "", *, undo: bool = False, wh
     )
     say = ", ".join(filter(None, ("yes", "no", *one_of_each, "undo" if undo else "")))
     because = "" if why else why_not(said, evals, look)
-    not_read = _ended(f"I could not read that{f': {because}' if because else ''}")
+    not_read = _ended(f"{_NOT_READ}{f': {because}' if because else ''}")
     return f"{f'{not_read} {why}'.rstrip()} I can read: {say}, start over."
 
 
@@ -1948,8 +1991,10 @@ def _change(typed: str, evals: Evals, look: Look, screen: Evals) -> Evals | str 
             return "There is no group."
         return _unwatched(evals, every)
     if (seen := _WATCH.fullmatch(typed)) is not None:
-        whom = _whom(seen["who"], screen, look)
-        return whom if isinstance(whom, str) else _watching(whom, bool(seen["only"]), evals, look)
+        whom, only = _whom(seen["who"], screen, look), bool(seen["only"])
+        if isinstance(whom, str):
+            return whom.replace("example: watch ", "example: only watch ") if only else whom
+        return _watching(whom, only, evals, look)
     floor, form = None, "{} must not get worse"
     if (asked := _LEAST.fullmatch(typed)) is not None:
         part, whole = float(asked["part"]), float(asked["whole"] or 100)
@@ -2105,7 +2150,7 @@ def _mistake_named(typed: str, evals: Evals, look: Look) -> tuple[Mistake] | str
     """The mistake a line calls the worse one, or a line back where it is not clear which."""
     if typed.lower() in _NEITHER:
         return ("neither",) if look.pair is not None else _no_mistakes(evals, look)
-    other = typed.lower() == _OTHER_IS_WORSE
+    other = _THE_OTHER.fullmatch(typed) is not None
     if look.pair is None:
         return _no_mistakes(evals, look) if other else None
     if other and evals.mistake in ("missed", "false alarm"):
