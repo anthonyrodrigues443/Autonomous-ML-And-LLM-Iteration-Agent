@@ -41,6 +41,8 @@ _BEFORE_LABEL = "|".join(
 # No line of a reply is read after these. A model that has lost its way writes one bad line
 # after another, and on a large table each takes seconds.
 MOST_REFUSED = 5
+# A longer line is none, and the time to read one grows with the square of its length.
+LONGEST = 600
 
 
 @dataclass(frozen=True)
@@ -61,6 +63,11 @@ class _Pause(NamedTuple):
     screen: Evals
     look: Look
     label: str
+
+    @property
+    def said(self) -> str:
+        """The words in small letters."""
+        return self.typed.lower().replace("\u2019", "'")
 
 
 class _No(NamedTuple):
@@ -92,6 +99,7 @@ def read(
         now = evals
         said: list[str] = []
         so_already: list[str] = []
+        done: list[str] = []
         refused: list[_No] = []
         each = _lines(reply, look.target)
         for line in each:
@@ -107,11 +115,14 @@ def read(
                 so_already.append(taken)
             else:
                 now = taken
+                done.append(line)
         if each and not refused:
             # A main score asked for again takes the worse mistake off the screen.
-            if _judged(now) == _judged(evals) and now.mistake in ("", evals.mistake):
-                return Reading(said=_joined([*said, *so_already]) or "That is so already.")
-            return Reading(now, _joined(said))
+            if _judged(now) != _judged(evals) or now.mistake not in ("", evals.mistake):
+                return Reading(now, _joined(said))
+            if done:
+                so_already.append(f"{_read_as(*done)} That is so already.")
+            return Reading(said=_joined([*said, *so_already]))
         last = refused[0].person if refused else "The model gave no answer"
         why = _joined(no.model for no in refused) or _WORDS["no_reply"]
         talk += [Message(role="assistant", content=reply)] if reply.strip() else []
@@ -119,10 +130,14 @@ def read(
     return Reading(said=_joined([last]), read=False)
 
 
+def _read_as(*each: str) -> str:
+    return f"I read that as: {_joined(each)}"
+
+
 def _joined(texts: Iterable[str]) -> str:
     """Each text once, one sentence after the other."""
     once = dict.fromkeys(texts)
-    return " ".join(text if text.endswith((".", "!", "?", ":")) else f"{text}." for text in once)
+    return " ".join(text if text.endswith((".", "!", "?")) else f"{text}." for text in once)
 
 
 def _judged(evals: Evals) -> tuple[object, ...]:
@@ -313,8 +328,14 @@ def shared(test: Test, value: str | float, rows: pd.DataFrame) -> bool:
 # ─── What the model wrote ──────────────────────────────────────────────────
 
 _FENCE = re.compile(r"^\s*```\w*\s*$", re.M)
+# What a model thinks aloud before its lines. It can run out of room there.
+_THOUGHT = re.compile(r"<think>.*?(?:</think>|\Z)|\A(?:(?!<think>).)*?</think>", re.S | re.I)
 # A label can be -1, so a dash with a digit right behind it is no bullet.
 _BULLET = re.compile(r"^\s*(?:[-*\u2022]+(?!\d)|\d+[.)]\s)")
+_BEFORE_LINE = re.compile(r"^(?:lines?|answer|output|reply)(?:\s*\d*\s*:\s*|$)", re.I)
+# A remark, or a sign that ends no line.
+_BEHIND_LINE = re.compile(r"(?:\s+#.*|\s+\([^()]*\)|\s*[,;:])+$")
+_DROP_MANY = re.compile(r"drop\s+groups?\s+(\d+(?:(?:\s*(?:,|&|\band\b))+\s*\d+)+)\W*", re.I)
 _SAY = re.compile(r"say\s*:\s*(?P<text>\S.*)", re.I)
 _ONLY = re.compile(r"only\s+(?=watch\s)", re.I)
 # qwen3:14b writes a bar in two lines.
@@ -328,7 +349,7 @@ _WHO_LAST = re.compile(
     r"|(?:put\s+)?(?:a\s+|the\s+)?bar\s+on\b)\s*(?P<who>.+?)(?:\s+must\s+not\s+get\s+worse)?",
     re.I,
 )
-_HOLD = re.compile(r"(?:(?:the\s+)?rows\s+)?(?:where\s+)?(?P<rule>.+?)\s+must\s+not\s+.+", re.I)
+_HOLD = re.compile(r".+?\s+must\s+not\s+.+", re.I)
 _LEAST = re.compile(r"find\s+at\s+least\s+(\d+(?:\.\d+)?)\s*(?:%|(?:in|of|out\s+of)\s+(\d+))", re.I)
 _BEFORE_WHO = re.compile(
     rf"(?:(?:only\s+)?watch|{_LEAST.pattern}\s+of|drop\s+the\s+bar\s+on)\s+", re.I
@@ -342,9 +363,12 @@ _SO_ALREADY = re.compile(
 
 def _lines(reply: str, target: str) -> list[str]:
     """The lines of a reply as the pause reads them, in the order they are to be taken."""
-    whole = _BAR_BELOW.sub(r"\g<lead>\g<who> must not get worse", _FENCE.sub("", reply))
-    written = whole.splitlines()
+    bare = _FENCE.sub("", _THOUGHT.sub("", reply))
+    written = _BAR_BELOW.sub(r"\g<lead>\g<who> must not get worse", bare).splitlines()
     each = [line for one in written if (line := _bare_line(one, target))]
+    # The head over the lines is none of them.
+    each = [line for line in each if not line.endswith(":")] or each
+    each = [line for one in each for line in _one_by_one(one)]
     # What goes off the screen goes before what the same reply puts there.
     each.sort(key=lambda one: 0 if one.lower().startswith("drop") else 1 if _ONLY.match(one) else 2)
     # After the first "only watch" the others add to it.
@@ -352,11 +376,20 @@ def _lines(reply: str, target: str) -> list[str]:
     return [_ONLY.sub("", line) if n in more else line for n, line in enumerate(each)]
 
 
+def _one_by_one(line: str) -> list[str]:
+    """A line for each group: gemma4:12b drops several in one."""
+    if (many := _DROP_MANY.fullmatch(line)) is None:
+        return [line]
+    return [f"drop group {number}" for number in re.findall(r"\d+", many[1])]
+
+
 def _bare_line(written: str, target: str) -> str:
     """A line without what a model puts around it, and with its parts in the pause's order."""
-    line = _BULLET.sub("", written).strip(" \t*")
+    line = _BEFORE_LINE.sub("", _BULLET.sub("", written).strip(" \t*"))
     # A quote mark at one end alone is that of a column.
     line = line.strip("`") if line[:1] == line[-1:] == "`" else line
+    if line[:1] == line[-1:] and line[:1] in ("'", '"') and line.count(line[0]) == 2:
+        line = line[1:-1]
     if _SAY.match(line) is None:
         # The examples a model reads have an arrow before the line.
         line = line.rpartition(" -> ")[2]
@@ -375,21 +408,37 @@ def _label_first(line: str, target: str) -> str:
     rule = re.sub(rf"\s+and\s+{test}|{test}\s+and\s+", "", line, flags=re.I)
     if len(tests) != 1 or rule == line or re.search(r"\s(?:where|or)\s", line, re.I):
         return line
-    before = _BEFORE_WHO.match(rule)
+    return _with_label(rule, tests[0])
+
+
+def _with_label(line: str, label: str) -> str:
+    """A line with this label before its rule."""
+    before = _BEFORE_WHO.match(line)
     at = before.end() if before else 0
-    return f"{rule[:at]}{tests[0]} where {rule[at:]}"
+    rule = re.sub(r"^(?:(?:the\s+)?rows\s+)?where\s+", "", line[at:], flags=re.I)
+    return f"{line[:at]}{label} where {rule}"
 
 
 def _taken(line: str, each: Sequence[str], now: Evals, pause: _Pause) -> Evals | str | _No:
     """The evals as a line leaves them, what to tell the person where it changes nothing, or
     why it is not taken. ``each``: all the lines of its reply."""
     look = pause.look
+    said = f"The model made this of it, which is no line here: {line[:60]}"
+    no_line = _No(_WORDS["no_line"].format(line=line[:60].rstrip(" :")), said)
+    if len(line) > LONGEST:
+        return no_line
+    if _ONLY.match(line) and not _LESS.search(pause.said):
+        line = _ONLY.sub("", line)
     try:
-        if (no := _not_typed(line, each, pause)) is not None:
-            return no
         if look.pair is not None and (score := _NO_LABEL.fullmatch(line)) is not None:
             line = f"main is {score[1]} of {pause.label}"
         answer = read_line(line, now, look, pause.screen)
+        if isinstance(answer, str) and _SO_ALREADY.match(answer) is not None:
+            return f"{_read_as(line)} {answer}"
+        if (no := _not_typed(line, each, pause)) is not None:
+            return no
+        if not isinstance(answer, Evals) and (bare := _BEHIND_LINE.sub("", line)) != line:
+            return _taken(bare, each, now, pause)
         because = "" if isinstance(answer, Evals | str) else why_not(line, pause.screen, look)
     except Exception:  # a model can write anything
         log.debug("eval_words: a line could not be read", exc_info=True)
@@ -399,12 +448,8 @@ def _taken(line: str, each: Sequence[str], now: Evals, pause: _Pause) -> Evals |
         states = answer.notes != now.notes or answer.mistake not in ("", now.mistake)
         return line if states and pause.typed.rstrip().endswith("?") else answer
     if isinstance(answer, str):
-        if _SO_ALREADY.match(answer) is not None:
-            return answer
-        bar = _HOLD.fullmatch(line)
-        if bar is not None and answer.startswith("Of which label?"):
-            whole = {"target": look.target, "label": pause.label, "rule": bar["rule"]}
-            return _No(_WORDS["needs_label"].format(**whole), answer)
+        if answer.startswith("Of which label?"):
+            return _No(_label_left_open(line, pause), answer)
         return _No(_for_a_model(answer, line, look), answer)
     if (missing := re.match(r"no column (['\"])(.*?)\1;", because)) is not None:
         first = re.split(r"[\s=<>!)]", look.target, maxsplit=1)[0]
@@ -416,44 +461,78 @@ def _taken(line: str, each: Sequence[str], now: Evals, pause: _Pause) -> Evals |
             )
     if because:
         return _No(_for_a_model(because, line, look), f"I could not find those rows: {because}")
-    said = f"The model made this of it, which is no line here: {line[:60]}"
-    return _No(_WORDS["no_line"].format(line=line[:60]), said)
+    return no_line
+
+
+def _label_left_open(line: str, pause: _Pause) -> str:
+    """What a line that needs a label is sent back with: its form, and the labels to pick from."""
+    look, label = pause.look, pause.label
+    others = [x for x in map(str, look.shares.index) if x != label and can_be_told(x, look)][:4]
+    form = _with_label(line, f"{look.target} = LABEL")
+    text: str = _WORDS["needs_label"]
+    return text.format(line=form, label=label, labels=" or ".join((label, *others)))
 
 
 # ─── Whether it is what they typed ─────────────────────────────────────────
+#
+# Only what the words rule out goes back to the model. What they leave open the person sees:
+# they read what was taken, and `undo` takes it back.
 
 _IN_LINE = re.compile(r"\bgroup\s+(\d+)\b", re.I)
-_SOME = r"#?\d+(?:\s*(?:-|to\b)\s*#?\d+)?\b"
-_GROUPS = re.compile(
-    rf"\b(?:groups?|grps?)(?![a-z])\.?\s*{_SOME}"
-    rf"|\b(?:drop|lose|no|number)\b\.?\s*{_SOME}(?!\s*(?:%|per\s?cent|pct|of\b|out\b|in\b))"
-    rf"|^\s*{_SOME}(?=\s+(?:must|should|can|may|has|is)\b)"
-)
-_ALL_BUT = re.compile(r"\b(?:keep|only|but|except|others?|just|leave|rest)\b")
-_WATCH = re.compile(
-    r"\b(?:watch|(?:keep\s+)?(?:an\s+)?eye on|show me|track|look at|see how|let me see)\b"
-)
-_BAR = re.compile(
-    r"wors|less|fewer|lose|losing|loos|drop|keep|hold|hurt|miss|as good|same|protect|least|bar\b"
-    r"|tank|regress|slop|slip|suffer|must|never|not\b|dont|doesnt|cant|n't"
-)
+_DROP_GROUP = re.compile(r"drop\s+group\s", re.I)
+_DROP_ALL = re.compile(r"drop\s+(?:all\s+|the\s+)?groups\b", re.I)
 _BAR_GOES = re.compile(r"drop\s+(?:the\s+|all\s+)?bars?\b", re.I)
-_OF_GROUPS = re.compile(
-    r"\b(?:drop|clear|remove|take|lose|hide|delete|forget|no|(?:do not|don'?t)\s+need)\s+"
-    r"(?:(?:off|out|all|the|both|those|these|other|any|my|two|of)\s+)*(?:\w+\s+){0,2}?"
-    r"(?:groups?|grps?)\b(?:\s*#?\d+)?"
+_OUT = r"(?:drop|remove|delete|hide|clear|lose)"
+_SOME = r"#?\d+(?:\s*(?:-|\bto\b)\s*#?\d+)?"
+_MANY = rf"{_SOME}(?:\s*(?:,|&|\+|\band\b)\s*(?:and\s+)?(?:groups?\s+)?{_SOME})*"
+# Numbers that can only be those of groups.
+_BY_NUMBER = re.compile(
+    rf"(?:\b(?:groups?|grps?|{_OUT})\.?\s*|^\s*(?={_MANY}\s+(?:must|should|can|may)\b))"
+    rf"({_MANY})\b(?!\s*(?:%|per\s?cent|pct|of\b|out\b|in\b))"
 )
-# What asks for something to go, or lets a model lose something.
-_GOES = re.compile(
-    r"\b(?:drop\w*|remov\w+|delet\w+|tak(?:e|ing)|off|away|without|no|not|never|los(?:e|ing)"
-    r"|loos\w+|forget|skip|clear\w*|rid|mov(?:e|ing)|instead|stop\w*|ignor\w+|cancel\w*|kill"
-    r"|allow\w*|fine|ok|okay|care|mind|matters?|relax\w*|may|can|could|even|worse|fewer|less"
-    r"|free|swap|switch|replace|change|rather|but|except|scrap|undo|lift\w*"
-    r"|dont|doesnt|cant|wont|isnt)\b|n't"
+# Groups that all go: drop 2 and 4.
+_ALL_GO = re.compile(
+    rf"(?<!not )(?<!n't )(?<!nt )(?<!never )\b{_OUT}\s+(?:groups?\s+)?"
+    rf"((?:\d+\s*,\s*)*\d+\s*(?:&|\+|\band\b)\s*(?:groups?\s+)?\d+)\b"
+)
+_AWAY = re.compile(rf"\b(?:{_OUT}|go|goes|gone|out|off|away)\b")
+# With one of these a group can be meant that is not named.
+_OTHERS = re.compile(
+    r"\b(?:keep|only|but|except|others?|just|leave|rest|first|last|both|all|every\w*)\b"
+)
+# Without one of these nobody asked for the other groups to go.
+_LESS = re.compile(
+    r"\b(?:groups?|grps?|all|every\w*|both|others?|rest|only|just|sole\w*|alone|single|nothing"
+    r"|none|no|nobody|not|instead|rather|enough|less|fewer|simpl\w*|that'?s (?:it|all|that)"
+    r"|lists?|screen|clear\w*|clean|empty|hide|drop|remove|delete|forget|replace|swap|switch"
+    r"|focus|limit|narrow|concentrate|restrict|off|out|away|gone|nur|solo|seulement)\b"
+)
+_THE_LOT = re.compile(r"\b(?:groups|all|every\w*|both|each|th(?:em|ese|ose)|nothing|none|only)\b")
+# Groups that go. No word of these asks for a bar to go.
+_OF_GROUPS = re.compile(
+    rf"\b(?:{_OUT}|take|forget|no)\s+(?:(?!bars?\b)\w+\s+){{0,3}}?(?:groups?|grps?)\b(?:\s*#?\d+)?"
+)
+# What speaks of a bar or of a score, lets a model lose something, or asks for something to go.
+_OF_A_BAR = re.compile(
+    r"\b(?:bars?|hold\w*|protect\w*|guard\w*|throw\w*|reject\w*|strict\w*|limits?|floor|rules?"
+    r"|condition\w*|f1|scores?|recall|precision|accuracy|watch\w*|look|enough|count\w*|decid\w+"
+    r"|matters?|care|mind|fine|ok|okay|allow\w*|free\w*|relax\w*|loosen\w*|releas\w*|lift\w*"
+    r"|slide|give up|unbar|worse|fewer|less|los[ei]\w*|must|may|can|drop\w*|remov\w+|delet\w+"
+    r"|clear\w*|cancel\w*|ignor\w+|stop\w*|forget|undo|rid|off|out|away|go|goes|gone|without|no"
+    r"|not|never)\b|n't"
+)
+_BAR_STAYS = re.compile(r"\bbars? (?:stays?|remains?)\b|\b(?:keep|leave) (?:the |my |that )?bar\b")
+_WANTS_A_BAR = re.compile(
+    r"\b(?:put|move|set)\b.*\bbar\b|\bbar\b.*\b(?:put|move|set)\b|\bprotect\b"
 )
 # A column can be called one of these, and in a sentence they are only words.
 _PLAIN = re.compile(
     r"models?|base|groups?|bar|score|main|rows?|time|day|today|type|kind|people|number"
+)
+# What stands behind a column that names rows, and not behind one named in passing.
+_ITS_ROWS = (
+    r"\s*(?:[<>=]|\d|\b(?:ones?|groups?|lines?|over|under|above|below|at|from|between|less|more"
+    r"|must|should|can)\b)"
 )
 _NUMBER = re.compile(r"(?<![\w.])(\d+(?:\.\d+)?|\.\d+)\s*(%|per\s?cent|pct)?")
 _UNITS = ("", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine")
@@ -465,78 +544,156 @@ _PARTS: dict[str, tuple[float, ...]] = {
     "half": (50,),
     "thirds?": (100 / 3, 200 / 3),
     "quarters?": (25, 75),
-    r"every\w*|all|hundred": (100,),
+    "fifths?": (20, 80),
+    "tenths?": (10, 90),
+    r"every\w*|all|any(?:body|one)|single|hundred": (100,),
 }
+# So many may be missed: the share to find is the rest.
+_MISSED = re.compile(r"\b(?:miss\w*|los[et]\w*|slip\w*|at most|more than)\b")
 
 
 def _not_typed(line: str, each: Sequence[str], pause: _Pause) -> _No | None:
-    """What the person's own words hold against a line."""
-    said = pause.typed.lower().replace("\u2019", "'")
-    if (group := _IN_LINE.search(line)) is not None:
-        number, many = int(group[1]), len(pause.screen.groups)
-        if not 1 <= number <= many:
-            those = "group 1" if many == 1 else f"1 to {many}"
-            whole = {"number": number, "those": those, "rule": _example(pause.look)}
-            person = f"There is no group {number} on the screen"
-            return _No(_WORDS["no_such_group" if many else "no_groups"].format(**whole), person)
-        its = pause.screen.groups[number - 1]
-        if named := _groups_named(said):
-            # After the first of a list the others stand there as mere numbers.
-            alone = re.search(rf"(?<![\w.]){number}(?!\w|\.\d|\s*%)", said)
-            if not (alone or any(number in some for some in named) or _ALL_BUT.search(said)):
-                other = min(some.start for some in named)
-                person = f"You named group {other}, and I read group {number}"
-                return _No(_WORDS["other_group"].format(named=other, number=number), person)
-        elif beside := _named_beside(its, line, each, said, pause):
-            why, some = beside
-            rule = _without_rare(its.rule, its.rule, pause.look)
-            whole = {"number": number, "rule": rule, "named": ", ".join(some)}
-            person = f"You named {', '.join(some)}, and group {number} is this: {its.shown}"
-            return _No(_WORDS[why].format(**whole), person)
+    """What the typed words rule out in a line. ``each``: all the lines of its reply."""
+    said, many = pause.said, len(pause.screen.groups)
+    about = [one for one in each if not _SAY.match(one)]
+    gone = _in_lines([one for one in about if _DROP_GROUP.match(one)])
+    drops = _DROP_GROUP.match(line) is not None
+    every = _DROP_ALL.match(line) is not None or (drops and len(gone) == many > 1)
+    if every and (named := _columns(about, pause)) and not _THE_LOT.search(said):
+        person = f"I read that every group goes, and you named only {named}"
+        return _No(_WORDS["no_group_goes"].format(named=named), person)
+    if (found := _IN_LINE.search(line)) is not None:
+        number = int(found[1])
+        if no := _other_group(number, about, gone, pause):
+            return no
+        by_number = _numbers(_BY_NUMBER, pause)
+        if not by_number and (no := _other_rows(number, about, drops, pause)):
+            return no
+        two = _numbers(_ALL_GO, pause)
+        if drops and two - gone and two & gone:
+            person = f"You named group {_and(two)}, and I read that only {_and(two & gone)} goes"
+            return _No(_WORDS["each_group"].format(named=_and(two)), person)
     if (floor := _LEAST.match(line)) is not None and not _names_the_share(said, floor):
         share = _LEAST.sub(lambda found: found[0].split("least", 1)[1].strip(), floor[0])
         person = f"I read that {share} must be found, and you did not name that share"
         return _No(_WORDS["no_number"], person)
-    if _BAR_GOES.match(line) and _GOES.search(_OF_GROUPS.sub(" ", said)) is None:
+    asks = _OF_A_BAR.search(_OF_GROUPS.sub(" ", said))
+    if _BAR_GOES.match(line) and (not asks or _BAR_STAYS.search(said)):
         return _No(_WORDS["no_drop"], "I read that a bar goes, and you did not ask for that")
-    watched = _WATCH.search(said) is not None and _BAR.search(_WATCH.sub("", said)) is None
-    if watched and _HOLD.fullmatch(line) is not None:
-        return _No(_WORDS["only_watch"], "You asked to see those rows, and I read a bar")
+    held = any(_HOLD.fullmatch(one) or _LEAST.match(one) for one in about)
+    if line.lower().startswith("watch ") and not held and _WANTS_A_BAR.search(said):
+        return _No(_WORDS["no_bar"], "You asked for a bar on some rows, and I read none")
     return None
 
 
-def _groups_named(said: str) -> list[range]:
-    """The numbers of groups in the typed words: group 3, drop 2, groups 1 to 3."""
-    each = [[int(n) for n in re.findall(r"\d+", found)] for found in _GROUPS.findall(said)]
-    return [range(min(numbers), max(numbers) + 1) for numbers in each]
+def _in_lines(lines: Sequence[str]) -> set[int]:
+    """The groups that these lines are about."""
+    return {int(number) for line in lines for number in _IN_LINE.findall(line)}
 
 
-def _named_beside(
-    its: Group, line: str, each: Sequence[str], said: str, pause: _Pause
-) -> tuple[str, list[str]] | None:
-    """What the typed words name instead of a group, behind the refusal it makes: some of the
-    values in its list and not the others, or columns that no line of the reply is about."""
-    look = pause.look
-    tests = [test for way in look.rule(its.rule).ways for test in way]
-    for test in tests:
+def _numbers(which: re.Pattern[str], pause: _Pause) -> set[int]:
+    """The groups in the typed words, by their numbers: 3, 2 and 4, 1 to 3."""
+    screen, out = range(1, len(pause.screen.groups) + 1), set[int]()
+    for found in which.findall(pause.said):
+        for ends in re.findall(r"(\d+)(?:\s*(?:-|to)\s*#?(\d+))?", found):
+            low, high = sorted(int(end or ends[0]) for end in ends)
+            out |= {low, high, *(n for n in screen if low <= n <= high)}
+    return out
+
+
+def _and(numbers: set[int]) -> str:
+    return " and ".join(map(str, sorted(numbers)))
+
+
+def _other_group(number: int, about: Sequence[str], gone: set[int], pause: _Pause) -> _No | None:
+    """A line on a group while none is on the one they named by its number. ``gone``: the groups
+    that the reply drops."""
+    many = len(pause.screen.groups)
+    if not 1 <= number <= many:
+        those = "group 1" if many == 1 else f"1 to {many}"
+        whole = {"number": number, "those": those, "rule": _example(pause.look)}
+        person = f"There is no group {number} on the screen"
+        return _No(_WORDS["no_such_group" if many else "no_groups"].format(**whole), person)
+    typed = _numbers(_BY_NUMBER, pause)
+    named = typed - _in_lines(about)
+    alone = re.search(rf"(?<![\w.]){number}(?!\w|\.\d|\s*%)", pause.said)
+    # Group 2 is enough: the others go.
+    the_others = {*range(1, many + 1)} == named | gone and not _AWAY.search(pause.said)
+    if not named or number in typed or alone or the_others or _OTHERS.search(pause.said):
+        return None
+    if _speaks_of(number, pause):
+        return None
+    person = f"You named group {_and(named)}, and I read group {number}"
+    return _No(_WORDS["other_group"].format(named=_and(named), number=number), person)
+
+
+def _other_rows(number: int, about: Sequence[str], drops: bool, pause: _Pause) -> _No | None:
+    """A line on a group where they named other rows: some of the values in its list and not
+    the others, or rows by a column that no line of the reply is about."""
+    look, its = pause.look, pause.screen.groups[number - 1]
+    if drops and _OTHERS.search(pause.said):
+        return None
+    why, named = "holds_more", ""
+    for test in () if drops else _tests(its, look):
         values = [str(value) for value in test.values if test.op == "in"]
-        named = [value for value in values if _names(said, value)]
-        # A yes or a no is a word of its own.
-        if {*map(_bare, named)} - {"yes", "no"} and len(named) < len(values):
-            return "holds_more", named
-    # The groups to keep are named too where the others go.
-    if line.lower().startswith("drop") and _ALL_BUT.search(said) is not None:
+        # They say "with online security" for a yes in that column.
+        yes = re.search(_spelled(test.column), pause.said)
+        some = [v for v in values if _names(pause.said, v) or (yes and _bare(v) == "yes")]
+        if {*map(_bare, some)} - {"yes", "no"} and len(some) < len(values):
+            named = named or ", ".join(some)
+    if not named and not _speaks_of(number, pause):
+        named = _columns(about, pause, _ITS_ROWS)
+        why = "nothing_to_drop" if drops else "other_rows"
+        if named == look.target:
+            why = "number_on_the_target"
+    if not named:
         return None
-    its_own = [its.name, *(str(own) for test in tests for own in (test.column, *test.values))]
-    if any(_names(said, own) for own in its_own):
-        return None
-    about = [one for one in each if not _SAY.match(one)]
-    numbers = {int(n) for one in about for n in _IN_LINE.findall(one)}
-    about += [group.rule for n, group in enumerate(pause.screen.groups, 1) if n in numbers]
-    columns = [*map(str, look.dataset.train_features.columns), *[look.target] * look.numbers]
-    known = [c for c in columns if len(_bare(c)) > 2 and not _PLAIN.fullmatch(_bare(c))]
-    theirs = [c for c in known if _names(said, c) and not _names(" ".join(about), c)]
-    return ("other_rows", theirs) if theirs else None
+    shown = replace(its, words=_without_rare(its.words or its.rule, its.rule, look))
+    whole = {"number": number, "named": named, "target": look.target}
+    whole |= {"who": shown.who(look.target), "rule": _without_rare(its.rule, its.rule, look)}
+    person = f"You named {named}, and group {number} is this: {its.shown}"
+    return _No(_WORDS[why].format(**whole), person)
+
+
+def _columns(about: Sequence[str], pause: _Pause, behind: str = "") -> str:
+    """The columns they name that no line of the reply is about, and a number to predict among
+    them. ``behind``: what has to stand behind the name."""
+    look, used = pause.look, _in_lines(about)
+    rules = [group.rule for n, group in enumerate(pause.screen.groups, 1) if n in used]
+    lines, named = " ".join([*about, *rules]).lower(), list[str]()
+    for column in [*map(str, look.dataset.train_features.columns), *[look.target] * look.numbers]:
+        its = _spelled(column)
+        theirs = re.search(its + behind, pause.said) and not _PLAIN.fullmatch(_bare(column))
+        if theirs and re.search(its, lines) is None:
+            named.append(column)
+    return ", ".join(named)
+
+
+def _spelled(column: str) -> str:
+    """A pattern for a column as people type it: MonthlyCharges, monthly charges."""
+    words = _bare(re.sub(r"([a-z])([A-Z])", r"\1 \2", column)).split()
+    its = r"[\W_]*".join(words)
+    return rf"(?<!\w){its}(?!\w)" if words else r"(?!)"
+
+
+def _tests(its: Group, look: Look) -> list[Test]:
+    return [test for way in look.rule(its.rule).ways for test in way]
+
+
+def _speaks_of(number: int, pause: _Pause) -> bool:
+    """Whether they name a group by its name, its column, a longer part of that, or a value."""
+    its = pause.screen.groups[number - 1]
+    own = [its.name]
+    for test in _tests(its, pause.look):
+        if re.search(_spelled(test.column), pause.said):
+            return True
+        parts = re.sub(r"([a-z])([A-Z])", r"\1 \2", test.column)
+        own += [part for part in _bare(parts).split() if len(part) > 4]
+        values = [f"{v:.15g}" if isinstance(v, float) else str(v) for v in test.values]
+        own += [value for value in values if _bare(value) not in ("yes", "no", "0", "1")]
+    # One or many of them.
+    said, *each = (re.sub(r"(?<=\w\w\w)s\b", "", _bare(text)) for text in (pause.said, *own))
+    return any(_names(said, one) for one in each)
 
 
 def _names(said: str, name: str) -> bool:
@@ -556,12 +713,13 @@ def _names_the_share(said: str, floor: re.Match[str]) -> bool:
         ten, more, one = (part or "" for part in found.groups())
         return str(10 * _TENS.index(ten) + _UNITS.index(more or one))
 
-    words = _GROUPS.sub(" ", said)
+    words = re.sub(r"\b(?:groups?|grps?)\.?\s*#?\d+", " ", said)
     parts = (share for part, share in _PARTS.items() if re.search(rf"\b(?:{part})\b", words))
     shares = [share for each in parts for share in each]
+    missed = _MISSED.search(words) is not None
     found = [(float(x), sign) for x, sign in _NUMBER.findall(_IN_LETTERS.sub(digits, words))]
     for x, sign in found:
-        shares += [100 * x, 100 - 100 * x] if 0 < x < 1 else [x, 100 - x] if sign else [x]
+        shares += [100 * x, 100 - 100 * x] if 0 < x < 1 else [x, 100 - x] if sign or missed else [x]
         shares += [s for y, _ in found if x < y for s in (100 * x / y, 100 - 100 * x / y)]
     asked = 100 * float(floor[1]) / (float(floor[2] or 100) or 1)
     return any(abs(asked - share) <= 1 for share in shares)

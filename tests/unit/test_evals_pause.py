@@ -709,6 +709,17 @@ def test_no_line_is_offered_on_two_labels_that_differ_in_a_space() -> None:
     )
 
 
+def test_the_bars_to_pick_from_have_the_numbers_of_the_screen_after_a_group_is_dropped() -> None:
+    seen = leavers()
+    screen = _after(seen, "group 2 must not get worse, then group 4 must not get worse")
+    now = evals.read_line("drop group 1", screen, seen, screen)
+    assert isinstance(now, evals.Evals)
+    assert evals.read_line("drop the bar", now, seen, screen) == (
+        "There are 3 bars. Type one of these: drop the bar on Churn = 1, drop the bar on group 2,"
+        " drop the bar on group 4, drop all bars"
+    )
+
+
 # ─── a yes, a no and a number ────────────────────────────────────────────────
 
 

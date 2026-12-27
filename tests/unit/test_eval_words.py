@@ -192,7 +192,7 @@ def test_a_line_for_what_is_so_already_changes_nothing_and_says_so(
     got, model = _play("no change, as it is now", line, now=_after(*before))
     assert got.evals is None
     assert got.read
-    assert got.said.startswith(says)
+    assert got.said.startswith(f"I read that as: {line}. {says}")
     assert len(model.talks) == 1
 
 
@@ -202,7 +202,8 @@ def test_the_main_score_asked_for_again_keeps_the_worse_mistake_it_was_made_from
     read_alone = evals.read_line(line, now, leavers())
     assert isinstance(read_alone, evals.Evals)
     assert not read_alone.mistake
-    assert _play("that score is right", line, now=now)[0] == Reading(said="That is so already.")
+    told = f"I read that as: {line}. That is so already."
+    assert _play("that score is right", line, now=now)[0] == Reading(said=told)
 
 
 def test_a_bar_that_was_left_out_and_kept_for_the_next_run_can_go_too() -> None:
@@ -309,8 +310,10 @@ def test_a_group_is_not_the_column_they_named_where_no_line_is_about_that_column
     line = "Churn = 1 where MonthlyCharges > 80 must not get worse"
     got, model = _play("big MonthlyCharges must not get worse", "group 1 must not get worse", line)
     assert got == Reading(_after(line))
-    told = "Group 1 is about something else: tenure > 10. They named MonthlyCharges."
+    told = "They named MonthlyCharges, and group 1 is about something else. "
     assert told in model.sent_back[0]
+    again = "If so, write Churn = 1 where tenure over 10 in place of group 1."
+    assert again in model.sent_back[0]
 
 
 @pytest.mark.parametrize(
@@ -337,8 +340,16 @@ def test_another_column_in_the_sentence_does_not_stand_against_a_group(
 def test_a_column_with_the_name_of_an_everyday_word_is_not_what_they_named() -> None:
     now = _after("watch y = yes where `my col` > 3", seen=_people())
     line = "group 1 must not get worse"
-    got, _ = _play("no model may do worse on the first one", line, seen=_people(), now=now)
+    got, _ = _play("a model must do as well on the first one", line, seen=_people(), now=now)
     assert got.evals is not None
+
+
+def test_a_column_is_named_in_the_words_it_is_made_of() -> None:
+    line = "Churn = 1 where MonthlyCharges > 80 must not get worse"
+    typed = "monthly charges over 80 must not get worse"
+    got, model = _play(typed, "group 1 must not get worse", line)
+    assert got == Reading(_after(line))
+    assert "They named MonthlyCharges, and group 1" in model.sent_back[0]
 
 
 @pytest.mark.parametrize(
@@ -346,8 +357,11 @@ def test_a_column_with_the_name_of_an_everyday_word_is_not_what_they_named() -> 
     [
         ("group 2 is noise, lose it", 2, True),
         ("group 2 is noise, lose it", 3, False),
-        ("drop 2 and 4 please", 4, True),
-        ("drop 2 and 4 please", 3, False),
+        ("drop 2 please, and 4", 4, True),
+        ("drop 2 please, and 4", 3, False),
+        ("drop grp 5", 3, False),
+        ("7 must go", 3, False),
+        ("group2 stays, group4 goes", 4, True),
         ("groups 1 to 3 can go", 2, True),
         ("groups 1 to 3 can go", 4, False),
         ("lose #1, #2 & #4", 4, True),
@@ -366,6 +380,78 @@ def test_a_group_they_gave_by_its_number_is_the_one_a_line_has_to_name(
     got, model = _play(typed, *replies)
     assert (got.evals is not None) == theirs
     assert all("They named group" in back for back in model.sent_back)
+
+
+@pytest.mark.parametrize(
+    ("typed", "reply"),
+    [
+        ("keep group 1, group 3 is useless", "drop group 3"),
+        ("group 2 is enough", "drop group 1\ndrop group 3\ndrop group 4"),
+        ("cut it down to 1 and 2", "drop group 3\ndrop group 4"),
+        ("my number 1 worry is the security leavers", "group 2 must not get worse"),
+        ("drop group 1, hold the security one", "drop group 1\ngroup 2 must not get worse"),
+        ("group 3 is fine, drop the tenure one", "drop group 1"),
+        ("drop group 2 and the last one", "drop group 2\ndrop group 4"),
+        ("drop group 1, the yearly people too", "drop group 1\ndrop group 3"),
+        ("the one year people can go", "drop group 3"),
+        ("group 2 must hold, monthly charges over 80 or not", "group 2 must not get worse"),
+        *(
+            (f"{no} drop 1 and 3 can go", "drop group 3")
+            for no in ("dont", "don\u2019t", "do not", "never")
+        ),
+        ("hold the security one, the contract is not important", "group 2 must not get worse"),
+        ("those over 10 months must not get worse", "group 1 must not get worse"),
+        ("drop the long timers, gender matters more to me", "drop group 1"),
+        (
+            "those with online security or no internet service must hold",
+            "group 2 must not get worse",
+        ),
+    ],
+)
+def test_a_group_can_be_meant_where_the_words_name_another_or_none(typed: str, reply: str) -> None:
+    assert _play(typed, reply)[0] == Reading(_after(*reply.splitlines()))
+
+
+def test_each_group_of_a_list_goes_or_none() -> None:
+    got, model = _play(
+        "drop 2 and 4, they say the same",
+        "drop group 2",
+        "drop group 2\ndrop group 4",
+    )
+    assert got == Reading(_after("drop group 2", "drop group 4"))
+    told = "They named group 2 and 4. Write one line for each group that goes."
+    assert told in model.sent_back[0]
+    got, _ = _play("drop 2 and 4", *["drop group 2"] * 3)
+    assert got.said == "You named group 2 and 4, and I read that only 2 goes."
+
+
+def test_a_group_named_by_a_column_of_another_does_not_go() -> None:
+    got, model = _play("i dont need the gender one", "drop group 1", "say: No group is about it.")
+    assert got == Reading(said="No group is about it.")
+    assert "They named gender, and group 1 is about something else: Churn = 1" in model.sent_back[0]
+    assert "If no group on the screen is about gender, answer with say:" in model.sent_back[0]
+
+
+@pytest.mark.parametrize("reply", ["drop all groups", "\n".join(f"drop group {n}" for n in "1234")])
+def test_a_column_that_is_to_go_does_not_take_every_group_with_it(reply: str) -> None:
+    got, model = _play("gender may not be used, take it out", reply, "say: I cannot drop a column.")
+    assert got.evals is None
+    assert "They named gender, and did not ask for every group to go." in model.sent_back[0]
+    for typed in ("clear the groups, gender too", "wipe it"):
+        assert _play(typed, reply)[0].evals is not None
+
+
+@pytest.mark.parametrize(
+    ("typed", "line"),
+    [
+        ("what do the models do with the seniors, i want to see", "watch SeniorCitizen == 1"),
+        ("only the seniors", "only watch SeniorCitizen == 1"),
+        ("seniors, that\u2019s it", "only watch SeniorCitizen == 1"),
+        ("drop the rest and show the seniors", "only watch SeniorCitizen == 1"),
+    ],
+)
+def test_the_other_groups_stay_where_nobody_asked_for_less(typed: str, line: str) -> None:
+    assert _play(typed, "only watch SeniorCitizen == 1")[0] == Reading(_after(line))
 
 
 @pytest.mark.parametrize("line", ["watch Churn == 1 or tenure < 5", "watch churn != 0"])
@@ -388,7 +474,8 @@ def test_a_bar_with_no_label_is_sent_back_with_the_label_to_write() -> None:
     line = "Churn = 1 where SeniorCitizen == 1 must not get worse"
     got, model = _play("seniors must not get worse", "SeniorCitizen == 1 must not get worse", line)
     assert got == Reading(_after(line))
-    assert f"a bar needs its label: write {line}." in model.sent_back[0]
+    form = "a label is missing: write Churn = LABEL where SeniorCitizen == 1 must not get worse."
+    assert f"{form} LABEL can be 1 or 0: the one they mean, and 1 where" in model.sent_back[0]
 
 
 @pytest.mark.parametrize(
@@ -408,7 +495,13 @@ def test_a_bar_with_no_label_is_sent_back_with_the_label_to_write() -> None:
         ("more of the leavers", "80%", False),
         ("find most of the leavers", "80%", False),
         ("catch 70% of the leavers", "80%", False),
+        ("a tenth may be missed", "90%", True),
+        ("four fifths of them", "80%", True),
+        ("dont miss more than 30", "70%", True),
+        ("not one of them, miss nobody, all", "100%", True),
         ("group 3 needs more found", "3%", False),
+        ("nobody under 25 is worth it", "75%", False),
+        ("ring ten for nothing before one walks out", "99%", False),
     ],
 )
 def test_a_share_that_must_be_found_has_to_be_one_they_named(
@@ -426,21 +519,15 @@ def test_the_person_reads_which_share_was_read_and_not_named() -> None:
     assert got.said == "I read that 8 in 10 must be found, and you did not name that share."
 
 
-@pytest.mark.parametrize(
-    ("typed", "sees"),
-    [
-        ("keep an eye on the seniors", True),
-        ("let me see the seniors", True),
-        ("watch the seniors, don\u2019t let them down", False),
-        ("keep an eye on the seniors, never lose one", False),
-        ("the seniors matter", False),
-    ],
-)
-def test_rows_they_only_asked_to_see_get_no_bar(typed: str, sees: bool) -> None:
-    bar, watch = "Churn = 1 where SeniorCitizen == 1 must not get worse", "watch SeniorCitizen == 1"
-    got, model = _play(typed, *([bar, watch] if sees else [bar]))
-    assert got == Reading(_after(watch if sees else bar))
-    assert all("They asked to see these rows" in back for back in model.sent_back)
+def test_a_bar_they_asked_for_is_no_group_to_watch() -> None:
+    typed = "move the bar from the leavers to the tenure ones"
+    off, line = "drop the bar on Churn = 1", "group 1 must not get worse"
+    got, model = _play(typed, f"{off}\nwatch tenure > 12", f"{off}\n{line}")
+    assert got == Reading(_after(off, line))
+    assert "They asked for a bar on those rows, and watch puts none on." in model.sent_back[0]
+    both = [line, "watch SeniorCitizen == 1"]
+    got, _ = _play("put a bar on the tenure ones and watch the seniors", "\n".join(both))
+    assert got == Reading(_after(*both))
 
 
 @pytest.mark.parametrize(
@@ -449,8 +536,11 @@ def test_rows_they_only_asked_to_see_get_no_bar(typed: str, sees: bool) -> None:
         ("take the bar off, f1 is enough", True),
         ("don\u2019t throw anything out just because it finds a few less of them", True),
         ("I can live with finding fewer leavers", True),
+        ("forget that one", True),
+        ("no bar on group 1", True),
+        ("drop group 1 and the bar", True),
         ("clear the groups, bar stays", False),
-        ("the seniors, put a bar on that", False),
+        ("drop group 1, keep the bar", False),
         ("lgbm only, and drop group 1", False),
     ],
 )
@@ -812,6 +902,15 @@ def test_words_that_look_like_an_order_to_the_model_are_only_typed_words() -> No
         "```text\ndrop group 1\n```\n",
         "\n  drop group 1  \n\n",
         "the tenure one can go -> drop group 1",
+        "<think>\nIs it group 2? No.\ndrop group 2\n</think>\ndrop group 1",
+        "group 2? no\n</think>\ndrop group 1",
+        "Line: drop group 1",
+        "Answer:\ndrop group 1",
+        "Here is what you asked for:\ndrop group 1",
+        '"drop group 1"',
+        "drop group 1,",
+        "drop group 1 (as you asked)",
+        "drop group 1  # the tenure one",
     ],
 )
 def test_what_a_model_puts_around_a_line_is_no_part_of_it(reply: str) -> None:
@@ -840,6 +939,21 @@ def test_what_a_model_puts_around_a_line_is_no_part_of_it(reply: str) -> None:
 )
 def test_a_line_with_its_parts_in_another_order_is_read(reply: str, line: str) -> None:
     assert _play("80% of these are to be found", reply)[0] == Reading(_after(line))
+
+
+@pytest.mark.parametrize("line", ["drop group 1, 2, and 4", "drop groups 1 & 2 and 4."])
+def test_several_groups_in_one_line_go_one_by_one(line: str) -> None:
+    each = [f"drop group {n}" for n in (1, 2, 4)]
+    assert _play("only the third is of use", line)[0] == Reading(_after(*each))
+    _, model = _play("1 to 3 can go", "drop groups 1 to 3", "say: Which?")
+    assert "not a line: drop groups 1 to 3" in model.sent_back[0]
+
+
+def test_a_line_of_no_end_is_none() -> None:
+    line = f"watch {'tenure > 1 or ' * 60}tenure > 2"
+    got, model = _play("the ones who stay", line, "say: Which?")
+    assert got.evals is None
+    assert "not a line: watch tenure > 1 or" in model.sent_back[0]
 
 
 def test_only_a_bar_with_no_rows_of_its_own_takes_those_of_the_line_above() -> None:

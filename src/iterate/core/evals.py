@@ -1748,11 +1748,13 @@ def _changes(old: Evals, new: Evals, look: Look, named: Callable[[Group], str]) 
         if bar.floor is not None:
             held = f"find at least {100 * bar.floor:.3g} in 100 of {who(bar.on, bar.words)}"
         said.append(held)
-    code = old.main == new.main
+    # That one is told only where it was asked to go.
+    asked = {*new.off} - {*old.off}
     said += [
         f"drop the bar on {who(bar.on, bar.words)}"
         for bar in old.bars
-        if bar.on not in barred | gone and (code or bar.by == "you")
+        if bar.on not in barred | gone
+        and (bar.by == "you" or old.main == new.main or {bar.on, ("", "")} & asked)
     ]
     said += [
         f"drop the bar on {who(bar.on, bar.words)}"
@@ -1869,8 +1871,8 @@ def _change(typed: str, evals: Evals, look: Look, screen: Evals) -> Evals | str 
         return mistake if isinstance(mistake, str) else _as_said(mistake[0], evals, look)
     if typed.lower() in _DROP_BARS:
         if typed.lower() == "drop the bar" and len(evals.bars) > 1:
-            on_each = (f"drop the bar on {evals.named(b, look.target)}" for b in evals.bars)
-            say = ", ".join((*(x for x in on_each if _works(x, evals, look)), "drop all bars"))
+            on_each = (f"drop the bar on {screen.named(b, look.target)}" for b in evals.bars)
+            say = ", ".join((*(x for x in on_each if _works(x, screen, look)), "drop all bars"))
             return f"There are {len(evals.bars)} bars. Type one of these: {say}"
         return _without(evals, lambda bar: True, ("", ""))
     if (off := _DROP_BAR.fullmatch(typed)) is not None:

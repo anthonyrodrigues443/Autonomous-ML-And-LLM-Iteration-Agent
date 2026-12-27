@@ -975,6 +975,17 @@ def test_what_you_typed_over_codes_evals_is_laid_over_the_agents() -> None:
         ("only watch group 4", "drop group 1. Drop group 2. Drop group 3", ""),
         ("1 means they left us", "Churn = 1 means they left us", None),
         ("main is accuracy", "", None),
+        (
+            "main is accuracy, then drop the bar on Churn = 1",
+            "main is accuracy. Drop the bar on Churn = 1",
+            None,
+        ),
+        (
+            "main is accuracy, then drop all bars",
+            "main is accuracy. Drop the bar on Churn = 1",
+            None,
+        ),
+        ("main is recall of 1", "main is recall of Churn = 1", None),
         ("main is f1 of 0", "main is f1 of Churn = 0", None),
         ("both are as bad", "main is f1_macro. Either mistake is then as bad", None),
         (
@@ -996,7 +1007,7 @@ def test_a_change_is_said_in_the_lines_a_person_types(
         assert whole == want
 
 
-def test_the_bar_that_comes_with_a_score_is_no_change_of_its_own() -> None:
+def test_the_bar_that_comes_and_goes_with_a_score_is_no_change_of_its_own() -> None:
     """Where no label is rare the evals of code have no bar."""
     even = _based(90, 60, 30)
     code, now = _code(even), _code(even, "to say yes where y = no is worse")
@@ -1004,6 +1015,10 @@ def test_the_bar_that_comes_with_a_score_is_no_change_of_its_own() -> None:
     assert evals.read_as(code, now, even) == (
         "main is precision of y = yes. The worse mistake is then to say yes where y = no"
     )
+    back = _after(now, even, "both are as bad")
+    assert not back.bars
+    said = "main is f1_macro. Either mistake is then as bad"
+    assert evals.read_as(now, back, even) == said
 
 
 def test_the_name_of_a_column_keeps_its_first_letter() -> None:
