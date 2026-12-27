@@ -1470,9 +1470,44 @@ def test_a_saved_bar_too_small_for_this_holdout_is_named_and_kept(
             ["The bar on y = c: this holdout has 0 such rows and 30 are needed.", _KEPT],
             "main is accuracy, then y = c must not get worse",
         ),
+        (
+            look,
+            _few_yes,
+            "find at least 60% of y = yes",
+            "drop all groups",
+            [f"The bar on y = yes: {_FEW}", _KEPT],
+            "find at least 60% of y = yes, then drop all groups",
+        ),
+        (
+            look,
+            _few_yes,
+            "drop all bars",
+            "only watch y = no where x > 0",
+            None,
+            "drop all bars, then only watch y = no where x > 0",
+        ),
+        (
+            look,
+            _few_yes,
+            "drop all bars",
+            "only watch y = no",
+            None,
+            "drop all bars, then drop group 1",
+        ),
+        (
+            look,
+            _few_yes,
+            "drop all bars",
+            'only watch plan == "year"',
+            [f"The group y = yes where plan is year: {_FEW_IN_YEAR}", _KEPT],
+            "drop all bars",
+        ),
         (look, _few_yes, "find at least 60% of y = yes", "start over", None, ""),
     ],
-    ids=["all bars", "by its name", "the only one left out", "a main score", "start over"],
+    ids=[
+        *("all bars", "by its name", "the only one left out", "a main score"),
+        *("all groups", "only these rows", "only this label", "only its own rows", "start over"),
+    ],
 )
 def test_what_you_drop_while_it_is_left_out_stays_away(
     db: Path, big: Seen, small: Seen, typed: str, then: str, left: list[str] | None, stays: str
@@ -1508,6 +1543,15 @@ def test_codes_left_out_bar_goes_with_the_score_it_was_for(db: Path) -> None:
     left = [dict(evals.lines(each, shown.look))["left out"] for each in (shown.evals, now)]
     group = f"The group y = yes where plan is year: {_FEW_IN_YEAR}"
     assert left == [[group, f"The bar on y = yes: {_FEW}", _KEPT], [group, _KEPT]]
+
+
+def test_a_left_out_group_that_goes_is_told_once(db: Path) -> None:
+    _run(db, look(), 'y = yes where plan == "year" must not get worse')
+    shown = _run(db, _few_yes())
+    now = evals.read_reply("drop all groups", shown.evals, shown.look)
+    assert isinstance(now, evals.Evals)
+    told = evals.read_as(shown.evals, now, shown.look)
+    assert told == "drop group 1. Drop y = yes where plan is year"
 
 
 def test_a_bar_you_type_again_is_on_again() -> None:

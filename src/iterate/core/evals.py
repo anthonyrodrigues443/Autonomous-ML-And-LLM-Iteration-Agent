@@ -1731,6 +1731,9 @@ def _changes(old: Evals, new: Evals, look: Look, named: Callable[[Group], str]) 
         said.append(main)
     gone = {group.on for group in old.groups} - {group.on for group in new.groups}
     said += [f"drop {who(on, '')}" for on in (g.on for g in old.groups) if on in gone]
+    left, still = (one.aside or Evals("") for one in (old, new))
+    parted = {group.on for group in left.groups} - {*_every_group(new)}
+    said += [f"drop {g.who(look.target)}" for g in left.groups if g.on in parted]
     barred = {bar.on for bar in new.bars}
     said += [
         f"watch {who(group.on, group.words)}"
@@ -1751,11 +1754,10 @@ def _changes(old: Evals, new: Evals, look: Look, named: Callable[[Group], str]) 
         for bar in old.bars
         if bar.on not in barred | gone and (code or bar.by == "you")
     ]
-    left, still = (() if one.aside is None else one.aside.bars for one in (old, new))
     said += [
         f"drop the bar on {who(bar.on, bar.words)}"
-        for bar in left
-        if bar not in still and bar.on not in barred
+        for bar in left.bars
+        if bar not in still.bars and bar.on not in barred | parted
     ]
     return said
 
@@ -1883,9 +1885,9 @@ def _change(typed: str, evals: Evals, look: Look, screen: Evals) -> Evals | str 
         whom = _whom(gone["who"], screen, look)
         return whom if isinstance(whom, str) else _unwatched(evals, whom)
     if typed.lower() in _DROP_GROUPS:
-        if not evals.groups:
+        if not (every := _every_group(evals)):
             return "There is no group."
-        return _unwatched(evals, [group.on for group in evals.groups])
+        return _unwatched(evals, every)
     if (seen := _WATCH.fullmatch(typed)) is not None:
         whom = _whom(seen["who"], screen, look)
         return whom if isinstance(whom, str) else _watching(whom, bool(seen["only"]), evals, look)
@@ -1914,11 +1916,22 @@ def _without(evals: Evals, gone: Callable[[Bar], bool], off: On | None) -> Evals
     return replace(evals, bars=left(evals.bars), by="you", aside=aside, off=taken)
 
 
+def _every_group(evals: Evals) -> list[On]:
+    """The watched groups, those kept for the next run among them."""
+    left = () if evals.aside is None else evals.aside.groups
+    return [group.on for group in (*evals.groups, *left)]
+
+
 def _unwatched(evals: Evals, gone: Collection[On]) -> Evals:
     """The evals without these groups and the bars on them."""
+
+    def left(watched: tuple[Group, ...]) -> tuple[Group, ...]:
+        return tuple(group for group in watched if group.on not in gone)
+
     for on in gone:
         evals = _without(evals, lambda bar, on=on: bar.on == on, on)  # type: ignore[misc]
-    return replace(evals, groups=tuple(group for group in evals.groups if group.on not in gone))
+    aside = evals.aside and _some(replace(evals.aside, groups=left(evals.aside.groups)))
+    return replace(evals, groups=left(evals.groups), aside=aside)
 
 
 def _watching(whom: Sequence[On], only: bool, evals: Evals, look: Look) -> Evals | str:
@@ -1927,7 +1940,7 @@ def _watching(whom: Sequence[On], only: bool, evals: Evals, look: Look) -> Evals
     if not whom[0][0]:
         who = f"{look.target} = {whom[0][1]}"
         if only:
-            return _unwatched(evals, [g.on for g in evals.groups if g.label != whom[0][1]])
+            return _unwatched(evals, [on for on in _every_group(evals) if on[1] != whom[0][1]])
         held = f"{who} must not get worse"
         can = whom[0] not in {bar.on for bar in evals.bars} and _works(held, evals, look)
         ask = f" For a bar, type: {held}" if can else ""
@@ -1939,7 +1952,11 @@ def _watching(whom: Sequence[On], only: bool, evals: Evals, look: Look) -> Evals
     if not new and not only:
         return f"It is on already: group {evals.number(whom[0])}."
     if only:
-        evals = _unwatched(evals, [g.on for g in evals.groups if g.on not in whom])
+        # The same rows with another label may only be left out for this holdout.
+        rules = {rule for rule, _ in whom}
+        gone = [g.on for g in evals.groups if g.on not in whom]
+        gone += [on for on in _every_group(evals)[len(evals.groups) :] if on[0] not in rules]
+        evals = _unwatched(evals, gone)
     return replace(_watched_too(evals, new, look), by="you")
 
 
