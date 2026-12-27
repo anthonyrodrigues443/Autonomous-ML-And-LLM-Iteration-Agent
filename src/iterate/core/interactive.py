@@ -243,6 +243,19 @@ class RunController:
         notes, self._brief_notes = self._brief_notes, []
         return notes
 
+    def take_lines(self) -> list[str]:
+        """What was typed since the last safe point and nobody has read."""
+        lines: list[str] = []
+        with contextlib.suppress(queue.Empty):
+            while True:
+                lines.append(self._lines.get_nowait())
+        return lines
+
+    def give_back(self, lines: Sequence[str]) -> None:
+        """Leave taken lines for the next safe point."""
+        for line in lines:
+            self._lines.put(line)
+
     def checkpoint(self, kernel: _Keepalive | None = None) -> float:
         """The boundary: interpret queued messages, honor a pause, return the
         seconds spent paused so the CALLER credits its own clocks (the coder
@@ -335,12 +348,7 @@ class RunController:
 
     def _drain(self, *, live_session: bool) -> bool:
         """Route everything queued; returns whether any message was processed."""
-        batch: list[str] = []
-        while True:
-            try:
-                batch.append(self._lines.get_nowait())
-            except queue.Empty:
-                break
+        batch = self.take_lines()
         if not batch:
             return False
         if self.interpreter is None:

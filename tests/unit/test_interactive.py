@@ -244,6 +244,23 @@ def test_a_requeued_note_is_not_read_a_second_time() -> None:
     assert len(replies) == 1
 
 
+def test_taken_lines_are_gone_until_they_are_given_back() -> None:
+    ctrl = RunController()
+    for line in ("prefer smaller models", "watch the older people"):
+        ctrl.submit_line(line)
+
+    taken = ctrl.take_lines()
+
+    assert taken == ["prefer smaller models", "watch the older people"]
+    assert ctrl.take_lines() == []
+    ctrl.checkpoint(None)
+    assert ctrl.take_brief_notes() == []
+
+    ctrl.give_back(taken)
+    ctrl.checkpoint(None)
+    assert ctrl.take_brief_notes() == taken
+
+
 def test_a_reader_that_raises_leaves_the_note_as_typed() -> None:
     ctrl = RunController()
 

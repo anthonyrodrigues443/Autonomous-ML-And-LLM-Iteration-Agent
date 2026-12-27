@@ -2960,6 +2960,29 @@ def run(
                 data_task=dataset.task,
             )
 
+        def on_best_moved(
+            *, best: Experiment | None, baseline: ExperimentResult, run_id: str
+        ) -> None:
+            if notebooks == "none":
+                return
+            run_dir = Path(settings.iterate_runs_dir) / run_id
+            if best is None:
+                (run_dir / "best.ipynb").unlink(missing_ok=True)
+                return
+            _write_experiment_notebook(
+                best,
+                baseline=baseline,
+                is_best=True,
+                run_dir=run_dir,
+                mode="best",
+                data_path=_absolute(data or train),
+                holdout_path=_absolute(holdout) or None,
+                target=target,
+                metric=metric,
+                inputs=session_inputs,
+                data_task=dataset.task,
+            )
+
         def _run_loop() -> RunResult:
             # The Memory is born HERE so its sqlite connection lives on the
             # thread that runs the loop (the TUI's worker, or the main thread
@@ -2987,6 +3010,7 @@ def run(
                 operating=tally,
                 run_record=run_record,
                 judge=judge,
+                on_best_moved=on_best_moved,
             )
 
         loop_began = time.monotonic()
@@ -12274,6 +12298,8 @@ def _render_summary(
         except Exception as exc:
             logging.getLogger(__name__).debug("leaderboard: a part of it", exc_info=True)
             _dim(f"a part of the table could not be shown: {exc}")
+    if judge is not None and (changes := judge.said_of_changes):
+        _dim(changes)
     if any(COMPARED_ON_COMMON in exp.candidate.changes for exp in result.history):
         console.print(
             "[dim]a pass the provider left records out of is scored on the records it got; "

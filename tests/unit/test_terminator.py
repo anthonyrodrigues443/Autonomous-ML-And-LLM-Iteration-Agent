@@ -94,6 +94,15 @@ def test_patience_rejects_zero() -> None:
         Patience(0)
 
 
+def test_patience_restarts_after_it_ran_out() -> None:
+    t = Patience(2)
+    t.update_and_check(_state(iteration=1))
+    assert t.update_and_check(_state(iteration=2)) == "patience"
+    t.restart()
+    assert t.update_and_check(_state(iteration=3)) is None
+    assert t.update_and_check(_state(iteration=4)) == "patience"
+
+
 # ─── Deadline ──────────────────────────────────────────────────────────────
 
 
@@ -175,6 +184,22 @@ def test_composite_calls_all_children_even_after_early_fire() -> None:
     c = Composite(MaxIterations(1), spy)
     c.update_and_check(_state(iteration=1))
     assert spy.calls == 1  # the spy was still called even though MaxIterations fired
+
+
+def test_composite_counts_what_is_left() -> None:
+    t = Composite(MaxIterations(9), Patience(2), MaxIterations(3))
+    assert [t.left(done) for done in range(5)] == [3, 2, 1, 0, 0]
+    assert Composite(Patience(2)).left(1) is None
+
+
+def test_composite_restarts_patience_and_nothing_else() -> None:
+    t = Composite(MaxIterations(4), Patience(2))
+    t.update_and_check(_state(iteration=1))
+    t.restart()
+    assert t.update_and_check(_state(iteration=2)) is None
+    assert t.update_and_check(_state(iteration=3)) == "patience"
+    t.restart()
+    assert t.update_and_check(_state(iteration=4)) == "max_iterations"
 
 
 def test_composite_rejects_empty() -> None:

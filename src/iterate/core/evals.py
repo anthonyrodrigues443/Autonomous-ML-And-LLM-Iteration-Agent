@@ -797,6 +797,11 @@ class Judge:
     def base(self) -> str:
         return "the start" if self.other_start else "the base"
 
+    @property
+    def holds(self) -> bool:
+        """Whether the answers of the base were kept, which every bar is held against."""
+        return self._base is not None
+
     @cached_property
     def _truth(self) -> np.ndarray:
         return np.asarray(self.dataset.test_target.astype(str), dtype=object)
@@ -1003,9 +1008,11 @@ class Judge:
     @property
     def said_of_changes(self) -> str:
         """For the table at the end, where the evals changed while the run went."""
-        if not self.changed:
+        sets = [{*one.bars} for one in (*self.before, self.evals)]
+        at = [n for i, n in enumerate(self.changed) if sets[i] != sets[i + 1]]
+        if not at:
             return ""
-        after = [f"after try {n}" if n else "before the first try" for n in self.changed]
+        after = [f"after try {n}" if n else "before the first try" for n in at]
         when = " and ".join(dict.fromkeys(after))
         return f"You changed the bars {when}. Every try here was judged again by the new ones."
 
@@ -1086,6 +1093,15 @@ def keep_for_later(judge: Judge, memory: Any, run_id: str) -> None:
         keep(run_id, judge.kept_for, judge.evals.kept())
     except Exception as exc:
         _went_on(exc, "they are not kept for your next run")
+
+
+def write_again(memory: Any, run_id: str, tries: Iterable[Experiment]) -> None:
+    """Tries whose marks moved, in the memory the agents and later runs read."""
+    try:
+        for one in tries:
+            memory.rewrite(run_id, one)
+    except Exception as exc:
+        _went_on(exc, "the agents go on reading the old marks of the tries")
 
 
 def hold(judge: Judge | None, experiment: Experiment) -> None:
@@ -1656,6 +1672,12 @@ def read_as(old: Evals, new: Evals, look: Look, *, spelled: bool = False) -> str
         f"drop the bar on {who(bar.on, bar.words)}"
         for bar in old.bars
         if bar.on not in barred | gone and (code or bar.by == "you")
+    ]
+    left, still = (() if one.aside is None else one.aside.bars for one in (old, new))
+    said += [
+        f"drop the bar on {who(bar.on, bar.words)}"
+        for bar in left
+        if bar not in still and bar.on not in barred
     ]
     return ". ".join(line[0].upper() + line[1:] if at else line for at, line in enumerate(said))
 

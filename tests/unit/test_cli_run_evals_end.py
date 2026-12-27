@@ -949,6 +949,52 @@ def _counted(*tries: str) -> list[_Row]:
     return out
 
 
+_CHANGED = "You changed the bars after try 1. Every try here was judged again by the new ones."
+
+
+def test_a_bar_typed_after_a_try_moves_the_winner_and_its_files(tmp_path: Path) -> None:
+    person = _Person("yes", asks=_BAR)
+
+    ran = _play(tmp_path / "run", "bold", "better", person=person)
+
+    assert (
+        f"Done: {_BAR.replace('group 2', 'group 2 (y = no where plan is year)')}. Every try was "
+        "judged again. Try 1 is thrown out, and the base is the best again. Up to 1 more try can "
+        "come. (undo takes it back)"
+    ) in " ".join(ran.output.split())
+    assert ran.last[0] == _won(2, "better")[0]
+    marks = _rows(ran.files["leaderboard.csv"], "iter", "mark")
+    assert [(name, mark.split(":")[0]) for name, mark in marks] == [
+        *[("base", ""), ("1", "thrown out"), ("2", "best")]
+    ]
+    assert [line for line in ran.output.splitlines() if line == _CHANGED] == [_CHANGED]
+    assert _cells(ran.files["best.ipynb"]) == [_submits("better")]
+    assert _cells(ran.files[_THROWN_OUT]) == [_submits("bold")]
+    # The next run starts from the bars as they were in the end.
+    bars = json.loads(ran.files["evals.json"])["bars"]
+    assert [(bar["label"], bar["by"]) for bar in bars] == [("yes", "code"), ("no", "you")]
+
+
+def test_a_bar_typed_during_the_last_try_leaves_no_winner(tmp_path: Path) -> None:
+    ran = _play(tmp_path / "run", "bold", person=_Person("yes", asks=_BAR))
+
+    assert "That was the last try. (undo takes it back)" in " ".join(ran.output.split())
+    assert ran.last[0].startswith("no try was kept. Try 1 beat the base on f1 of yes")
+    _holds_the_winner(ran, None, "")
+    assert _CHANGED in ran.output.splitlines()
+
+
+@pytest.mark.parametrize("notebooks", ["best", "none"])
+def test_a_try_let_in_again_gets_its_files(tmp_path: Path, notebooks: str) -> None:
+    person = _Person("yes", asks="drop the bar on y = yes")
+
+    ran = _play(tmp_path / "run", "shy", person=person, flags=("--notebooks", notebooks))
+
+    assert ran.last == _won(1, "shy")
+    wanted = {"best.json", *["best.ipynb"][: notebooks == "best"]}
+    assert {name for name in ran.files if name.startswith("best")} == wanted
+
+
 @pytest.mark.parametrize(
     ("press", "stopped"),
     [

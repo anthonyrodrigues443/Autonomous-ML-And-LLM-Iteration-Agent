@@ -131,6 +131,33 @@ def test_unknown_run_id_raises(memory: Memory) -> None:
         memory.record("does-not-exist", _experiment("a.A", 0.7))
 
 
+def test_a_rewritten_experiment_keeps_its_place(memory: Memory) -> None:
+    run_id = memory.start_run("t", _baseline())
+    # The base a prompt run stood on is filed under another name.
+    first, second = _experiment("a.A", 0.7), _experiment("b.B", 0.8)
+    memory.record(run_id, first, target_name="elsewhere")
+    memory.record(run_id, second)
+    changed = first.model_copy(deep=True)
+    changed.candidate.changes["failed_eval"] = "it broke a bar"
+
+    memory.rewrite(run_id, changed)
+
+    assert memory.history("elsewhere", run_id) == [changed]
+    assert memory.history("t", run_id) == [second]
+
+
+def test_an_experiment_the_run_never_recorded_is_not_rewritten(memory: Memory) -> None:
+    run_id, other = (memory.start_run("t", _baseline()) for _ in range(2))
+    kept = _experiment("a.A", 0.7)
+    memory.record(run_id, kept)
+
+    for run, one in ((run_id, _experiment("a.A", 0.7)), (other, kept)):
+        with pytest.raises(ValueError, match="recorded no experiment"):
+            memory.rewrite(run, one)
+
+    assert memory.history("t") == [kept]
+
+
 # ─── Sqlite-specific ─────────────────────────────────────────────────────
 
 
@@ -147,6 +174,27 @@ def test_sqlite_persists_across_instances(tmp_path: Path) -> None:
     history = second.history("t")
     assert len(history) == 1
     assert history[0].candidate.changes["model"] == "xgboost.XGBClassifier"
+
+
+def test_sqlite_keeps_the_order_and_the_hour_of_a_rewritten_experiment(tmp_path: Path) -> None:
+    path = tmp_path / "memory.db"
+    memory = SqliteMemory(path)
+    run_id = memory.start_run("t", _baseline())
+    tries = [_experiment(name, 0.7) for name in ("a.A", "b.B", "c.C")]
+    for one in tries:
+        memory.record(run_id, one)
+
+    def hours() -> list[tuple[str, str]]:
+        with sqlite3.connect(path) as db:
+            return db.execute("SELECT id, created_at FROM experiments ORDER BY rowid").fetchall()
+
+    before = hours()
+    tries[0].candidate.changes["failed_eval"] = "it broke a bar"
+    memory.rewrite(run_id, tries[0])
+    memory.close()
+
+    assert hours() == before
+    assert SqliteMemory(path).history("t") == tries
 
 
 def test_sqlite_creates_parent_dir_and_schema_on_first_use(tmp_path: Path) -> None:

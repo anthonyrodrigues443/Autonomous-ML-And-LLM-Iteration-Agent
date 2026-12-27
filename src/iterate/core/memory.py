@@ -121,6 +121,10 @@ class Memory(Protocol):
         target name, or ``target_name`` where the run asked it at another model."""
         ...
 
+    def rewrite(self, run_id: str, experiment: Experiment) -> None:
+        """Write a recorded experiment again as it is now, in its old place in the run."""
+        ...
+
     def record_proposer_failure(
         self, run_id: str, iteration: int, current_model: str, error: str
     ) -> None:
@@ -177,6 +181,13 @@ class InMemoryMemory:
     def record(self, run_id: str, experiment: Experiment, target_name: str | None = None) -> None:
         run_target = self._target_name_for(run_id)
         self._experiments.append((run_id, target_name or run_target, experiment))
+
+    def rewrite(self, run_id: str, experiment: Experiment) -> None:
+        for at, (rid, tname, old) in enumerate(self._experiments):
+            if (rid, old.id) == (run_id, experiment.id):
+                self._experiments[at] = (rid, tname, experiment)
+                return
+        raise ValueError(f"run {run_id} recorded no experiment {experiment.id}")
 
     def record_proposer_failure(
         self, run_id: str, iteration: int, current_model: str, error: str
@@ -355,6 +366,15 @@ class SqliteMemory:
             ),
         )
         self._conn.commit()
+
+    def rewrite(self, run_id: str, experiment: Experiment) -> None:
+        cursor = self._conn.execute(
+            "UPDATE experiments SET experiment_json = ? WHERE id = ? AND run_id = ?",
+            (experiment.model_dump_json(), experiment.id, run_id),
+        )
+        self._conn.commit()
+        if cursor.rowcount == 0:
+            raise ValueError(f"run {run_id} recorded no experiment {experiment.id}")
 
     def record_proposer_failure(
         self, run_id: str, iteration: int, current_model: str, error: str
