@@ -249,7 +249,13 @@ def test_a_whole_check_names_what_it_leaves_out_and_keeps_every_answer(
     cases["sentences"] = [each for each in cases["sentences"] if each["table"] != "churn"][:3]
     (tmp_path / "cases.json").write_text(json.dumps(cases), encoding="utf-8")
     monkeypatch.setattr(builder, "CASES", tmp_path / "cases.json")
-    monkeypatch.setattr("iterate.llm.factory.build_client", lambda *args, **kwargs: _Model())
+    asked: list[tuple[str, str | None]] = []
+
+    def build(backend: str, *, model: str, base_url: str | None, api_key: str | None) -> _Model:
+        asked.append((backend, base_url))
+        return _Model()
+
+    monkeypatch.setattr("iterate.llm.factory.build_client", build)
 
     kept, examples = tmp_path / "kept.json", str(tmp_path)
     assert builder.main(["scripted", "--examples", examples, "--json", str(kept)]) == 0
@@ -262,3 +268,7 @@ def test_a_whole_check_names_what_it_leaves_out_and_keeps_every_answer(
     answers = json.loads(kept.read_text())["answers"]
     assert len(answers) == 7 + 3
     assert {"asks", "case", "right", "got", "want", "seconds"} == {*answers[0]}
+
+    there = ["--backend", "openai-compatible", "--base-url", "http://localhost:1/v1"]
+    assert builder.main(["scripted", "--only", "kinds", *there, "--examples", examples]) == 0
+    assert asked == [("ollama", None), ("openai-compatible", "http://localhost:1/v1")]

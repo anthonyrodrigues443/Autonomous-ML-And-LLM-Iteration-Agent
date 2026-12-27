@@ -1,7 +1,7 @@
 """How well a model does the Eval Builder's jobs, on cases no prompt was written with.
 
-    python -m evals.builder MODEL [--backend NAME] [--only PART ...] [--examples DIR]
-                            [--jobs N] [--json FILE]
+    python -m evals.builder MODEL [--backend NAME] [--base-url URL] [--only PART ...]
+                            [--examples DIR] [--jobs N] [--json FILE]
 
 Three parts:
 
@@ -361,18 +361,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m evals.builder")
     parser.add_argument("model")
     parser.add_argument("--backend", default="ollama")
+    parser.add_argument("--base-url")
     parser.add_argument("--only", nargs="+", choices=PARTS, default=PARTS)
     parser.add_argument("--examples", type=Path, default=EXAMPLES)
     parser.add_argument("--jobs", type=int, default=1, help="cases at a time; 1 for a local model")
     parser.add_argument("--json", type=Path)
     args = parser.parse_args(argv)
     warnings.filterwarnings("ignore")
-    inner = build_client(args.backend, model=args.model, api_key=api_key_for(args.backend))
-    price, line = operating.harness_price(args.backend, inner.model, None)
+    backend, url = args.backend, args.base_url
+    inner = build_client(backend, model=args.model, base_url=url, api_key=api_key_for(backend))
+    price, line = operating.harness_price(backend, inner.model, url)
     print(line or f"{inner.model}: no API fees")
-    tally = operating.OperatingTally(
-        operating.Harness.of(args.backend, inner.model, None, price=price)
-    )
+    tally = operating.OperatingTally(operating.Harness.of(backend, inner.model, url, price=price))
     client: Any = operating.RoleClient(inner, operating.EVAL_BUILDER, tally)
     cases = json.loads(CASES.read_text(encoding="utf-8"))
     answers: list[Answer] = []
