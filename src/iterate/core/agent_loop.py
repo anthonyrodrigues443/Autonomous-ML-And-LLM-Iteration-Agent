@@ -970,8 +970,10 @@ class _TypedBars:
         """For the end of the run: the change that still waits for a yes, "" where none does."""
         if self.waits is None:
             return ""
-        what = self._in_words(self.waits)
-        return f"Not done, for no yes came: {what}. Type it at the pause of your next run."
+        each = evals.for_later(self.judge.evals, self.waits, self.judge.look)
+        these = "it" if len(each) == 1 else "these, one at a time,"
+        lines = "   then: ".join(each)
+        return f"Not done, for no yes came. Type {these} at the pause of your next run: {lines}"
 
     def _in_words(self, new: Evals) -> str:
         return evals.read_as(self.judge.evals, new, self.judge.look, spelled=True)

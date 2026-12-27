@@ -1688,11 +1688,28 @@ def read_as(old: Evals, new: Evals, look: Look, *, spelled: bool = False) -> str
     them. "" where nothing changed. A group has its number on the screen of ``old``.
     ``spelled``: with its words too, where that screen is out of sight."""
 
+    def by_number(group: Group) -> str:
+        number = f"group {old.number(group.on)}"
+        return f"{number} ({group.who(look.target)})" if spelled else number
+
+    said = _changes(old, new, look, by_number)
+    # The name of a column stays as it is written.
+    own = [line if line.startswith(look.target) else line[0].upper() + line[1:] for line in said]
+    return ". ".join([*said[:1], *own[1:]])
+
+
+def for_later(old: Evals, new: Evals, look: Look) -> list[str]:
+    """What new evals change, in lines that a later run reads one at a time. A number can be
+    another group's there."""
+    return _changes(old, new, look, lambda group: group.who(look.target))
+
+
+def _changes(old: Evals, new: Evals, look: Look, named: Callable[[Group], str]) -> list[str]:
+    """A line for each change. ``named``: how it names a group of ``old``."""
+
     def who(on: On, words: str) -> str:
-        number, named = old.number(on), _who(look.target, on, words)
-        if not on[0] or not number:
-            return named
-        return f"group {number}" + f" ({old.groups[number - 1].who(look.target)})" * spelled
+        number = old.number(on) if on[0] else 0
+        return named(old.groups[number - 1]) if number else _who(look.target, on, words)
 
     means = () if new.notes is None else new.notes.means
     known = () if old.notes is None else old.notes.means
@@ -1715,7 +1732,8 @@ def read_as(old: Evals, new: Evals, look: Look, *, spelled: bool = False) -> str
         if not old.number(group.on) and group.on not in barred
     ]
     for bar in new.bars:
-        if bar in old.bars or bar.by == "code":
+        # The bar of code comes and goes with the main score.
+        if bar in old.bars or (bar.by == "code" and old.main != new.main):
             continue
         held = f"{who(bar.on, bar.words)} must not get worse"
         if bar.floor is not None:
@@ -1733,18 +1751,17 @@ def read_as(old: Evals, new: Evals, look: Look, *, spelled: bool = False) -> str
         for bar in left
         if bar not in still and bar.on not in barred
     ]
-    # The name of a column stays as it is written.
-    own = [line if line.startswith(look.target) else line[0].upper() + line[1:] for line in said]
-    return ". ".join([*said[:1], *own[1:]])
+    return said
 
 
 def read_back(old: Evals, new: Evals, look: Look) -> str:
     """The line that shows how a model read what the user typed at the pause."""
     what = read_as(old, new, look)
-    if not what and new.mistake in ("missed", "false alarm"):
-        what = f"the worse mistake is still {to_say(new.mistake, look)}: {new.why}"
-    elif not what and new.mistake:
-        what = f"either mistake is still as bad: {new.why}"
+    if not what and new.mistake:
+        what = "either mistake is still as bad"
+        if new.mistake != "neither":
+            what = f"the worse mistake is still {to_say(new.mistake, look)}"
+        what += f": {new.why}" if new.why else ""
     said = f"I read that as: {what.rstrip('.')}." if what else "Done."
     return f"{said}   (undo takes it back)"
 

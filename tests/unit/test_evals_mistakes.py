@@ -968,6 +968,7 @@ def test_the_name_of_a_column_keeps_its_first_letter() -> None:
             "a call costs what a customer brings",
             "either mistake is still as bad: a call costs what a customer brings",
         ),
+        ("neither", "", "either mistake is still as bad"),
     ],
 )
 def test_a_mistake_weighed_the_same_again_is_said_with_its_reason(

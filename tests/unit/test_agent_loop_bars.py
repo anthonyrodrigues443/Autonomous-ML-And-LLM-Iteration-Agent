@@ -224,7 +224,36 @@ def test_a_group_is_named_in_words_beside_its_number() -> None:
         asked.understand("keep the monthly ones")
         == f"I read that as: {named}. {nothing} yes or no:"
     )
-    assert asked.not_done().startswith(f"Not done, for no yes came: {named}.")
+
+
+def test_what_was_not_done_can_be_typed_as_it_stands() -> None:
+    """The next run can number its groups in another way."""
+    asked = _on_churn(read_words=_reads("group 4 must not get worse"))
+    asked.understand("keep the monthly ones")
+    begins = "Not done, for no yes came. Type it at the pause of your next run: "
+    assert asked.not_done() == (
+        f"{begins}Churn = 0 where Contract is Month-to-month must not get worse"
+    )
+
+    two = _on_churn(read_words=_reads("group 4 must not get worse", "drop the bar on Churn = 1"))
+    two.understand("keep the monthly ones, and forget the leavers")
+    said, _, lines = two.not_done().partition(": ")
+    assert said.endswith("Type these, one at a time, at the pause of your next run")
+    look, later = fx.leavers(), evals.by_code(fx.leavers())
+    for line in lines.split("   then: "):
+        now = evals.read_reply(line, later, look)
+        assert isinstance(now, evals.Evals), line
+        later = now
+    assert two.waits is not None
+    assert later.bars == two.waits.bars
+
+
+def test_undo_names_the_bar_of_code_that_is_on_again() -> None:
+    bars = _on_churn()
+
+    assert bars.read("drop the bar on Churn = 1") is not None
+    assert bars.judge.evals.bars == ()
+    assert (bars.read("undo") or "").startswith("Done: Churn = 1 must not get worse. ")
 
 
 def test_a_group_to_watch_decides_nothing() -> None:
@@ -448,12 +477,15 @@ _ASKED = (
 )
 
 
-def _reads(line: str = _NO) -> Callable[[str, evals.Evals, evals.Look], Reading]:
-    """A model that makes this line of any words."""
+def _reads(*lines: str) -> Callable[[str, evals.Evals, evals.Look], Reading]:
+    """A model that makes these lines of any words."""
 
     def read(typed: str, now: evals.Evals, look: evals.Look) -> Reading:
-        changed = evals.read_line(line, now, look)
-        return Reading(changed if isinstance(changed, evals.Evals) else None)
+        changed: evals.Evals | None = None
+        for line in lines or (_NO,):
+            answer = evals.read_line(line, changed or now, look)
+            changed = answer if isinstance(answer, evals.Evals) else changed
+        return Reading(changed)
 
     return read
 
@@ -567,7 +599,7 @@ def test_without_a_yes_the_change_is_named_and_not_done() -> None:
 
     assert run.said == [
         _ASKED,
-        f"Not done, for no yes came: {_NO}. Type it at the pause of your next run.",
+        f"Not done, for no yes came. Type it at the pause of your next run: {_NO}",
     ]
     assert run.best == 1
     assert run.judge.evals == _one_bar().evals
