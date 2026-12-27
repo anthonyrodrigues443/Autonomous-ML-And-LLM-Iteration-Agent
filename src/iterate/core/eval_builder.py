@@ -16,15 +16,23 @@ from collections import Counter
 from dataclasses import replace
 from difflib import get_close_matches
 from functools import cached_property
-from itertools import pairwise
+from itertools import pairwise, product
 from typing import TYPE_CHECKING, Any, Protocol
 
 import numpy as np
 from pandas.api.types import is_bool_dtype, is_numeric_dtype
 
 from iterate.core import eval_words, groups, profile, weak_spots
-from iterate.core.evals import MOST_GROUPS, Group, Meaning, Notes, by_agent, with_mistake
-from iterate.core.groups import Rule, RuleError, Test
+from iterate.core.evals import (
+    MOST_GROUPS,
+    Group,
+    Meaning,
+    Notes,
+    by_agent,
+    too_many,
+    with_mistake,
+)
+from iterate.core.groups import NoValueError, Rule, RuleError, Test, on_one_line
 from iterate.core.prompt_runtime import _TURNED_DOWN, _said
 from iterate.core.weak_spots import FEWEST, LARGEST, SMALLEST
 from iterate.llm.ollama_client import unreadable_tool_call
@@ -52,8 +60,11 @@ CALL_SECONDS, FIRST_SECONDS = 90.0, 150.0
 TICK = 0.02
 # The calls up to the end of the look, and the answers to a question that wants lines.
 CALLS, ANSWERS = 12, 3
-# The letters of a whole talk, of a tool's answer, of a column's line and of a step.
+# The letters of a whole talk, of a tool's answer or a reply, of a column's line and of a step.
 TALK, ANSWER, LINE, STEP = 40_000, 3_000, 400, 90
+# The letters of a text the model writes for the screen, the words of a name, and how many
+# refused lines it is told of.
+SAID, NAME, REFUSED = 200, 15, 5
 COLUMNS = 40
 # The weak groups on the list, each with its worst part behind it.
 LISTED = 7
@@ -66,16 +77,27 @@ COVER = 0.9
 # A label that does not speak for itself, unlike `clay` or `malignant`.
 _CODE = re.compile(r"-?\d+(\.\d+)?|yes|no|true|false|.{1,2}", re.I)
 _LETTERS = "ABCDEF"
+# A key by its own shape, or by the word before it, which may stay.
 _KEY = re.compile(
-    r"\b(?:sk|pk|rk|gsk|xai|hf)[-_][-\w*]{6,}|\bAIza[-\w]{8,}|\bbearer\s+\S+"
-    r"|\b(?=\w*\d)(?=\w*[a-z])\w{24,}\b",
+    r"\b(?:sk|pk|rk|gsk|xai|hf)[-_][-\w*]{6,}|\bAIza[-\w]{8,}"
+    r"|(\b(?:api[-_ ]?key|password|secret|token)\b[\"']?\s*[=:]\s*)\S+"
+    r"|\b(?:basic|bearer)\b[\s:]+\S+|\b(?=\w*\d)(?=\w*[a-z])\w{24,}\b",
     re.I,
 )
-# What a rule is refused with that names a value its column does not hold.
-_NO_VALUE = re.compile(r"(?P<column>.+?) has no value (?P<value>.+); it has .*", re.S)
-_ONE_ROW = re.compile(r"(?im)^\W*one row is[^\w\n]*(.+)$")
-_USE = re.compile(r"(?im)^\W*they use it to[^\w\n]*(.+)$")
-_WORSE = re.compile(r"(?im)^\W*worse mistake[ \t]*:(.+)$")
+# What a screen or a file cannot take: signs that move the cursor or turn the direction of a
+# line, marks nobody sees, half of an emoji.
+_NO_SIGN = re.compile(
+    r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b\u200e\u200f\u2028-\u202e\u2060-\u2069\ufeff"
+    r"\ud800-\udfff]"
+)
+_ONE_ROW = re.compile(r"(?im)^[^\w\n]*one row is[^\w\n]*(.+)$")
+_USE = re.compile(r"(?im)^[^\w\n]*they use it to[^\w\n]*(.+)$")
+_WORSE = re.compile(r"(?im)^[^\w\n]*worse mistake[ \t*]*:(.+)$")
+# A key with nothing behind it, where the next line is no key itself.
+_ALONE = re.compile(
+    r"(?im)^([ \t*]*(?:they use it to|worse mistake|one row is|[a-f]|\d{1,3})[ \t*]*[.:)])[ \t*]*"
+    r"\n+(?![ \t*]*(?:[a-f]|\d{1,3})[ \t*]*[.)])(?=[^\n:]+$)"
+)
 
 
 class Stopped(Exception):  # noqa: N818
@@ -101,11 +123,20 @@ class Python(Protocol):
 
 
 def can_ask(look: Look) -> bool:
-    """Whether there is something for the agent to decide. Where there is not, code's evals
-    stand."""
+    """Whether there is something for the agent to decide: the worse of two mistakes, or a group
+    to watch. Where there is not, code's evals stand."""
     if look.free_text or look.first is None:
         return False
-    return look.numbers or bool(look.judged)
+    return look.pair is not None or _can_watch(look)
+
+
+def _can_watch(look: Look) -> bool:
+    """Whether the rows of some label are enough for a group and for as many outside it."""
+    assert look.first is not None
+    truth = look.first.truth
+    if look.numbers:
+        return look.dataset.n_test >= FEWEST and len(truth) >= 2 * FEWEST
+    return any((truth == label).sum() >= 2 * FEWEST for label in look.judged)
 
 
 class EvalBuilder:
@@ -140,13 +171,14 @@ class EvalBuilder:
             means = self._meanings(table, tuple(m for m in told.means if m.by == "you"))
             own = [spot for group in code.groups if (spot := look.spot(group.on)) is not None]
             listed = table.weak_groups(own)
-            tools = _tools(table, self._python)
-            talk, seen = self._look(table, listed, tools)
+            tools, watch = _tools(table, self._python), _can_watch(look)
+            talk, seen = self._look(table, listed, tools) if watch else ([], [])
             mistake: Mistake = ""
             why = use = ""
             if look.pair is not None and code.main_by != "command":
                 mistake, why, use = self._weigh(table, look.pair, means, typed)
-            picks = _with_codes(self._pick(table, listed, talk, tools), own, table)
+            picked = self._pick(table, listed, talk, tools) if watch else []
+            picks = _with_codes(picked, own, table)
             names = self._names(table, [spot for spot, _ in picks])
             watched = [
                 Group(str(spot.rule), spot.label, spot.words, names.get(number, ""), by)
@@ -259,8 +291,10 @@ class EvalBuilder:
                 late = f"{self._client.model} did not answer in {limit:.0f} s"
                 raise Stopped(late if limit <= left else too_long)
         if failed:
-            raise failed[0]
-        return came[0]
+            if isinstance(failed[0], (Exception, KeyboardInterrupt)):
+                raise failed[0]
+            raise Stopped(_reason(failed[0])) from failed[0]
+        return came[0].model_copy(update={"content": _plain(came[0].content or "")})
 
     # ─── What the labels stand for ─────────────────────────────────────────
 
@@ -283,25 +317,30 @@ class EvalBuilder:
         said = _owner_says(target, "", theirs)
         user = ask["user"].format(seen=table.seen, said=said, target=target, values=values)
         talk = _talk(_WORDS["names"]["system"], user)
-        found: dict[str, str] = {}
+        wrote, found, refused = dict[str, str](), dict[str, str](), list[str]()
         for asking in range(2):
             text = self._text(talk, 60 * len(codes))
-            refused = []
-            for letter, words in _lettered(text):
-                label = by_letter.get(letter)
-                if label is None or label in found:
-                    continue
-                again = rf"^\W*{re.escape(target)}\s*=+\s*{_spelled(label)}\s*[:,]\s*"
-                words = _clean(re.sub(again, "", words, flags=re.I))
-                if _says_nothing(words, target, label) or table.borrowed(words):
-                    refused.append(words)
-                else:
-                    found[label] = words
+            # Of two lines for one letter the first counts.
+            lines = dict(reversed(_lettered(text)))
+            for letter, label in by_letter.items():
+                if letter in lines and label not in found:
+                    again = rf"^\W*{re.escape(target)}\s*=+\s*{_spelled(label)}\s*[:,]\s*"
+                    wrote[label] = _clean(re.sub(again, "", lines[letter], flags=re.I))
+            alike = _alike(wrote, target)
+            found = {
+                label: words
+                for label, words in wrote.items()
+                if label not in alike
+                and words not in refused
+                and not _says_nothing(words, target, label)
+                and not table.borrowed(words)
+            }
             if len(found) == len(codes) or asking:
                 break
+            refused = [words for label, words in wrote.items() if words and label not in found]
             borrowed = any(map(table.borrowed, refused))
             why = ask["again"].format(
-                lines="; ".join(filter(None, refused)) or ask["line_missing"],
+                lines="; ".join(refused) or ask["line_missing"],
                 why=ask["borrowed" if borrowed else "says_nothing"],
                 facts="" if borrowed else table.facts(),
                 target=target,
@@ -340,7 +379,7 @@ class EvalBuilder:
                 key += str(len(self._python.ran))
             if key in made:
                 repeats += 1
-                told = table.right_shape(call.name) if made[key] else _WORDS["done_already"]
+                told = table.right_shape(call.name, tools) if made[key] else _WORDS["done_already"]
             else:
                 try:
                     told, made[key] = self._answer(call, table, listed, seen, tools), False
@@ -379,19 +418,27 @@ class EvalBuilder:
             rule = table.read(given.get("rule", ""))
         except _No as no:
             raise _No(say["no_rule"].format(why=no)) from None
-        if number := next((n for n, spot in enumerate(listed, 1) if spot.rule == rule), 0):
-            return str(say["on_the_list"].format(number=number))
         label = table.label(given.get("label", ""))
-        out, spots = [], []
-        for each in table.labels[:MOST_LABELS] if label is None else [label]:
-            spot = table.look.spot((str(rule), each))
-            out.append(say["no_rows"] if spot is None else table.measured(spot))
-            if spot is not None:
-                spots.append(spot)
-                seen.append(f"{table.rule(rule)}: {out[-1]}")
-        if spots:
-            worst = max(spots, key=lambda spot: spot.here - spot.elsewhere)
-            self._say(_step("tested ", worst.words, f": {table.counts(worst)}"))
+        labels = table.labels if label is None else (label,)
+        known = {
+            x.label: n for n, x in enumerate(listed, 1) if x.rule == rule and x.label in labels
+        }
+        if len(known) == len(labels):
+            return str(say["on_the_list"].format(number=min(known.values())))
+        others = (table.look.spot((str(rule), x)) for x in labels if x not in known)
+        spots = sorted(filter(None, others), key=lambda spot: spot.elsewhere - spot.here)
+        out = [
+            say["listed_for"].format(target=table.target, label=x, number=n)
+            for x, n in known.items()
+        ]
+        if not spots:
+            return "\n".join(out) or str(say["no_rows"])
+        self._say(_step("tested ", spots[0].words, f": {table.counts(spots[0])}"))
+        for spot in sorted(spots[:MOST_LABELS], key=table.place):
+            out.append(table.measured(spot))
+            seen.append(f"{table.rule(rule)}: {out[-1]}")
+        if (many := len(spots) - MOST_LABELS) > 0:
+            out.append(say["other_labels"].format(many=many))
         return "\n".join(out)
 
     # ─── The one question ──────────────────────────────────────────────────
@@ -409,7 +456,10 @@ class EvalBuilder:
             ("false alarm", other, rarer),
             ("missed", rarer, other),
         ]
-        names = {what: ask["mistake"].format(true=true, said=said) for what, true, said in sides}
+        names = {
+            what: on_one_line(ask["mistake"].format(true=true, said=said))
+            for what, true, said in sides
+        }
         first, second = names.values()
         first_is, second_is = (
             ask["mistake_is"].format(true=stands[true], said=stands[said])
@@ -506,21 +556,22 @@ class EvalBuilder:
         for _ in range(ANSWERS):
             text = self._text(talk, 60 * len(spots) + 60)
             # Two names can stand on one line.
-            lines = re.sub(r"\s+(?=\d+\s*:\s)", "\n", text)
+            lines = _behind_keys(re.sub(r"\s+(?=\d+\s*:\s)", "\n", text))
             if (found := _ONE_ROW.search(lines)) is not None:
                 row = row or _clean(found[1])
-            refused = []
+            refused = dict[int, str]()
             for number, name in _numbered(lines):
                 if number in names or not 1 <= number <= len(spots):
                     continue
                 why = _not_a_name(name, spots[number - 1].rule, table, names.values(), row)
                 if why:
-                    refused.append(ask["refused"].format(number=number, name=name, why=why))
+                    refused[number] = ask["refused"].format(number=number, name=name, why=why)
                 else:
                     names[number] = name
+                    refused.pop(number, None)
             if len(names) == len(spots) or not refused:
                 return
-            talk += _back(text, ask["again"].format(lines="\n".join(refused)))
+            talk += _back(text, ask["again"].format(lines="\n".join(refused.values())))
 
 
 class _No(Exception):  # noqa: N818
@@ -572,7 +623,7 @@ class _Table:
         look = self.look
         if look.study is None:
             return str(_WORDS["data_unstudied"].format(rows=f"{look.dataset.n_train:,}"))
-        line = profile.lines(look.study)[0]
+        line = profile.lines(eval_words.study(look) or look.study)[0]
         if not look.numbers:
             return line
         after = re.search(r" the largest is \S+\. (.+)$", line)
@@ -591,12 +642,13 @@ class _Table:
 
     @cached_property
     def columns(self) -> str:
-        return "\n".join(_short(f"{column}: {self._told(column)}", LINE) for column in self.shown)
+        lines = (f"{on_one_line(column)}: {self._told(column)}" for column in self.shown)
+        return "\n".join(_short(line, LINE) for line in lines)
 
     def _told(self, column: str) -> str:
         say, cells = _WORDS["columns"], self.frame[column]
         if is_numeric_dtype(cells) and cells.nunique() > 6:
-            return _mostly(cells)
+            return _mostly(cells) if cells.count() >= self.least else str(say["few_numbers"])
         texts = self._cells(column)
         many = int(texts[texts != ""].nunique())
         shared = self._shared(column)
@@ -625,7 +677,7 @@ class _Table:
     def rule(self, rule: Rule, words: Callable[[Test], str] = str) -> str:
         """A rule with no text in it that few rows share. ``words``: how a condition is put."""
         ways = (" and ".join(self._test(test, words) for test in way) for way in rule.ways)
-        return " or ".join(ways)
+        return on_one_line(" or ".join(ways))
 
     def _test(self, test: Test, words: Callable[[Test], str]) -> str:
         rare = {value for value in test.values if not self.tells(test, value)}
@@ -652,33 +704,34 @@ class _Table:
         if self.look.numbers:
             return ""
         for text in (_bare(said), _bare(said.rpartition("=")[2])):
-            near = [x for x in self.labels if re.fullmatch(_spelled(x), text, re.I)]
+            near = [x for x in self.labels if re.fullmatch(_spelled(_bare(x)), text, re.I)]
             if near:
                 return text if text in near else near[0]
         return None
 
     def column(self, said: str) -> str:
         every = [*map(str, self.frame.columns)]
-        near = [column for column in every if column.lower() == _bare(said).lower()]
+        near = [column for column in every if _bare(column).lower() == _bare(said).lower()]
         if not near:
-            raise _No(_WORDS["answers"]["no_column"].format(columns=", ".join(self.shown)))
+            columns = ", ".join(map(on_one_line, self.shown))
+            raise _No(_WORDS["answers"]["no_column"].format(columns=columns))
         return _bare(said) if _bare(said) in near else near[0]
 
     def read(self, said: str) -> Rule:
         """The rule a text spells. Its refusal names no value that few rows share."""
         try:
             return groups.read(said, self.look.dataset.train_features)
+        except NoValueError as exc:
+            shared, say = ", ".join(self._shared(exc.column)[:8]), _WORDS["answers"]
+            form = say["no_value" if shared else "no_such_value"]
+            why = form.format(column=exc.column, value=repr(exc.value), values=shared)
         except RuleError as exc:
-            why, say = str(exc), _WORDS["answers"]
-            found = _NO_VALUE.fullmatch(why)
-            if found is not None and found["column"] in self.frame:
-                shared = ", ".join(self._shared(found["column"])[:8])
-                form = say["no_value" if shared else "no_such_value"]
-                why = form.format(column=found["column"], value=found["value"], values=shared)
-            raise _No(why) from None
+            why = str(exc)
+        raise _No(on_one_line(why))
 
-    def right_shape(self, name: str) -> str:
-        """What a call that works looks like, in this table's own names."""
+    def right_shape(self, name: str, tools: Sequence[ToolSpec]) -> str:
+        """What a call that works looks like, in this table's own names: of the tool ``name``
+        where it is one of ``tools``, else of the one that measures a group."""
         numbers, texts = list[Test](), list[Test]()
         for column in self.shown:
             cells, shared = self.frame[column], self._shared(column)
@@ -687,13 +740,14 @@ class _Table:
             elif shared and not is_numeric_dtype(cells):
                 texts.append(Test(column, "==", (shared[0],)))
         tests = [*numbers[:1], *texts[:1]] or [Test(self.shown[0], "is not empty")]
-        rule = " and ".join(map(str, tests))
-        fields = {
-            "look_at_column": {"column": self.shown[0]},
+        shapes = {
+            "test_group": {"rule": on_one_line(" and ".join(map(str, tests)))},
+            "look_at_column": {"column": on_one_line(self.shown[0])},
             "run_cell": {"code": "train.head()"},
-        }.get(name, {"rule": rule})
-        tool = name if "rule" not in fields else "test_group"
-        return str(_WORDS["refused_already"].format(tool=tool, fields=json.dumps(fields)))
+        }
+        there = name in shapes and any(tool.name == name for tool in tools)
+        tool = name if there else "test_group"
+        return str(_WORDS["refused_already"].format(tool=tool, fields=json.dumps(shapes[tool])))
 
     # ─── The numbers ───────────────────────────────────────────────────────
 
@@ -704,26 +758,27 @@ class _Table:
     def verdict(self, spot: Spot) -> str:
         """Which of the ``verdicts`` a group gets that the model named."""
         everyone = int(self.its(spot.label).sum())
-        if spot.here < spot.elsewhere:
-            return "better"
         if spot.holdout < FEWEST or spot.records < max(FEWEST, SMALLEST * everyone):
             return "too_few"
+        if spot.here < spot.elsewhere:
+            return "better"
         if spot.records > LARGEST * everyone:
             return "too_big"
         return "weak" if self.is_weak(spot) else "unclear"
 
     def measured(self, spot: Spot) -> str:
         """What a test of a group is answered with."""
-        numbers, say = self.look.numbers, _WORDS["answers"]
+        numbers, say, verdict = self.look.numbers, _WORDS["answers"], self.verdict(spot)
         figure = _off if numbers else _of_100
+        form = "too_few" if verdict == "too_few" else "measured"
         return str(
-            say["measured_of_a_number" if numbers else "measured"].format(
+            say[f"{form}_of_a_number" if numbers else form].format(
                 records=spot.records,
                 target=self.target,
                 label=spot.label,
                 here=figure(spot.here),
                 elsewhere=figure(spot.elsewhere),
-                verdict=say["verdicts"][self.verdict(spot)],
+                verdict=say["verdicts"].get(verdict),
             )
         )
 
@@ -736,7 +791,7 @@ class _Table:
     def weak_groups(self, own: list[Spot]) -> list[Spot]:
         """The weak groups it can pick by number: code's ``own``, then the others with the most
         mistakes, each with its worst part behind it. They stand by label."""
-        others = sorted((s for s in self.look.spots if s not in own), key=_too_many, reverse=True)
+        others = sorted((s for s in self.look.spots if s not in own), key=too_many, reverse=True)
         out = []
         for spot in [*own, *others][:LISTED]:
             part = weak_spots.worst_part(self.look.dataset, self.first, spot)
@@ -771,16 +826,21 @@ class _Table:
         """How often the base is wrong in each part of a column, the largest part first."""
         numbers, say, its = self.look.numbers, _WORDS["answers"], self.its(label)
         figure = _off if numbers else _of_100
-        rows = [(words, there & its) for words, there in self._parts(column, its)]
-        rows = sorted((x for x in rows if x[1].any()), key=lambda x: -int(x[1].sum()))[:12]
+        parts = [(words, there & its) for words, there in self._parts(column, its)]
+        rows = [part for part in parts if part[1].sum() >= FEWEST]
+        rows = sorted(rows, key=lambda part: -int(part[1].sum()))[:12]
         out = [
             say["part_of_a_number" if numbers else "part"].format(
-                part=words, rows=int(there.sum()), missed=figure(self.missed[there].mean())
+                part=on_one_line(words),
+                rows=int(there.sum()),
+                missed=figure(self.missed[there].mean()),
             )
             for words, there in rows
         ]
         if not rows:
-            out = [f"{column}: {self._told(column)}"]
+            out = [f"{on_one_line(column)}: {self._told(column)}"]
+        elif sum(there.sum() for _, there in rows) < its.sum():
+            out.append(say["small_parts"])
         if not numbers:
             overall = _of_100(self.missed[its].mean())
             out.insert(0, say["label"].format(target=self.target, label=label, missed=overall))
@@ -916,8 +976,13 @@ def _mostly(cells: pd.Series) -> str:
 
 
 def _at(cells: pd.Series, parts: Sequence[float]) -> list[float]:
+    """These parts of a number, none of them beyond a value that is not the last one: a mean of
+    the last two would tell of one row."""
     numbers = cells.dropna().astype(float)
-    return [float(x) for x in np.quantile(numbers[np.isfinite(numbers)], parts)]
+    numbers = numbers[np.isfinite(numbers)]
+    low = np.quantile(numbers, 0.01, method="higher")
+    high = np.quantile(numbers, 0.99, method="lower")
+    return [float(x) for x in np.clip(np.quantile(numbers, parts), low, high)]
 
 
 def _rounded(numbers: Sequence[float]) -> list[float]:
@@ -950,15 +1015,21 @@ def _short(text: str, room: int) -> str:
 
 def _step(head: str, words: str, tail: str = "") -> str:
     """A step in one line of the screen. Where that is too long the words give way."""
-    return f"{head}{_short(words, STEP - len(head) - len(tail))}{tail}"
+    return f"{head}{_short(on_one_line(words), STEP - len(head) - len(tail))}{tail}"
+
+
+def _plain(text: str) -> str:
+    """What a model wrote, cut to a length, without what it thought aloud before it and without
+    the signs that a screen or a file cannot take."""
+    return _NO_SIGN.sub("", re.sub(r"(?s)^.*</think>", "", text))[:ANSWER]
 
 
 def _reason(exc: BaseException) -> str:
     """An error in a line of the screen, with no key in it and no query of an address."""
     first = next(iter(str(exc).strip().splitlines()), "")
-    line = re.sub(r"(?<=://)[^\s/@]+@", "", f"{type(exc).__name__}: {first}")
+    line = re.sub(r"(?<=://)[^\s/]*@", "", f"{type(exc).__name__}: {first}")
     line = re.sub(r"(://[^\s?'\"]+)\?[^\s'\"]*", r"\1", line)
-    return _short(_KEY.sub("...", line).rstrip(": "), 120)
+    return _short(_KEY.sub(r"\1...", line).rstrip(": "), 120)
 
 
 def _could_not_be_read(exc: BaseException) -> bool:
@@ -986,18 +1057,37 @@ def _cut(told: str) -> str:
 
 
 def _fit(talk: Sequence[Message]) -> list[Message]:
-    """The talk with its oldest tool answers left out where it is too long. The two newest
-    always stay."""
-    old, out = _WORDS["old_answer"], [*talk]
-    over = -TALK
-    for message in talk:
-        wrote = [str(value) for call in message.tool_calls for value in call.arguments.values()]
-        over += sum(map(len, [message.content or "", *wrote]))
-    for at in [n for n, message in enumerate(talk) if message.role == "tool"][:-2]:
-        saved = len(talk[at].content or "") - len(old)
-        if over > 0 and saved > 0:
-            out[at], over = talk[at].model_copy(update={"content": old}), over - saved
+    """The talk with its oldest turns cut short where it is too long, the answers of tools
+    before the replies. The two newest of each always stay."""
+    out, over = [*talk], sum(map(_length, talk)) - TALK
+    answers, replies = (
+        [n for n, message in enumerate(talk) if message.role == role][:-2]
+        for role in ("tool", "assistant")
+    )
+    for at in [*answers, *replies]:
+        short = _in_short(talk[at])
+        if over > 0 and _length(short) < _length(talk[at]):
+            out[at], over = short, over - _length(talk[at]) + _length(short)
     return out
+
+
+def _length(message: Message) -> int:
+    wrote = (str(value) for call in message.tool_calls for value in call.arguments.values())
+    return len(message.content or "") + sum(map(len, wrote))
+
+
+def _in_short(message: Message) -> Message:
+    """An old turn of a long talk. A call keeps its shape."""
+    if message.role == "tool":
+        return message.model_copy(update={"content": _WORDS["old_answer"]})
+    calls = [
+        call.model_copy(
+            update={"arguments": {key: str(x)[:STEP] for key, x in call.arguments.items()}}
+        )
+        for call in message.tool_calls
+    ]
+    content = (message.content or "")[:STEP] or None
+    return message.model_copy(update={"content": content, "tool_calls": calls})
 
 
 def _owner_says(target: str, typed: str, means: Iterable[Meaning]) -> str:
@@ -1053,7 +1143,8 @@ def _as_meant(call: ToolCall, tools: Sequence[ToolSpec]) -> ToolCall:
     near = (name for one in spelled for name in get_close_matches(one, shapes, 1, 0.75))
     name = next((one for one in spelled if one in shapes), None) or next(near, None)
     if name is None:
-        return call
+        # What it wrote in the fields of no tool is no use to anyone.
+        return ToolCall(id=call.id, name=_plain(call.name)[:STEP], arguments={})
     fields, needed = shapes[name]["properties"], shapes[name]["required"]
     given = _fields_in(call.arguments, fields)
     others = [key for key in given if key not in fields]
@@ -1082,16 +1173,16 @@ def _fields_in(given: Mapping[str, Any], fields: Collection[str]) -> dict[str, A
 def _as_text(value: Any, field: str) -> str:
     if isinstance(value, list):
         between = {"rule": " and ", "code": "\n"}.get(field)
-        return str(next(iter(value), "")) if between is None else between.join(map(str, value))
-    return "" if value is None else str(value)
+        value = next(iter(value), "") if between is None else between.join(map(str, value))
+    return "" if value is None else _plain(str(value))
 
 
 # ─── Its answers, read ─────────────────────────────────────────────────────
 
 
 def _bare(said: str) -> str:
-    """A name without the quotes around it."""
-    return said.strip().strip("\"'`").strip()
+    """A name as a line shows it, without the quotes around it."""
+    return on_one_line(said).strip("\"'`").strip()
 
 
 def _spelled(words: str) -> str:
@@ -1100,35 +1191,45 @@ def _spelled(words: str) -> str:
 
 
 def _clean(said: str) -> str:
-    """Words of the model as a screen shows them: no marks around them, and a small first
-    letter unless the word is all capitals."""
-    said = said.strip(' \t*`"').rstrip(' .:*`"')
-    return said if said[1:2].isupper() else said[:1].lower() + said[1:]
+    """Words of the model as a screen shows them: on one line, not too long, with no marks around
+    them and a small first letter, unless the first word is `I`, a code such as I1 or DSL, or has
+    a capital inside."""
+    said = _short(on_one_line(said).strip(' *`"').rstrip(' .:*`"'), SAID)
+    as_written = re.match(r"(?!A )(?:I\b|[^ a-z]+(?: |$)|\S+[A-Z])", said)
+    return said if as_written else said[:1].lower() + said[1:]
+
+
+def _behind_keys(text: str) -> str:
+    """The reply with an answer that stands on the line under its key put behind the key."""
+    return _ALONE.sub(r"\1 ", text)
 
 
 def _lettered(text: str) -> list[tuple[str, str]]:
     """The lines of a reply that start with a letter. Two can stand on one line."""
-    apart = re.sub(r"\s+(?=[A-F]\s*:\s)", "\n", text)
-    return re.findall(r"(?m)^\W*([A-F])[ \t]*[.:)](.+)$", apart)
+    apart = _behind_keys(re.sub(r"\s+(?=[A-F]\s*:\s)", "\n", text))
+    return re.findall(r"(?m)^[^\w\n]*([A-F])[ \t]*[.:)](.+)$", apart)
 
 
 def _numbered(text: str) -> list[tuple[int, str]]:
     """The lines of a reply that start with a number."""
-    lines = re.findall(r"(?m)^[\s*]*(\d{1,3})[ \t*]*[.:)](.+)$", text)
+    lines = re.findall(r"(?m)^[ \t*]*(\d{1,3})[ \t*]*[.:)](.+)$", text)
     return [(int(number), _clean(name)) for number, name in lines]
 
 
 def _weighed(text: str, names: Mapping[Mistake, str]) -> tuple[Mistake, str, str]:
     """The worse mistake, why, and what the answers are used for, each "" where the reply does
     not say. A line that only gives the form back says nothing."""
-    ask, why = _WORDS["question"], ""
+    ask, why, text = _WORDS["question"], "", _behind_keys(text)
     mistake: Mistake = ""
+    each: list[tuple[Mistake, str]] = [*names.items(), ("neither", "neither")]
     if (line := _WORSE.search(text)) is not None:
-        for what, name in [*names.items(), ("neither", "neither")]:
-            end = rf"\W*{_spelled(name)}(?!\w)\W*(?:because\s+)?(.*)$"
-            found = re.match(end, line[1], re.I)
+        # Two labels can differ in their capitals alone, so those count at first.
+        for flag, (what, name) in product((re.NOFLAG, re.I), each):
+            end = rf"\W*{_spelled(name)}(?!\w)\W*(?:[Bb]ecause\s+)?(.*)$"
+            found = re.match(end, line[1], flag)
             if found is not None and not found[1].startswith("OR "):
                 mistake, why = what, "" if found[1].startswith("WHY") else _clean(found[1])
+                break
     line = _USE.search(text)
     use = "" if line is None else re.sub(r"^to\s+", "", _clean(line[1]), flags=re.I)
     if any(ask[form].lower() in use.lower() for form in ("use_by_a_guess", "use_by_their_words")):
@@ -1143,13 +1244,13 @@ def _watched(text: str, table: _Table, listed: list[Spot]) -> tuple[list[Spot], 
     # Lines a model adds that say nothing of a group, and its word that there is none.
     others = rf"main\s*:|none\b|(?:{re.escape(target)}\s*=\s*)?\S+ means\b"
     kept: list[Spot] = []
-    dropped, why = list[str](), list[str]()
+    strange, dropped, why = list[str](), list[str](), list[str]()
     for line in text.splitlines():
-        line = re.sub(r"^\s*(?:[-*]\s+|\d+[.)]\s+)", "", line).strip(" \t`*")
-        found = re.fullmatch(r"watch\s*:?\s*(.+)", line, re.I)
+        line = re.sub(r"^[\s`*]*(?:[-•]\s+|\d+[.)]\s+)?", "", line).strip(" \t`*")
+        found = re.fullmatch(r"watch\b[\s:*]*(.+)", line, re.I)
         if found is None:
             if line and not re.match(others, line, re.I):
-                why.append(ask["refused"].format(line=line[:80], why=ask["no_line"]))
+                strange.append(ask["refused"].format(line=line[:STEP], why=ask["no_line"]))
             continue
         try:
             spot = _group_named(found[1].strip().rstrip("."), table, listed)
@@ -1157,7 +1258,7 @@ def _watched(text: str, table: _Table, listed: list[Spot]) -> tuple[list[Spot], 
                 raise _No(ask["near_copy"])
             kept.append(spot)
         except _No as no:
-            dropped.append(ask["refused"].format(line=line, why=no))
+            dropped.append(ask["refused"].format(line=_short(line, LINE), why=no))
     named = {spot.label for spot in kept}
     others_left = [x for x in dict.fromkeys(spot.label for spot in listed) if x not in named]
     for label in others_left[: max(0, MOST_GROUPS - len(named))]:
@@ -1167,7 +1268,9 @@ def _watched(text: str, table: _Table, listed: list[Spot]) -> tuple[list[Spot], 
         dropped.append(ask["too_many"].format(most=MOST_GROUPS))
     if listed and not kept:
         why.append(ask["none_left"])
-    return kept, [*why, *dropped] if why else []
+    if not strange and not why:
+        return kept, []
+    return kept, [*strange[:REFUSED], *why, *dropped[:REFUSED]]
 
 
 def _group_named(who: str, table: _Table, listed: list[Spot]) -> Spot:
@@ -1178,7 +1281,12 @@ def _group_named(who: str, table: _Table, listed: list[Spot]) -> Spot:
         if not 1 <= number <= len(listed):
             raise _No(ask["no_group"].format(number=number))
         return listed[number - 1]
-    form = rf"(?:rows with )?{re.escape(target)}\s*=+\s*[\"']?(.+?)[\"']?\s+(?:where|and)\s+(.+)"
+    # A label can hold a `where` or an `and` itself.
+    own = "|".join(_spelled(_bare(x)) for x in sorted(table.labels, key=len, reverse=True))
+    form = (
+        rf"(?:rows with )?{re.escape(target)}\s*=+\s*"
+        rf"[\"']?({own}|.+?)[\"']?\s+(?:where|and)\s+(.+)"
+    )
     its = re.match(form, who, re.I)
     if its is None and not numbers:
         raise _No(ask["no_form"].format(target=target))
@@ -1193,7 +1301,8 @@ def _group_named(who: str, table: _Table, listed: list[Spot]) -> Spot:
     if spot is None:
         raise _No(_WORDS["answers"]["no_rows"])
     if table.verdict(spot) != "weak":
-        raise _No(table.measured(spot).partition("; ")[2])
+        said = table.measured(spot)
+        raise _No(said.partition("; ")[2] or said)
     return spot
 
 
@@ -1208,11 +1317,6 @@ def _of_each_label(spots: list[Spot]) -> list[Spot]:
         seen[spot.label] += 1
         turn.append((seen[spot.label], at))
     return [spots[at] for at in sorted(at for _, at in sorted(turn)[:MOST_GROUPS])]
-
-
-def _too_many(spot: Spot) -> float:
-    """The mistakes the base makes in a group over those it makes on as many rows elsewhere."""
-    return spot.records * (spot.here - spot.elsewhere)
 
 
 def _with_codes(picked: list[Spot], own: list[Spot], table: _Table) -> list[tuple[Spot, By]]:
@@ -1234,7 +1338,7 @@ def _with_codes(picked: list[Spot], own: list[Spot], table: _Table) -> list[tupl
         can = [one for one in kept if many[one[0].label] > 1] or kept
         held = [table.share(spot for spot, _ in kept if spot != one[0]) for one in can]
         kept.remove(can[held.index(max(held))])
-    return sorted(kept, key=lambda one: (table.place(one[0]), -_too_many(one[0])))
+    return sorted(kept, key=lambda one: (table.place(one[0]), -too_many(one[0])))
 
 
 # ─── What a meaning and a name may not say ─────────────────────────────────
@@ -1267,7 +1371,7 @@ _SMALL = _each(
 # Words that say nothing of a row, beside a label that is a number.
 _FILLERS = _each(
     "with of is a the are that have has row rows value values category level whose where which who"
-    " marked labeled labelled as equal equals to in for an one ones not class group status type"
+    " marked labeled labelled as equal equals to in for an one ones class group status type"
     " code coded recorded given set flagged number listed it its"
 )
 _ANYONE = re.compile(r"loan|custo|perso|peopl|patie|phone|item|recor|case|entr")
@@ -1276,6 +1380,20 @@ _LIMIT = re.compile(
     r"\b(threshold|cut-?off|ceiling|limit|bound|stated|listed|given|certain|specified)\b", re.I
 )
 _YES_OR_NO = ("yes", "no", "true", "false")
+# What a number of a rule can be counted in, whatever its column is called.
+_UNITS = re.compile(r"\d ((?:day|week|month|year|hour|minute|second|euro|dollar|pound)s?)\b")
+# How a model says that it cannot tell.
+_CANNOT_TELL = re.compile(
+    r"\W*(?:unknown|unclear|unsure|n/?a|not (?:known|clear|sure)|(?:i )?(?:do not|don.?t|cannot"
+    r"|can.?t) (?:know|tell|say)\b.*)?\W*",
+    re.I,
+)
+_WITHOUT = r"\b(?:without|not|non|no)[ -](?:(?:an?|the|on|in|at|of|with|from|having|using) )*"
+_LEFT_OUT = re.compile(
+    r"\b(?:no|not|non|without|other|others|except|but|never|outside|lack\w*|exclud\w*|un\w+"
+    r"|apart|besides|neither|nor|off|instead|rest)\b|n.t\b",
+    re.I,
+)
 _IN_WORDS = {"==": "is", "in": "is", "!=": "is not", "not in": "is not"} | {
     ">=": "at least",
     "<=": "up to",
@@ -1319,18 +1437,34 @@ def _stems(text: str) -> set[str]:
     return {_stem(word) for word in _telling(text)}
 
 
+def _word_stems(text: str) -> set[str]:
+    return {_stem(word) for word in re.findall(r"[^\W_]+", text.lower())}
+
+
+def _beside(words: str, target: str, label: str) -> set[str] | None:
+    """The words of a meaning that names its value, but for the column, the value and those that
+    say nothing. None where it does not name the value."""
+    said = _word_stems(re.sub(r"(?<=\d)\.0\b", "", words))
+    value = _word_stems(label.removesuffix(".0"))
+    if not value <= said:
+        return None
+    return said - _word_stems(target) - value - {_stem(word) for word in _FILLERS}
+
+
 def _says_nothing(words: str, target: str, label: str) -> bool:
-    """Whether a meaning only says the column and the value again, as "loans with status 1"."""
+    """Whether a meaning only says the column and the value again, as "loans with status 1", or
+    that the model cannot tell."""
+    if _CANNOT_TELL.fullmatch(words) is not None:
+        return True
+    beside = _beside(words, target, label) if re.fullmatch(r"-?\d+(?:\.0)?", label) else None
+    return beside is not None and all(map(_ANYONE.match, beside))
 
-    def stems(text: str) -> set[str]:
-        return {_stem(word) for word in re.findall(r"[^\W_]+", text.lower())}
 
-    number = re.fullmatch(r"-?(\d+)(?:\.0)?", label)
-    said = stems(re.sub(r"(?<=\d)\.0\b", "", words))
-    if number is None or not stems(number[1]) <= said:
-        return not words
-    left = said - stems(target) - stems(number[1]) - {_stem(word) for word in _FILLERS}
-    return all(_ANYONE.match(word) for word in left)
+def _alike(said: Mapping[str, str], target: str) -> set[str]:
+    """The labels whose meanings are the same but for the label, as "pipes marked 1" and "pipes
+    marked 0"."""
+    beside = {label: _beside(words, target, label) for label, words in said.items()}
+    return {x for x, own in beside.items() if own is not None and [*beside.values()].count(own) > 1}
 
 
 def _not_a_name(name: str, rule: Rule, table: _Table, taken: Iterable[str], row: str) -> str:
@@ -1338,6 +1472,8 @@ def _not_a_name(name: str, rule: Rule, table: _Table, taken: Iterable[str], row:
     of the table is."""
     say, tests = _WORDS["names"], [test for way in rule.ways for test in way]
     low, text = name.lower(), str(rule)
+    if len(name.split()) > NAME or len(name) == SAID:
+        return str(say["too_long"])
 
     def words(said: str) -> set[str]:
         return {_stem(word) for word in re.findall(r"[^\W_][\w.]*", _spaced(said))} - _JOINING
@@ -1348,9 +1484,14 @@ def _not_a_name(name: str, rule: Rule, table: _Table, taken: Iterable[str], row:
         return str(say["the_rule_again"].format(start=start))
     if raw := re.search(r"\w*_\w*", name):
         return str(say["a_column_name"].format(word=raw[0]))
+    if words(name) <= words(row):
+        return str(say["every_row"])
 
     mine = {test.column for test in tests}
-    inside = _stems(text).union(*map(_stems, mine))
+    # The word for a row was asked for, and a unit behind a number of the rule is that number's.
+    more = row if len(row.split()) <= 4 else ""
+    more = " ".join([more, *_UNITS.findall(low)])
+    inside = _stems(text).union(_stems(more), *map(_stems, mine))
     for word in _telling(name):
         if _stem(word) not in inside and (where := table.elsewhere(_stem(word), mine)):
             return str(say["another_column"].format(word=repr(word), where=where))
@@ -1364,7 +1505,7 @@ def _not_a_name(name: str, rule: Rule, table: _Table, taken: Iterable[str], row:
         if goes and said & against and not said & ours:
             return str(say["other_way"].format(word=repr(min(said & against))))
 
-    if why := _names_some(low, tests, table):
+    if why := _names_some(low, tests, table) or _opposite(low, tests, table):
         return why
     values = {str(value).lower() for test in tests for value in test.values}
     if re.search(r"\b(?:no|not|without)\b[^,]*\bor\b", low) and values & {"yes", "true"}:
@@ -1394,17 +1535,17 @@ def _is_said(number: float, name: str, rule: str) -> bool:
 
 def _names_some(name: str, tests: Sequence[Test], table: _Table) -> str:
     """Why a name leaves out a part of the values its rule lists. A yes or a no is said in
-    other words."""
-
-    def words(text: str) -> set[str]:
-        return {_stem(word) for word in re.findall(r"[^\W_]+", text.lower())}
-
-    singular = re.sub(r"men\b", "man", re.sub(r"ives\b", "ife", name))
+    other words: there the name of the column stands for it, and one word for another value."""
+    singular = _word_stems(re.sub(r"men\b", "man", re.sub(r"ives\b", "ife", name)))
     for test in tests:
         values = [_figure(v) if isinstance(v, float) else v for v in test.values]
-        if test.op != "in" or len(values) > 6 or any(v.lower() in _YES_OR_NO for v in values):
+        if test.op != "in" or len(values) > 6:
             continue
-        named = [v for v in values if words(v) and words(v) <= words(singular)]
+        named = [v for v in values if _word_stems(v) and _word_stems(v) <= singular]
+        if yes_or_no := [v for v in values if v.lower() in _YES_OR_NO]:
+            words = _word_stems(name)
+            named = yes_or_no if _stems(test.column) & words else []
+            named += [v for v in values if named and v not in named and _stems(v) & words]
         if named and len(named) < len(values):
             others = [
                 repr(text if table.tells(test, value) else _WORDS["rare_value"])
@@ -1413,4 +1554,22 @@ def _names_some(name: str, tests: Sequence[Test], table: _Table) -> str:
             ]
             form = _WORDS["names"]["some_values"]
             return str(form.format(value=repr(named[0]), others=", ".join(others)))
+    return ""
+
+
+def _opposite(name: str, tests: Sequence[Test], table: _Table) -> str:
+    """Why a name says the opposite of its rule: `without` right before a value the rule asks
+    for, or a value the rule leaves out and no word that leaves it out."""
+    for test in tests:
+        for value in test.values:
+            if isinstance(value, float) or value.lower() in _YES_OR_NO:
+                continue
+            its = rf"{re.escape(value.lower())}(?!\w)"
+            without = re.search(_WITHOUT + its, name) is not None
+            left_out = _LEFT_OUT.search(name) is not None
+            named = re.search(rf"(?<!\w){its}", name) is not None
+            wants = test.op in ("==", "in")
+            if (wants and without) or (test.op in ("!=", "not in") and named and not left_out):
+                rule = table.rule(Rule(((test,),)), _in_words)
+                return str(_WORDS["names"]["opposite"].format(rule=rule))
     return ""

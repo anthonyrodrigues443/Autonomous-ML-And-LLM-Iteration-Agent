@@ -276,7 +276,9 @@ class Evals:
 
     def write(self, folder: Path) -> Path:
         path = folder / EVALS_JSON
-        path.write_text(json.dumps(self.kept(), indent=2, ensure_ascii=False) + "\n", "utf-8")
+        text = json.dumps(self.kept(), indent=2, ensure_ascii=False) + "\n"
+        # Typed words can hold a sign that no file takes.
+        path.write_text(text, "utf-8", errors="replace")
         return path
 
 
@@ -377,7 +379,7 @@ class Look:
             return ()
         own: dict[str, Any] = {}
         for side in (self.dataset.train_target, self.dataset.test_target):
-            each = side.drop_duplicates()
+            each = side.dropna().drop_duplicates()
             own.update(zip(each.astype(str), each, strict=True))
         names = sorted(own, key=own.__getitem__)
         if _rare(self.shares) is not None:
@@ -596,7 +598,7 @@ def _to_watch(look: Look, spots: Sequence[Spot], barred: Collection[On] = ()) ->
     """The groups with the most mistakes, one of each label before a second of any: a win on
     one label is often paid for by the other. One in ``barred`` comes before all. They stand by
     label, the most mistakes first."""
-    spots = sorted(spots, key=lambda spot: -_too_many(spot))
+    spots = sorted(spots, key=lambda spot: -too_many(spot))
     seen: Counter[str] = Counter()
     turn = []
     for own, at in sorted((_on(spot) not in barred, at) for at, spot in enumerate(spots)):
@@ -609,7 +611,7 @@ def _to_watch(look: Look, spots: Sequence[Spot], barred: Collection[On] = ()) ->
     return tuple(Group(str(spot.rule), spot.label, spot.words) for spot in picked)
 
 
-def _too_many(spot: Spot) -> float:
+def too_many(spot: Spot) -> float:
     """The mistakes the base makes in a group over those it makes on as many rows elsewhere."""
     return spot.records * (spot.here - spot.elsewhere)
 

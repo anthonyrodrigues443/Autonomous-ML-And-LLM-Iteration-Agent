@@ -538,6 +538,45 @@ def test_a_rare_text_is_hidden_whole_and_leaves_the_text_it_is_a_part_of() -> No
     assert "The bar on y = yes where who is a rare value: this holdout has too few" in left_out
 
 
+def test_no_label_that_only_a_few_rows_have_reaches_the_model() -> None:
+    few = ["ann@home.example"] * 3 + ["bo@home.example"] * 2
+    seen = evals.Look(sides(["x"] * 200 + ["y"] * 90 + ["z"] * 12 + few, ["x", "y"] * 40 + few))
+    seen = replace(seen, study=profile.study(seen.dataset))
+    left = evals.Evals("", (evals.Bar("ann@home.example"), evals.Bar("z")))
+    now = replace(evals.by_code(seen), aside=left)
+    _, model = _play("go by d", "main is f1 of d", "say: There is no d.", seen=seen, now=now)
+    assert "from x (65 of 100 rows) to a rare one (1 of 100)." in model.read
+    assert "Too few holdout rows for a bar or a group: y = z and 2 more." in model.read
+    assert "The bar on y = a rare one: this holdout has too few such rows." in model.read
+    assert "The bar on y = z: this holdout has too few such rows." in model.read
+    even = evals.Look(sides(["x", "y"] * 100 + few, ["x", "y"] * 40 + few))
+    without = screen(evals.by_code(even), even)
+    assert "No bar, because y = a rare one has too few holdout rows, so only the main" in without
+    assert "its labels are x, y, z. Write the lines again" in model.sent_back[0]
+    assert "home" not in model.read
+
+
+def test_no_count_of_a_label_with_a_line_break_reaches_the_model() -> None:
+    few = ["ann\nquill"] * 3
+    seen = evals.Look(sides(["x"] * 200 + ["y"] * 90 + few, ["x"] * 60 + ["y"] * 40 + few))
+    read = screen(evals.by_code(seen), seen)
+    assert "for a bar or a group: 1 rare label. 30 are needed." in read
+    assert "ann" not in read
+
+
+def test_a_common_label_that_starts_with_a_rare_ones_name_is_told_whole() -> None:
+    seen = evals.Look(sides(["a b"] * 90 + ["c"] * 200 + ["a"] * 3, ["a b", "c"] * 40 + ["a"]))
+    left = evals.Evals("", (evals.Bar("a"),))
+    read = screen(evals.Evals("f1_macro", (evals.Bar("a b"),), aside=left), seen)
+    assert "The bar on y = a rare one: " in read
+    assert "Code put a bar on y = a b, because " in read
+
+
+def test_the_name_of_a_judged_label_is_told_however_rare_it_is() -> None:
+    seen = evals.Look(sides(["legit"] * 9960 + ["fraud"] * 40, ["legit"] * 960 + ["fraud"] * 40))
+    assert "y = fraud" in screen(evals.by_code(seen), seen)
+
+
 @pytest.mark.parametrize(
     ("rows", "many", "told"),
     [(400, 9, False), (400, 10, True), (2000, 19, False), (2000, 20, True)],

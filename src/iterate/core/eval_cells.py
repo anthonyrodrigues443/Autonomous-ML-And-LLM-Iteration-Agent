@@ -17,6 +17,7 @@ from pandas.api.types import is_numeric_dtype
 
 from iterate.core import codegen
 from iterate.core.coder import _cell, _looks_truncated
+from iterate.core.eval_words import can_be_told
 from iterate.core.profile import MOST_ROWS, SEED
 from iterate.prompts import PROMPTS
 
@@ -77,7 +78,8 @@ class Cells:
             self.rows, self._kept = MOST_ROWS, np.sort(some)
 
         self._type = "float64"
-        # The labels of these rows in the type the session reads them in, none for a number.
+        # The labels of these rows a model may be told, in the type the session reads them in.
+        # None for a number.
         self.labels: tuple[Any, ...] = ()
         if not look.numbers:
             truth, said = self._first.truth[self._kept], self._first.said[self._kept]
@@ -85,7 +87,8 @@ class Cells:
             # numbers and the other text.
             read = _as_read(np.concatenate([truth, said])).dtype
             self._type = str(read) if is_numeric_dtype(read) else "str"
-            self.labels = tuple(_as_read(truth, self._type).dropna().tolist())
+            told = np.array([x for x in pd.unique(truth) if can_be_told(x, look)], dtype=object)
+            self.labels = tuple(_as_read(told, self._type).dropna().tolist())
 
     def run(self, code: str, seconds: float) -> str:
         """What the cell printed, or why it did not run. A cell gets ``seconds``, and never more

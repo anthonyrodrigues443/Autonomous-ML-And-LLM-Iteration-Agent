@@ -577,11 +577,12 @@ def test_the_holdout_is_only_counted() -> None:
         assert ("no", "plan is year") in spots
 
 
-def _prices(times: float) -> tuple[TabularDataset, ws.First]:
+def _prices(times: float, new: float = 0.25) -> tuple[TabularDataset, ws.First]:
     """A base that is off by about a tenth of the price it says. ``brand`` is dear where that
-    price is high. A new ``seller`` sells at any price, and there it is ``times`` as far off."""
+    price is high. A ``new`` share of the sellers sells at any price, and there it is ``times`` as
+    far off."""
     rng, rows = np.random.default_rng(0), 1500
-    said, seller = rng.uniform(100, 2000, rows), rng.choice(["new", "old"], rows, p=[0.25, 0.75])
+    said, seller = rng.uniform(100, 2000, rows), rng.choice(["new", "old"], rows, p=[new, 1 - new])
     off = said * rng.uniform(0.05, 0.15, rows) * np.where(seller == "new", times, 1)
     frame = pd.DataFrame(
         {"brand": np.where(said > 1100, "dear", "cheap"), "seller": seller, "y": said + off}
@@ -681,6 +682,37 @@ def test_a_found_group_passes_the_test_of_one_that_somebody_names() -> None:
     assert new is not None
     assert new.clear > 5
     assert not ws.weak_test(prices, off)(new)
+
+
+def test_a_big_group_of_a_number_is_as_weak_as_its_two_numbers_say() -> None:
+    # Nearly half of the rows are 30 in 100 further off than the rest, so 15 in 100 than all.
+    prices, off = _prices(1.3, new=0.45)
+    spot = ws.measure(prices, off, listed("seller", ["new"]), "", "")
+    assert spot is not None
+    assert 0.2 < spot.here / spot.elsewhere - 1 < 0.4
+    assert ws.weak_test(prices, off)(spot)
+
+
+def test_a_base_that_is_right_everywhere_else_has_a_weak_group() -> None:
+    prices, off = _prices(1.5)
+    new = (prices.train_features["seller"] == "new").to_numpy()
+    exact = replace(off, said=np.where(new, off.said, off.truth))
+    spot = ws.measure(prices, exact, listed("seller", ["new"]), "", "")
+    assert spot is not None
+    assert spot.elsewhere == 0
+    assert ws.weak_test(prices, exact)(spot)
+
+
+def test_the_words_of_a_group_stand_on_one_line() -> None:
+    rows = fx.frame(1200).rename(columns={"plan": "the\nplan"})
+    rows["the\nplan"] = rows["the\nplan"].map({"year": "one\r\nyear", "month": "month"})
+    data = dataset_from_frames(rows, rows.copy(), "y")
+    year = (data.train_features["the\nplan"] == "one\r\nyear").to_numpy()
+    first = _asked(data, _dealt(np.where(year & _is(data), 0.7, 0.05)))
+    found = ws.find(data, first)[0]
+    typed = ws.measure(data, first, found.rule, "yes", "the\nplan is  one\r\nyear")
+    assert typed is not None
+    assert found.words == typed.words == "the plan is one year"
 
 
 def test_the_shuffles_run_once_for_the_groups_somebody_names(

@@ -1635,10 +1635,12 @@ eval_builder:
     number: "a number, mostly {low} to {high}, half at most {middle}"
     texts: "{many} different texts, such as {values}"
     no_common_text: "{many} different texts, none of them common"
+    few_numbers: "a number, on very few rows"
     nothing: "empty on every row"
     rare_ones: " and {many} rare ones"
-  # In a rule, in place of texts that few rows share.
+  # In place of texts that few rows share: in a rule, and for the name of a label.
   rare_value: "a rare value"
+  rare_label: "a rare one"
   most_common: "is one of its {many} most common values"
   not_most_common: "is not one of its {many} most common values"
 
@@ -1732,11 +1734,16 @@ eval_builder:
     measured_of_a_number: "{records} training rows; off by {here} on average, {elsewhere} on rows with about the same prediction. {verdict}"
     verdicts:
       better: "The base does BETTER here than elsewhere, so this is NOT a weak group"
-      too_few: "too few rows to judge a model by"
       too_big: "too big: more than half of these rows"
       weak: "WEAK: clearly worse here"
       unclear: "no clear difference"
+    # Without a count or a share: those would be of one person where one row is all there is.
+    too_few: "too few rows with {target} = {label} to judge a model by"
+    too_few_of_a_number: "too few rows to judge a model by"
     no_rows: "it holds none of these rows, or all of them"
+    # Where a rule was measured without a label. Placeholders: {target}, {label}, {number}, {many}
+    listed_for: "for {target} = {label} it is group {number} of the list"
+    other_labels: "{many} more labels, and it is no worse for any of them"
     no_rule: "That rule cannot be read: {why}"
     no_value: "{column} has no value {value}; it has {values}"
     no_such_value: "{column} has no value {value}; none of its texts is common"
@@ -1744,6 +1751,7 @@ eval_builder:
     label: "Rows with {target} = {label}, the base gets {missed} of 100 wrong overall."
     part: "{part}: {rows} rows, {missed} of 100 wrong"
     part_of_a_number: "{part}: {rows} rows, off by {missed}"
+    small_parts: "every other part: too few rows"
     no_column: "There is no such column. The columns: {columns}"
     no_tool: "There is no tool {name}. Use: {tools}"
   no_call: "Call one tool."
@@ -1841,6 +1849,9 @@ eval_builder:
     another_number: "it says {number}, which the rule does not"
     other_way: "it says {word} and the rule goes the other way"
     some_values: "it names {value} only, and the rule holds {others} too"
+    opposite: "it says the opposite of `{rule}`"
+    every_row: "that fits every row of the table. Say what the rule says of these"
+    too_long: "that is too long. Three to nine words"
     neither: "it reads as if they had neither. Say first what they do have"
     no_number: "say the rule's own number or values instead of that"
     not_true: "it says {word} and the rule holds {share} of 100 rows, so that word is not true. Write the rule's own number in the name"

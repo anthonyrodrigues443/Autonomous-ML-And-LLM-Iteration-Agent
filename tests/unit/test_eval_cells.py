@@ -242,11 +242,20 @@ def test_a_word_among_the_holdouts_labels_does_not_make_the_numbers_text(
     assert train.y.dtype == train.base_said.dtype == "int64"
 
 
+def test_a_label_that_few_rows_have_stays_out_of_the_labels_a_model_is_told(
+    opened: Callable[[Look], tuple[Cells, pd.DataFrame]],
+) -> None:
+    look = beside(sides(["a", "b"] * 100 + ["ann@home.example"] * 9 + ["c"] * 10, ["a", "b"] * 30))
+    cells, train = opened(look)
+    assert set(cells.labels) == {"a", "b", "c"}
+    assert (train.y == "ann@home.example").sum() == 9
+
+
 @pytest.mark.parametrize("labels", [(0.0, 1.0), ("yes", "no"), (True, False)], ids=str)
 def test_a_missing_label_is_empty_on_both_sides_and_is_no_label(
     labels: tuple[Any, Any], opened: Callable[[Look], tuple[Cells, pd.DataFrame]]
 ) -> None:
-    whole = sides(labels * 10, labels * 3)
+    whole = sides(labels * 20, labels * 3)
     target = whole.train_target.astype(object)
     target[whole.train_features["a"].isin([3, 4])] = np.nan
     look = beside(

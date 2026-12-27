@@ -4,6 +4,7 @@ A made-up model plays every answer, beside bases that miss the rows a test says.
 from __future__ import annotations
 
 import _thread
+import asyncio
 import functools
 import re
 import signal
@@ -56,6 +57,12 @@ class Sent(NamedTuple):
     def of_tools(self) -> str:
         """What the tools it could call say of themselves."""
         return "\n".join(f"{tool.description} {tool.parameters}" for tool in self.tools)
+
+    @property
+    def wrote(self) -> list[str]:
+        """What stands in the fields of the calls it made."""
+        calls = (call for message in self.messages for call in message.tool_calls)
+        return [str(value) for call in calls for value in call.arguments.values()]
 
 
 def one_of_each(messages: Sequence[Message]) -> str:
@@ -248,6 +255,9 @@ def on(kind: str) -> str:
     return f'{kind} == "on"'
 
 
+YES, NO = {"label": "1"}, {"label": "0"}
+
+
 def written(model: Model, look: Look, told: Notes | None = None, **agent: Any) -> Evals:
     """The evals it writes on top of code's own."""
     return EvalBuilder(model, **agent).write(look, evals.by_code(look), told)
@@ -262,6 +272,33 @@ def answered(look: Look, *calls: Any, **agent: Any) -> list[str]:
 
 
 # ─── whether there is something to ask ───────────────────────────────────────
+
+
+def each_so_often(labels: Sequence[Any], train: int, held: int) -> Look:
+    """A table that has each of these labels this often on both sides, beside a base that is
+    always right."""
+    data = fx.sides([*labels] * train, [*labels] * held)
+    return beside(data, data.train_target)
+
+
+HALVES = [n + 0.5 for n in range(20)]
+
+
+def test_there_is_something_to_ask_only_where_a_group_or_a_mistake_can_be_judged() -> None:
+    assert can_ask(each_so_often([0, 1], 20, 30))
+    assert not can_ask(each_so_often([0, 1], 60, 29))
+    assert can_ask(each_so_often([0, 1, 2], 60, 30))
+    assert not can_ask(each_so_often([0, 1, 2], 59, 30))
+    assert can_ask(each_so_often(HALVES, 3, 2))
+    assert not can_ask(each_so_often(HALVES, 3, 1))
+    assert not can_ask(each_so_often(HALVES, 2, 2))
+
+
+def test_a_table_too_small_for_a_group_is_asked_for_its_mistakes_alone() -> None:
+    model = Model(question="they use it to: call\nworse mistake: real 1, said 0")
+    out = written(model, each_so_often([0, 1], 59, 30))
+    assert [sent.step for sent in model.sent] == ["means", "question"]
+    assert (out.groups, out.mistake, out.by) == ((), "missed", "agent")
 
 
 def test_there_is_nothing_to_ask_where_no_group_and_no_mistake_can_be_judged() -> None:
@@ -410,7 +447,7 @@ def test_a_model_that_is_down_is_told_in_one_reason_and_not_asked_again(step: st
             RuntimeError(
                 "Error code: 401 - Incorrect API key: sk-proj-abcdef123456. See docs\nmore"
             ),
-            "RuntimeError: Error code: 401 - Incorrect API key: .... See docs",
+            "RuntimeError: Error code: 401 - Incorrect API key: ... See docs",
         ),
         (
             RuntimeError("GET https://me:word@host.com/v1/models?key=abc123 failed"),
@@ -420,6 +457,12 @@ def test_a_model_that_is_down_is_told_in_one_reason_and_not_asked_again(step: st
             ValueError("header Authorization: Bearer abc.def is bad"),
             "ValueError: header Authorization: ... is bad",
         ),
+        (
+            RuntimeError(
+                "POST http://me:pa@ss@proxy.local:80/v1 with api_key='abc' and Basic ZXs="
+            ),
+            "RuntimeError: POST http://proxy.local:80/v1 with api_key=... and ...",
+        ),
         (TimeoutError(), "TimeoutError"),
         (OSError("x" * 500), f"OSError: {'x' * 108}..."),
     ],
@@ -428,6 +471,59 @@ def test_an_error_is_one_short_line_with_no_key_in_it(error: Exception, told: st
     with pytest.raises(Stopped) as stopped:
         written(Model(means=error), table())
     assert str(stopped.value) == told
+
+
+@pytest.mark.parametrize(
+    "error", [SystemExit("out"), GeneratorExit(), asyncio.CancelledError()], ids=repr
+)
+@pytest.mark.parametrize("step", ["means", "look", "question", "groups"])
+def test_an_error_that_would_end_the_program_ends_the_job_alone(
+    step: str, error: BaseException
+) -> None:
+    with pytest.raises(Stopped, match=f"^{type(error).__name__}"):
+        written(Model(**{step: error}), table())
+
+
+@pytest.mark.parametrize("step", ["means", "look", "question", "groups", "names"])
+def test_a_reply_of_any_length_leaves_every_talk_its_room(step: str) -> None:
+    def long(messages: Sequence[Message]) -> Any:
+        said = f"{len(messages)}: " + "word and " * 3000
+        return ("test_group", {"rule": said}) if step == "look" else said
+
+    model = Model(**{step: long})
+    written(model, table())
+    assert len(model.asked(step)) > 1
+    for sent in model.sent:
+        assert len(sent.text) + sum(map(len, sent.wrote)) <= 40_000
+
+
+def test_signs_that_a_screen_or_a_file_cannot_take_are_left_out() -> None:
+    bad = "\x00\x07\x1b\x9b\u200b\u202e\u2066\ufeff\ud83d"
+    model = Model(
+        means=f"A: they {bad}left\nB: they stayed",
+        look=[
+            ("run_cell", {"code": f"print({bad}1)"}),
+            ("test_group", {"rule": [f'plan == "year"{bad}', "z > 0"], "label": "1"}),
+            (f"look{bad}", {}),
+        ],
+        question=f"they use it to: call {bad}them\nworse mistake: real 1, said 0, because {bad}it",
+        groups=lambda talk: f"{bad}{one_of_each(talk)}\nand {bad} more",
+        names=f"1: those who pay {bad}by the year\n2: {bad}yearly customers",
+    )
+    steps: list[str] = []
+    out = written(model, table(), python=Cells(), say=steps.append)
+    assert [group.name for group in out.groups] == ["those who pay by the year", "yearly customers"]
+    assert out.notes is not None
+    assert (out.notes.means[0].words, out.notes.use, out.why) == ("they left", "call them", "it")
+    told = [text for sent in model.sent for text in (sent.text, *sent.wrote)]
+    assert not {*bad} & {*"".join([*told, *steps, str(out.kept())])}
+
+
+def test_what_it_thought_aloud_before_an_answer_is_no_answer() -> None:
+    thought = "<think>\nworse mistake: neither, because I am not done\n</think>\n"
+    model = Model(question=f"{thought}worse mistake: real 1, said 0, because it costs more")
+    out = written(model, table())
+    assert (out.mistake, out.why) == ("missed", "it costs more")
 
 
 @pytest.mark.parametrize(
@@ -650,6 +746,12 @@ def test_three_codes_are_asked_for_and_seven_are_not() -> None:
         ("Sure, here it is.\n\nA : VAT was paid", "VAT was paid"),
         ("A: customers who left B: customers who stayed", "customers who left"),
         ("A: customers who left\nA: somebody else", "customers who left"),
+        ("A:\ncustomers who left", "customers who left"),
+        ("A: I1 clarity", "I1 clarity"),
+        ("A: I lost them", "I lost them"),
+        ("A: iPhone owners", "iPhone owners"),
+        ("A: A customer who left", "a customer who left"),
+        (f"A: they {'really ' * 60}left", f"they {'really ' * 27}rea..."),
     ],
 )
 def test_a_meaning_is_kept_as_a_screen_shows_it(line: str, words: str) -> None:
@@ -671,6 +773,46 @@ def test_a_meaning_that_says_nothing_is_asked_again_with_how_those_rows_differ()
     )
     assert again.endswith("Write all the lines again.")
     assert len(model.asked("means")) == 2
+
+
+def test_two_meanings_that_are_the_same_but_for_the_label_say_nothing() -> None:
+    model = Model(
+        means=["A: pipes marked 1\nB: pipes that are 0", "A: pipes that leak\nB: pipes that are 0"]
+    )
+    out = written(model, table())
+    assert out.notes is not None
+    assert out.notes.means == (Meaning("1", "pipes that leak"), Meaning("0", ""))
+    assert model.asked("means")[1].last.startswith(
+        "Not taken: pipes marked 1; pipes that are 0. That only says the column and the value again"
+    )
+
+
+@pytest.mark.parametrize(
+    ("one", "other", "alike"),
+    [
+        ("tracks with has_vocals set to 1", "tracks with has_vocals set to 0", True),
+        ("tracks with 1 voice", "tracks marked 0", False),
+        ("tracks somebody sings on", "tracks nobody sings on", False),
+        ("tracks that are sung", "tracks that are not sung", False),
+    ],
+)
+def test_two_meanings_are_alike_only_where_each_names_its_own_label(
+    one: str, other: str, alike: bool
+) -> None:
+    said = eval_builder._alike({"1": one, "0": other}, "has_vocals")
+    assert said == ({"1", "0"} if alike else set())
+
+
+def test_a_no_in_plain_words_is_a_meaning() -> None:
+    said = {"no": "calls with no real caller", "yes": "calls with a real caller"}
+    assert eval_builder._alike(said, "genuine") == set()
+
+
+@pytest.mark.parametrize("said", ["unknown", "I don't know what this is", "-", "N/A", "Not sure."])
+def test_a_model_that_cannot_tell_gives_no_meaning(said: str) -> None:
+    out = written(Model(means=f"A: {said}\nB: they stayed"), table())
+    assert out.notes is not None
+    assert out.notes.means == (Meaning("1", ""), Meaning("0", "they stayed"))
 
 
 def test_a_meaning_that_compares_another_column_is_asked_again() -> None:
@@ -811,7 +953,7 @@ def test_a_base_asked_about_a_part_of_the_rows_is_measured_on_those() -> None:
             'plan == "month"',
             "The base does BETTER here than elsewhere, so this is NOT a weak group",
         ),
-        ("x < -1", "too few rows to judge a model by"),
+        ("x < -1", "too few rows with y = 1 to judge a model by"),
         ('plan == "year" or z > 0', "too big: more than half of these rows"),
         ("z is not empty", "it holds none of these rows, or all of them"),
         ('colour == "red"', "no clear difference"),
@@ -825,11 +967,82 @@ def test_a_group_it_names_is_measured_and_judged(rule: str, verdict: str) -> Non
         assert f"with y = 1; the base gets {here} of 100 wrong, {elsewhere} elsewhere" in told
 
 
-def test_without_a_label_a_group_is_measured_for_every_label() -> None:
+def test_without_a_label_a_group_is_measured_for_every_label_that_has_rows_in_it() -> None:
     (told,) = answered(three_labels(), ("test_group", {"rule": 'plan == "year" and z > 0'}))
-    first, *others = told.splitlines()
-    assert first == "it holds none of these rows, or all of them"
-    assert [re.findall(r"with y = (\d)", line) for line in others] == [["1"], ["2"]]
+    assert [re.findall(r"with y = (\d)", line) for line in told.splitlines()] == [["1"], ["2"]]
+
+
+@pytest.mark.parametrize("kind", ["two", "number"])
+def test_a_group_of_a_few_rows_is_told_without_a_count_or_a_share(kind: str) -> None:
+    label = {"two": "1", "number": ""}[kind]
+    calls = [
+        ("test_group", {"rule": rule, "label": label})
+        for rule in ("pay < -900000 or pay > 900000", "note is not empty and z > 2.2")
+    ]
+    model = Model(look=[*calls, ("write_evals", {})])
+    out = written(model, marked(kind))
+    told = [m.content for m in model.asked("groups")[0].messages if m.role == "tool"]
+    rows = {"two": "rows with y = 1", "number": "rows"}[kind]
+    assert told == [f"too few {rows} to judge a model by"] * 2
+    assert out.notes is not None
+    assert [line.rpartition(": ")[2] for line in out.notes.seen] == told
+
+
+def test_a_part_of_a_few_rows_is_told_without_a_count_or_a_share() -> None:
+    (told,) = answered(marked("two"), ("look_at_column", {"column": "town", "label": "0"}))
+    _, *parts, last = told.splitlines()
+    assert last == "every other part: too few rows"
+    assert len(parts) == 2
+    assert all(int(re.findall(r": (\d+) rows, ", part)[0]) >= 30 for part in parts)
+
+
+def test_a_value_on_a_few_rows_of_the_label_is_told_without_its_numbers() -> None:
+    def sold(rows: pd.DataFrame) -> pd.DataFrame:
+        return rows.assign(shop=["north" if n % 20 else "south" for n in range(len(rows))])
+
+    known = eval_builder._Table(beside(data := two_files(sold), data.train_target))
+    south = data.train_target[data.train_features["shop"] == "south"].value_counts()
+    assert south["yes"] < 30 <= south["no"]
+    _, north, others = known.parts("shop", "yes").splitlines()
+    assert north.startswith("shop north: ")
+    assert others == "every other part: too few rows"
+    _, *both = known.parts("shop", "no").splitlines()
+    assert [part.partition(":")[0] for part in both] == ["shop north", "shop south"]
+
+
+def test_a_rule_of_the_list_is_measured_for_the_labels_it_does_not_stand_there_for() -> None:
+    every, for_0, for_1 = answered(
+        many_kinds(), *(("test_group", {"rule": on("a")} | more) for more in ({}, NO, YES))
+    )
+    listed, measured = every.splitlines()
+    assert listed == "for y = 1 it is group 1 of the list"
+    assert measured == for_0
+    assert re.match(r"\d+ training rows with y = 0; the base gets ", for_0)
+    assert for_1.startswith("That is group 1 of the list, measured already.")
+
+
+@functools.cache
+def ten_labels() -> Look:
+    """A base that is wrong where plan is year, more often from label to label."""
+    draws = np.random.default_rng(6)
+    sides = (fx.frame(rows, seed=seed) for rows, seed in ((3000, 0), (1500, 1)))
+    data = dataset_from_frames(*(x.assign(y=draws.integers(10, 20, len(x))) for x in sides), "y")
+    truth, year = data.train_target.to_numpy(), data.train_features["plan"] == "year"
+    wrong = np.random.default_rng(3).random(len(truth)) < year * (truth - 9) / 11
+    return beside(data, np.where(wrong, 10 + (truth - 9) % 10, truth))
+
+
+def test_of_many_labels_the_ones_a_rule_is_the_worst_for_are_told() -> None:
+    look, rule = ten_labels(), 'plan == "year" and z > -1'
+    (told,) = answered(look, ("test_group", {"rule": rule}))
+    *lines, last = told.splitlines()
+    gap = {}
+    for label in look.judged:
+        here, elsewhere = _wrong(look, rule, label)
+        gap[label] = here - elsewhere
+    worst = sorted(sorted(gap, key=gap.__getitem__)[-6:])
+    assert [re.findall(r"with y = (\d+);", line) for line in lines] == [[x] for x in worst]
+    assert last == "4 more labels, and it is no worse for any of them"
 
 
 def test_a_group_of_the_list_and_a_rule_that_is_none_are_told_as_such() -> None:
@@ -911,6 +1124,19 @@ def test_a_cell_can_come_again_once_another_one_has_run_and_not_for_ever() -> No
     cells, model = Session(), Model(look=count)
     written(model, table(), python=cells)
     assert (len(cells.ran), len(model.asked("look"))) == (1, 4)
+
+
+def test_a_call_that_works_is_shown_only_of_a_tool_that_is_there() -> None:
+    cell = ("run_cell", {"code": "len(train)"})
+    first, again = answered(table(), cell, cell)
+    assert first == "There is no tool run_cell. Use: look_at_column, test_group, write_evals"
+    assert ' looks like this: test_group with {"rule": ' in again
+    empty = ("run_cell", {"code": ""})
+    _, _, again = answered(table(), cell, empty, empty, python=Cells(""))
+    assert again.startswith("You did this already")
+    column = ("look_at_column", {"column": "tenure"})
+    _, again = answered(table(), column, column)
+    assert again.endswith('look_at_column with {"column": "x"}')
 
 
 def test_the_right_shape_of_a_refused_call_can_be_read() -> None:
@@ -1000,10 +1226,13 @@ def test_a_long_answer_is_cut_and_a_long_talk_loses_its_oldest_answers() -> None
     assert 36_000 < wrote + sum(len(message.content or "") for message in talk) <= 40_000
 
 
-def test_the_two_newest_answers_stay_whole_however_long_the_talk_is() -> None:
-    _, told = talk_of("x" * 4000)
+def test_the_two_newest_answers_and_calls_stay_whole_however_long_the_talk_is() -> None:
+    talk, told = talk_of("x" * 4000)
     assert [len(one) for one in told[-2:]] == [3000] * 2
     assert {*told[:-2]} == {"(an earlier answer, left out to save room)"}
+    wrote = [len(call.arguments["code"]) for message in talk for call in message.tool_calls]
+    assert (wrote[0], wrote[-2:]) == (90, [3000, 3000])
+    assert sum(wrote) + sum(len(message.content or "") for message in talk) <= 40_000
 
 
 # ─── the one question ────────────────────────────────────────────────────────
@@ -1068,6 +1297,46 @@ def test_what_either_answer_said_stands() -> None:
         out = written(Model(question=answers), table())
         assert out.notes is not None
         assert (out.mistake, out.why, out.notes.use) == ("missed", "", "call them")
+
+
+def test_an_answer_on_the_line_under_its_key_is_read() -> None:
+    said = "**they use it to:**\ncall them\n\nworse mistake:\nreal 1, said 0, because it costs more"
+    model = Model(
+        means="A:\nthey left\nB:\nthey stayed",
+        question=said,
+        names="one row is:\na customer\n1:\nthose who pay by the year\n2.\nyearly customers",
+    )
+    out = written(model, table())
+    assert out.notes is not None
+    assert (out.mistake, out.why, out.notes.use) == ("missed", "it costs more", "call them")
+    assert [m.words for m in out.notes.means] == ["they left", "they stayed"]
+    assert [group.name for group in out.groups] == ["those who pay by the year", "yearly customers"]
+    assert len(model.asked("names")) == 1
+
+
+@pytest.mark.parametrize(
+    ("worse", "mistake"),
+    [
+        ("real ok, said OK", "missed"),
+        ("real OK, said ok", "false alarm"),
+        ("Real OK, said ok", "false alarm"),
+        ("neither", "neither"),
+        ("Neither", "neither"),
+    ],
+)
+def test_two_labels_that_differ_in_their_capitals_alone_are_told_apart(
+    worse: str, mistake: str
+) -> None:
+    out = written(Model(question=f"worse mistake: {worse}, because it hurts"), table("ok", "OK"))
+    assert (out.mistake, out.why) == (mistake, "it hurts")
+
+
+def test_a_label_with_a_line_break_stands_on_one_line_in_the_question() -> None:
+    said = "they use it to: call them\nworse mistake: real left us, said stayed, because it hurts"
+    out = written(model := Model(question=said), table("left\nus", "stayed"))
+    (asked,) = model.asked("question")
+    assert "- real left us, said stayed" in asked.last
+    assert (out.mistake, out.main) == ("missed", "f1 of left\nus")
 
 
 def test_the_form_given_back_is_no_use_of_the_answers() -> None:
@@ -1159,6 +1428,10 @@ def test_a_label_left_out_is_asked_for_and_a_dropped_line_named_beside_it() -> N
         "**watch: group 1**",
         'watch: rows with y = 1 where plan == "year"',
         "watch: y == '1' and plan == \"year\".",
+        "`- watch: group 1`",
+        "**watch:** group 1",
+        "* Watch: **group 1**",
+        "• watch: group 1",
     ],
 )
 def test_a_watch_line_is_read_in_the_ways_models_write_it(line: str) -> None:
@@ -1169,6 +1442,31 @@ def test_a_watch_line_is_read_in_the_ways_models_write_it(line: str) -> None:
         (('plan == "year"', "0"), "agent"),
     ]
     assert len(model.asked("groups")) == 1
+
+
+@pytest.mark.parametrize(
+    ("rare", "common"),
+    [("rock and roll", "where it is, and how"), ("a where b", "a"), ('"new" and used', "it's")],
+)
+def test_a_label_that_holds_the_words_of_a_watch_line_is_read_whole(rare: str, common: str) -> None:
+    lines = [f'watch: y = {label} where plan == "year"' for label in (rare, f'"{common}"')]
+    model = Model(groups="\n".join(lines))
+    out = written(model, table(rare, common))
+    assert [(group.on, group.by) for group in out.groups] == [
+        (('plan == "year"', rare), "agent"),
+        (('plan == "year"', common), "agent"),
+    ]
+    assert len(model.asked("groups")) == 1
+
+
+@pytest.mark.parametrize(
+    ("line", "why"), [("idea {n}", "this is none of the lines"), ("watch: group {n}", "no group ")]
+)
+def test_of_many_refused_lines_five_are_told(line: str, why: str) -> None:
+    said = "\n".join(line.format(n=n) for n in range(100, 160))
+    model = Model(groups=[said, one_of_each])
+    written(model, table())
+    assert model.asked("groups")[1].last.count(why) == 5
 
 
 def test_a_group_of_the_list_is_taken_by_its_rule_though_an_own_one_would_be_too_small(
@@ -1288,6 +1586,7 @@ def test_the_best_of_its_answers_stands_where_none_can_be_used_whole() -> None:
 
 LONG, YEARLY = "tenure > 10", 'Contract in ["One year", "Two year"]'
 SECURE = 'OnlineSecurity in ["Yes", "No internet service"]'
+DSL, NOT_DSL = 'InternetService == "DSL"', 'InternetService != "DSL"'
 
 
 def held_against(name: str, rule: str, row: str = "") -> str:
@@ -1317,13 +1616,20 @@ def held_against(name: str, rule: str, row: str = "") -> str:
             "it names 'One year' only, and the rule holds",
         ),
         (SECURE, "customers with no internet or security", "it reads as if they had neither"),
+        (SECURE, "customers with online security", "it names 'Yes' only, and the rule holds 'No"),
+        (DSL, "customers without DSL", "it says the opposite of `InternetService is DSL`"),
+        (DSL, "customers not on DSL", "it says the opposite of `InternetService is DSL`"),
+        (NOT_DSL, "customers on DSL", "it says the opposite of `InternetService is not DSL`"),
+        (LONG, "customers", "that fits every row of the table. Say what the rule says of these"),
+        (LONG, "customers with " + "a long and " * 5, "that is too long. Three to nine words"),
+        (LONG, "x" * 200, "that is too long"),
         ("MonthlyCharges > 70.35", "customers who pay over 71", "it says 71, which the rule"),
     ],
 )
 def test_a_name_that_says_something_else_than_its_rule_is_refused(
     rule: str, name: str, why: str
 ) -> None:
-    assert held_against(name, rule).startswith(why)
+    assert held_against(name, rule, "a customer").startswith(why)
 
 
 @pytest.mark.parametrize(
@@ -1338,10 +1644,31 @@ def test_a_name_that_says_something_else_than_its_rule_is_refused(
         ('gender == "Female"', "women"),
         ('InternetService == "DSL"', "customers on DSL"),
         (LONG, "customers who have had it for over 10"),
+        (LONG, "customers with over 10 months of tenure"),
+        (SECURE, "customers with online security or without internet"),
+        (SECURE, "customers who have no internet service, or security"),
+        (NOT_DSL, "customers not on DSL"),
+        (NOT_DSL, "customers on anything but DSL"),
+        (f"{LONG} and MonthlyCharges <= 95", "customers with tenure over 10 who pay up to 95"),
+        (f"{LONG} and MonthlyCharges <= 95", "customers paying up to 95 a month"),
     ],
 )
 def test_a_name_that_says_its_rule_in_everyday_words_is_taken(rule: str, name: str) -> None:
     assert held_against(name, rule) == ""
+
+
+def test_the_word_for_a_row_is_no_word_of_another_column() -> None:
+    data = two_files(lambda rows: rows.assign(customer_age=(40 + 9 * rows["z"]).round()))
+    known = eval_builder._Table(Look(data))
+    rule = read("x > 1", known.frame)
+    for name, row, why in (
+        ("customers with x over 1", "a customer", ""),
+        ("customers with x over 1", "", "it says 'customers' (customer_age), which the rule does"),
+        ("people of an age with x over 1", "a customer", ""),
+        ("customers with x over 1", "one of the many customers we have", "it says 'customers'"),
+    ):
+        said = eval_builder._not_a_name(name, rule, known, [], row)
+        assert said.startswith(why) if why else said == ""
 
 
 def test_a_share_can_stand_in_a_name_as_a_percentage() -> None:
@@ -1474,6 +1801,16 @@ def test_what_is_held_against_a_name_quotes_no_value_that_few_rows_share() -> No
             'town in ["Oslo", "Atlantis"]',
             "it names 'Oslo' only, and the rule holds 'a rare value' too",
         ),
+        (
+            "people not in Oslo",
+            'town in ["Oslo", "Atlantis"]',
+            "it names 'Oslo' only, and the rule holds 'a rare value' too",
+        ),
+        (
+            "people without Oslo or Atlantis",
+            'town in ["Oslo", "Atlantis"]',
+            "it says the opposite of `town is Oslo or a rare value`",
+        ),
     ):
         assert eval_builder._not_a_name(name, read(rule, rows), known, [], "") == why
 
@@ -1501,6 +1838,89 @@ def test_a_label_only_the_holdout_has_is_in_no_message() -> None:
     assert "zebra" in look.labels
     assert "one of yes, no" in model.asked("look")[0].of_tools
     assert "zebra" not in "".join(sent.text + sent.of_tools for sent in model.sent)
+
+
+def test_a_label_that_few_rows_have_is_in_no_message() -> None:
+    rare = "maria.quill@private.example"
+
+    def signed(rows: pd.DataFrame) -> pd.DataFrame:
+        y = np.where(rows["y"] == "yes", "left", np.where(rows["z"] > 0, "stayed", "moved"))
+        return rows.assign(y=[rare, rare, *y[2:]])
+
+    data = two_files(signed)
+    truth, wrong = data.train_target, mostly_wrong_in_year(data)
+    look = beside(data, np.where(wrong, rare, truth))
+    assert rare in look.labels
+    calls = [
+        ("look_at_column", {"column": "plan", "label": rare}),
+        ("test_group", {"rule": "z > 0"}),
+        ("test_group", {"rule": "z > 1", "label": rare}),
+        ("write_evals", {}),
+    ]
+    model = Model(means=["", "?"], look=calls, groups=["watch: y = x where z > 0", one_of_each])
+    agent = EvalBuilder(model)
+    out = agent.write(look, evals.by_code(look))
+    agent.read("the last one can go, I use it to call them", out, look)
+    told = [text for sent in model.sent for text in (sent.text, sent.of_tools)]
+    assert "a rare one" in told[0]
+    assert not re.search("maria|quill|private", "\n".join(told))
+
+
+def test_a_name_or_a_text_with_a_line_break_is_told_on_one_line_and_read_back() -> None:
+    def broken(rows: pd.DataFrame) -> pd.DataFrame:
+        plan = rows["plan"].map({"year": "one\nyear", "month": "month"})
+        return rows.assign(plan=plan).rename(columns={"plan": "the\nplan", "z": "z\r\n(in  cm)"})
+
+    data, wrong = two_files(broken), mostly_wrong_in_year(two_files(lambda rows: rows))
+    truth = data.train_target
+    look = beside(data, np.where(wrong, truth.map({"yes": "no", "no": "yes"}), truth))
+    rule = 'the plan == "one year" and `z (in cm)` > 0'
+    calls = [
+        ("look_at_column", {"column": "the plan", "label": "yes"}),
+        ("look_at_column", {"column": "z (in cm)", "label": "yes"}),
+        ("test_group", {"rule": rule, "label": "yes"}),
+        ("look_at_column", {"column": "nothing"}),
+        ("test_group", {"rule": 'the plan == "nothing"'}),
+        ("write_evals", {}),
+    ]
+    model = Model(look=calls, groups=f"watch: y = yes where {rule}\nwatch: group 2")
+    steps: list[str] = []
+    out = written(model, look, say=steps.append)
+    of_plan, of_z, tested, no_column, no_value = (
+        m.content or "" for m in model.asked("groups")[0].messages if m.role == "tool"
+    )
+    assert re.search(r"\nthe plan one year: \d+ rows, ", of_plan)
+    assert "\nz (in cm) at most " in of_z
+    assert re.match(r"\d+ training rows with y = yes; ", tested)
+    assert no_column == "There is no such column. The columns: x, the plan, colour, z (in cm)"
+    assert no_value.endswith("the plan has no value 'nothing'; it has month, one year")
+    for said in [text for sent in model.sent for text in (sent.text, sent.of_tools)]:
+        assert not re.search(r"the\nplan|one\nyear|z\r?\n|in  cm", said)
+    assert not any("\n" in step for step in steps)
+    assert [(group.words, group.by) for group in out.groups] == [
+        ("the plan is one year", "code"),
+        ("the plan is one year and z (in cm) over 0", "agent"),
+        ("the plan is one year", "agent"),
+    ]
+
+
+def test_the_largest_number_of_a_short_column_is_not_mixed_into_its_ends() -> None:
+    cells = pd.Series([-987_654.0, *range(1000, 1048), 987_654.0, np.nan])
+    assert eval_builder._mostly(cells) == "a number, mostly 1000 to 1047, half at most 1024"
+
+
+def test_a_number_that_few_rows_have_is_told_without_its_values() -> None:
+    def paid(rows: pd.DataFrame) -> pd.DataFrame:
+        few = np.where(np.arange(len(rows)) < 11, 4321.0 + np.arange(len(rows)), np.nan)
+        return rows.assign(pay=few, tip=np.where(np.arange(len(rows)) < 12, few, np.nan))
+
+    known = eval_builder._Table(beside(data := two_files(paid), data.train_target))
+    assert known.least == 12
+    assert "\npay: a number, on very few rows" in known.columns
+    assert "43" not in known.columns
+    _, empty, others = known.parts("pay", "yes").splitlines()
+    assert re.match(r"pay is empty: \d+ rows, ", empty)
+    assert others == "every other part: too few rows"
 
 
 def test_a_number_is_told_by_its_middle_and_never_by_its_ends() -> None:

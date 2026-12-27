@@ -17,7 +17,15 @@ import numpy as np
 import pandas as pd
 from pandas.api.types import is_bool_dtype, is_float_dtype, is_numeric_dtype
 
-from iterate.core.groups import Rule, Test, as_numbers, by_count, in_words, listed
+from iterate.core.groups import (
+    Rule,
+    Test,
+    as_numbers,
+    by_count,
+    in_words,
+    listed,
+    on_one_line,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -603,7 +611,7 @@ def find(dataset: TabularDataset, first: First) -> list[Spot]:
             spot = Spot(
                 rule,
                 label or "",
-                words,
+                on_one_line(words),
                 records,
                 holdout,
                 here,
@@ -644,11 +652,14 @@ def measure(
     marks = _marks(first, rows)
     got, elsewhere = marks.weigh(inside[None]), marks.elsewhere(inside)
     many, here, clear = int(inside.sum()), float(got.here[0]), float(got.clear[0])
+    words = on_one_line(words)
     return Spot(rule, label, words, many, int(held.sum()), here, elsewhere, clear)
 
 
 def weak_test(dataset: TabularDataset, first: First) -> Callable[[Spot], bool]:
-    """Tells of a measured group whether it is weak, by the rules ``find`` goes by. The shuffles
+    """Tells of a measured group whether it is weak, by the rules ``find`` goes by. How much
+    worse it is comes from the two numbers of the group itself: for a number ``find`` leaves a
+    group's own rows in what it compares with, which hides how weak a big one is. The shuffles
     that show what luck alone finds run once, for the first group that passes all the rest."""
     luck = functools.cache(lambda: _luck(_looks(dataset, first)))
 
@@ -659,6 +670,9 @@ def weak_test(dataset: TabularDataset, first: First) -> Callable[[Spot], bool]:
             inside = inside[rows]
         marks = _marks(first, rows)
         got, measured = marks.weigh(inside[None]), np.array([spot.holdout])
+        if marks.number:
+            gap = spot.here / spot.elsewhere - 1 if spot.elsewhere > 0 else math.inf
+            got = replace(got, gap=np.array([gap]))
         return bool(_worse(marks, got, measured, CLEAR)[0]) and spot.clear >= luck()
 
     return is_weak

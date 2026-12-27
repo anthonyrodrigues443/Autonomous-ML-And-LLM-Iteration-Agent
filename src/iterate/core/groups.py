@@ -85,6 +85,14 @@ class RuleError(ValueError):
     """The rule cannot be read; the message says why and what to write."""
 
 
+class NoValueError(RuleError):
+    """A column of texts does not hold ``value``. The message names the most common it holds."""
+
+    def __init__(self, column: str, value: str, known: str) -> None:
+        super().__init__(f"{column} has no value {value!r}; it has {known}")
+        self.column, self.value = column, value
+
+
 @dataclass(frozen=True)
 class Test:
     """One condition on one column. ``values``: numbers for a column of numbers, a length
@@ -152,6 +160,11 @@ def _written(number: float) -> str:
 
 def _text(cells: pd.Series) -> pd.Series:
     return cells.astype(str).str.strip()
+
+
+def on_one_line(text: str) -> str:
+    """A name or a value as a line shows it: the head of a column can hold a line break."""
+    return " ".join(text.split())
 
 
 @dataclass(frozen=True)
@@ -312,10 +325,11 @@ def _column(text: str, frame: pd.DataFrame) -> tuple[str, str]:
         return bare[0], text[bare.end() :]
     # Of two names that differ in their capitals alone, the one as it is written.
     for name in sorted(names, key=lambda n: (-len(n), body[: len(n)] != n)):
-        rest = body[len(name) :]
-        fits = rest.startswith(quote) if quote else not re.match(r"\w", rest)
-        if fits and body[: len(name)].lower() == name.lower():
-            return name, rest[1:] if quote else rest
+        for shown in dict.fromkeys((name, on_one_line(name))):
+            rest = body[len(shown) :]
+            fits = rest.startswith(quote) if quote else not re.match(r"\w", rest)
+            if fits and body[: len(shown)].lower() == shown.lower():
+                return name, rest[1:] if quote else rest
     said = body.split(quote)[0] if quote else re.split(r"[\s=<>!)]", body, maxsplit=1)[0]
     near = get_close_matches(said, names, n=1)
     known = f"did you mean {near[0]}?" if near else f"the columns are {', '.join(names[:12])}"
@@ -419,13 +433,12 @@ def _checked(column: str, op: str, said: list[str], of: str, frame: pd.DataFrame
         return Test(column, op, tuple(numbers), of)
     texts = _text(cells.dropna())
     counts = texts[texts != ""].value_counts()
-    spelled = {str(value).lower(): str(value) for value in counts.index[::-1]}
+    spelled = {on_one_line(str(value)).lower(): str(value) for value in counts.index[::-1]}
     values: list[str] = []
     for value in said:
         as_held = value if value in counts.index else spelled.get(value.lower())
         if as_held is None:
-            known = ", ".join(map(str, counts.index[:8]))
-            raise RuleError(f"{column} has no value {value!r}; it has {known}")
+            raise NoValueError(column, value, ", ".join(map(str, counts.index[:8])))
         values.append(as_held)
     return Test(column, op, tuple(dict.fromkeys(values)))
 

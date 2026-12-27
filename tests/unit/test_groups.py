@@ -15,7 +15,7 @@ import pandas as pd
 import pytest
 
 from iterate.core import groups, weak_spots
-from iterate.core.groups import Rule, RuleError, as_numbers, listed, read
+from iterate.core.groups import NoValueError, Rule, RuleError, Test, as_numbers, listed, read
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -640,9 +640,28 @@ def _made_of_any_text() -> tuple[list[Rule], list[str]]:
         try:
             rules.append(read(text, TABLE))
         except Exception as error:
-            if type(error) is not RuleError or not str(error):
+            if type(error) not in (RuleError, NoValueError) or not str(error):
                 neither.append(f"{type(error).__name__}: {text[:60]!r}")
     return list(dict.fromkeys(rules)), neither
+
+
+def test_a_refusal_of_a_value_says_which_it_is_and_of_which_column() -> None:
+    with pytest.raises(NoValueError) as refused:
+        read("plan == monthly", TABLE)
+    assert (refused.value.column, refused.value.value) == ("plan", "monthly")
+
+
+def test_a_line_break_in_a_name_or_a_value_can_be_typed_as_a_blank() -> None:
+    table = pd.DataFrame({"plan\r\n(of  a year)": ["one\nyear", "month"], "plan": [1.0, 2.0]})
+    wanted = Rule(((Test("plan\r\n(of  a year)", "==", ("one\nyear",)),),))
+    for text in (
+        'plan (of a year) == "one year"',
+        "`Plan (of a year)` is One Year",
+        "`plan\r\n(of  a year)` == one\nyear",
+        str(wanted),
+    ):
+        assert read(text, table) == wanted
+    assert read("plan > 1", table) == Rule(((Test("plan", ">", (1.0,)),),))
 
 
 def test_any_text_is_a_rule_or_a_refusal() -> None:

@@ -22,12 +22,14 @@ if TYPE_CHECKING:
     import pandas as pd
 
     from iterate.core.evals import Group, Look
+    from iterate.core.profile import Study
 
 log = logging.getLogger(__name__)
 
 _WORDS: dict[str, Any] = PROMPTS["eval_words"]
-# As the Eval Builder reads it everywhere else.
+# As the Eval Builder reads them everywhere else.
 _RARE: str = PROMPTS["eval_builder"]["rare_value"]
+_RARE_LABEL: str = PROMPTS["eval_builder"]["rare_label"]
 REPLIES = 3
 TOKENS = 300
 # No line of a reply is read after these. A model that has lost its way writes one bad line
@@ -133,15 +135,22 @@ def _judged(evals: Evals) -> tuple[object, ...]:
 
 def screen(evals: Evals, look: Look) -> str:
     """What the pause shows, as plain text and without what no model may read: a count of the
-    holdout, the largest value of the target, a text that only a few rows have."""
+    holdout, the largest value of the target, a text or a label that only a few rows have."""
+    known = {_RARE_LABEL, *(label for label in look.labels if can_be_told(label, look))}
+    # The longest first: one label can be the start of another.
+    names = "|".join(map(re.escape, sorted({*look.labels, *known}, key=len, reverse=True)))
+    label = re.compile(rf"(?<={re.escape(look.target)} = )(?:{names})(?!\w)")
     out = []
-    for head, rows in lines(_told(evals, look), look):
+    for head, rows in lines(_told(evals, look), replace(look, study=study(look))):
         for n, row in enumerate(rows):
             text = row if isinstance(row, str) else "".join(row)
             if text.startswith("Too few holdout rows"):
-                text = re.sub(r" \([\d,]+\)(?=, | and \d|\. \d)", "", text)
+                text = re.sub(
+                    r"(?s)(?<=group: ).+(?=\. \d+ are needed)", lambda _: _too_few(look), text
+                )
             text = re.sub(r"has [\d,]+ such rows and \d+ are needed", "has too few such rows", text)
             text = re.sub(r", the largest is \S+?\.(?=\s|$)", ".", text)
+            text = label.sub(lambda own: own[0] if own[0] in known else _RARE_LABEL, text)
             # An error can quote a cell.
             for error in filter(None, (look.unstudied, look.trouble)):
                 text = text.replace(error, "an error")
@@ -149,14 +158,46 @@ def screen(evals: Evals, look: Look) -> str:
     return "\n".join(out)
 
 
+def can_be_told(label: str, look: Look) -> bool:
+    """Whether a model may read the name of a label: it is judged, or enough rows have it. A
+    rarer one can be a person's."""
+    rows = look.shares.get(label, 0.0) * len(look.truth)
+    return label in look.judged or bool(rows >= enough(look.dataset.train_features))
+
+
+def _too_few(look: Look) -> str:
+    """The labels that cannot be judged, without how many rows they have."""
+    named = [f"{look.target} = {x}" for x in look.few if can_be_told(x, look)][-5:]
+    rest = len(look.few) - len(named)
+    if not named:
+        return f"{rest} rare label{'s' * (rest > 1)}"
+    return ", ".join(named) + (f" and {rest} more" if rest else "")
+
+
+def study(look: Look) -> Study | None:
+    """The study of the training rows as a model may read it."""
+    if look.study is None:
+        return None
+    each = ((x if can_be_told(x, look) else _RARE_LABEL, share) for x, share in look.study.labels)
+    return replace(look.study, labels=tuple(each))
+
+
 def _told(evals: Evals, look: Look) -> Evals:
-    """The evals with the words of their rules as a model may read them."""
+    """The evals with their rules and labels as a model may read them."""
 
     def told(words: str, rule: str) -> str:
         return _without_rare(words or rule, rule, look)
 
-    groups = tuple(replace(group, words=told(group.words, group.rule)) for group in evals.groups)
-    bars = tuple(replace(bar, words=told(bar.words, bar.group)) for bar in evals.bars)
+    def named(label: str) -> str:
+        return label if not label or can_be_told(label, look) else _RARE_LABEL
+
+    groups = tuple(
+        replace(group, label=named(group.label), words=told(group.words, group.rule))
+        for group in evals.groups
+    )
+    bars = tuple(
+        replace(bar, label=named(bar.label), words=told(bar.words, bar.group)) for bar in evals.bars
+    )
     return replace(evals, groups=groups, bars=bars, aside=evals.aside and _told(evals.aside, look))
 
 
@@ -185,8 +226,7 @@ def _label(evals: Evals, look: Look) -> str:
         return label
     if look.pair is not None:
         return look.pair[0]
-    # A label that only the holdout has is not for a model.
-    known = [label for label in look.labels if label in look.shares.index]
+    known = [label for label in look.labels if can_be_told(label, look)]
     return (look.judged or known or ["LABEL"])[-1]
 
 
@@ -210,7 +250,7 @@ def _for_a_model(said: str, line: str, look: Look) -> str:
         said = said.partition(" where ")[0]
     if said.startswith("That cannot be the main score") and "Some that can: " not in said:
         named, listed, _ = said.partition("; its labels are ")
-        known = [str(x) for x in look.shares.index if x in look.labels][:10]
+        known = [str(x) for x in look.shares.index if can_be_told(x, look)][:10]
         return f"{named}{listed}{', '.join(known)}" if listed and known else named.split(":")[0]
     named, listed, _ = said.partition("; it has ")
     column = named.partition(" has no value ")[0]

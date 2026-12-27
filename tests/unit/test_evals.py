@@ -1386,6 +1386,15 @@ def test_a_count_over_a_thousand_is_written_with_its_comma() -> None:
 # ─── the file, and the steps the loops take ──────────────────────────────────
 
 
+def test_words_with_a_sign_that_no_file_takes_are_written_all_the_same(tmp_path: Path) -> None:
+    said = evals.Evals("f1", notes=evals.Notes(use="I use it to call them \ud83d", use_by="you"))
+    path = said.write(tmp_path)
+    back = evals.Evals.read(json.loads(path.read_text("utf-8")))
+    assert back is not None
+    assert back.notes is not None
+    assert back.notes.use == "I use it to call them ?"
+
+
 def test_the_evals_are_written_and_read_back_whole(tmp_path: Path) -> None:
     bars = (
         evals.Bar("yes"),
