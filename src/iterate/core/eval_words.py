@@ -416,7 +416,8 @@ _BEHIND_LINE = re.compile(r"(?:\s+#.*|\s+\([^()]*\)|\s*[,;:])+$")
 _DROP_MANY = re.compile(r"drop\s+groups?\s+(\d+(?:(?:\s*(?:,|&|\band\b))+\s*\d+)+)\W*", re.I)
 _SAY = re.compile(r"say\s*:\s*(?P<text>\S.*)", re.I)
 _ONLY = re.compile(r"only\s+(?=watch\s)", re.I)
-# A small model copies the line up to its dots and then says the whole again.
+# A small model copies the line with its dots, or up to them and then says the whole again.
+_DOTS_LEFT = re.compile(r"(?<=\smeans\s)\s*(?:\.{2,}|\u2026)\s*(?=\w)", re.I)
 _HEAD_TWICE = re.compile(r"^(?P<head>\S.*?)\s+means\s+(?P=head)\s+(?:means|is|are)\s+", re.I)
 # qwen3:14b writes a bar in two lines.
 _BAR_BELOW = re.compile(
@@ -477,7 +478,8 @@ def _bare_line(written: str, target: str) -> str:
         return line
     if (bar := _WHO_LAST.fullmatch(line)) is not None:
         line = f"{bar['who']} must not get worse"
-    return _label_first(_HEAD_TWICE.sub(r"\g<head> means ", line), target)
+    line = _HEAD_TWICE.sub(r"\g<head> means ", _DOTS_LEFT.sub("", line))
+    return _label_first(line, target)
 
 
 def _label_first(line: str, target: str) -> str:

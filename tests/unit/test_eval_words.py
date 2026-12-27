@@ -982,6 +982,8 @@ def test_nothing_is_asked_where_no_word_of_it_would_count() -> None:
         ("say: 1 means they went.", "they went"),
         ("say: Churn = 1 means they went. A bar finds them.", "they went"),
         ("1 means 1 means they went", "they went"),
+        ("1 means ... they went", "they went"),
+        ("1 means ... 1 means they went", "they went"),
         ("Churn = 1 means Churn = 1 is they went", "they went"),
         ("1 means people in group 7 who went", "people in group 7 who went"),
     ],
@@ -1009,8 +1011,9 @@ def test_an_answer_code_trips_over_stays_an_answer(monkeypatch: pytest.MonkeyPat
 
 def test_words_the_screen_has_for_a_label_change_nothing() -> None:
     now = replace(_after(), notes=evals.Notes(means=(evals.Meaning("1", "they went"),)))
-    got = _play("you got 1 wrong", "1 means they went", now=now, labels=True)[0]
-    assert got == Reading(said="I read that as: 1 means they went. That is so already.")
+    for reply in ("1 means they went", "1 means ... they went"):
+        got = _play("you got 1 wrong", reply, now=now, labels=True)[0]
+        assert got == Reading(said="I read that as: 1 means they went. That is so already.")
 
 
 def test_a_line_left_with_its_dots_is_sent_back_with_no_words_for_them() -> None:
