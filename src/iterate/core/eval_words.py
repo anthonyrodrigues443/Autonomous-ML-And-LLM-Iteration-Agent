@@ -40,8 +40,9 @@ _SAYS = "say: TEXT"
 # Asks for a bar or a share, or names a group, beyond all doubt. People tell which mistake is
 # worse with "not", "never" and "at least" too.
 _A_WISH = re.compile(
-    r"\b(?:not|never|cannot|\w+n['\u2019]?t)\s+(?:(?:get|do|go|perform)\s+(?:any\s+|much\s+)?worse"
-    r"|be\s+(?:any\s+)?worse\s+than\s+(?:now|today|before|it\s+is|they\s+are))\b"
+    r"\b(?:not|never|cannot|\w+n['\u2019]?t)\s+(?:(?:get|do|go|perform)\s+(?:any\s+|much\s+)?worse\b"
+    r"(?!\s+than\s+(?!(?:now|today|before|it|they)\b))"
+    r"|be\s+(?:any\s+)?worse\s+than\s+(?:now|today|before|it\s+is|they\s+are)\b)"
     r"|\bgroups?\s*#?\d|\bdrop\s+(?:all\s+|the\s+|both\s+)*(?:bars?|groups?)\b"
     r"|^\W*(?:(?:please|also|only|just)\s+)*watch\s+(?!out\b)"
     r"|\b(?:find|catch)\s+at\s+least\b",

@@ -1617,9 +1617,9 @@ _NEITHER = {_BOTH_AS_BAD, "both mistakes are as bad", "neither is worse"}
 # The screen offers the line, so people type it with a word more or less, or with a reason
 # behind it. Words that could ask for something else are not taken for one.
 _THE_OTHER = re.compile(
-    r"(?:no\b\W*)?(?:(?:it\s+is|it['\u2019]?s)\s+)?(?:the\s+)?other\s+(?:mistake|one)\s+"
-    r"(?:is\s+(?:(?:far|much|the)\s+)?worse(?:\s+(?:one|mistake))?"
-    r"|(?:costs?|hurts?)\s+(?:us\s+|me\s+)?(?:(?:far|much)\s+)?more)"
+    r"(?:no\b\W*)?(?:(?:it\s+is|it['\u2019]?s)\s+)?(?:the\s+)?other\s+(?:mistake|one)"
+    r"(?:(?:\s+is|['\u2019]s)\s+(?:(?:far|much|the)\s+)?worse(?:\s+(?:one|mistake))?"
+    r"|\s+(?:costs?|hurts?)\s+(?:us\s+|me\s+)?(?:(?:far|much)\s+)?more)"
     r"(?:\s+(?:for|to)\s+(?:us|me))?"
     r"(?:(?:\s*[,.;:(-]+\s*|\s+(?:because|since|as)\s+)"
     r"(?:(?!\b(?:worse|groups?|bars?|watch|drop|least|main|score)\b|%).)*)?",

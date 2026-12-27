@@ -496,6 +496,7 @@ def test_words_on_a_mistake_that_came_to_nothing_get_lines_that_work() -> None:
         "The other mistake is worse!",
         "no, the other mistake is worse",
         "No the other one is worse for us",
+        "the other one's worse",
         "other mistake is much worse",
         "the other mistake is the worse one",
         "the other mistake costs us more",
@@ -522,6 +523,9 @@ def test_the_other_mistake_is_read_with_a_word_more_or_less(typed: str) -> None:
         "the other mistake is worse, a call is worse than a lost one",
         "the other mistake is worse, find 80% of them",
         "the other one is worse than the first",
+        "the other one costs nothing",
+        "the other mistake costs us less",
+        "the other mistake is worse, but group 1 must not get worse",
     ],
 )
 def test_the_other_mistake_is_not_read_into_other_words(typed: str) -> None:
