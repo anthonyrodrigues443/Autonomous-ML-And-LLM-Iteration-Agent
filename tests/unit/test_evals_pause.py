@@ -260,7 +260,10 @@ _SCREEN = {
         " right 73 of 100 times."
     ],
     "important": [_OWN_LINE],
-    "measured": ["accuracy, and f1, precision and recall of every label. They decide nothing."],
+    "measured": [
+        "accuracy, and f1, precision and recall of every label. They decide nothing.",
+        "roc_auc, average_precision, log_loss and brier too, where a try's model gives them.",
+    ],
     "groups": [_NO_BAR_THERE, _OF_1, _ONE, _TWO, _THIRD, _OF_0, _FOUR],
 }
 _WITH_4 = {
@@ -492,7 +495,11 @@ def _screen(now: evals.Evals) -> list[tuple[str, list[Any]]]:
                     "Code put a bar on Churn = 1, because a better accuracy can hide a loss there."
                     " A try that finds clearly fewer than the base is thrown out."
                 ],
-                "measured": ["f1, precision and recall of every label. They decide nothing."],
+                "measured": [
+                    "f1, precision and recall of every label. They decide nothing.",
+                    "roc_auc, average_precision, log_loss and brier too, where a try's model gives"
+                    " them.",
+                ],
             },
         ),
         *_types(

@@ -343,6 +343,15 @@ def test_every_settings_key_is_kept_from_the_kernel() -> None:
     assert keys <= KERNEL_SECRETS
 
 
+def test_the_key_of_the_paper_search_does_not_reach_a_cell(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENALEX_API_KEY", "oa-secret")
+    assert Settings(_env_file=None).openalex_api_key == "oa-secret"
+    assert "OPENALEX_API_KEY" in KERNEL_SECRETS
+    assert _env_of(LocalKernel(), ("OPENALEX_API_KEY",)) == {"OPENALEX_API_KEY": None}
+
+
 def test_every_providers_own_key_is_kept_from_the_kernel() -> None:
     """A provider added to the factory brings a key variable with it."""
     from iterate.llm import factory

@@ -201,6 +201,12 @@ def test_a_line_for_what_is_so_already_changes_nothing_and_says_so(
     assert len(model.talks) == 1
 
 
+def test_a_typed_bar_is_a_change_where_the_one_of_code_weighs_the_false_alarms() -> None:
+    now, line = _after("main is precision of Churn = 1"), "Churn = 1 must not get worse"
+    held = replace(now, bars=(evals.Bar("1", by="you"),), by="you")
+    assert _play("find every leaver that is found today", line, now=now)[0] == Reading(held)
+
+
 def test_the_main_score_asked_for_again_keeps_the_worse_mistake_it_was_made_from() -> None:
     now = evals.with_mistake(_after(), leavers(), "missed", "because they are gone", "agent")
     line = f"main is {now.main}"

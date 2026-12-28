@@ -541,9 +541,45 @@ def test_precision_and_recall_of_one_label_stand_in_one_table(
 
 
 @pytest.mark.parametrize(
+    ("without", "said"),
+    [
+        ((), None),
+        (
+            (2,),
+            "try 2 has no roc_auc, average_precision of 1, log_loss, brier: there are no"
+            " probabilities for its answers",
+        ),
+        (
+            (1, 2, 4),
+            "tries 1, 2 and 4 have no roc_auc, average_precision of 1, log_loss, brier: there are"
+            " no probabilities for their answers",
+        ),
+    ],
+)
+def test_tries_that_have_no_score_where_others_have_one_are_named_with_the_reason(
+    without: tuple[int, ...], said: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The fifth try failed: it has a line of its own."""
+    truth = [0] * 6 + [1] * 4
+    chance = [0.1, 0.2, 0.3, 0.6, 0.7, 0.2, 0.9, 0.8, 0.4, 0.35]
+    dataset, metric = _dataset(truth), "f1 of 1"
+    each = [
+        _scored(dataset, truth, metric, chance=None if n in without else chance) for n in range(5)
+    ]
+    result = _run(each[0], *each[1:], "it broke", best=1)
+    screen = _screen(monkeypatch, result, _board(result, dataset, metric)).splitlines()
+    assert [line for line in screen if "are no probabilities" in line] == [said] * bool(said)
+
+
+@pytest.mark.parametrize(
     ("with_chance", "also", "said"),
     [
-        (True, (), "roc_auc, average_precision of 1, log_loss, brier: no try wrote probabilities"),
+        (
+            True,
+            (),
+            "roc_auc, average_precision of 1, log_loss, brier: there are no probabilities for any"
+            " try's answers",
+        ),
         (
             True,
             ("matthews_corrcoef",),

@@ -94,8 +94,9 @@ On = tuple[str, str]
 @dataclass(frozen=True)
 class Bar:
     """The share of a label's records a try must find, on all rows or in one group: not
-    clearly smaller than the base's, or at least ``floor``. Of a number, whose ``label`` is
-    empty: how far off a group is, not clearly further than the base."""
+    clearly smaller than the base's, or at least ``floor``. One of them weighs false alarms
+    too: see ``Evals.weighs_alarms``. Of a number, whose ``label`` is empty: how far off a
+    group is, not clearly further than the base."""
 
     label: str
     group: str = ""
@@ -230,6 +231,14 @@ class Evals:
         number = self.number(bar.on) if bar.group else 0
         return f"group {number}" if number else bar.who(target)
 
+    def weighs_alarms(self, bar: Bar) -> bool:
+        """Whether a try that finds clearly fewer stays in where it saves at least as many false
+        alarms: at code's own bar on the label whose precision is the main score, or would be if
+        it were not won too easily."""
+        precise = split_name(self.main) == ("precision", bar.label)
+        both_count = self.main == "f1_macro" and self.mistake == "false alarm"
+        return (precise or both_count) and bar.by == "code" and not bar.group
+
     def kept(self) -> dict[str, Any]:
         out: dict[str, Any] = {
             "main": self.main,
@@ -241,6 +250,7 @@ class Evals:
                     "at_least": bar.floor,
                     "by": bar.by,
                     "words": bar.words,
+                    "lenient": self.weighs_alarms(bar),
                 }
                 for bar in self.bars
             ],
@@ -751,6 +761,8 @@ class Verdict:
     target: str
     # Whose count ``against`` is.
     whose: str
+    # The false alarms it saves, too few for what it no longer finds. None: they do not count.
+    saved: int | None = None
 
     @property
     def why(self) -> str:
@@ -764,7 +776,11 @@ class Verdict:
         found = f"finds {self.found:,} of the {self.records:,} with {who}"
         if self.bar.floor is not None:
             return f"{found}, under the {_in_100(self.bar.floor)} you asked for"
-        return f"{found}, {self.whose} {self.against:,}"
+        found = f"{found}, {self.whose} {self.against:,}"
+        if self.saved is None:
+            return found
+        many = f"only {self.saved:,}" if self.saved > 0 else "no"
+        return f"{found}, and saves {many} false alarm{'s' * (self.saved > 1)}"
 
     @property
     def told(self) -> str:
@@ -774,7 +790,8 @@ class Verdict:
             return f"is clearly further off on {who} than {self.whose}"
         if self.bar.floor is not None:
             return f"finds under {_in_100(self.bar.floor)} with {who}"
-        return f"finds clearly fewer with {who} than {self.whose}"
+        found = f"finds clearly fewer with {who} than {self.whose}"
+        return found if self.saved is None else f"{found} without saving as many false alarms"
 
 
 def _near(size: float) -> str:
@@ -947,8 +964,8 @@ class Judge:
     ) -> str | None:
         """What to type at the next pause so that a win like this one is none, for the label
         that lost most: its group where a bar there throws ``said``, the winner's answers, out,
-        else the whole label. None where a bar is on it already. ``now``: while the run goes,
-        where a group still has its number."""
+        else the whole label. None where a bar that never weighs false alarms is on it already.
+        ``now``: while the run goes, where a group still has its number."""
         lost = [p for p in paid if p.fell]
         if not lost:
             return None
@@ -957,7 +974,8 @@ class Judge:
         group = self.evals.groups[most.number - 1] if most.number else whole
         if said is not None and self._broken(Bar(most.label, group.rule), said) is None:
             group = whole
-        if any(bar.on == group.on for bar in self.evals.bars):
+        strict = (bar for bar in self.evals.bars if not self.evals.weighs_alarms(bar))
+        if any(bar.on == group.on for bar in strict):
             return None
         who = f"group {most.number}" if now and group.rule else group.who(self.look.target)
         return _ask_for(who) if self.look.at_the_floor(group.on) else f"{who} must not get worse"
@@ -1065,13 +1083,14 @@ class Judge:
         if not records:
             return None
         new, old, whose = said[rows] == bar.label, self._base[rows] == bar.label, self.base
+        start = self._base
         if self._plain is not None:
             plain = self._plain[rows] == bar.label
             # A bar someone typed holds a try to the number they read, the first model's. One
             # code put on takes the lower, so a start that over-calls sets it out of nobody's
             # reach.
             if bar.by == "you" or plain.sum() < old.sum():
-                old, whose = plain, "the first model"
+                start, old, whose = self._plain, plain, "the first model"
         target = self.look.target
         verdict = Verdict(bar, int(new.sum()), records, int(old.sum()), target, whose)
         if bar.floor is not None:
@@ -1079,7 +1098,14 @@ class Judge:
             return verdict if verdict.found < bar.floor * records - 1e-9 else None
         won, lost = int((new & ~old).sum()), int((old & ~new).sum())
         spread = math.sqrt(max(1.0, won + lost - (won - lost) ** 2 / records))
-        return verdict if (lost - won) / spread > SURE else None
+        if (lost - won) / spread <= SURE:
+            return None
+        if not self.evals.weighs_alarms(bar):
+            return verdict
+        others = self._truth != bar.label
+        saved = int((start[others] == bar.label).sum() - (said[others] == bar.label).sum())
+        # As many as it loses: its misses and false alarms are then no more than the base's.
+        return None if saved >= lost - won else replace(verdict, saved=saved)
 
     def _further_off(self, bar: Bar, said: np.ndarray) -> Verdict | None:
         rows = self._rows(bar.group)
@@ -1275,12 +1301,13 @@ def lines(evals: Evals, look: Look) -> list[tuple[str, Sequence[str | Row]]]:
     if look.unstudied:
         data = [f"No summary of it could be made: {look.unstudied}"]
     data += _means(evals, look)
+    measured = [f"{_measured(evals.main, look)}. They decide nothing.", *_by_odds(evals, look)]
     left = [] if evals.aside is None else _left_out(evals.aside, evals.main, look)
     return [
         *([("your data", data)] if data else []),
         ("main", main),
         ("important", important),
-        ("measured", [f"{_measured(evals.main, look)}. They decide nothing."]),
+        ("measured", measured),
         ("groups", _groups(evals, look)),
         *([("left out", left)] if left else []),
     ]
@@ -1411,7 +1438,7 @@ def _careful(evals: Evals, look: Look) -> list[str]:
     if look.nameless or name in PROBA_METRICS:
         return []
     out = []
-    if name == "precision" and about and all(bar.on != ("", about) for bar in evals.bars):
+    if name == "precision" and about and _few_rows_win(about, evals, look):
         out.append(f"Careful: a try that says {about} on a few sure rows only can win on it.")
     # No other label can do better: a score about one label is won by saying it, any other by
     # saying the most common one.
@@ -1431,6 +1458,18 @@ def _careful(evals: Evals, look: Look) -> list[str]:
     return out
 
 
+def _few_rows_win(label: str, evals: Evals, look: Look) -> bool:
+    """Whether a try that says this label on a few sure rows only can win on its precision: no
+    bar is on it, or the base makes about as many false alarms as it finds, and saving them
+    makes up for finding nearly nobody."""
+    bar = next((bar for bar in evals.bars if bar.on == ("", label)), None)
+    if bar is None or look.first is None or not evals.weighs_alarms(bar):
+        return bar is None
+    said = look.first.said == label
+    # Nine false alarms for ten finds: a tenth of the finds is then enough.
+    return bool(1.9 * (look.first.truth[said] == label).sum() <= said.sum())
+
+
 def _measured(main: str, look: Look) -> str:
     if look.numbers:
         every = [name for name, spec in PANEL.items() if spec.task == "regression"]
@@ -1439,6 +1478,18 @@ def _measured(main: str, look: Look) -> str:
         return "accuracy, and the averages of f1, precision and recall"
     every_label = "f1, precision and recall of every label"
     return every_label if main == "accuracy" else f"accuracy, and {every_label}"
+
+
+def _by_odds(evals: Evals, look: Look) -> list[str]:
+    """The scores that read probabilities, where the tries can have them."""
+    if look.nameless or not look.dataset.same_labels:
+        return []
+    main = split_name(evals.main)[0]
+    two_only = ("brier",) if len(look.shares) == 2 else ()
+    others = ("roc_auc", "average_precision", "log_loss", *two_only)
+    *some, last = (name for name in others if name != main)
+    where = "" if main in PROBA_METRICS else ", where a try's model gives them"
+    return [f"{', '.join(some)} and {last} too{where}."]
 
 
 def _bar(bar: Bar, evals: Evals, look: Look) -> str:
@@ -1468,7 +1519,8 @@ def _bar(bar: Bar, evals: Evals, look: Look) -> str:
         if name == "precision" and about == bar.label:
             why = f"because a try could win by saying {about} on a few sure rows only"
         line = f"Code put a bar on {who}, {why}."
-    line += f" A try that finds clearly fewer{there} than the base is thrown out."
+    unless = ", unless it saves at least as many false alarms" if evals.weighs_alarms(bar) else ""
+    line += f" A try that finds clearly fewer{there} than the base is thrown out{unless}."
     if look.at_the_floor(bar.on):
         line += (
             f" But the base finds {finds}, so this can hardly stop a try. You can ask for a"
@@ -1842,6 +1894,9 @@ def _changes(old: Evals, new: Evals, look: Look, named: Callable[[Group], str]) 
         held = f"{who(bar.on, bar.words)} must not get worse"
         if bar.floor is not None:
             held = f"find at least {100 * bar.floor:.3g} in 100 of {who(bar.on, bar.words)}"
+        elif new.weighs_alarms(bar):
+            held = f"code's own bar on {who(bar.on, bar.words)} is back, and a try may find fewer"
+            held += " there if it saves at least as many false alarms"
         said.append(held)
     # That one is told only where it was asked to go.
     asked = {*new.off} - {*old.off}

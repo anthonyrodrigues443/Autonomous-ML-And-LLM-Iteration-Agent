@@ -24,6 +24,8 @@ ALL_INPUTS = "input"
 # with a visible marker rather than silently, so a truncated record cannot look like
 # a complete one the model simply got wrong.
 _MAX_FIELD_CHARS = 4000
+# A task is one line. Past this it would crowd the call it leads.
+_MAX_TASK_CHARS = 200
 
 
 @dataclass(frozen=True)
@@ -121,6 +123,20 @@ def baseline_prompt(task: str, labels: Sequence[str] | None = None) -> Prompt:
     return Prompt(system=system, user_template="{input}")
 
 
+def with_task(task: str | None, text: str) -> str:
+    """``text`` for an agent of a prompt run, led by the task the user typed. A table and a photo
+    run have no task, and there it stays as it is."""
+    # Not at the top: a session's kernel loads this module, and no cell reads the prompt file.
+    from iterate.prompts import PROMPTS
+
+    said = " ".join((task or "").split())
+    if not said:
+        return text
+    if len(said) > _MAX_TASK_CHARS:
+        said = said[: _MAX_TASK_CHARS - 1] + "…"
+    return f"{PROMPTS['shared']['task_line'].format(task=said)}\n{text}"
+
+
 def describe(prompt: Prompt) -> str:
     """A short, stable description for the experiment record and the ledger."""
     system_words = len(prompt.system.split())
@@ -135,4 +151,5 @@ __all__ = [
     "render",
     "render_all",
     "render_value",
+    "with_task",
 ]

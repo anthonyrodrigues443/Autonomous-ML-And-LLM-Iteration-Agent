@@ -10,6 +10,7 @@ from iterate.core.prompting import (
     render,
     render_all,
     render_value,
+    with_task,
 )
 
 pytestmark = pytest.mark.unit
@@ -99,6 +100,30 @@ def test_a_baseline_without_a_label_set_still_works() -> None:
     prompt = baseline_prompt("Summarise the complaint in one word.", None)
 
     assert "Answer with exactly one of" not in prompt.system
+
+
+def test_the_typed_task_leads_what_an_agent_reads_on_one_line() -> None:
+    """As it was typed but for its line breaks, a brace included."""
+    typed = "Say whether the tweet\n  is ironic,\tas {yes} or {no}"
+
+    read = with_task(typed, "Rows: 40.\nTarget: x")
+
+    assert read == (
+        "The task, in the user's words: Say whether the tweet is ironic, as {yes} or {no}\n"
+        "Rows: 40.\nTarget: x"
+    )
+
+
+@pytest.mark.parametrize(("length", "shown"), [(200, "a" * 200), (201, "a" * 199 + "…")])
+def test_a_long_task_is_cut_at_200_characters_and_shows_it(length: int, shown: str) -> None:
+    assert with_task("a" * length, "Rows: 40.") == (
+        f"The task, in the user's words: {shown}\nRows: 40."
+    )
+
+
+@pytest.mark.parametrize("task", [None, "", " \n "])
+def test_where_no_task_was_typed_the_text_stays_as_it_is(task: str | None) -> None:
+    assert with_task(task, "Rows: 40.") == "Rows: 40."
 
 
 def test_a_prompt_round_trips_through_a_dict() -> None:

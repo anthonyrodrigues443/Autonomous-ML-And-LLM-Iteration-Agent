@@ -15,15 +15,17 @@ import json
 import logging
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from iterate.core import codegen
+from iterate.core.dossier import data_facts_from_cells, error_line
 from iterate.core.scoring import (
     PICTURE_NUMBER_EXTRAS,
     direction,
     equals,
     metric_guidance,
+    metric_module,
     own_call,
     requires_proba,
     split_name,
@@ -55,6 +57,8 @@ _PROMPTS = PROMPTS["coder"]
 # context windows are large and that output is what it reasons from. Only a very
 # high ceiling remains, to bound a pathological dump (e.g. printing the whole frame).
 _OBSERVATION_TAIL = 20000
+# Begins the list of variables, which is the last thing under a cell's output.
+_VARIABLES = "\n\nVariables defined now (build on these; don't re-import or re-load):\n"
 _MISSING_MODULE = re.compile(r"No module named ['\"]([\w.]+)['\"]")
 # The watch's file is written by cells; anything that is not an import name is ignored.
 _MODULE_NAME = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*")
@@ -81,14 +85,6 @@ _SAME_ERROR_LIMIT = 3  # recurrences of one error signature before escalating th
 # 'X_holdut', a truncated cell, a bad column name — 32 cells, 8s of kernel time).
 # Ending the session hands over to the submission guarantee, which banks a floor.
 _MAX_CONSECUTIVE_ERRORS = 6
-
-
-def _error_signature(error: str) -> str:
-    """A stable one-line fingerprint of an error for the same-error breaker: the last
-    non-empty traceback line (the `ExceptionType: message`), so two cells that fail
-    the same way collapse to one signature even when their code differs."""
-    lines = [ln.strip() for ln in (error or "").splitlines() if ln.strip()]
-    return lines[-1][:160] if lines else ""
 
 
 # SyntaxError messages that mean the CELL WAS CUT OFF mid-generation, not that the
@@ -128,16 +124,19 @@ def _carried_lines(starting_code: str | None) -> frozenset[str]:
     )
 
 
-def lever_executed(cells: list[Cell], markers: tuple[str, ...], starting_code: str | None) -> bool:
+def lever_executed(
+    cells: list[Cell], markers: tuple[str | re.Pattern[str], ...], starting_code: str | None
+) -> bool:
     """True when the briefed lever's markers appear on a NEW line of a SUCCESSFULLY
     executed agent cell — the post-session verdict on whether the commissioned lever
-    was actually measured (an errored attempt does not count as measured)."""
-    successful = [c for c in cells if not c.error]
-    return _markers_present(successful, markers, _carried_lines(starting_code))
+    was actually measured (an attempt that failed or was stopped does not count)."""
+    return _markers_present(_that_ran(cells), markers, _carried_lines(starting_code))
 
 
 def _markers_present(
-    cells: list[Cell], markers: tuple[str, ...], carried: frozenset[str] = frozenset()
+    cells: list[Cell],
+    markers: tuple[str | re.Pattern[str], ...],
+    carried: frozenset[str] = frozenset(),
 ) -> bool:
     """True when any lever-class marker appears on a NEW agent-cell code line.
 
@@ -158,7 +157,7 @@ def _markers_present(
     # marker "gradientboosting" must not match inside the default estimator's
     # "histgradientboosting" (rebuilt in every session).
     corpus = "\n".join(new_lines).replace("histgradientboosting", "hgb")
-    return any(m in corpus for m in markers)
+    return any(m in corpus if isinstance(m, str) else m.search(corpus) for m in markers)
 
 
 def _normalize_code(code: str) -> str:
@@ -261,6 +260,78 @@ class Cell:
     outputs: list[dict[str, Any]] = field(default_factory=list)  # nbformat-ready cell outputs
     thinking: str | None = None  # the model's reasoning that produced this cell (think mode)
     timed_out: bool = False  # killed at the per-cell limit — the failure record needs the WHY
+    ended: bool = False  # Python itself was gone before the cell was done; timed_out is set too
+    # In lines from the top. Of a cell that failed or was stopped: to the end of the last
+    # statement that ran or wrote answers, and of the one that did not run to its end. Of any
+    # cell that wrote the answers: to the statement that did.
+    ran: int = 0
+    stood: int = 0
+    wrote: int = 0
+    # How many lines of a cell that failed or was stopped the session's answers rest on.
+    counts: int = 0
+
+    @property
+    def whole(self) -> bool:
+        return not (self.error or self.timed_out)
+
+    def lines(self, start: int, end: int) -> str:
+        return "\n".join(self.code.splitlines()[start:end])
+
+
+def _that_ran(cells: list[Cell]) -> list[Cell]:
+    """The cells that ran to their end, and the lines of any other that count."""
+    return [
+        cell if cell.whole else replace(cell, code=cell.lines(0, cell.counts))
+        for cell in cells
+        if cell.whole or cell.counts
+    ]
+
+
+def _what_counts(cells: list[Cell], family: str) -> list[Cell]:
+    """The cells of a finished session, each that failed or was stopped with how many of its
+    lines the answers rest on: where it wrote them last, or where a later cell reads what it
+    made."""
+    answers = {codegen.PREDICTIONS_CSV}
+    # Every rank() of a prompt session has a say in what best() gives.
+    best = {"best"} if family == "prompt" else set()
+    preambles = [codegen.changes(cell.code) for cell in cells if cell.source == "preamble"]
+    given = set().union(*preambles) - best
+    made_here = set().union(*(codegen.changes(c.code) for c in cells if c.source == "agent"))
+    needed = answers
+    counted: list[Cell] = []
+    for cell in reversed(cells):
+        lines = 0
+        if cell.source == "preamble":
+            # A kernel that was started again has nothing from before but the files.
+            needed = needed & answers
+        elif cell.source == "fallback":
+            # The floor starts from nothing.
+            needed = set()
+        elif cell.whole:
+            lines = len(cell.code.splitlines())
+        elif family == "vision" and (cell.ran or cell.stood):
+            # Calls and loops train a network in place, which its code does not show. Of what is
+            # needed, the harness's own names, which every cell reads, are no network.
+            at, own = cell.lines(cell.ran, cell.stood), needed & (made_here | answers)
+            trained = cell.timed_out or codegen.has_a_loop(at)
+            if own & codegen.half_done(at, training=trained):
+                lines = cell.stood
+            elif own & codegen.half_done(cell.lines(0, cell.ran), training=True):
+                lines = cell.ran
+            elif own & answers:
+                lines = cell.wrote
+        elif needed & codegen.half_done(cell.lines(cell.ran, cell.stood), training=False):
+            lines = cell.stood
+        elif needed & codegen.changes(cell.lines(0, cell.ran)):
+            lines = cell.ran
+        elif needed & answers:
+            lines = cell.wrote
+        if lines:
+            code = cell.lines(0, lines)
+            made = codegen.changes(code) | (answers if cell.wrote else set())
+            needed = needed - (made - best) | codegen.reads(code) - given
+        counted.append(replace(cell, counts=0 if cell.whole else lines))
+    return counted[::-1]
 
 
 @dataclass(frozen=True)
@@ -272,6 +343,7 @@ class CodingResult:
     # sha256 of the submitted predictions bytes — the loop hands the best's digest
     # to the NEXT session so a byte-identical re-submission can be caught in-session.
     predictions_sha256: str | None = None
+    broke: bool = False  # the model stopped answering before it was done
 
 
 def _build_tool(key: str) -> ToolSpec:
@@ -351,11 +423,14 @@ class CodingAgent:
         self._keep_model = keep_model
         self._watched: set[str] = set()
         self._train: Any = None
+        self._broke = False
+        # The finished session's cells, answers and data, where its model can still be asked.
+        self._finished: tuple[list[Cell], bytes, TabularDataset] | None = None
 
     def _nudge(self, key: str) -> str:
         """The family's own wording for a nudge where it has one. The tabular nudges
-        name LogisticRegression and fitted transformers, which an image cell has not
-        got, and a floor model follows what it reads."""
+        name linear models and fitted transformers, which an image cell has not got, and
+        a floor model follows what it reads."""
         return str(_PROMPTS.get(f"{self._family}_{key}") or _PROMPTS[key])
 
     def _prefixed(self, code: str) -> str:
@@ -378,13 +453,16 @@ class CodingAgent:
         experiment_id: str,
         starting_code: str | None = None,
         starting_score: float | None = None,
-        brief_markers: Sequence[str] | None = None,
+        brief_markers: Sequence[str | re.Pattern[str]] | None = None,
         seen_digests: Collection[str] | None = None,
         starting_files: dict[str, bytes] | None = None,
         starting_recipe: dict[str, Any] | None = None,
         lever_gate: Callable[[list[Cell]], bool] | None = None,
         lever_name: str = "",
+        more_later: bool = False,
     ) -> CodingResult:
+        """``more_later``: the caller asks for ``more_scores`` itself, once the try is on its
+        record, and closes the kernel, which stays open for that."""
         cells: list[Cell] = []
         if self._controller is not None:
             # Share the live transcript by reference: a question typed mid-run
@@ -399,6 +477,7 @@ class CodingAgent:
         self._train = dataset.train_target
         if self._keep_model is not None:
             self._keep_model.unlink(missing_ok=True)
+        self._broke, self._finished = False, None
         self._kernel.start(inputs)
         try:
             pre = self._session_preamble()
@@ -440,7 +519,7 @@ class CodingAgent:
             if (spent := self._budget_spent()) is not None and not self._submitted_whole(
                 preds, unusable=unusable, n_test=dataset.n_test
             ):
-                return _not_scored(experiment_id, spent, cells)
+                return _not_scored(experiment_id, spent, cells, broke=self._broke)
             missed = self._kernel.read_output(codegen.NO_REPLY_TXT) if unusable else None
             if unusable and missed is None:
                 self._bank_floor(
@@ -462,11 +541,19 @@ class CodingAgent:
                 # the provider left unanswered.
                 missed = None if whole else self._kernel.read_output(codegen.NO_REPLY_TXT)
                 if (spent := self._budget_spent()) is not None and not whole:
-                    return _not_scored(experiment_id, spent, cells)
+                    return _not_scored(experiment_id, spent, cells, broke=self._broke)
             if missed is not None:
                 # The prompts were not answered in full, and a floor banked in their
                 # place would be credited to the brief.
-                return _not_scored(experiment_id, missed, cells)
+                return _not_scored(experiment_id, missed, cells, broke=self._broke)
+            cells = _what_counts(cells, self._family)
+            unasked = preds if self._may_ask(dataset) else None
+            if unasked is not None:
+                # A file of the coder's own can be of a model before the one that answered.
+                if codegen.give_the_answers(probs, unasked, dataset, own=True):
+                    unasked = None
+                else:
+                    probs = None
             result = codegen.score_predictions(
                 dataset,
                 preds,
@@ -523,15 +610,22 @@ class CodingAgent:
                 if forensics:
                     result = result.model_copy(update={"error": f"{result.error} ({forensics})"})
             logs = _tail("\n".join(c.stdout for c in cells if c.stdout))
+            result = result.model_copy(update={"logs": logs or None})
+            if unasked is not None and result.metrics is not None:
+                self._finished = cells, unasked, dataset
+                if not more_later:
+                    result = self.more_scores(result)
             return CodingResult(
-                result=result.model_copy(update={"logs": logs or None}),
+                result=result,
                 cells=cells,
                 predictions_sha256=hashlib.sha256(preds).hexdigest() if preds else None,
+                broke=self._broke,
             )
         finally:
             if self._controller is not None:
                 self._controller.live_cells = None
-            self._kernel.close()
+            if self._finished is None:
+                self._kernel.close()
 
     def _refused(self, preds: bytes | None, n_test: int) -> str | None:
         """Why these predictions cannot be scored, or None. A prompt session's answers are
@@ -546,6 +640,79 @@ class CodingAgent:
 
     def _no_probabilities(self, probs: bytes | None, n_test: int) -> str | None:
         return _validate_probabilities(probs, n_test, self._train.nunique())
+
+    def _empty_handed(self, n_test: int) -> bool:
+        preds = self._kernel.read_output(codegen.PREDICTIONS_CSV)
+        probs = self._kernel.read_output(codegen.PROBABILITIES_CSV)
+        return self._unusable(preds, probs, n_test)
+
+    def _may_ask(self, dataset: TabularDataset) -> bool:
+        """Whether the scores that read probabilities are the harness's to ask for: on a table of
+        labels whose main score reads none."""
+        return (
+            self._family == "tabular"
+            and not requires_proba(self._metric)
+            and task_for_metric(self._metric) == "classification"
+            and dataset.same_labels
+        )
+
+    def more_scores(self, result: ExperimentResult) -> ExperimentResult:
+        """The finished session's result with the scores that read probabilities beside the
+        others, where the model behind its answers gives them. The kernel is closed behind the
+        question."""
+        if self._finished is None:
+            return result
+        cells, preds, dataset = self._finished
+        try:
+            if (probs := self._ask_for_probabilities(cells, preds, dataset)) is None:
+                return result
+        finally:
+            self.close()
+        scored = codegen.score_predictions(
+            dataset,
+            preds,
+            metric=self._metric,
+            experiment_id=result.experiment_id,
+            probabilities_csv=probs,
+            average=self._average,
+        )
+        return result.model_copy(update={"metrics": scored.metrics or result.metrics})
+
+    def close(self) -> None:
+        """End the kernel and take no more questions. It does no harm twice."""
+        self._finished = None
+        self._kernel.close()
+
+    def _ask_for_probabilities(
+        self, cells: list[Cell], preds: bytes, dataset: TabularDataset
+    ) -> bytes | None:
+        """What the model behind the answers gives each label. None where no call in the
+        session's cells gives exactly these answers in time, or where one on the way to them
+        gives no probabilities: another model could then say the same by chance. The cells
+        asked here are in no notebook and no budget."""
+        ran = [c for c in _that_ran(cells) if c.source != "preamble"]
+        handed_in = [i for i, c in enumerate(ran) if c.wrote or c.source == "fallback"]
+        wrote = max(handed_in, default=None)
+        end = time.monotonic() + codegen.PROBABILITY_SECONDS
+        try:
+            for ask, on_the_way in codegen.asks_for_probabilities([c.code for c in ran], wrote):
+                if (left := end - time.monotonic()) <= 0:
+                    return None
+                asked = self._kernel.run_cell(ask, timeout=left)
+                if on_the_way and "has no attribute 'predict_proba'" in (asked.error or ""):
+                    return None
+                if not asked.ok:
+                    continue
+                probs = self._kernel.read_output(codegen.ASKED_PROBABILITIES_CSV)
+                if codegen.give_the_answers(probs, preds, dataset):
+                    return probs
+        except Exception:  # no score beside the main one may cost the try
+            log.debug("coder: the session's model gave no probabilities", exc_info=True)
+        return None
+
+    def _board(self) -> bytes | None:
+        """What a prompt session has ranked, which best() goes by. None on any other run."""
+        return self._kernel.read_output(codegen.BOARD_JSONL) if self._family == "prompt" else None
 
     def _budget_spent(self) -> bytes | None:
         """Why the session's calls to the model under test were stopped for money, or
@@ -651,7 +818,7 @@ class CodingAgent:
         *,
         n_test: int,
         experiment_id: str,
-        brief_markers: tuple[str, ...] = (),
+        brief_markers: tuple[str | re.Pattern[str], ...] = (),
         seen_digests: frozenset[str] = frozenset(),
         carried: frozenset[str] = frozenset(),
         inspect: bool = False,
@@ -660,7 +827,8 @@ class CodingAgent:
         lever_name: str = "",
     ) -> None:
         """The tool loop: run_cell, feed the output back, repeat, until a VERIFIED
-        finish or the deadline. The deadline charges kernel-execution seconds only.
+        finish, the deadline, or a model that stops answering after a cell has run. The
+        deadline charges kernel-execution seconds only.
 
         `finish` is rejected unless valid predictions are written. Three nudges each
         fire at most once, and the next finish is accepted: a first valid finish with
@@ -674,10 +842,15 @@ class CodingAgent:
         improve_nudged = False
         lever_nudged = False
         identical_nudged = False
-        recent_cells: list[str] = []  # normalized code of the last few executed cells
+        # The last few cells that ran, normalized, and the names each one read.
+        recent_cells: dict[str, set[str]] = {}
+        made_here: set[str] = set()  # the names the session's own cells have set
         error_sig_counts: dict[str, int] = {}  # how often each error signature has recurred
         consecutive_errors = 0  # errored cells since the last successful one
         truncation_rejections = 0  # consecutive truncated cells rejected unexecuted
+        if self._controller is not None and (rules := self._controller.rules):
+            told = f"{messages[-1].content}\n\n{_PROMPTS['rules_prefix']}{'; '.join(rules)}"
+            messages[-1] = messages[-1].model_copy(update={"content": told})
         session_start = time.monotonic()
         for _ in range(max_cells if max_cells is not None else self._max_cells):
             if self._controller is not None:
@@ -728,12 +901,26 @@ class CodingAgent:
                 )
                 warned = True
             _fit_context(messages, self._context_budget_chars)
-            response = self._client.chat(
-                messages,
-                tools=[RUN_CELL, FINISH],
-                temperature=self._temperature,
-                max_tokens=self._max_tokens,
-            )
+            try:
+                response = self._client.chat(
+                    messages,
+                    tools=[RUN_CELL, FINISH],
+                    temperature=self._temperature,
+                    max_tokens=self._max_tokens,
+                )
+            except Exception as exc:
+                # A floor in place of answers would be credited to the brief.
+                started = any(c.source == "agent" for c in cells)
+                if inspect or not started or self._empty_handed(n_test):
+                    raise
+                log.warning(
+                    "coder[%s]: %s gave no reply (%s); ending the session with what it has",
+                    experiment_id,
+                    self._client.model,
+                    (str(exc).strip() or type(exc).__name__).splitlines()[0],
+                )
+                self._broke = True
+                return
             call = next(
                 (c for c in response.tool_calls if c.name in (RUN_CELL.name, FINISH.name)), None
             )
@@ -769,6 +956,7 @@ class CodingAgent:
                     )
                     if gate_open and not lever_nudged:
                         lever_nudged = True
+                        names = [m for m in brief_markers if isinstance(m, str)][:3]
                         log.info(
                             "coder[%s]: lever gate fired — briefed change absent from all cells",
                             experiment_id,
@@ -777,7 +965,7 @@ class CodingAgent:
                             _tool_msg(
                                 call,
                                 self._nudge("lever_missing_nudge").format(
-                                    lever=lever_name or ", ".join(brief_markers[:3]),
+                                    lever=lever_name or ", ".join(names),
                                     predictions_csv=codegen.PREDICTIONS_CSV,
                                 ),
                             )
@@ -830,7 +1018,7 @@ class CodingAgent:
                     )
                 )
                 # An earlier cell can put the file right. Only the last one is a repeat.
-                del recent_cells[:-1]
+                recent_cells = dict([*recent_cells.items()][-1:])
                 continue
             code = call.arguments.get("code")
             if not isinstance(code, str) or not code.strip():
@@ -872,35 +1060,58 @@ class CodingAgent:
             if normalized in recent_cells:
                 messages.append(_tool_msg(call, _PROMPTS["repeat_rejected"]))
                 continue
-            recent_cells.append(normalized)
-            del recent_cells[:-_REPEAT_WINDOW]
+            recent_cells[normalized] = codegen.reads(code)
+            recent_cells = dict([*recent_cells.items()][-_REPEAT_WINDOW:])
+            named = codegen.names_the_answers(code)
+            before = self._kernel.read_output(codegen.PREDICTIONS_CSV) if named else None
+            board = self._board()
             cell_result, note, spent, restarted = self._run_with_installs(
                 code, cells, experiment_id
             )
+            # A cell that reads what this one changed can give another output.
+            changed = codegen.changes(code) | ({"best"} if self._board() != board else set())
+            if self._family == "vision":
+                # A call trains the network it is handed, and leaves no other sign of it.
+                made_here |= codegen.changes(code)
+                changed |= codegen.half_done(code, training=True) & made_here
+            recent_cells = {
+                cell: read
+                for cell, read in recent_cells.items()
+                if cell == normalized or not read & changed
+            }
             if restarted:
-                # A restart emptied the namespace, so every earlier output is stale.
-                recent_cells[:] = [normalized]
+                # A restart emptied the namespace, so every earlier output is stale. The cell
+                # that made it necessary would do so again, whatever is rebuilt.
+                read = set() if cell_result.restarted else recent_cells[normalized]
+                recent_cells = {normalized: read}
                 error_sig_counts.clear()
+                _drop_old_list(messages)
                 # A cell that had to be restarted out of the way still failed: leaving
                 # the count intact keeps the timeout breaker able to end the session.
                 if not cell_result.timed_out:
                     consecutive_errors = 0
             goes_on = codegen.GOES_ON in cell_result.stdout
-            if goes_on and normalized in recent_cells:
-                # rank(), best() and a cut submit go on from the answers already cached, so
-                # the same cell sent again is the next step, not a repeat.
-                recent_cells.remove(normalized)
+            cut = self._family == "prompt" and cell_result.timed_out and not cell_result.ended
+            if goes_on or cut or "NoReplyError" in (cell_result.error or ""):
+                # rank(), best() and a cut submit go on from the answers already cached, and a
+                # provider that gave no reply can give one now, so the same cell sent again is
+                # the next step, not a repeat.
+                recent_cells.pop(normalized, None)
             work += spent
             self._work = work
-            cells.append(_cell(code, cell_result, "agent", thinking=response.thinking))
+            # Asked before anything else, since it can find that Python ended behind the cell.
+            namespace = "" if cell_result.timed_out else self._kernel.namespace_summary()
+            gone = cell_result.restarted or namespace is None
+            cell = _cell(code, cell_result, "agent", thinking=response.thinking)
+            cells.append(self._how_far(cell, gone=gone, named=named, before=before))
             # Per-cell progress: a long local-model session is otherwise silent for
             # minutes. One line per executed cell shows it IS moving — which cell, how
             # it landed, and how much of the kernel-time budget is gone.
             n_agent_cells = sum(1 for c in cells if c.source == "agent")
             if cell_result.timed_out:
-                status = "timed out"
+                status = "Python ended" if cell_result.ended else "timed out"
             elif cell_result.error:
-                status = f"error: {_error_signature(cell_result.error)}"
+                status = f"error: {error_line(cell_result.error)}"
             else:
                 status = "ok"
             log.info(
@@ -951,11 +1162,9 @@ class CodingAgent:
                         consecutive_errors,
                     )
                     return
-                obs = (
-                    self._nudge("timeout_nudge").format(seconds=int(self._cell_timeout))
-                    + "\n\n"
-                    + obs
-                )
+                if not cell_result.ended:
+                    limit = int(self._cell_timeout)
+                    obs = self._nudge("timeout_nudge").format(seconds=limit) + "\n\n" + obs
             elif cell_result.error and not goes_on:
                 consecutive_errors += 1
                 if consecutive_errors >= _MAX_CONSECUTIVE_ERRORS:
@@ -968,24 +1177,41 @@ class CodingAgent:
                         consecutive_errors,
                     )
                     return
-                sig = _error_signature(cell_result.error)
+                sig = error_line(cell_result.error)
                 error_sig_counts[sig] = error_sig_counts.get(sig, 0) + 1
                 if error_sig_counts[sig] >= _SAME_ERROR_LIMIT:
                     obs = self._nudge("same_error_nudge").format(error=sig) + "\n\n" + obs
             else:
                 consecutive_errors = 0
             if not cell_result.timed_out:
-                namespace = self._kernel.namespace_summary()
-                if namespace:
+                _drop_old_list(messages)
+                if namespace is None:
+                    obs += "\n\n" + self._open_again(cells, ended=True)
+                    recent_cells = {normalized: set()}
+                elif namespace:
                     # The correction goes FIRST, where a misspelling is read, rather
                     # than being left for the model to spot in the listing below.
                     if hint := name_error_hint(cell_result.error, namespace):
                         obs = hint + "\n\n" + obs
-                    obs += (
-                        "\n\nVariables defined now (build on these; don't re-import or re-load):\n"
-                    )
-                    obs += namespace
+                    obs += _VARIABLES + namespace
             messages.append(_tool_msg(call, obs))
+
+    def _how_far(self, cell: Cell, *, gone: bool, named: bool, before: bytes | None) -> Cell:
+        """The cell with how far it ran and where it wrote the answers. ``gone``: its Python is
+        no longer there to tell. ``named``: it names the answers' file. ``before``: the answers
+        there were before it."""
+        wrote = named and self._kernel.read_output(codegen.PREDICTIONS_CSV) != before
+        lines = len(cell.code.splitlines())
+        if cell.whole:
+            wrote = wrote or (named and codegen.writes_the_answers(cell.code))
+            return replace(cell, wrote=lines if wrote else 0)
+        behind = "" if gone else self._kernel.run_cell(codegen.STOOD_AT, timeout=15.0).stdout
+        line = lines - int(behind) if behind.strip().isdigit() else 0
+        if cell.timed_out and behind.strip() == "-1":
+            line = lines + 1  # it met the stop itself and went on to its end
+        ran, stood = codegen.lines_that_ran(cell.code, line)
+        to_the_write = codegen.lines_to_the_write(cell.code, line) if wrote else 0
+        return replace(cell, ran=max(ran, to_the_write), stood=stood, wrote=to_the_write)
 
     def _bank_floor(
         self, cells: list[Cell], *, starting_code: str | None, n_test: int, experiment_id: str
@@ -1019,6 +1245,8 @@ class CodingAgent:
         for label, code in candidates:
             cell_result = self._kernel.run_cell(self._prefixed(code), timeout=self._cell_timeout)
             cells.append(_cell(code, cell_result, "fallback"))
+            if cell_result.restarted:
+                self._kernel.run_cell(self._session_preamble(), timeout=self._cell_timeout)
             if self._refused(self._kernel.read_output(codegen.PREDICTIONS_CSV), n_test) is None:
                 log.info(
                     "coder[%s]: session ended without a valid submission; banked the %s as a floor",
@@ -1046,11 +1274,7 @@ class CodingAgent:
         result = self._kernel.run_cell(runnable, timeout=self._cell_timeout)
         spent = time.monotonic() - t0
         if result.restarted:
-            # The cell ignored the interrupt, so the kernel was replaced under it.
-            pre = self._kernel.run_cell(self._session_preamble(), timeout=self._cell_timeout)
-            cells.append(_cell(self._session_preamble(), pre, "preamble"))
-            note = _PROMPTS["timeout_restarted"].format(preamble_output=_observation(pre))
-            return result, note, spent, True
+            return result, self._open_again(cells, ended=result.ended), spent, True
         missing = _missing_module(result.error)
         if missing is None:
             # No traceback names a module, so the only evidence of a missing import is
@@ -1089,7 +1313,18 @@ class CodingAgent:
             note = _PROMPTS["install_done"].format(package=plan.package, version=plan.version)
         t1 = time.monotonic()
         retried = self._kernel.run_cell(_INVALIDATE + runnable, timeout=self._cell_timeout)
-        return retried, note, spent + time.monotonic() - t1, plan.route == "restart"
+        spent += time.monotonic() - t1
+        if retried.restarted:
+            note += "\n\n" + self._open_again(cells, ended=retried.ended)
+        return retried, note, spent, plan.route == "restart" or retried.restarted
+
+    def _open_again(self, cells: list[Cell], *, ended: bool) -> str:
+        """Run the opening cell in the kernel that took the place of one whose cell ignored
+        the interrupt or ``ended`` Python. Returns the note that says so."""
+        pre = self._kernel.run_cell(self._session_preamble(), timeout=self._cell_timeout)
+        cells.append(_cell(self._session_preamble(), pre, "preamble"))
+        why = "python_ended" if ended else "timeout_restarted"
+        return self._nudge(why).format(preamble_output=_observation(pre))
 
     def _route_note(self, plan: Plan, module: str) -> str:
         """The note for a plan that installs nothing now: refused, or saved for the next
@@ -1275,22 +1510,28 @@ def _build_messages(
             starting_score=starting_score,
             starting_recipe=starting_recipe,
         )
+    better = _PROMPTS["better"]["minimize" if direction == "minimize" else "maximize"]
     if family == "prompt":
         system = _PROMPTS["prompt_system"].format(
             metric=metric,
             direction=direction,
             predictions_csv=codegen.PREDICTIONS_CSV,
             metric_note=metric_guidance(metric),
-            better=_PROMPTS["better"]["minimize" if direction == "minimize" else "maximize"],
+            better=better,
         )
     else:
         val_import, val_call = own_call(metric, labels)
+        example = _PROMPTS["example"][task_for_metric(metric)]
         system = _PROMPTS["system"].format(
             metric=metric,
             direction=direction,
             predictions_csv=codegen.PREDICTIONS_CSV,
             proba_requirement=_proba_requirement(metric),
             metric_note=metric_guidance(metric),
+            stratify=example["stratify"],
+            side=example["side"].format(better=better),
+            model=example["model"],
+            val_module=metric_module(metric),
             val_import=val_import,
             val_call=val_call,
         )
@@ -1382,8 +1623,6 @@ def _inspection_findings(cells: list[Cell]) -> str:
     Deduped and capped, because this text lands in the planning prompt and the June
     revert is what dense planning context did to a 12B.
     """
-    from iterate.core.dossier import data_facts_from_cells
-
     agent_cells = [
         {"stdout": cell.stdout, "code": cell.code}
         for cell in cells
@@ -1426,6 +1665,15 @@ def _fit_context(messages: list[Message], budget_chars: int) -> None:
             return
 
 
+def _drop_old_list(messages: list[Message]) -> None:
+    """Cut the list of variables off the output that has it, in place. Each list names them
+    all, so only the newest is true, and together they crowd real outputs out of the prompt."""
+    for i, m in enumerate(messages):
+        if m.role == "tool" and _VARIABLES in (m.content or ""):
+            output = (m.content or "").rpartition(_VARIABLES)[0]
+            messages[i] = m.model_copy(update={"content": output})
+
+
 def _tool_msg(call: Any, content: str) -> Message:
     # name (Ollama) + tool_call_id (OpenAI) so the result threads back on either backend.
     return Message(role="tool", name=call.name, tool_call_id=call.id, content=content)
@@ -1439,7 +1687,7 @@ def _observation(result: CellResult) -> str:
         parts.append(f"ERROR:\n{result.error.strip()}")
     elif result.stderr.strip():
         parts.append(result.stderr.strip())
-    if result.timed_out:
+    if result.timed_out and not result.ended:
         parts.append("(cell timed out)")
     return _tail("\n".join(parts)) or "(no output)"
 
@@ -1454,6 +1702,7 @@ def _cell(code: str, result: CellResult, source: str, *, thinking: str | None = 
         outputs=list(result.outputs),
         thinking=thinking,
         timed_out=result.timed_out,
+        ended=result.ended,
     )
 
 
@@ -1462,11 +1711,15 @@ def _failure_forensics(cells: list[Cell]) -> str:
     supervisor's REPAIR rung and the dead-ends channel need the cause ("2 cells
     timed out; last killed: model.fit(...)"), not just the contract violation."""
     ran = [c for c in cells if c.source != "preamble"]
-    timeouts = [c for c in ran if c.timed_out]
     errors = [c for c in ran if c.error and not c.timed_out]
     parts: list[str] = []
-    if timeouts:
-        code = timeouts[-1].code
+    for how, stopped in (
+        ("timed out; last killed", [c for c in ran if c.timed_out and not c.ended]),
+        ("ended Python; last", [c for c in ran if c.ended]),
+    ):
+        if not stopped:
+            continue
+        code = stopped[-1].code
         hot = next((ln.strip() for ln in code.splitlines() if ".fit(" in ln), None)
         if hot is None:
             hot = next(
@@ -1477,10 +1730,10 @@ def _failure_forensics(cells: list[Cell]) -> str:
                 ),
                 "",
             )
-        parts.append(f"{len(timeouts)} cell(s) timed out; last killed: {hot[:80]!r}")
+        parts.append(f"{len(stopped)} cell(s) {how}: {hot[:80]!r}")
     if errors:
         parts.append(
-            f"{len(errors)} cell(s) errored; last: {_error_signature(errors[-1].error or '')}"
+            f"{len(errors)} cell(s) errored; last: {error_line(errors[-1].error or '')}"
         )
     return "; ".join(parts)
 
@@ -1492,7 +1745,9 @@ def _tail(text: str, limit: int = _OBSERVATION_TAIL) -> str:
     return "...(truncated)\n" + text[-limit:]
 
 
-def _not_scored(experiment_id: str, why: bytes, cells: list[Cell]) -> CodingResult:
+def _not_scored(
+    experiment_id: str, why: bytes, cells: list[Cell], *, broke: bool
+) -> CodingResult:
     return CodingResult(
         result=ExperimentResult(
             experiment_id=experiment_id,
@@ -1501,6 +1756,7 @@ def _not_scored(experiment_id: str, why: bytes, cells: list[Cell]) -> CodingResu
         ),
         cells=cells,
         predictions_sha256=None,
+        broke=broke,
     )
 
 

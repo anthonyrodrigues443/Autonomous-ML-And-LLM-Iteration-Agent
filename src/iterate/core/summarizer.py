@@ -86,6 +86,7 @@ class Summarizer:
             metric=self._metric,
             description=experiment.candidate.description,
             score=skeleton.score,
+            fallback=record.fallback,
             techniques=skeleton.techniques,
             val_trail=skeleton.val_trail,
             session=session,
@@ -137,9 +138,12 @@ def _render_session(experiment: Experiment) -> str:
         out = (cell.get("stdout") or "").strip()
         if out:
             block.append("# output: " + _tail(out, _CELL_OUTPUT_TAIL))
-        err = (cell.get("error") or "").strip()
-        if err:
-            block.append("# ERROR: " + err.splitlines()[-1][:160])
+        if cell.get("ended"):
+            block.append("# STOPPED: Python itself ended before this cell was done")
+        elif cell.get("timed_out"):
+            block.append("# STOPPED: this cell ran past the time limit for one cell")
+        elif err := dossier.error_line(cell.get("error") or ""):
+            block.append("# ERROR: " + err)
         parts.append("\n".join(block))
     return _tail("\n\n".join(parts), _SESSION_CAP)
 
@@ -178,15 +182,17 @@ def _build_messages(
     metric: str,
     description: str,
     score: float | None,
+    fallback: bool,
     techniques: list[str],
     val_trail: str,
     session: str,
 ) -> list[Message]:
     system = _PROMPTS["system"].format(metric=metric, **_words(metric))
+    scored = "FAILED (no valid predictions)" if score is None else f"{score:.4f}"
     user = _PROMPTS["user_template"].format(
         metric=metric,
         description=description,
-        score=("FAILED (no valid predictions)" if score is None else f"{score:.4f}"),
+        score=scored + (_PROMPTS["fallback_score"] if fallback else ""),
         techniques=", ".join(techniques) or "(none detected)",
         val_trail=val_trail or "(none printed)",
         session=session,

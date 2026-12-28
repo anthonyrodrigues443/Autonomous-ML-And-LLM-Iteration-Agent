@@ -11,21 +11,28 @@ from __future__ import annotations
 import hashlib
 import json
 import textwrap
+import warnings
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
+import httpx
+import numpy as np
 import pandas as pd
 import pytest
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import log_loss, roc_auc_score
 
 from iterate.adapters.compute.deps import Plan, Route
 from iterate.adapters.compute.kernel import Blocked, CellResult, LocalKernel
-from iterate.adapters.data.tabular import load_csv, load_split
-from iterate.core import codegen
+from iterate.adapters.data.tabular import dataset_from_frames, load_csv, load_split
+from iterate.core import agent_loop, codegen
 from iterate.core.agent_loop import run_supervised
 from iterate.core.coder import CodingAgent
-from iterate.core.memory import InMemoryMemory
+from iterate.core.memory import InMemoryMemory, SqliteMemory
 from iterate.core.prompt_runtime import TUNING_RUN_ENV, UNPARSEABLE
 from iterate.core.supervisor import SupervisorDecision
 from iterate.core.terminator import MaxIterations
+from iterate.deliver import leaderboard
 from iterate.prompts import PROMPTS
 from iterate.schemas.llm import ChatResponse, Message, ToolCall
 from iterate.targets.model import ModelTarget
@@ -40,12 +47,15 @@ from tests.unit.prompt_fixtures import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Collection
+    from collections.abc import Callable, Collection
     from pathlib import Path
 
     from iterate.adapters.data.tabular import TabularDataset
     from iterate.core.coder import CodingResult
+    from iterate.core.memory import Memory
+    from iterate.core.orchestrator import RunResult
     from iterate.core.spend import SpendLedger
+    from iterate.schemas.experiment import Experiment
     from iterate.schemas.llm import ToolSpec
 
 
@@ -155,6 +165,8 @@ class _FakeKernel:
         pass
 
     def run_cell(self, code: str, *, timeout: float) -> CellResult:
+        if code == codegen.STOOD_AT:
+            return CellResult("-1", "")
         return self._results.pop(0) if self._results else CellResult("ok", "")
 
     def install(self, packages: list[str]) -> str:
@@ -293,6 +305,121 @@ def test_context_budget_elides_oldest_observations(tmp_path: Path) -> None:
     assert "XXX" in (tool_msgs[-2].content or "")
 
 
+_LIST = "\n\nVariables defined now (build on these; don't re-import or re-load):\n"
+
+
+class _ListingKernel(_FakeKernel):
+    """Its list of variables says how often it was asked for."""
+
+    asked = 0
+
+    def namespace_summary(self) -> str:
+        self.asked += 1
+        return f"a = {self.asked}"
+
+
+def _listed(tmp_path: Path, *cells: CellResult) -> list[list[str]]:
+    """What stands under the session's cells at each call after the first."""
+    ds = _dataset(tmp_path)
+    kernel = _ListingKernel([CellResult("loaded", ""), *cells], predictions=b"0\n" * ds.n_test)
+    sent = [_run(f"a = {n}") for n, cell in enumerate(cells) if cell.stdout != "loaded again"]
+    fake = _FakeLLM([*sent, _finish(), _finish()])
+    CodingAgent(fake, kernel, metric="f1").run(  # type: ignore[arg-type]
+        dataset=ds, brief="b", experiment_id="e"
+    )
+    calls = fake.calls[1 : len(sent) + 1]
+    return [[m.content or "" for m in call if m.role == "tool"] for call in calls]
+
+
+def test_only_the_newest_output_carries_the_list_of_variables(tmp_path: Path) -> None:
+    assert _listed(tmp_path, *(CellResult(f"out {n}", "") for n in (1, 2, 3))) == [
+        [f"out 1{_LIST}a = 1"],
+        ["out 1", f"out 2{_LIST}a = 2"],
+        ["out 1", "out 2", f"out 3{_LIST}a = 3"],
+    ]
+
+
+def test_a_cell_that_timed_out_leaves_the_last_list_where_it_was(tmp_path: Path) -> None:
+    first, second = _listed(
+        tmp_path, CellResult("out 1", ""), CellResult("out 2", "", timed_out=True)
+    )[-1]
+    assert first == f"out 1{_LIST}a = 1"
+    assert _LIST not in second
+
+
+@pytest.mark.parametrize("ended", [False, True], ids=["it would not stop", "Python ended"])
+def test_a_restart_leaves_no_list_from_before_it(tmp_path: Path, ended: bool) -> None:
+    gone = CellResult("", "", timed_out=True, restarted=True, ended=ended)
+    cells = (CellResult("out 1", ""), gone, CellResult("loaded again", ""))
+    first, second = _listed(tmp_path, *cells)[-1]
+    assert first == "out 1"
+    assert _LIST not in second
+
+
+class _Lists(_FakeKernel):
+    """Its lists of variables, in turn. None: Python had ended by then."""
+
+    def __init__(self, results: list[CellResult], lists: list[str | None], preds: bytes) -> None:
+        super().__init__(results, predictions=preds)
+        self._lists = [*lists]
+
+    def namespace_summary(self) -> str | None:  # type: ignore[override]
+        return self._lists.pop(0)
+
+
+def _told_after(tmp_path: Path, lists: list[str | None], *results: CellResult) -> list[str]:
+    ds = _dataset(tmp_path)
+    kernel = _Lists([CellResult("loaded", ""), *results], lists, b"0\n" * ds.n_test)
+    fake = _FakeLLM([*(_run(f"a = {n}") for n in range(len(lists))), _finish(), _finish()])
+    CodingAgent(fake, kernel, metric="f1").run(  # type: ignore[arg-type]
+        dataset=ds, brief="b", experiment_id="e"
+    )
+    return _tool_replies(fake)[: len(lists)]
+
+
+def test_a_python_that_ends_behind_a_cell_is_opened_again_and_the_model_told(
+    tmp_path: Path,
+) -> None:
+    """exit() lets its cell run on, so the list of variables is what meets the dead kernel."""
+    results = [CellResult(said, "") for said in ("out 1", "worked on", "loaded again", "out 3")]
+    first, second, third = _told_after(tmp_path, ["a = 1", None, "a = 3"], *results)
+
+    assert first == "out 1"
+    assert second.startswith("worked on\n\nPython itself ended")
+    assert second.endswith("loaded again")
+    assert third == f"out 3{_LIST}a = 3"
+
+
+def test_where_nothing_is_defined_any_more_no_list_says_otherwise(tmp_path: Path) -> None:
+    results = [CellResult(said, "") for said in ("out 1", "all gone")]
+    assert _told_after(tmp_path, ["a = 1", ""], *results) == ["out 1", "all gone"]
+
+
+def test_a_long_session_keeps_its_results_where_the_lists_would_have_filled_the_prompt(
+    tmp_path: Path,
+) -> None:
+    from iterate.core.coder import _ELIDED
+
+    class _Wide(_FakeKernel):
+        def namespace_summary(self) -> str:
+            return "\n".join(f"Xa_{n} DataFrame (4507, {n})" for n in range(40))
+
+    ds = _dataset(tmp_path)
+    results = [f"val f1 0.6{n}" for n in range(8)]
+    kernel = _Wide(
+        [CellResult("loaded", ""), *(CellResult(r, "") for r in results)],
+        predictions=b"0\n" * ds.n_test,
+    )
+    fake = _FakeLLM([*(_run(f"a = {n}") for n in range(8)), _finish(), _finish()])
+    CodingAgent(  # type: ignore[arg-type]
+        fake, kernel, metric="f1", context_budget_chars=sum(map(len, _opening(ds, "f1"))) + 4_000
+    ).run(dataset=ds, brief="b", experiment_id="e")
+
+    replies = _tool_replies(fake)
+    assert [r.partition(_LIST)[0] for r in replies[:8]] == results
+    assert _ELIDED not in replies
+
+
 def test_starting_code_seeds_the_prompt(tmp_path: Path) -> None:
     ds = _dataset(tmp_path)
     fake = _FakeLLM([_run(_FIT_AND_WRITE), _finish(), _finish()])
@@ -411,6 +538,123 @@ def test_identical_cell_is_not_executed_twice(tmp_path: Path) -> None:
     assert "already ran an identical cell" in sent
 
 
+def _ran(tmp_path: Path, *sent: str, results: tuple[CellResult, ...] = (), **family: Any) -> str:
+    """Which of the cells sent ran, as a letter for each: "x" for one that was refused."""
+    ds = _dataset(tmp_path)
+    kernel = _CountingKernel([CellResult("loaded", ""), *results], predictions=b"0\n" * ds.n_test)
+    fake = _FakeLLM([*map(_run, sent), _finish(), _finish()])
+    CodingAgent(fake, kernel, metric="f1", max_cells=len(sent) + 2, **family).run(  # type: ignore[arg-type]
+        dataset=ds, brief="b", experiment_id="e"
+    )
+    refused = ["already ran an identical cell" in reply for reply in _tool_replies(fake)]
+    assert sum(any(code.endswith(cell) for cell in sent) for code in kernel.executed) == (
+        len(sent) - sum(refused[: len(sent)])
+    )
+    return "".join("x" if no else "o" for no in refused[: len(sent)])
+
+
+@pytest.mark.parametrize(
+    ("cells", "ran"),
+    [
+        (("m = A().fit(X, y)", "write(m)", "m = B().fit(X, y)", "write(m)"), "oooo"),
+        (("m = A().fit(X, y)", "write(m)", "m.set_params(c=2)", "write(m)"), "oooo"),
+        (("m = A().fit(X, y)", "write(m)", "print(m)", "write(m)"), "ooox"),
+        (("write(m)", "write(m)"), "ox"),
+        (("m = A()", "m.fit(X, y)", "m.fit(X, y)"), "oox"),
+        # Two that take turns, each with a model of its own under the same name.
+        (("m = A()\nwrite(m)", "m = B()\nwrite(m)") * 2, "ooxx"),
+        (("from z import A\nprint(A)", "from z import A\nwrite(A)") * 2, "ooxx"),
+        # Lists and settings that change in place.
+        (("how = {}", "fit(**how)", "how.update(c=1)", "fit(**how)", "fit(**how)"), "oooox"),
+        (("cols = pick(X)", "fit(cols)", "cols.remove('a')", "fit(cols)"), "oooo"),
+        # What a cell does to the rows ends with the cell.
+        (("X_train['r'] = 1\nprint(X_train)", "X_train['q'] = 1\nwrite(X_train)") * 2, "ooxx"),
+    ],
+)
+def test_a_cell_is_a_repeat_until_something_it_reads_has_changed(
+    tmp_path: Path, cells: tuple[str, ...], ran: str
+) -> None:
+    assert _ran(tmp_path, *cells) == ran
+
+
+def test_a_photo_cell_may_run_again_once_the_network_it_asks_was_handed_to_another(
+    tmp_path: Path,
+) -> None:
+    """A call trains it in place, and nothing in the cell says so."""
+    made, submits, trains = "net = Net()", "submit(evaluate(net))", "train(net, 30)"
+    assert _ran(tmp_path, made, submits, submits, trains, submits, family="vision") == "ooxoo"
+    assert _ran(tmp_path, made, submits, "train(other, 30)", submits, family="vision") == "ooox"
+    assert _ran(tmp_path, made, submits, trains, submits) == "ooox"
+    # What every cell reads of the harness's own is no network.
+    first, second = "a = fit(DEVICE, FIT_IDX)", "b = fit(DEVICE, FIT_IDX, 9)"
+    assert _ran(tmp_path, first, second, first, second, family="vision") == "ooxx"
+
+
+@pytest.mark.parametrize("ranks", ["rank(A)", "for p in (A, B):\n    rank(p)"])
+def test_the_best_prompt_is_submitted_again_once_another_one_was_ranked(
+    tmp_path: Path, ranks: str
+) -> None:
+    submits = "submit(best())"
+    sent = (submits, submits, ranks, submits, submits)
+    assert _ran(tmp_path, *sent, family="prompt") == "oxoox"
+
+
+def test_a_prompt_ranked_through_a_function_of_the_sessions_own_counts_as_ranked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its cell does not say rank(). What was ranked stands on the board."""
+    ranked: list[str] = []
+    runs, reads = _CountingKernel.run_cell, _CountingKernel.read_output
+
+    def run_cell(self: _CountingKernel, code: str, *, timeout: float) -> CellResult:
+        ranked.extend(["a row\n"] * code.endswith("attempt(A)"))
+        return runs(self, code, timeout=timeout)
+
+    def read_output(self: _CountingKernel, name: str) -> bytes | None:
+        return "".join(ranked).encode() if name == codegen.BOARD_JSONL else reads(self, name)
+
+    monkeypatch.setattr(_CountingKernel, "run_cell", run_cell)
+    monkeypatch.setattr(_CountingKernel, "read_output", read_output)
+    sent = ("submit(best())", "print(A)", "submit(best())", "attempt(A)", "submit(best())")
+    assert _ran(tmp_path, *sent, family="prompt") == "ooxoo"
+
+
+@pytest.mark.parametrize(
+    ("family", "ended", "ran"),
+    [("prompt", False, "oox"), ("prompt", True, "oxx"), ("tabular", False, "oxx")],
+    ids=["a prompt", "Python ended", "a table"],
+)
+def test_a_prompt_cell_that_was_stopped_goes_on_from_its_answers_when_it_is_sent_again(
+    tmp_path: Path, family: str, ended: bool, ran: str
+) -> None:
+    """The next finish asks for this very cell. On a table it would fit for as long again."""
+    results = (CellResult("", "", timed_out=True, ended=ended, restarted=ended),)
+    assert _ran(tmp_path, *("submit(best())",) * 3, results=results, family=family) == ran
+
+
+def test_a_cell_the_provider_gave_no_reply_to_may_be_sent_again(tmp_path: Path) -> None:
+    failed = "NoReplyError: the provider did not answer 40 of 40 records, each asked twice"
+    results = (CellResult("", "", error=failed), CellResult("submitted 8 answers", ""))
+    sent = ("submit(best())",) * 3
+    assert _ran(tmp_path, *sent, results=results, family="prompt") == "oox"
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        CellResult("", "", timed_out=True, restarted=True, ended=True),
+        CellResult("", "", timed_out=True, restarted=True),
+    ],
+    ids=["Python ended", "it would not stop"],
+)
+def test_a_cell_that_cost_the_kernel_is_not_run_again_whatever_is_made_anew(
+    tmp_path: Path, result: CellResult
+) -> None:
+    results = (CellResult("", ""), result)
+    sent = ("m = A()", "m.fit(X, y)", "m = A()", "m.fit(X, y)")
+    assert _ran(tmp_path, *sent, results=results) == "ooox"
+
+
 def test_a_cell_whose_best_stopped_for_time_may_run_again(tmp_path: Path) -> None:
     """best() goes on from the answers it already has, so the same cell sent again does
     new work: the breaker lets it through, once per stop."""
@@ -486,6 +730,38 @@ def test_a_prompt_cell_cut_at_its_limit_is_told_its_answers_are_kept() -> None:
     assert "again to finish" in said
 
 
+@pytest.mark.parametrize(
+    ("written", "said"),
+    [
+        (
+            False,
+            "Not done: predictions.csv was not found in the working directory. A rank() score is "
+            "not a submission. In your NEXT cell call submit(best()) and read the line it prints, "
+            "THEN call finish.",
+        ),
+        (
+            True,
+            "Your submission is valid, and most of the working budget remains. rank() ONE more "
+            "variant, shaped by a mistake you read, then call submit(best()) and finish again. If "
+            "no change is justified, call finish again now and it will be accepted.",
+        ),
+    ],
+    ids=["with nothing", "early"],
+)
+def test_a_prompt_session_that_ends_with_nothing_or_early_is_sent_to_submit_the_best(
+    tmp_path: Path, written: bool, said: str
+) -> None:
+    ds = _dataset(tmp_path)
+    kernel = _FakeKernel(
+        [CellResult("loaded", "")], predictions=b"0\n" * ds.n_test if written else None
+    )
+    fake = _FakeLLM([_finish(), _finish()])
+    CodingAgent(fake, kernel, metric="f1", family="prompt", max_cells=2).run(  # type: ignore[arg-type]
+        dataset=ds, brief="b", experiment_id="e"
+    )
+    assert _tool_replies(fake) == [said]
+
+
 def test_breaker_catches_a_cycle_within_the_window(tmp_path: Path) -> None:
     ds = _dataset(tmp_path)
     kernel = _CountingKernel([CellResult("loaded", "")], predictions=b"0\n" * ds.n_test)
@@ -541,12 +817,49 @@ def test_same_error_breaker_escalates_when_one_error_recurs(tmp_path: Path) -> N
     assert "could not convert string to float" in allmsgs
 
 
-def test_error_signature_collapses_to_last_traceback_line() -> None:
-    from iterate.core.coder import _error_signature
+def _names_error(column: str) -> CellResult:
+    return CellResult(
+        "",
+        "",
+        error="ValueError                       Traceback (most recent call last)\n"
+        "ValueError: The feature names should match those that were passed during fit.\n"
+        f"Feature names seen at fit time, yet now missing:\n- {column}\n",
+    )
 
-    tb = "Traceback (most recent call last):\n  File x\nValueError: bad thing: 'Male'"
-    assert _error_signature(tb) == "ValueError: bad thing: 'Male'"
-    assert _error_signature("") == ""
+
+_NAMED_BY_TYPE = (
+    "ValueError: The feature names should match those that were passed during fit. "
+    "Feature names seen at fit time, yet now missing: - Value"
+)
+
+
+@pytest.mark.parametrize(
+    ("columns", "nudged"), [(("Value",) * 3, True), (("Value", "Price", "Value"), False)]
+)
+def test_an_error_that_ends_in_a_column_name_is_counted_and_named_by_its_type(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, columns: tuple[str, ...], nudged: bool
+) -> None:
+    caplog.set_level("INFO", logger="iterate.core.coder")
+    ds = _dataset(tmp_path)
+    kernel = _FakeKernel(
+        [CellResult("loaded", ""), *map(_names_error, columns)], predictions=b"0\n" * ds.n_test
+    )
+    fake = _FakeLLM([_run("a=1"), _run("b=2"), _run("c=3"), _finish(), _finish()])
+    agent = CodingAgent(fake, kernel, metric="f1", max_cells=8)  # type: ignore[arg-type]
+    agent.run(dataset=ds, brief="b", experiment_id="enames")
+    heard = "\n".join(m.content or "" for call in fake.calls for m in call)
+
+    assert ("You have hit the SAME error repeatedly" in heard) is nudged
+    assert (f"SAME error repeatedly: {_NAMED_BY_TYPE}. Cosmetic changes" in heard) is nudged
+    assert f"coder[enames]: cell 1 error: {_NAMED_BY_TYPE} (" in caplog.text
+
+
+def test_the_record_of_a_lost_session_names_its_last_error_by_its_type() -> None:
+    from iterate.core.coder import Cell, _failure_forensics
+
+    lost = Cell("model.predict(X_ho)", "", "", _names_error("Value").error, "agent")
+
+    assert _failure_forensics([lost]) == f"1 cell(s) errored; last: {_NAMED_BY_TYPE}"
 
 
 def test_inputs_reset_to_pristine_before_each_cell(tmp_path: Path) -> None:
@@ -740,6 +1053,30 @@ def test_lever_gate_accepts_a_new_line_bearing_the_marker(tmp_path: Path) -> Non
     assert "does not appear in any cell" not in final_conversation
 
 
+@pytest.mark.parametrize(
+    ("cell", "nudges"),
+    [("p = np.mean([m.predict(Xb) for m in bags], axis=0)", 0), ("p = m.predict(Xb)", 1)],
+    ids=["averaged by hand", "not done"],
+)
+def test_the_gate_takes_a_change_written_by_hand(tmp_path: Path, cell: str, nudges: int) -> None:
+    from iterate.core.supervisor import lever_markers_for_brief
+
+    ds = _dataset(tmp_path)
+    kernel: Any = _FakeKernel(
+        [CellResult("loaded", ""), CellResult("ok", "")], predictions=b"0\n" * ds.n_test
+    )
+    fake = _FakeLLM([_run(cell), _finish(), _finish(), _finish()])
+    CodingAgent(fake, kernel, metric="f1", max_cells=8).run(
+        dataset=ds,
+        brief="b",
+        experiment_id="g6",
+        brief_markers=lever_markers_for_brief("next: ensembling: average the best over 15 bags."),
+    )
+    said = "\n".join(m.content or "" for m in fake.calls[-1])
+    names = "(markers like votingclassifier, stackingclassifier, votingregressor)"
+    assert said.count(f"the briefed change {names} does not appear in any cell") == nudges
+
+
 def test_gates_stay_quiet_when_the_lever_landed_and_predictions_differ(tmp_path: Path) -> None:
     ds = _dataset(tmp_path)
     kernel = _FakeKernel(
@@ -834,6 +1171,183 @@ def test_a_failed_fallback_stays_a_captured_failure(tmp_path: Path) -> None:
     assert [c.source for c in out.cells].count("fallback") == 1
 
 
+class _StopsAnswering(_FakeLLM):
+    """Gives its replies, then ``error``, or the server's own."""
+
+    def __init__(self, responses: list[ChatResponse], error: Exception | None = None) -> None:
+        super().__init__(responses)
+        self._error = error
+
+    def chat(self, messages: list[Message], **kwargs: Any) -> ChatResponse:
+        if self._responses:
+            return super().chat(messages, **kwargs)
+        self.calls.append(list(messages))
+        if self._error is not None:
+            raise self._error
+        request = httpx.Request("POST", "http://localhost:11434/api/chat")
+        httpx.Response(500, request=request).raise_for_status()
+        raise AssertionError
+
+
+@pytest.mark.parametrize(
+    ("error", "why"),
+    [
+        (
+            None,
+            "Server error '500 Internal Server Error' for url 'http://localhost:11434/api/chat'",
+        ),
+        (httpx.ReadTimeout(""), "ReadTimeout"),
+    ],
+    ids=["a server's error", "an error with no words"],
+)
+def test_a_model_that_stops_answering_leaves_a_scored_try_when_predictions_are_on_disk(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, error: Exception | None, why: str
+) -> None:
+    fake = _StopsAnswering([_run(_FIT_AND_WRITE)], error)
+    with caplog.at_level("WARNING", logger="iterate.core.coder"):
+        out = CodingAgent(fake, LocalKernel(), metric="f1").run(
+            dataset=_dataset(tmp_path), brief="b", experiment_id="iter-03"
+        )
+    assert out.result.succeeded, out.result.error
+    assert out.predictions_sha256 is not None
+    assert [c.source for c in out.cells] == ["preamble", "agent"]
+    assert len(fake.calls) == 2
+    assert caplog.messages == [
+        f"coder[iter-03]: fake-model gave no reply ({why}); ending the session with what it has"
+    ]
+
+
+def _answered_with(status: int) -> httpx.HTTPStatusError:
+    request = httpx.Request("POST", "http://localhost:11434/api/chat")
+    return httpx.HTTPStatusError(
+        f"HTTP {status}", request=request, response=httpx.Response(status, request=request)
+    )
+
+
+class _ApiError(Exception):
+    """As the libraries of OpenAI and Anthropic raise one."""
+
+    def __init__(self, status: int) -> None:
+        super().__init__(f"HTTP {status}")
+        self.status_code = status
+
+
+@pytest.mark.parametrize(
+    "error",
+    [_answered_with(400), _answered_with(503), _ApiError(429), httpx.ReadTimeout("")],
+    ids=["refused", "a server's error", "too many calls", "no answer in time"],
+)
+@pytest.mark.parametrize(
+    "cell",
+    ["x = 1", "open('predictions.csv', 'w').write('0.97\\n')"],
+    ids=["nothing", "no valid answers"],
+)
+def test_a_model_that_stops_answering_with_nothing_handed_in_fails_the_try(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: Exception, cell: str
+) -> None:
+    """A floor in place of its answers would be credited to the brief, and could win under its
+    name."""
+    keep_import_hooks(monkeypatch)
+    kernel: Any = InProcessKernel(tmp_path / "kernel")
+    agent = CodingAgent(_StopsAnswering([_run(cell)], error), kernel, metric="f1 of 1")
+    with pytest.raises(type(error)):
+        agent.run(dataset=_dataset(tmp_path), brief="b", experiment_id="e")
+
+
+def test_a_try_whose_answers_are_on_disk_is_scored_whatever_the_provider_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    keep_import_hooks(monkeypatch)
+    kernel: Any = InProcessKernel(tmp_path / "kernel")
+    fake = _StopsAnswering([_run(_FIT_AND_WRITE)], _answered_with(400))
+    out = CodingAgent(fake, kernel, metric="f1 of 1").run(
+        dataset=_dataset(tmp_path), brief="b", experiment_id="e"
+    )
+    assert out.result.succeeded, out.result.error
+    assert [c.source for c in out.cells] == ["preamble", "agent"]
+
+
+@pytest.mark.parametrize("replies", [[], [_finish()]], ids=["not once", "before any cell ran"])
+def test_a_model_that_answered_no_cell_still_fails_the_try(
+    tmp_path: Path, replies: list[ChatResponse]
+) -> None:
+    kernel = _FakeKernel([CellResult("loaded", "")])
+    agent = CodingAgent(_StopsAnswering(replies), kernel, metric="f1")  # type: ignore[arg-type]
+    with pytest.raises(httpx.HTTPStatusError):
+        agent.run(dataset=_dataset(tmp_path), brief="b", experiment_id="e")
+
+
+def test_the_loop_gives_a_try_whose_model_stopped_answering_its_row(tmp_path: Path) -> None:
+    class _Briefs:
+        def decide(self, **kwargs: object) -> SupervisorDecision:
+            return SupervisorDecision(False, "a", "try a")
+
+    ds = _dataset(tmp_path)
+
+    def make_coder() -> CodingAgent:
+        kernel = _FakeKernel([], predictions=b"0\n" * ds.n_test)
+        return CodingAgent(_StopsAnswering([_run("a = 1")]), kernel, metric="f1")  # type: ignore[arg-type]
+
+    run = run_supervised(
+        target=ModelTarget(ds, metric="f1"),
+        dataset=ds,
+        supervisor=_Briefs(),  # type: ignore[arg-type]
+        make_coder=make_coder,
+        terminator=MaxIterations(1),
+        memory=InMemoryMemory(),
+        data_summary="d",
+    )
+
+    assert [(e.iteration, e.status) for e in run.history] == [(1, "completed")]
+
+
+@pytest.mark.parametrize(
+    ("cell", "kept"),
+    [("x = 1", 2), (_FIT_AND_WRITE, 3)],
+    ids=["nothing handed in", "its answers on disk"],
+)
+def test_the_hint_of_a_session_whose_model_stopped_answering_comes_back_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cell: str, kept: int
+) -> None:
+    from iterate.core.interactive import RunController
+
+    keep_import_hooks(monkeypatch)
+    ds, read, said = _dataset(tmp_path), [], []
+    ctrl = RunController(reply=said.append)
+    ctrl.submit_line("try a spline on num")
+
+    class _Hears:
+        def decide(self, **given: Any) -> SupervisorDecision:
+            read.append(given.get("user_guidance"))
+            return SupervisorDecision(False, "a", "try a")
+
+    whole = [_run(_FIT_AND_WRITE), _finish(), _finish(), _finish()]
+    clients = iter([_StopsAnswering([_run(cell)]), _FakeLLM([*whole]), _FakeLLM([*whole])])
+    folders = iter(tmp_path / f"kernel {n}" for n in range(3))
+
+    def make_coder() -> CodingAgent:
+        kernel: Any = InProcessKernel(next(folders))
+        return CodingAgent(next(clients), kernel, metric="f1 of 1", controller=ctrl)
+
+    run = run_supervised(
+        target=ModelTarget(ds, metric="f1 of 1"),
+        dataset=ds,
+        supervisor=_Hears(),  # type: ignore[arg-type]
+        make_coder=make_coder,
+        terminator=MaxIterations(3),
+        memory=InMemoryMemory(),
+        data_summary="d",
+        controller=ctrl,
+    )
+
+    assert len(run.history) == kept
+    assert read == ["try a spline on num", "try a spline on num", None]
+    assert [line for line in said if "broke" in line] == [
+        "that session broke before it was done. This goes into the next brief again: "
+        "try a spline on num"
+    ]
+
+
 # ─── Interactive controller: user notes, pause, stop (v0.3) ──────────────────
 
 
@@ -849,6 +1363,136 @@ def test_user_note_is_injected_at_the_cell_boundary(tmp_path: Path) -> None:
     flat = "\n".join(m.content or "" for call in fake.calls for m in call)
     assert "USER NOTE" in flat
     assert "smaller learning rate" in flat
+
+
+_RULES = ("never use lightgbm", "never drop {rows}")
+_RULES_LINE = (
+    "STANDING RULES from the person (they win over the brief): "
+    "never use lightgbm; never drop {rows}"
+)
+
+
+def _wrote_zeros() -> _FakeKernel:
+    return _FakeKernel([CellResult("loaded", "")], predictions=b"0\n" * 24)
+
+
+@pytest.mark.parametrize("family", ["tabular", "vision", "prompt"])
+def test_typed_rules_end_the_first_message_and_without_one_no_letter_of_it_changes(
+    family: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from iterate.core import coder as coder_module
+    from iterate.core.interactive import RunController
+
+    built: list[list[Message]] = []
+    build = coder_module._build_messages
+
+    def kept(**kwargs: Any) -> list[Message]:
+        built.append(build(**kwargs))
+        return list(built[-1])
+
+    monkeypatch.setattr(coder_module, "_build_messages", kept)
+
+    def opening(controller: RunController | None) -> list[Message]:
+        fake = _FakeLLM([_run("x = 1")])
+        CodingAgent(
+            fake,
+            _wrote_zeros(),  # type: ignore[arg-type]
+            metric="f1",
+            max_cells=1,
+            family=family,
+            controller=controller,
+        ).run(dataset=_dataset(tmp_path), brief="use lightgbm", experiment_id="r")
+        return fake.calls[0]
+
+    ruled = RunController()
+    for rule in _RULES:
+        ruled.add_rule(rule)
+
+    assert opening(None) == built[-1]
+    assert opening(RunController()) == built[-1]
+    system, first = opening(ruled)
+    assert system == built[-1][0]
+    assert first.content == f"{built[-1][1].content}\n\n{_RULES_LINE}"
+
+
+def test_a_look_at_the_data_reads_the_typed_rules_too(tmp_path: Path) -> None:
+    from iterate.core.interactive import RunController
+
+    first: list[str] = []
+    for rules in ((), _RULES):
+        ctrl = RunController()
+        for rule in rules:
+            ctrl.add_rule(rule)
+        fake = _FakeLLM([_finish()])
+        agent = CodingAgent(fake, _wrote_zeros(), metric="f1", controller=ctrl)  # type: ignore[arg-type]
+        agent.inspect(dataset=_dataset(tmp_path))
+        first.append(fake.calls[0][-1].content or "")
+
+    assert first[1] == f"{first[0]}\n\n{_RULES_LINE}"
+
+
+def test_a_rule_typed_while_a_session_runs_reaches_that_session_and_opens_the_next(
+    tmp_path: Path,
+) -> None:
+    from iterate.core.interactive import RunController
+
+    said: list[str] = []
+    ctrl = RunController(reply=said.append)
+
+    class Typing(_FakeLLM):
+        """The person types while the model writes the first cell."""
+
+        def chat(self, messages: list[Message], **kwargs: Any) -> ChatResponse:
+            if not self.calls:
+                ctrl.submit_line("never use lightgbm")
+            return super().chat(messages, **kwargs)
+
+    class Supervisor:
+        def __init__(self) -> None:
+            self.rules: list[tuple[str, ...]] = []
+
+        def decide(self, *, standing_rules: Any = (), **kwargs: Any) -> SupervisorDecision:
+            self.rules.append(tuple(standing_rules))
+            return SupervisorDecision(False, "t", "next: use lightgbm")
+
+        def route_message(self, text: str, *, live_session: bool) -> str:
+            assert live_session
+            return "rule"
+
+    fake = Typing([_run("x = 1"), _run("x = 2"), _run("x = 1")])
+    cells = iter([2, 1])
+
+    def coder() -> CodingAgent:
+        kernel: Any = _wrote_zeros()
+        return CodingAgent(fake, kernel, metric="f1", max_cells=next(cells), controller=ctrl)
+
+    supervisor = Supervisor()
+    run_supervised(
+        target=ModelTarget(_dataset(tmp_path), metric="f1"),
+        dataset=_dataset(tmp_path),
+        supervisor=supervisor,  # type: ignore[arg-type]
+        make_coder=coder,
+        terminator=MaxIterations(2),
+        memory=InMemoryMemory(),
+        data_summary="d",
+        controller=ctrl,
+    )
+
+    running, at_its_next_cell, next_session = fake.calls
+    assert "STANDING RULES" not in (running[1].content or "")
+    assert at_its_next_cell[-1] == Message(
+        role="user", content=PROMPTS["coder"]["user_note_prefix"] + "never use lightgbm"
+    )
+    assert (at_its_next_cell[1].content or "") == (running[1].content or "")
+    assert (next_session[1].content or "").endswith(
+        "\n\nSTANDING RULES from the person (they win over the brief): never use lightgbm"
+    )
+    assert not any("USER NOTE" in (m.content or "") for m in next_session)
+    assert supervisor.rules == [(), ("never use lightgbm",)]
+    assert (
+        "standing rule added. Every brief and every coding session from here on carries it."
+        in said
+    )
 
 
 def test_pause_suspends_the_wall_ceiling(tmp_path: Path) -> None:
@@ -1104,6 +1748,15 @@ def test_a_broken_inspection_costs_the_run_nothing(tmp_path: Path) -> None:
     agent = CodingAgent(_FakeLLM([]), _DeadKernel([]), metric="f1")  # type: ignore[arg-type]
 
     assert agent.inspect(dataset=ds) == ""
+
+
+def test_an_inspection_whose_model_stops_answering_still_ends_with_nothing(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    agent = CodingAgent(_StopsAnswering([_run(_PRINT_FACTS)]), LocalKernel(), metric="f1")
+    with caplog.at_level("WARNING", logger="iterate.core.coder"):
+        assert agent.inspect(dataset=_dataset(tmp_path)) == ""
+    assert "coder[inspect]: inspection failed: Server error '500" in caplog.text
 
 
 def test_an_inspection_whose_kernel_does_not_start_costs_the_look_and_not_the_run(
@@ -1780,6 +2433,368 @@ def test_the_carried_best_is_still_the_first_floor_on_a_table(tmp_path: Path) ->
     assert any("CARRIED" in code for code in kernel.executed)
 
 
+def test_a_carried_best_that_will_not_stop_leaves_the_floor_its_names(tmp_path: Path) -> None:
+    ds = _dataset(tmp_path)
+    opened, stuck = CellResult("loaded", ""), CellResult("", "", timed_out=True, restarted=True)
+    kernel = _CountingKernel([opened, CellResult("", ""), CellResult("", ""), opened, stuck])
+    fake = _FakeLLM([_run("print('nothing submitted')"), _finish()])
+    CodingAgent(fake, kernel, metric="f1", max_cells=1).run(  # type: ignore[arg-type]
+        dataset=ds, brief="b", experiment_id="floor", starting_code="# CARRIED\nwhile True: pass"
+    )
+    carried = next(i for i, code in enumerate(kernel.executed) if "CARRIED" in code)
+    assert kernel.executed[carried + 1] == codegen.session_preamble()
+    assert "LogisticRegression" in kernel.executed[carried + 2]
+
+
+def test_a_carried_best_that_ends_python_leaves_the_floor_its_names(tmp_path: Path) -> None:
+    fake = _FakeLLM([_run("print('nothing submitted')"), _finish(), _finish(), _finish()])
+    out = CodingAgent(fake, LocalKernel(), metric="f1", max_cells=3).run(
+        dataset=_dataset(tmp_path),
+        brief="b",
+        experiment_id="floor",
+        starting_code="import os\nos._exit(1)",
+    )
+    assert out.result.succeeded, out.result.error
+    assert [(c.source, c.ended, c.error) for c in out.cells[-2:]] == [
+        ("fallback", True, None),
+        ("fallback", False, None),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("marks", "ran"),
+    [({}, True), ({"timed_out": True}, False), ({"error": "ValueError: no"}, False)],
+    ids=["it ran", "it was stopped", "it failed"],
+)
+def test_a_briefed_change_counts_as_tried_only_where_its_cell_ran_through(
+    marks: dict[str, Any], ran: bool
+) -> None:
+    from iterate.core.coder import Cell, lever_executed
+
+    cell = replace(Cell("smote = SMOTE()", "", "", None, "agent"), **marks)
+    assert lever_executed([cell], ("smote",), None) is ran
+
+
+class _Stops(InProcessKernel):
+    """A cell that raises TimeoutError was stopped at its limit, and tells at which line."""
+
+    _behind = -1
+
+    def run_cell(self, code: str, *, timeout: float) -> CellResult:
+        if code == codegen.STOOD_AT:
+            return CellResult(f"{self._behind}\n", "")
+        got = super().run_cell(code, timeout=timeout)
+        stopped = "TimeoutError" in (got.error or "")
+        lines = [line.strip() for line in reversed(code.splitlines())]
+        self._behind = lines.index("raise TimeoutError") if stopped else -1
+        return replace(got, error=None, timed_out=True) if stopped else got
+
+
+_PUT = ".to_csv('predictions.csv', index=False, header=False)"
+_BALANCED = (
+    "from sklearn.linear_model import LogisticRegression\n"
+    "model = LogisticRegression(class_weight='balanced').fit(X_train[['num']], y_train)\n"
+    f"pd.Series(model.predict(X_holdout[['num']])){_PUT}"
+)
+_THEN_SEARCHED = f"{_BALANCED}\nsearch = 'GridSearchCV'\nraise TimeoutError"
+_THEN_FAILED = f"{_BALANCED}\nprint(pred_final.value_counts())"
+
+
+@pytest.mark.parametrize(
+    ("cells", "counts"),
+    [
+        ([_THEN_SEARCHED], [3]),
+        ([_THEN_FAILED], [3]),
+        ([_THEN_FAILED, "import os\nprint(os.path.exists('predictions.csv'))"], [3, 0]),
+        ([_THEN_SEARCHED, "print(pd.read_csv('predictions.csv').shape)\n1 / 0"], [3, 0]),
+        ([_THEN_SEARCHED, "pd.Series(1 - model.predict(X_holdout[['num']]))" + _PUT], [4, 0]),
+        ([_THEN_FAILED, _BALANCED], [0, 0]),
+        ([_THEN_FAILED, _BALANCED.replace("predict(", "predict(2 + ") + "\n1 / 0"], [0, 3]),
+        ([_BALANCED, "search = 'GridSearchCV'\nraise TimeoutError"], [0, 0]),
+        ([f"raise TimeoutError\n{_BALANCED}"], [0, 0]),
+        (["pd.Series([1, 0]).to_csv('predictions.csv')\nraise TimeoutError"], [0, 0]),
+    ],
+    ids=[
+        *("stopped behind it", "failed behind it", "looked at after", "a failed look after"),
+        *("a later cell builds on it", "sent again once mended", "failed again behind others"),
+        *("another cell wrote", "stopped before it", "too few answers"),
+    ],
+)
+def test_a_cell_that_did_not_end_well_is_marked_where_it_wrote_answers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cells: list[str], counts: list[int]
+) -> None:
+    """With how many of its lines ran to their end. In the last two the floor hands them in."""
+    keep_import_hooks(monkeypatch)
+    fake = _FakeLLM([*map(_run, cells), *[_finish()] * 3])
+    kernel: Any = _Stops(tmp_path / "kernel")
+    out = CodingAgent(fake, kernel, metric="f1 of 1", max_cells=len(cells) + 2).run(
+        dataset=_dataset(tmp_path), brief="b", experiment_id="e"
+    )
+    assert out.result.succeeded, out.result.error
+    assert not any("GridSearchCV" in (c.error or "") for c in out.cells)
+    assert [c.counts for c in out.cells if c.source != "preamble"] == counts
+
+
+_LOOP = "best = None\nfor c in grid:\n    best = fit(c)\nprint(best)"
+_EPOCHS = "for epoch in range(9):\n    loss = one_epoch(net)"
+
+
+@pytest.mark.parametrize(
+    ("family", "cells", "counts"),
+    [
+        # What a later cell reads and the mended cell did not make again.
+        ("tabular", [("cols = pick(X_train)\nno()", 1, 2), "m = fit(cols)", "write(m)"], [1, 0, 0]),
+        ("tabular", [("cols = 1\nno()", 1, 2), "cols = 2\nm = fit(cols)", "write(m)"], [0, 0, 0]),
+        ("tabular", ["cols = 1", ("cols = 2\nno()", 1, 2), "write(fit(cols))"], [0, 1, 0]),
+        # An assignment that failed set nothing.
+        ("tabular", ["m = A()", ("x = 1\nm = no()", 1, 2), "write(m)"], [0, 0, 0]),
+        # One failed cell builds on another.
+        ("tabular", [("a = 1\nno()", 1, 2), ("b = a\nno()", 1, 2), "write(b)"], [1, 1, 0]),
+        # Names the opening cell gives, and a kernel that was started again.
+        ("tabular", [("import pandas as pd\nno()", 1, 2), "write(pd)"], [0, 0]),
+        ("tabular", [("a = 1\nno()", 1, 2), None, "write(a)"], [0, 0, 0]),
+        # A loop that was stopped had made some of it by then.
+        ("tabular", [(_LOOP, 1, 3), "write(best)"], [3, 0]),
+        ("tabular", [("m = A()\nsearch.fit(m)", 1, 2), "write(m)"], [1, 0]),
+        # So had a training on photos, unless it failed, which leaves the network as it was.
+        ("vision", [("net = A()\ntrain(net)", 1, 2), "submit(net)"], [1, 0]),
+        ("vision", [("net = A()\ntrain(net)", 1, 2, "stopped"), "submit(net)"], [2, 0]),
+        ("vision", [("f = fit(epochs=99)", 0, 1, "stopped"), "f = fit()", "submit(f)"], [0, 0, 0]),
+        # What ran of a photo cell had trained it, whatever failed behind that.
+        ("vision", ["net = A()", ("train(net)\nno()", 1, 2), "submit(net)"], [0, 1, 0]),
+        ("vision", ["net = A()", (f"{_EPOCHS}\nno()", 2, 3), "submit(net)"], [0, 2, 0]),
+        ("vision", ["net = A()", (_EPOCHS, 0, 2), "submit(net)"], [0, 2, 0]),
+        ("vision", ["net = A()", ("train(net)", 0, 1), "submit(net)"], [0, 0, 0]),
+        # Not one of another network, nor a look at this one: every cell reads DEVICE.
+        ("vision", ["a = A()", ("b = B(DEVICE)\nno()", 1, 2), "submit(a.to(DEVICE))"], [0, 0, 0]),
+        ("vision", ["net = A()", ("print(no)", 0, 1), "submit(net)"], [0, 0, 0]),
+        ("vision", ["net = A()", ("n = 1\nprint(no)", 1, 2), "submit(net)"], [0, 0, 0]),
+        ("tabular", [("net = A()\ntrain(net)", 1, 2, "stopped"), "write(net)"], [1, 0]),
+        # best() goes by every rank() before it.
+        ("prompt", [("A = P()\nrank(A)\nno()", 2, 3), "rank(B)", "submit(best())"], [2, 0, 0]),
+        ("tabular", [("A = P()\nrank(A)\nno()", 2, 3), "best = 1", "write(best)"], [0, 0, 0]),
+    ],
+)
+def test_the_lines_of_a_cell_that_did_not_end_count_where_a_later_one_needs_them(
+    family: str, cells: list[Any], counts: list[int]
+) -> None:
+    from iterate.core.coder import Cell, _what_counts
+
+    opening = Cell("import pandas as pd\nX_train = pd.read_csv('t')", "", "", None, "preamble")
+    session = [opening]
+    for each in cells:
+        code, ran, stood, *stopped = each if isinstance(each, tuple) else (each, 0, 0)
+        cell = Cell(code or "", "", "", None, "agent", ran=ran, stood=stood)
+        how: dict[str, Any] = {"timed_out": True} if stopped else {"error": "NameError: no"}
+        session.append(opening if each is None else replace(cell, **how) if stood else cell)
+    assert [c.counts for c in _what_counts(session, family)[1:]] == counts
+
+
+def test_nothing_before_the_floor_counts_for_its_answers() -> None:
+    from iterate.core.coder import Cell, _what_counts
+
+    write = f"m = 1\npd.Series(m){_PUT}\nno()"
+    cut = Cell(write, "", "", None, "agent", timed_out=True, ran=2, stood=3, wrote=2)
+    floor = Cell(f"pd.Series(0){_PUT}", "", "", None, "fallback")
+    assert [c.counts for c in _what_counts([cut], "tabular")] == [2]
+    assert [c.counts for c in _what_counts([cut, floor], "tabular")] == [0, 0]
+    # The best's own code failed there, and the plain model behind it did not.
+    failed = replace(floor, error="NameError: no")
+    assert [c.counts for c in _what_counts([cut, failed, floor], "tabular")] == [0, 0, 0]
+
+
+def test_the_kernel_tells_how_far_a_cell_ran_and_the_best_goes_on_with_what_counts(
+    tmp_path: Path,
+) -> None:
+    from iterate.core.agent_loop import _run_experiment, _winning_code
+
+    class _StopsTheSlowOne(LocalKernel):
+        def run_cell(self, code: str, *, timeout: float) -> CellResult:
+            return super().run_cell(code, timeout=3.0 if "sleep" in code else timeout)
+
+    slow = "import time\nfor depth in range(999):\n    best = depth\n    time.sleep(0.1)\nc = 2"
+    fails = "\n\ncols = ['num']\ndef e():\n    return no\n\nf = 2\ne()\ng = 3\n"
+    uses = f"print(cols, best)\n{_FIT_AND_WRITE}"
+    fake = _FakeLLM([_run(slow), _run(fails), _run(uses), _finish(), _finish()])
+    agent = CodingAgent(fake, _StopsTheSlowOne(), metric="f1", max_cells=6)
+    tried, *_ = _run_experiment(
+        agent, _dataset(tmp_path), SupervisorDecision(False, "a", "b"), 1, "t", None, None
+    )
+    marks = ("timed_out", "counts", "half_done")
+    cells = tried.candidate.changes["cells"]
+    assert [tuple(cell[mark] for mark in marks) for cell in cells[1:]] == [
+        (True, 4, True),
+        (False, 7, False),
+        (False, 0, False),
+    ]
+    cut = "\n".join(slow.splitlines()[:4])
+    word = "# That did not run to its end. What it had made by then is used below."
+    ran = "\n".join(fails.splitlines()[:7])
+    assert _winning_code(tried) == f"{cut}\n{word}\n\n{ran}\n\n{uses}"
+
+
+def test_a_cell_that_met_the_stop_itself_and_went_on_ran_to_its_end(tmp_path: Path) -> None:
+    """A cell that failed before it left the kernel a line, which says nothing of this one."""
+    from iterate.core.agent_loop import _run_experiment, _winning_code
+
+    class _StopsTheSlowOne(LocalKernel):
+        def run_cell(self, code: str, *, timeout: float) -> CellResult:
+            return super().run_cell(code, timeout=3.0 if "sleep" in code else timeout)
+
+    search = "try:\n    while True:\n        time.sleep(0.1)\nexcept KeyboardInterrupt:\n    depth = 2"
+    slow = f"import time\n{search}\nleaves = 2**depth"
+    uses = f"print(leaves)\n{_FIT_AND_WRITE}"
+    fake = _FakeLLM([_run("a = 1\nno()"), _run(slow), _run(uses), _finish(), _finish()])
+    agent = CodingAgent(fake, _StopsTheSlowOne(), metric="f1", max_cells=6)
+    tried, *_ = _run_experiment(
+        agent, _dataset(tmp_path), SupervisorDecision(False, "a", "b"), 1, "t", None, None
+    )
+    cells = tried.candidate.changes["cells"]
+    assert [(c["timed_out"], c["counts"], c["half_done"]) for c in cells[1:]] == [
+        (False, 0, False),
+        (True, 7, False),
+        (False, 0, False),
+    ]
+    assert _winning_code(tried) == f"{slow}\n\n{uses}"
+
+
+def test_a_stopped_loop_that_writes_the_answers_itself_is_told_as_one_that_did_not_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from iterate.core.agent_loop import _run_experiment, _winning_code
+
+    keep_import_hooks(monkeypatch)
+    loop = "\n".join(["for depth in range(9):", *(f"    {ln}" for ln in _BALANCED.splitlines())])
+    fake = _FakeLLM([_run(f"{loop}\n    raise TimeoutError\nmore = 1"), _finish(), _finish()])
+    kernel: Any = _Stops(tmp_path / "kernel")
+    tried, *_ = _run_experiment(
+        CodingAgent(fake, kernel, metric="f1 of 1"),
+        _dataset(tmp_path),
+        SupervisorDecision(False, "a", "b"),
+        1,
+        "t",
+        None,
+        None,
+    )
+    word = "# That did not run to its end. What it had made by then is used below."
+    assert _winning_code(tried) == f"{loop}\n    raise TimeoutError\n{word}"
+
+
+def test_the_change_of_a_stopped_cell_ran_where_it_stands_before_the_write() -> None:
+    from iterate.core.coder import Cell, lever_executed
+
+    cell = Cell(_THEN_SEARCHED, "", "", None, "agent", timed_out=True, counts=3)
+    assert lever_executed([cell], ("class_weight",), None)
+    assert not lever_executed([cell], ("gridsearchcv",), None)
+    assert not lever_executed([replace(cell, counts=0)], ("class_weight",), None)
+
+
+def test_a_real_kernel_tells_which_of_the_writes_a_cell_had_reached() -> None:
+    """Two of three, before the line that failed."""
+    cell = "\n".join([_write("[0] * 100"), _write("[1] * 100"), "print(nope)", _write("[0] * 100")])
+    fake = _FakeLLM([_run(cell), _finish(), _finish()])
+    out = CodingAgent(fake, LocalKernel(), metric="f1 of 1").run(
+        dataset=_noisy([0, 1]), brief="b", experiment_id="e"
+    )
+    assert json.loads(out.result.artifacts[codegen.ANSWERS_JSON]) == [1] * 100
+    assert [c.wrote for c in out.cells] == [0, 2]
+
+
+def test_a_stopped_cell_that_wrote_the_answers_goes_on_as_the_best_without_its_search(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first try is stopped in a search behind its write. The second reads the code that made
+    the answers, breaks, and has that code replayed as its floor."""
+    keep_import_hooks(monkeypatch)
+    dataset, metric = _noisy([0, 1]), "f1 of 1"
+    prepare = "Xt, Xh = X_train[['x']], X_holdout[['x']]"
+    wrote = (
+        "from sklearn.linear_model import LogisticRegression\n"
+        "model = LogisticRegression(class_weight='balanced').fit(Xt, y_train)\n"
+        "pd.Series(model.predict(Xh)).to_csv('predictions.csv', index=False, header=False)"
+    )
+    first = _FakeLLM([_run(prepare), _run(f"{wrote}\nraise TimeoutError"), _finish(), _finish()])
+    second = _FakeLLM([_run("1 / 0")])
+    sessions = iter([(first, 9), (second, 1)])
+
+    class _Orders:
+        def decide(self, **given: object) -> SupervisorDecision:
+            return SupervisorDecision(False, "balance", "next: class_weight: balance the classes")
+
+    def make_coder() -> CodingAgent:
+        fake, most = next(sessions)
+        kernel: Any = _Stops(tmp_path / f"kernel {most}")
+        return CodingAgent(fake, kernel, metric=metric, max_cells=most)
+
+    run = run_supervised(
+        target=ModelTarget(dataset, metric=metric),
+        dataset=dataset,
+        supervisor=_Orders(),  # type: ignore[arg-type]
+        make_coder=make_coder,
+        terminator=MaxIterations(2),
+        memory=InMemoryMemory(),
+        data_summary="d",
+    )
+
+    one, two = run.history
+    assert run.best is one
+    cells: Any = one.candidate.changes["cells"]
+    assert [(c["timed_out"], c["counts"]) for c in cells] == [(False, 0), (False, 0), (True, 3)]
+    assert "lever_unmeasured" not in one.candidate.changes
+    assert one.result is not None
+    assert one.result.metrics is not None
+    assert "roc_auc" in one.result.metrics.values
+
+    pipeline = f"{prepare}\n\n{wrote}"
+    assert f"```python\n{pipeline}\n```" in (second.calls[0][1].content or "")
+    floor: Any = two.candidate.changes["cells"]
+    assert [(c["source"], c["code"]) for c in floor[-1:]] == [("fallback", pipeline)]
+    assert two.result is not None
+    assert two.result.metrics is not None
+    assert two.result.metrics.values == one.result.metrics.values
+
+
+def test_the_record_of_a_lost_session_tells_a_stopped_cell_from_one_that_ended_python() -> None:
+    from iterate.core.coder import Cell, _failure_forensics
+
+    def cell(code: str, **marks: Any) -> Cell:
+        return Cell(code, "", "", None, "agent", timed_out=True, **marks)
+
+    cells = [cell("a = 1\nsearch.fit(X, y)"), cell("svm.fit(X)", ended=True)]
+    assert _failure_forensics(cells) == (
+        "1 cell(s) timed out; last killed: 'search.fit(X, y)'; "
+        "1 cell(s) ended Python; last: 'svm.fit(X)'"
+    )
+
+
+@pytest.mark.parametrize(
+    ("family", "words"),
+    [
+        ("tabular", "write holdout predictions to 'predictions.csv' now"),
+        ("prompt", "call submit(best()) in your next cell and read the line it prints"),
+        ("vision", "call submit(f) on your best fit now"),
+    ],
+)
+def test_a_session_short_of_time_is_told_its_own_way_to_hand_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, family: str, words: str
+) -> None:
+    ds = _dataset(tmp_path)
+    runs = CodingAgent._run_with_installs
+
+    def slow(self: CodingAgent, *args: Any) -> tuple[CellResult, str | None, float, bool]:
+        result, note, _, restarted = runs(self, *args)
+        return result, note, 90.0, restarted
+
+    monkeypatch.setattr(CodingAgent, "_run_with_installs", slow)
+    kernel: Any = _RouteKernel([CellResult("loaded", "")], predictions=b"0\n" * ds.n_test)
+    fake = _FakeLLM([_run("x = 1"), _finish(), _finish()])
+    CodingAgent(fake, kernel, metric="f1", family=family, deadline_seconds=100.0).run(
+        dataset=ds, brief="b", experiment_id="late"
+    )
+    told = [m.content or "" for m in fake.calls[1] if "Time is almost up" in (m.content or "")]
+    assert [words in one for one in told] == [True]
+
+
 def test_the_family_may_hand_the_coder_its_own_profile(tmp_path: Path) -> None:
     """A table profile of one column of file names says nothing about images."""
     ds = _dataset(tmp_path)
@@ -2025,6 +3040,116 @@ def test_a_cell_that_would_not_stop_still_counts_towards_ending_the_session(
         dataset=ds, brief="b", experiment_id="stuck6"
     )
     assert len(fake.calls) == 6
+
+
+_PYTHON_ENDED = (
+    "Python itself ended before that cell was done: a library crashed, the memory ran out, or a "
+    "cell called exit(). It was started again, and every variable you made is GONE. The session's "
+    "own names are back, from the opening cell below. Do not run that cell again as it is: use "
+    "fewer rows, a smaller fit or another library, never call exit(), and rebuild only what you "
+    "still need."
+)
+_PROMPT_PYTHON_ENDED = (
+    "Python itself ended before that cell was done: the memory ran out, or a cell called exit(). "
+    "It was started again, and every variable you made is GONE. The session's own names are back, "
+    "from the opening cell below. What you ranked still counts, and every answer that landed is "
+    "cached. Do not run that cell again as it is: ask fewer records in one cell, never call "
+    "exit(), and write again only the prompts you still need."
+)
+_PHOTO_PYTHON_ENDED = (
+    "Python itself ended before that cell was done: the memory ran out, a library crashed, or a "
+    "cell called exit(). It was started again, and every variable you made is GONE. The session's "
+    "own names are back, from the opening cell below. Do not run that cell again as it is: lower "
+    "image_size or batch_size, do without the library that crashed, never call exit(), and fit "
+    "again only what you still need."
+)
+
+
+@pytest.mark.parametrize(
+    ("family", "words"),
+    [
+        ("tabular", _PYTHON_ENDED),
+        ("prompt", _PROMPT_PYTHON_ENDED),
+        ("vision", _PHOTO_PYTHON_ENDED),
+    ],
+)
+def test_a_cell_that_ended_python_is_told_so_and_not_that_it_ran_too_long(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, family: str, words: str
+) -> None:
+    ds = _dataset(tmp_path)
+    kernel = _RouteKernel(
+        [
+            CellResult("loaded", ""),
+            CellResult("step 1", "", timed_out=True, restarted=True, ended=True),
+            CellResult("session ready again", ""),
+        ],
+        predictions=b"0\n" * ds.n_test,
+    )
+    fake = _FakeLLM([_run("import os; os._exit(1)"), _finish(), _finish()])
+    with caplog.at_level("INFO", logger="iterate.core.coder"):
+        CodingAgent(fake, kernel, metric="f1", max_cells=4, family=family).run(  # type: ignore[arg-type]
+            dataset=ds, brief="b", experiment_id="gone"
+        )
+    assert _tool_replies(fake)[0] == f"{words}\n\nsession ready again\n\nstep 1"
+    assert "coder[gone]: cell 1 Python ended (" in caplog.text
+
+
+def test_a_session_goes_on_after_a_cell_that_ended_python(tmp_path: Path) -> None:
+    fake = _FakeLLM(
+        [
+            _run("kept = 1"),
+            _run("import os\nos._exit(1)"),
+            _run(_FIT_AND_WRITE + "\nprint('kept' in dir())"),
+            _finish(),
+            _finish(),
+        ]
+    )
+    out = CodingAgent(fake, LocalKernel(), metric="f1").run(
+        dataset=_dataset(tmp_path), brief="b", experiment_id="gone"
+    )
+    assert out.result.succeeded, out.result.error
+    first, second, third = _tool_replies(fake)[:3]
+    assert first == "(no output)"
+    assert second.startswith(f"{_PYTHON_ENDED}\n\nloaded: (96, 2) train / (24, 2) holdout")
+    assert third.startswith("wrote 24 predictions\nFalse\n\nVariables defined now")
+    assert "kept" not in third
+
+
+def test_what_was_made_before_an_exit_may_be_made_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The cell itself ended well: only the list of variables finds Python gone behind it."""
+
+    def left(self: _CountingKernel) -> str | None:
+        return None if self.executed[-1].endswith("exit()") else ""
+
+    monkeypatch.setattr(_CountingKernel, "namespace_summary", left)
+    assert _ran(tmp_path, "kept = 1", "exit()", "kept = 1", "exit()") == "ooox"
+
+
+@pytest.mark.parametrize("ended", [True, False], ids=["Python ended", "it would not stop"])
+def test_a_cell_that_loses_the_kernel_when_it_is_run_again_after_an_install_is_told_so(
+    tmp_path: Path, ended: bool
+) -> None:
+    out, _, _, fake = _route_session(
+        tmp_path,
+        Plan("catboost", Route.INSTALL, "1.2.8"),
+        [_run("feats = 1"), _run("import catboost"), _run("feats = 1")],
+        [
+            CellResult("loaded", ""),
+            CellResult("built", ""),
+            _missing("catboost"),
+            CellResult("", "", timed_out=True, restarted=True, ended=ended),
+            CellResult("session ready again", ""),
+            CellResult("built again", ""),
+        ],
+    )
+    assert [c.source for c in out.cells] == ["preamble", "agent", "preamble", "agent", "agent"]
+    _, lost, again = _tool_replies(fake)[:3]
+    said = _PYTHON_ENDED if ended else "Your cell did not stop when it was killed"
+    assert f"('catboost' 1.2.8 was installed and your cell re-ran.)\n\n{said}" in lost
+    assert "session ready again" in lost
+    assert again == "built again"
 
 
 # ─── a prompt session and the tuning budget (v0.7 Day 7) ──────────────────────
@@ -2491,6 +3616,665 @@ def test_a_finish_with_probabilities_is_sent_back_with_why(
     assert not [c for c in out.cells if c.source == "fallback"]
 
 
+# ─── what the model behind the answers gives each label ───────────────────────
+
+_FIT_ONE = (
+    "from sklearn.linear_model import LogisticRegression\n"
+    "model = LogisticRegression().fit(X_train, y_train)"
+)
+
+
+def _write(said: str) -> str:
+    return f"pd.Series({said}).to_csv('predictions.csv', index=False, header=False)"
+
+
+def _noisy(labels: list[Any], *, held: list[Any] | None = None) -> TabularDataset:
+    """300 rows to learn and 100 to answer. ``x`` tells the label, and is often wrong.
+    ``held``: the labels of the holdout, where it has others."""
+    rng = np.random.default_rng(0)
+
+    def side(rows: int, these: list[Any]) -> pd.DataFrame:
+        which = rng.integers(len(these), size=rows)
+        x, z = which + rng.normal(0, 1, rows), rng.normal(0, 1, rows)
+        return pd.DataFrame({"x": x, "z": z, "y": [these[i] for i in which]})
+
+    return dataset_from_frames(side(300, labels), side(100, held or labels), "y")
+
+
+def _asks_of(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """The cells that ask for the probabilities, as they are run."""
+    asked, run_cell = [], InProcessKernel.run_cell
+
+    def run(self: InProcessKernel, code: str, *, timeout: float) -> CellResult:
+        if codegen.ASKED_PROBABILITIES_CSV in code:
+            asked.append(code)
+        return run_cell(self, code, timeout=timeout)
+
+    monkeypatch.setattr(InProcessKernel, "run_cell", run)
+    return asked
+
+
+def _handed_in(out: CodingResult, dataset: TabularDataset, metric: str) -> dict[str, float]:
+    """The scores of these answers alone."""
+    answers = json.loads(out.result.artifacts[codegen.ANSWERS_JSON])
+    lines = "\n".join(map(str, answers)).encode()
+    alone = codegen.score_predictions(dataset, lines, metric=metric, experiment_id="it-1")
+    assert alone.metrics is not None
+    return alone.metrics.values
+
+
+@pytest.mark.parametrize(
+    ("labels", "metric", "cells"),
+    [
+        ([0, 1], "f1 of 1", [f"{_FIT_ONE}\n{_write('model.predict(X_holdout)')}"]),
+        ([0, 1], "f1 of 0", [_FIT_ONE, _write("(model.predict_proba(X_holdout)[:, 1] > .3) * 1")]),
+        (
+            ["yes", "no"],
+            "precision of yes",
+            [
+                f"{_FIT_ONE}\np = model.predict_proba(X_holdout)[:, 1]",
+                "print(model.predict(X_train)[:5])",
+                _write("np.where(p >= 0.7, 'yes', 'no')"),
+                "print(model.predict(X_train)[:9])",
+            ],
+        ),
+        (["c", "a", "b"], "f1_macro", [_FIT_ONE, _write("model.predict(X_holdout)")]),
+        (
+            [0, 1],
+            "f1 of 1",
+            [
+                f"{_FIT_ONE}\nfrom sklearn.linear_model import RidgeClassifier\n"
+                "ridge = RidgeClassifier().fit(X_train, y_train)",
+                "said = model.predict(X_holdout)\nprint(ridge.predict(X_holdout)[:5])\n"
+                + _write("said"),
+            ],
+        ),
+        (
+            [0, 1],
+            "f1 of 1",
+            [
+                f"{_FIT_ONE}\nsaid = model.predict(X_holdout)",
+                "from sklearn.linear_model import RidgeClassifier\n"
+                "ridge = RidgeClassifier().fit(X_train, y_train)\nridge.predict(X_holdout)",
+                "odds = model.predict_proba(X_holdout)[:, 1]\nprint(nope)",
+                "cut = model.predict_proba(X_train)[:, 1].mean()",
+                _write("(odds > cut) * 1"),
+            ],
+        ),
+    ],
+    ids=[
+        *("its own answers", "a cut-off", "from an earlier cell", "three labels"),
+        *("a model without any in between", "from a cell that failed"),
+    ],
+)
+def test_a_table_try_has_the_scores_that_read_probabilities(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    labels: list[Any],
+    metric: str,
+    cells: list[str],
+) -> None:
+    dataset = _noisy(labels)
+    responses = [*map(_run, cells), _finish(), _finish()]
+    out, _ = _scripted_session(tmp_path, monkeypatch, responses, metric=metric, dataset=dataset)
+    model = LogisticRegression().fit(dataset.train_features, dataset.train_target)
+    odds = model.predict_proba(dataset.test_features)
+    names = {"roc_auc", "average_precision", "log_loss"}
+    if len(labels) == 2:
+        names, odds = names | {"brier"}, odds[:, 1]
+    right = roc_auc_score(dataset.test_target, odds, multi_class="ovr")
+
+    assert out.result.metrics is not None
+    values, alone = out.result.metrics.values, _handed_in(out, dataset, metric)
+    assert values["roc_auc"] == pytest.approx(right, abs=1e-12)
+    assert values["log_loss"] == pytest.approx(log_loss(dataset.test_target, odds), abs=1e-12)
+    assert {name: values[name] for name in alone} == alone
+    assert {name.partition(" of ")[0] for name in values.keys() - alone.keys()} == names
+
+
+@pytest.mark.parametrize(
+    "cells",
+    [
+        [f"{_FIT_ONE}\nsaid = model.predict(X_holdout)\nsaid[7] = 1 - said[7]", _write("said")],
+        [
+            f"{_FIT_ONE}\nother = LogisticRegression().fit(X_train[['z']], y_train)",
+            "p = model.predict_proba(X_holdout) + other.predict_proba(X_holdout[['z']]) * 9",
+            _write("(p[:, 1] > 4.9) * 1"),
+        ],
+        [
+            "from sklearn.ensemble import VotingClassifier\n"
+            f"{_FIT_ONE}\nvote = VotingClassifier([('one', model)]).fit(X_train, y_train)",
+            _write("vote.predict(X_holdout)"),
+        ],
+        [
+            f"{_FIT_ONE}\n{_write('model.predict(X_holdout)')}",
+            "model = LogisticRegression().fit(X_train[['z', 'x']] * [9, 0], y_train)",
+        ],
+        [_write("(X_holdout['x'] > 0.4) * 1")],
+        [
+            _write("(X_holdout['x'] > 0.4) * 1")
+            + "\npd.Series([.5] * 100).to_csv('probabilities.csv', index=False, header=False)"
+        ],
+    ],
+    ids=[
+        *("one answer changed", "a blend", "a vote", "another model since", "no model"),
+        "a file of its own that says others",
+    ],
+)
+def test_probabilities_that_do_not_give_the_answers_are_dropped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cells: list[str]
+) -> None:
+    dataset, metric = _noisy([0, 1]), "f1 of 1"
+    responses = [*map(_run, cells), _finish(), _finish()]
+    out, _ = _scripted_session(tmp_path, monkeypatch, responses, dataset=dataset)
+    assert out.result.metrics is not None
+    assert out.result.metrics.values == _handed_in(out, dataset, metric)
+
+
+@pytest.mark.parametrize(
+    ("labels", "taught", "said", "has"),
+    [
+        ("abc", "", "{}", True),
+        ("abc", ".map({'a': 0, 'c': 1, 'b': 2})", "['acb'[i] for i in {}]", False),
+        ("ab", ".map({'a': 0, 'b': 1})", "['ab'[i] for i in {}]", True),
+    ],
+    ids=["it learned the labels", "it learned numbers", "one label is left out"],
+)
+def test_a_model_that_never_says_two_labels_has_to_tell_their_columns_apart(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    labels: str,
+    taught: str,
+    said: str,
+    has: bool,
+) -> None:
+    """Every answer is "a". From numbers nobody can tell which column is of "b"."""
+    dataset = _noisy(["a"] * 18 + [*labels[1:]])
+    fit = _FIT_ONE.replace("()", "(C=1e-5)").replace("y_train", f"y_train{taught}")
+    write = _write(said.format("model.predict(X_holdout)"))
+    responses = [_run(fit), _run(write), _finish(), _finish()]
+    out, _ = _scripted_session(
+        tmp_path, monkeypatch, responses, metric="f1_macro", dataset=dataset
+    )
+    model = LogisticRegression(C=1e-5).fit(dataset.train_features, dataset.train_target)
+    odds = model.predict_proba(dataset.test_features)
+    odds = odds if len(labels) > 2 else odds[:, 1]
+    right = pytest.approx(roc_auc_score(dataset.test_target, odds, multi_class="ovr"))
+
+    assert {*json.loads(out.result.artifacts[codegen.ANSWERS_JSON])} == {"a"}
+    assert out.result.metrics is not None
+    assert out.result.metrics.values.get("roc_auc") == (right if has else None)
+
+
+def test_a_check_behind_the_write_is_not_taken_for_the_answers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The model says "no" of every row, of the holdout and of as many rows it looks at after."""
+    dataset = _noisy(["no"] * 9 + ["yes"])
+    fit, look = _FIT_ONE.replace("()", "(C=1e-5)"), "print(model.predict(X_train[200:])[:5])"
+    cells = [fit, f"{_write('model.predict(X_holdout)')}\n{look}"]
+    responses = [*map(_run, cells), _finish(), _finish()]
+    out, _ = _scripted_session(
+        tmp_path, monkeypatch, responses, metric="f1 of yes", dataset=dataset
+    )
+    model = LogisticRegression(C=1e-5).fit(dataset.train_features, dataset.train_target)
+    odds = model.predict_proba(dataset.test_features)[:, 1]
+
+    assert {*json.loads(out.result.artifacts[codegen.ANSWERS_JSON])} == {"no"}
+    assert out.result.metrics is not None
+    right = roc_auc_score(dataset.test_target, odds)
+    assert out.result.metrics.values["roc_auc"] == pytest.approx(right)
+
+
+def test_asking_the_model_moves_nothing_but_the_scores_beside_the_main_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Not the answers, not the cells of the notebook, no word to the model that codes. The
+    last cell broke before it wrote, so its model is not asked."""
+    broke = "said = LogisticRegression(C=1e-3).fit(X_train, y_train).predict(X_holdout)\n1 / 0"
+    cells = [
+        _FIT_ONE,
+        _write("(model.predict_proba(X_holdout)[:, 1] > .3) * 1"),
+        f"{broke}\n{_write('said')}",
+    ]
+    both = []
+    for name, asks in (("asked", True), ("not", False)):
+        with monkeypatch.context() as patch:
+            if not asks:
+                patch.setattr(CodingAgent, "_ask_for_probabilities", lambda *_: None)
+            asked = _asks_of(patch)
+            responses = [*map(_run, cells), _finish(), _finish()]
+            (tmp_path / name).mkdir()
+            both.append(
+                _scripted_session(tmp_path / name, patch, responses, dataset=_noisy([0, 1]))
+            )
+            assert len(asked) == asks
+
+    (one, told), (other, told_other) = both
+    assert (one.cells, one.predictions_sha256) == (other.cells, other.predictions_sha256)
+    assert told == told_other
+    assert one.result.artifacts == other.result.artifacts
+    assert one.result.logs == other.result.logs
+    assert one.result.metrics is not None
+    assert other.result.metrics is not None
+    more = one.result.metrics.values.keys() - other.result.metrics.values.keys()
+    assert more == {"roc_auc", "average_precision of 1", "log_loss", "brier"}
+    kept = {k: v for k, v in one.result.metrics.values.items() if k not in more}
+    assert one.result.metrics.model_copy(update={"values": kept}) == other.result.metrics
+
+
+def test_a_model_that_rounds_its_probabilities_is_scored_without_a_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """scikit-learn warns of rows that do not add up to one, on the user's own screen."""
+    rounds = (
+        f"{_FIT_ONE}\n"
+        "class Rounds:\n"
+        "    def predict(self, X): return model.predict(X)\n"
+        "    def predict_proba(self, X): return model.predict_proba(X).astype('float32')"
+    )
+    cells = [rounds, _write("Rounds().predict(X_holdout)")]
+    responses = [*map(_run, cells), _finish(), _finish()]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        out, _ = _scripted_session(
+            tmp_path, monkeypatch, responses, metric="f1_macro", dataset=_noisy([0, 1, 2])
+        )
+    assert out.result.metrics is not None
+    assert "log_loss" in out.result.metrics.values
+
+
+def test_the_floor_has_these_scores_and_its_cell_is_as_before(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dataset = _noisy([0, 1])
+    out, _ = _scripted_session(tmp_path, monkeypatch, [_run("1 / 0")], dataset=dataset)
+    assert [(c.source, c.code) for c in out.cells[-1:]] == [("fallback", _CANNED)]
+    assert out.result.metrics is not None
+    assert out.result.metrics.values.keys() > {"roc_auc", "average_precision of 1", "log_loss"}
+
+
+def test_the_table_and_the_file_at_the_end_fill_in_by_themselves(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Of three tries: one that hands in its model's answers, a floor, and a rule of its own."""
+    keep_import_hooks(monkeypatch)
+    dataset, metric = _noisy([0, 1]), "f1 of 1"
+    sessions = iter(
+        [
+            [_run(f"{_FIT_ONE}\n{_write('model.predict(X_holdout)')}"), _finish(), _finish()],
+            [_run("1 / 0")],
+            [_run(_write("(X_holdout['x'] > 0.4) * 1")), _finish(), _finish()],
+        ]
+    )
+    folders = iter(tmp_path / f"kernel {n}" for n in (1, 2, 3))
+
+    class _Any:
+        def decide(self, **kwargs: object) -> SupervisorDecision:
+            return SupervisorDecision(False, "a try", "try it")
+
+    def make_coder() -> CodingAgent:
+        responses, kernel = next(sessions), InProcessKernel(next(folders))
+        return CodingAgent(
+            _FakeLLM(responses),
+            kernel,  # type: ignore[arg-type]
+            metric=metric,
+            install=False,
+            max_cells=len(responses),
+        )
+
+    run = run_supervised(
+        target=ModelTarget(dataset, metric=metric),
+        dataset=dataset,
+        supervisor=_Any(),  # type: ignore[arg-type]
+        make_coder=make_coder,
+        terminator=MaxIterations(3),
+        memory=InMemoryMemory(),
+        data_summary="d",
+    )
+    names = ["roc_auc", "average_precision of 1", "log_loss", "brier"]
+    board = leaderboard.build(run, dataset, metric, tried=[("a try", "")] * 3)
+    others, only_the_base = leaderboard.measured(board)
+    assert only_the_base == []
+    assert [name for name in others if name in names] == names
+    leaderboard.write(board, tmp_path)
+    rows = pd.read_csv(tmp_path / "leaderboard.csv").set_index("iter")[names]
+    assert rows.notna().all(axis=1).to_dict() == {"base": True, "1": True, "2": True, "3": False}
+    assert rows.loc["3"].isna().all()
+
+
+_OWN = "\npd.Series({}).to_csv('probabilities.csv', index=False, header=False)"
+_OWN_ODDS = _OWN.format("model.predict_proba(X_holdout)[:, 1]")
+
+
+def test_a_main_score_that_reads_probabilities_never_has_them_asked_for(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The session has to hand them in, and is told so. This one, and its floor, did not."""
+    asked = _asks_of(monkeypatch)
+    cell = f"{_FIT_ONE}\n{_write('model.predict(X_holdout)')}"
+    out, _ = _scripted_session(
+        tmp_path,
+        monkeypatch,
+        [_run(cell), _finish()],
+        metric="roc_auc",
+        dataset=_noisy([0, 1]),
+        floor_cell=cell,
+    )
+    assert "roc_auc needs probabilities" in (out.result.error or "")
+    assert asked == []
+
+
+@pytest.mark.parametrize(
+    ("dataset", "metric", "family", "own", "roc_auc"),
+    [
+        (_noisy([0, 1]), "f1 of 1", "tabular", _OWN_ODDS, 0.8389),
+        (_noisy([0, 1]), "f1 of 1", "vision", "", None),
+        (_noisy([0, 1, 2], held=[0, 1]), "accuracy", "tabular", "", None),
+        (_noisy([0.5, 1.5]), "mae", "tabular", "", None),
+    ],
+    ids=["its own file", "pictures", "a label the holdout lacks", "a number"],
+)
+def test_a_session_is_not_asked_where_there_is_nothing_to_ask(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    dataset: TabularDataset,
+    metric: str,
+    family: str,
+    own: str,
+    roc_auc: float | None,
+) -> None:
+    asked = _asks_of(monkeypatch)
+    fit = _FIT_ONE.replace("LogisticRegression", "Ridge") if metric == "mae" else _FIT_ONE
+    cell = _run(f"{fit}\n{_write('model.predict(X_holdout)')}{own}")
+    out, _ = _scripted_session(
+        tmp_path,
+        monkeypatch,
+        [cell, _finish(), _finish()],
+        metric=metric,
+        dataset=dataset,
+        family=family,
+    )
+    assert out.result.metrics is not None, out.result.error
+    found = out.result.metrics.values.get("roc_auc")
+    assert (found if found is None else round(found, 4)) == roc_auc
+    assert asked == []
+
+
+def test_a_file_of_an_earlier_models_probabilities_is_not_taken_for_the_answers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first model writes both files, the second one only its answers."""
+    held = "X_holdout[['z']]"
+    weak = _FIT_ONE.replace("X_train", "X_train[['z']]") + "\n" + _write(f"model.predict({held})")
+    cells = [
+        weak + _OWN.format(f"model.predict_proba({held})[:, 1]"),
+        f"{_FIT_ONE}\n{_write('model.predict(X_holdout)')}",
+    ]
+    asked, dataset = _asks_of(monkeypatch), _noisy([0, 1])
+    responses = [*map(_run, cells), _finish(), _finish()]
+    out, _ = _scripted_session(tmp_path, monkeypatch, responses, dataset=dataset)
+    model = LogisticRegression().fit(dataset.train_features, dataset.train_target)
+    odds = model.predict_proba(dataset.test_features)[:, 1]
+
+    assert len(asked) == 1
+    assert out.result.metrics is not None
+    right = pytest.approx(roc_auc_score(dataset.test_target, odds))
+    assert out.result.metrics.values["roc_auc"] == right
+
+
+def test_a_model_with_no_probabilities_does_not_get_those_of_another_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On an easy table every model of the session gives the same answers."""
+
+    def side(rows: int) -> pd.DataFrame:
+        labels = np.arange(rows) % 2
+        x = np.where(labels, 5.0, -5.0) + np.arange(rows) / rows
+        return pd.DataFrame({"x": x, "y": labels})
+
+    ridge = "from sklearn.linear_model import RidgeClassifier\nridge = RidgeClassifier()"
+    cells = [
+        f"{_FIT_ONE}\n{_write('model.predict(X_holdout)')}",
+        f"{ridge}.fit(X_train, y_train)\n{_write('ridge.predict(X_holdout)')}",
+    ]
+    dataset, has = dataset_from_frames(side(80), side(36), "y"), []
+    for n in (1, 2):
+        (tmp_path / str(n)).mkdir()
+        responses = [*map(_run, cells[:n]), _finish(), _finish()]
+        out, _ = _scripted_session(tmp_path / str(n), monkeypatch, responses, dataset=dataset)
+        assert out.result.metrics is not None
+        assert out.result.metrics.primary_value == 1.0
+        has.append("roc_auc" in out.result.metrics.values)
+    assert has == [True, False]
+
+
+@pytest.mark.parametrize(("better", "has"), [("True", True), ("False", False)])
+def test_a_model_whose_write_stood_under_an_if_that_was_not_met_is_not_asked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, better: str, has: bool
+) -> None:
+    """The model that was handed in stands for another one by then."""
+    write = _write("model.predict(X_holdout)")
+    again = f"model = LogisticRegression(class_weight='balanced').fit(X_train, y_train)\nif {better}:"
+    responses = [_run(f"{_FIT_ONE}\n{write}"), _run(f"{again}\n    {write}"), _finish(), _finish()]
+    out, _ = _scripted_session(tmp_path, monkeypatch, responses, dataset=_noisy([0, 1]))
+    assert out.result.metrics is not None
+    assert [bool(cell.wrote) for cell in out.cells[1:]] == [True, has]
+    assert ("roc_auc" in out.result.metrics.values) is has
+
+
+def test_a_try_whose_model_nobody_asks_closes_its_kernel_itself(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Otherwise each such try of a run would leave one more Python open."""
+    keep_import_hooks(monkeypatch)
+    frame = pd.DataFrame({"x": np.arange(40.0), "y": np.arange(40.0) * 1.5})
+    dataset = dataset_from_frames(frame[:30], frame[30:], "y")
+    kernel: Any = _Interrupted(tmp_path / "kernel")
+    fake = _FakeLLM([_run(_write("X_holdout['x']")), _finish(), _finish()])
+    out = CodingAgent(fake, kernel, metric="mae").run(dataset=dataset, brief="b", experiment_id="e")
+    assert out.result.succeeded, out.result.error
+    assert kernel.closed == 1
+
+
+def test_the_floor_behind_answers_that_cannot_be_used_has_these_scores(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The coder's own file is a row short, so the harness hands in answers of its own."""
+    short = f"{_FIT_ONE}\n{_write('model.predict(X_holdout[1:])')}"
+    responses = [_run(short), *[_finish()] * 9]
+    out, _ = _scripted_session(tmp_path, monkeypatch, responses, dataset=_noisy([0, 1]))
+    assert out.cells[-1].source == "fallback"
+    assert out.result.metrics is not None
+    assert "roc_auc" in out.result.metrics.values
+
+
+@pytest.mark.parametrize("behind", ["print(pred_final.value_counts())", "raise TimeoutError"])
+def test_a_cell_that_wrote_the_answers_and_did_not_end_well_has_these_scores(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, behind: str
+) -> None:
+    keep_import_hooks(monkeypatch)
+    cell = f"{_FIT_ONE}\n{_write('model.predict(X_holdout)')}\n{behind}"
+    kernel: Any = _Stops(tmp_path / "kernel")
+    out = CodingAgent(_FakeLLM([_run(cell), _finish(), _finish()]), kernel, metric="f1 of 1").run(
+        dataset=_noisy([0, 1]), brief="b", experiment_id="e"
+    )
+    assert out.result.metrics is not None
+    assert "roc_auc" in out.result.metrics.values
+
+
+class _Interrupted(InProcessKernel):
+    """The question for probabilities is stopped by a Ctrl-C, or ``meanwhile`` comes first."""
+
+    def __init__(self, folder: Path, meanwhile: Callable[[], None] | None = None) -> None:
+        super().__init__(folder)
+        self.meanwhile, self.closed = meanwhile, 0
+
+    def run_cell(self, code: str, *, timeout: float) -> CellResult:
+        if codegen.ASKED_PROBABILITIES_CSV in code:
+            if self.meanwhile is None:
+                raise KeyboardInterrupt
+            self.meanwhile()
+        return super().run_cell(code, timeout=timeout)
+
+    def close(self) -> None:
+        self.closed += 1
+
+
+def _tries(kernels: list[Any], memory: Memory, **run: Any) -> RunResult:
+    """A run of a try in each kernel, whose model can be asked for probabilities."""
+    dataset, metric, left = _noisy([0, 1]), "f1 of 1", [*kernels]
+    cell = f"{_FIT_ONE}\n{_write('model.predict(X_holdout)')}"
+
+    class _Any:
+        def decide(self, **kwargs: object) -> SupervisorDecision:
+            return SupervisorDecision(False, "a try", "try it")
+
+    def make_coder() -> CodingAgent:
+        assert all(kernel.closed for kernel in kernels[: len(kernels) - len(left)])
+        client = _FakeLLM([_run(cell), _finish(), _finish(), _finish()])
+        return CodingAgent(client, left.pop(0), metric=metric)
+
+    return run_supervised(
+        target=ModelTarget(dataset, metric=metric),
+        dataset=dataset,
+        supervisor=_Any(),  # type: ignore[arg-type]
+        make_coder=make_coder,
+        terminator=MaxIterations(len(kernels)),
+        memory=memory,
+        data_summary="d",
+        **run,
+    )
+
+
+def _has(one: Experiment | None) -> tuple[float, bool]:
+    """A try's main score, and whether it has one that reads probabilities."""
+    assert one is not None
+    assert one.result is not None
+    assert one.result.metrics is not None
+    return round(one.result.metrics.primary_value, 4), "roc_auc" in one.result.metrics.values
+
+
+def test_a_try_is_on_every_record_before_its_model_is_asked_for_probabilities(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """So a typed stop or a second Ctrl-C, which ends the run at once from what stands there,
+    finds it as the best."""
+    from iterate.core.interactive import RunController
+
+    keep_import_hooks(monkeypatch)
+    memory, ctrl = SqliteMemory(tmp_path / "memory.db"), RunController()
+    at_the_stop: list[tuple[float, bool]] = []
+
+    def stop() -> None:
+        assert ctrl.snapshot is not None
+        found: Any = ctrl.snapshot()
+        at_the_stop.append(_has(found.best))
+        at_the_stop.extend(map(_has, [*found.history, *memory.history("tabular-model")]))
+
+    first, second = (_Interrupted(tmp_path / name, stop) for name in ("one", "two"))
+    second.meanwhile = lambda: None
+    run = _tries([first, second], memory, controller=ctrl)
+
+    assert at_the_stop == [(0.7579, False)] * 3
+    assert _has(run.best) == _has(memory.history("tabular-model")[0]) == (0.7579, True)
+    assert second.closed
+
+
+def test_a_ctrl_c_while_the_model_is_asked_costs_these_scores_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    keep_import_hooks(monkeypatch)
+    memory, kernel = SqliteMemory(tmp_path / "memory.db"), _Interrupted(tmp_path / "kernel")
+    run = _tries([kernel], memory)
+
+    assert run.stopped_because == "interrupted"
+    assert _has(run.best) == (0.7579, False)
+    assert [_has(one) for one in memory.history("tabular-model")] == [(0.7579, False)]
+    assert kernel.closed
+
+
+def test_a_run_stopped_between_a_session_and_that_question_leaves_no_kernel_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class _Stopped:
+        def review(self, experiment: object, **given: object) -> object:
+            raise KeyboardInterrupt
+
+    keep_import_hooks(monkeypatch)
+    kernel = _Interrupted(tmp_path / "kernel", lambda: None)
+    run = _tries([kernel], InMemoryMemory(), critic=_Stopped())
+
+    assert run.stopped_because == "interrupted"
+    assert kernel.closed == 1
+
+
+def test_a_try_that_is_lost_behind_its_session_leaves_no_kernel_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def lost(*given: object, **more: object) -> None:
+        raise RuntimeError("it cannot be written down")
+
+    keep_import_hooks(monkeypatch)
+    monkeypatch.setattr(agent_loop, "credited", lost)
+    kernels = [_Interrupted(tmp_path / f"kernel {n}", lambda: None) for n in (1, 2)]
+    run = _tries(kernels, InMemoryMemory())
+
+    assert run.history == []
+    assert all(kernel.closed for kernel in kernels)
+
+
+def test_a_kernel_that_dies_when_it_is_asked_costs_the_try_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dataset, run_cell = _noisy([0, 1]), InProcessKernel.run_cell
+
+    def run(self: InProcessKernel, code: str, *, timeout: float) -> CellResult:
+        if codegen.ASKED_PROBABILITIES_CSV in code:
+            raise RuntimeError("the kernel did not start")
+        return run_cell(self, code, timeout=timeout)
+
+    monkeypatch.setattr(InProcessKernel, "run_cell", run)
+    cell = _run(f"{_FIT_ONE}\n{_write('model.predict(X_holdout)')}")
+    out, _ = _scripted_session(
+        tmp_path, monkeypatch, [cell, _finish(), _finish()], dataset=dataset
+    )
+    assert out.result.metrics is not None
+    assert out.result.metrics.values == _handed_in(out, dataset, "f1 of 1")
+
+
+def test_a_model_too_slow_to_ask_costs_the_limit_and_no_more(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In a real kernel. Behind the slow call stands a quick one that would give the answers,
+    but the time is up."""
+    assert codegen.PROBABILITY_SECONDS <= 5
+    monkeypatch.setattr(codegen, "PROBABILITY_SECONDS", 0.5)
+    limits: list[float] = []
+
+    class _Asked(LocalKernel):
+        def run_cell(self, code: str, *, timeout: float) -> CellResult:
+            limits.extend([timeout] * (codegen.ASKED_PROBABILITIES_CSV in code))
+            return super().run_cell(code, timeout=timeout)
+
+    slow = (
+        f"{_FIT_ONE}\nimport time\n"
+        "class Slow:\n"
+        "    def predict(self, X): return model.predict(X)\n"
+        "    def predict_proba(self, X): time.sleep(60)"
+    )
+    write = f"model.predict(X_holdout)\n{_write('Slow().predict(X_holdout)')}"
+    dataset = _noisy([0, 1])
+    fake = _FakeLLM([_run(slow), _run(write), _finish(), _finish()])
+    out = CodingAgent(fake, _Asked(), metric="f1 of 1").run(
+        dataset=dataset, brief="b", experiment_id="slow"
+    )
+    (limit,) = limits
+    assert 0 < limit <= 0.5
+    assert out.result.metrics is not None
+    assert out.result.metrics.values == _handed_in(out, dataset, "f1 of 1")
+
+
 @pytest.mark.parametrize(
     ("labels", "wrong"), [(["a", "b", "c"], 1), (["a", "b", "c"], 2), (["a", "b"], 3)]
 )
@@ -2929,28 +4713,6 @@ _RESNET18 = {
     ("family", "metric", "best", "lines", "whole"),
     [
         (
-            "tabular",
-            "rmse",
-            {},
-            [
-                "optimizing 'rmse' (minimize)",
-                "the metric NAME 'rmse' is not importable. \n",
-                "Cell F fits one model and prints validation 'rmse'.\n"
-                "    from sklearn.ensemble import HistGradientBoostingClassifier\n"
-                "    from sklearn.metrics import f1_score\n"
-                "    model = HistGradientBoostingClassifier().fit(Xa, ya)\n"
-                "    print('val', f1_score(yb, model.predict(Xb)))\n",
-            ],
-            "ce3a6d6ae1b5794ced919a0ac6661d0b38b140e3e888b1f6dd1a82361ee741a1",
-        ),
-        (
-            "tabular",
-            "rmse",
-            {"starting_code": "model = 1", "starting_score": 412.25},
-            ["BEST APPROACH SO FAR (scored rmse=412.2500) "],
-            "8550af8f04d9d834003c1b69d043f3f0dcda75527f1e53257702337ca86424cb",
-        ),
-        (
             "vision",
             "accuracy",
             {},
@@ -2979,17 +4741,155 @@ _RESNET18 = {
             "63b07a8042f76803a49f9154f0d1f843b1ec0523e06a79fa9fcac588f2ef0349",
         ),
     ],
-    ids=["a number", "a number later", "pictures", "pictures later", "pictures own network"],
+    ids=["pictures", "pictures later", "pictures own network"],
 )
-def test_number_and_picture_accuracy_runs_read_the_words_they_read_before(
+def test_picture_accuracy_runs_read_the_words_they_read_before(
     tmp_path: Path, family: str, metric: str, best: dict[str, Any], lines: list[str], whole: str
 ) -> None:
     """`whole` is the sha256 of both opening messages as 0.7.1 wrote them. The lines that
     name the score are spelled out, so a change in one of them can be read."""
-    labels = [200.5 + 3.25 * i for i in range(120)] if metric == "rmse" else [0, 1]
-
-    sent = "\n".join(_opening(_labelled(tmp_path, labels), metric, family=family, **best))
+    sent = "\n".join(_opening(_labelled(tmp_path, [0, 1]), metric, family=family, **best))
 
     for line in lines:
         assert sent.count(line) == 1, line
     assert hashlib.sha256(sent.encode()).hexdigest() == whole
+
+
+_NUMBERS = [200.5 + 3.25 * i for i in range(120)]
+# What a table's opening message says now, and what it said in its place.
+_NOW = {
+    "Set random_state=42 on every estimator that has it (not PowerTransformer, "
+    "PolynomialFeatures, VotingClassifier).": "Set random_state=42 on EVERY estimator and search "
+    "you construct, so the rendered notebook re-executes to the same numbers.",
+    "TargetEncoder (needs y)": "TargetEncoder",
+}
+_NOW_ON_A_NUMBER = {
+    "y_train, test_size=0.2, random_state=0)": "y_train, test_size=0.2, stratify=y_train, "
+    "random_state=0)",
+    "Cell F fits one model and prints validation 'rmse', where lower is better.\n"
+    "    from sklearn.ensemble import HistGradientBoostingRegressor\n"
+    "    from sklearn.metrics import root_mean_squared_error\n"
+    "    model = HistGradientBoostingRegressor().fit(Xa, ya)\n"
+    "    print('val', root_mean_squared_error(yb, model.predict(Xb)))\n": "Cell F fits one model "
+    "and prints validation 'rmse'.\n"
+    "    from sklearn.ensemble import HistGradientBoostingClassifier\n"
+    "    from sklearn.metrics import f1_score\n"
+    "    model = HistGradientBoostingClassifier().fit(Xa, ya)\n"
+    "    print('val', f1_score(yb, model.predict(Xb)))\n",
+}
+
+
+@pytest.mark.parametrize(
+    ("labels", "metric", "best", "whole"),
+    [
+        (
+            [0, 1],
+            "f1 of 1",
+            {},
+            "d2d362c55490f16a932362a05dbe69c61ecbb8ae6184b92b37fe428d514115ef",
+        ),
+        (
+            ["ironic", "not ironic"],
+            "f1 of not ironic",
+            {"starting_code": "model = 1", "starting_score": 0.5676},
+            "a41c0b30dc5d444ae715c1f97cd7a42b591cd5abdab5461530b5dffa81467488",
+        ),
+        (
+            [0, 1],
+            "roc_auc",
+            {},
+            "6965fcc1f8dd3e660b1f98581c227c7a86b0464f1b9bb553c261e846b74d4ec8",
+        ),
+        (
+            ["hate", "neither", "offensive"],
+            "f1_macro",
+            {},
+            "c9e35fd7c72d84f569190cf7a8f17a74a08284bf9e93cd07e4e12d94df087971",
+        ),
+        (
+            ["hate", "neither", "offensive"],
+            "average_precision of hate",
+            {},
+            "84474cbd1ba7f19e29602b50d1f75f2ca51284328c7dc450ca721d95790aeff8",
+        ),
+        (
+            _NUMBERS,
+            "rmse",
+            {},
+            "ce3a6d6ae1b5794ced919a0ac6661d0b38b140e3e888b1f6dd1a82361ee741a1",
+        ),
+        (
+            _NUMBERS,
+            "rmse",
+            {"starting_code": "model = 1", "starting_score": 412.25},
+            "8550af8f04d9d834003c1b69d043f3f0dcda75527f1e53257702337ca86424cb",
+        ),
+    ],
+    ids=["0/1", "text, later", "roc_auc", "3 labels", "one of 3", "a number", "a number, later"],
+)
+def test_a_table_run_reads_the_words_it_read_before_but_for_the_ones_put_right(
+    tmp_path: Path, labels: list[Any], metric: str, best: dict[str, Any], whole: str
+) -> None:
+    """`whole` is the sha256 of both opening messages with the words of before in them. On
+    labels only two phrases of the rules moved, and the example not by a letter."""
+    sent = "\n".join(_opening(_labelled(tmp_path, labels), metric, **best))
+
+    for now, before in (_NOW | (_NOW_ON_A_NUMBER if metric == "rmse" else {})).items():
+        assert sent.count(now) == 1, now
+        sent = sent.replace(now, before)
+    assert hashlib.sha256(sent.encode()).hexdigest() == whole
+
+
+@pytest.mark.parametrize(
+    ("metric", "side"),
+    [("rmse", "lower"), ("mae", "lower"), ("r2", "higher"), ("spearman", "higher")],
+)
+def test_the_worked_example_on_a_number_runs_and_prints_the_runs_own_score(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    metric: str,
+    side: str,
+) -> None:
+    from iterate.core.scoring import score
+
+    path = tmp_path / "prices.csv"
+    pd.DataFrame(
+        {"num": range(120), "cat": ["a", "b", "c"] * 40, "price": _NUMBERS}
+    ).to_csv(path, index=False)
+    dataset = load_csv(path, target="price")
+    system = _opening(dataset, metric)[0]
+    capsys.readouterr()
+
+    assert f"prints validation '{metric}', where {side} is better.\n" in system
+    example = system.split("THE READ-DECIDE RHYTHM")[1].split("None bundled impute")[0]
+    cells = [line for line in example.splitlines() if line.startswith("    ")]
+    session: dict[str, Any] = {
+        "pd": pd,
+        "X_train": dataset.train_features,
+        "y_train": dataset.train_target,
+        "X_holdout": dataset.test_features,
+    }
+    monkeypatch.chdir(tmp_path)
+    exec(textwrap.dedent("\n".join(cells)), session)
+
+    said = session["model"].predict(session["Xb"])
+    harness = score("regression", session["yb"], said, include=(metric,))[metric]
+    assert capsys.readouterr().out.splitlines()[-1] == f"val {harness}"
+    assert len((tmp_path / codegen.PREDICTIONS_CSV).read_text().split()) == dataset.n_test
+
+
+def test_the_rules_name_what_takes_no_random_state_and_what_needs_y(tmp_path: Path) -> None:
+    from sklearn import ensemble, preprocessing
+
+    system = _opening(_labelled(tmp_path, [0, 1]), "f1 of 1")[0]
+
+    named = "PowerTransformer, PolynomialFeatures, VotingClassifier"
+    assert f"Set random_state=42 on every estimator that has it (not {named})." in system
+    for name in named.split(", "):
+        estimator = getattr(preprocessing, name, None) or getattr(ensemble, name)
+        with pytest.raises(TypeError, match="random_state"):
+            estimator(random_state=42)
+    assert "OrdinalEncoder, TargetEncoder (needs y), StandardScaler" in system
+    with pytest.raises(TypeError, match="'y'"):
+        preprocessing.TargetEncoder().fit_transform(pd.DataFrame({"cat": ["a", "b"] * 20}))

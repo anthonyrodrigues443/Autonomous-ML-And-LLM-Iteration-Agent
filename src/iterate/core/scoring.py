@@ -552,8 +552,9 @@ def own_call(metric: str, labels: Sequence[Any]) -> tuple[str, str]:
         elif two and "brier" in name:
             more = f", pos_label={np.unique(np.asarray(labels)).tolist()[-1]!r}"
         return func, f"{func}(yb, model.predict_proba(Xb){'[:, 1]' if two else ''}{more})"
-    # A number's cell keeps this line until a quality run has measured another one.
-    return "f1_score", "f1_score(yb, model.predict(Xb))"
+    # scipy's give the number and its p-value.
+    first = "[0]" if metric_module(name) == "scipy.stats" else ""
+    return func, f"{func}(yb, model.predict(Xb)){first}"
 
 
 def metric_guidance(metric: str) -> str:
@@ -567,7 +568,7 @@ def metric_guidance(metric: str) -> str:
     """
     func = sklearn_function(metric)
     importable = (
-        f"To compute it yourself use `from sklearn.metrics import {func}` — the "
+        f"To compute it yourself use `from {metric_module(metric)} import {func}` — the "
         f"metric NAME '{metric}' is not importable. "
         if func
         else ""

@@ -175,6 +175,63 @@ def test_the_harness_observations_do_not_reach_the_summarizer_prompt() -> None:
     assert "What the harness observed" not in (llm.calls[0][-1].content or "")
 
 
+def _heard(cells: list[dict[str, Any]], *, score: float | None = 0.61) -> str:
+    """What the Summarizer is sent about a session of these cells."""
+    exp = _experiment(score=score)
+    exp.candidate.changes["cells"] = cells
+    llm = _FakeLLM([_digest_call(takeaway="t")])
+    Summarizer(llm, metric="f1").summarize(exp)
+    return llm.calls[0][-1].content or ""
+
+
+def test_an_error_that_ends_in_a_column_name_is_told_with_its_type() -> None:
+    error = (
+        "ValueError                                Traceback (most recent call last)\n"
+        "ValueError: The feature names should match those that were passed during fit.\n"
+        "Feature names seen at fit time, yet now missing:\n"
+        "- Value\n"
+    )
+    cell = {"code": "model.predict(X_ho)", "stdout": "", "error": error, "source": "agent"}
+
+    assert (
+        "model.predict(X_ho)\n"
+        "# ERROR: ValueError: The feature names should match those that were passed during fit. "
+        "Feature names seen at fit time, yet now missing: - Value\n---"
+    ) in _heard([cell])
+
+
+@pytest.mark.parametrize(
+    ("marks", "told"),
+    [
+        ({"timed_out": True}, "# STOPPED: this cell ran past the time limit for one cell"),
+        (
+            {"timed_out": True, "ended": True},
+            "# STOPPED: Python itself ended before this cell was done",
+        ),
+        ({"timed_out": True, "error": "KeyboardInterrupt"},
+         "# STOPPED: this cell ran past the time limit for one cell"),
+    ],
+    ids=["stopped", "Python ended", "stopped by an interrupt"],
+)
+def test_a_cell_that_never_finished_is_told_as_one(marks: dict[str, Any], told: str) -> None:
+    cell = {"code": "search.fit(X, y)", "stdout": "", "error": None, "source": "agent", **marks}
+
+    assert f"search.fit(X, y)\n{told}\n---" in _heard([cell])
+
+
+def test_the_summarizer_is_told_when_the_harness_handed_the_score_in() -> None:
+    lost = {"code": "boom()", "stdout": "", "error": "NameError: boom", "source": "agent"}
+    floor = {"code": "x", "stdout": "banked", "error": None, "source": "fallback"}
+
+    assert (
+        "Final score (f1): 0.6100 (the harness's fallback, not this session's own)\nComponents"
+    ) in _heard([lost, floor])
+    assert "Final score (f1): 0.6100\nComponents" in _heard([lost])
+    assert "Final score (f1): FAILED (no valid predictions)\nComponents" in _heard(
+        [lost, floor], score=None
+    )
+
+
 def test_an_insight_field_the_model_left_empty_stays_empty() -> None:
     """The digest is what the model wrote. An error the model omitted is lost, and
     that is the accepted cost: seeding it back measured worse than losing it."""

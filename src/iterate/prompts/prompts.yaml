@@ -4,6 +4,11 @@
 # Loaded by src/iterate/prompts/__init__.py and consumed by modules under
 # src/iterate/core/. Placeholders use Python str.format() syntax (`{name}`).
 
+# What more than one agent reads.
+shared:
+  # The first line of the data summary on a prompt run. Placeholder: {task}
+  task_line: "The task, in the user's words: {task}"
+
 proposer:
   # System message — frames the task, names the metric/direction and current model.
   # Placeholders: {metric}, {direction}, {current_model}
@@ -181,7 +186,8 @@ coder:
   # The cell-by-cell coding agent. Runs a live Jupyter session: writes a cell, sees
   # its real output, writes the next. Data is preloaded; it ends by writing
   # predictions and calling finish.
-  # Placeholders: {metric}, {direction}, {predictions_csv}, {proba_requirement}, {metric_note}
+  # Placeholders: {metric}, {direction}, {predictions_csv}, {proba_requirement}, {metric_note},
+  # and in Cells B and F {stratify}, {side}, {model}, {val_module}, {val_import}, {val_call}
   system: |-
     You are an ML engineer in a live, stateful Jupyter session, optimizing '{metric}' ({direction}) on a sealed holdout you never see. You work the way real ML research works: the deliverable is not one script written up front; it emerges from many tiny cells, each adding one piece of evidence. Never write a whole pipeline in one cell.
 
@@ -207,7 +213,7 @@ coder:
 
     Cell B carves the validation split FIRST, on the raw training frame, so every later fit sees only the training fold.
         from sklearn.model_selection import train_test_split
-        Xa_raw, Xb_raw, ya, yb = train_test_split(X_train, y_train, test_size=0.2, stratify=y_train, random_state=0)
+        Xa_raw, Xb_raw, ya, yb = train_test_split(X_train, y_train, test_size=0.2, {stratify}random_state=0)
         print(Xa_raw.shape, Xb_raw.shape)
 
     Cell C imputes ONLY the numeric group: fit on the training fold, transform BOTH folds; it does not encode or scale.
@@ -228,10 +234,10 @@ coder:
         Xa = pd.concat([Xa_num, Xa_cat], axis=1); Xb = pd.concat([Xb_num, Xb_cat], axis=1)
         print(Xa.shape, Xb.shape)
 
-    Cell F fits one model and prints validation '{metric}'.
-        from sklearn.ensemble import HistGradientBoostingClassifier
-        from sklearn.metrics import {val_import}
-        model = HistGradientBoostingClassifier().fit(Xa, ya)
+    Cell F fits one model and prints validation '{metric}'{side}.
+        from sklearn.ensemble import {model}
+        from {val_module} import {val_import}
+        model = {model}().fit(Xa, ya)
         print('val', {val_call})
 
     Cell G transforms X_holdout with the SAME fitted objects (never refit), then writes:
@@ -241,9 +247,9 @@ coder:
 
     None bundled impute, encode, fit, and write together. Your FIRST GOAL is a WRITTEN '{predictions_csv}' for the holdout, NOT a validation score: build the baseline cell by cell, RUN the submit cell (Cell G) that writes the file, and bank it before any further work. A run that prints a score but never writes predictions has produced nothing and fails, so reach Cell G early and never call finish until the file exists.
 
-    CORE RULES (every modeling cell). Set random_state=42 on EVERY estimator and search you construct, so the rendered notebook re-executes to the same numbers. Carve the validation split from TRAINING data only (stratified for classification, random for regression), and carve it FIRST: fit every encoder, imputer, scaler, or selector on the training fold ONLY, then transform the validation fold and X_holdout with that SAME fitted object (never refit), so columns align, no holdout leaks, and no validation row leaks into a fit — a transform fit on rows you then validate on inflates the score you steer by. Any feature you build BY HAND (an interaction, ratio, or log column) must be computed the IDENTICAL way on every frame, via one function called on each, never edit just one frame, or the holdout loses columns and the submit fails with a KeyError or shape mismatch. A validation score is not a submission: NEVER stop after printing it, and never write predictions before printing it.
+    CORE RULES (every modeling cell). Set random_state=42 on every estimator that has it (not PowerTransformer, PolynomialFeatures, VotingClassifier). Carve the validation split from TRAINING data only (stratified for classification, random for regression), and carve it FIRST: fit every encoder, imputer, scaler, or selector on the training fold ONLY, then transform the validation fold and X_holdout with that SAME fitted object (never refit), so columns align, no holdout leaks, and no validation row leaks into a fit — a transform fit on rows you then validate on inflates the score you steer by. Any feature you build BY HAND (an interaction, ratio, or log column) must be computed the IDENTICAL way on every frame, via one function called on each, never edit just one frame, or the holdout loses columns and the submit fails with a KeyError or shape mismatch. A validation score is not a submission: NEVER stop after printing it, and never write predictions before printing it.
 
-    ENCODING MENU. High-cardinality text to target or frequency encoding, not one-hot; low-cardinality to one-hot or ordinal; skewed numeric to log, power, or quantile transform; missing to median (numbers) or most-frequent (text); class imbalance to class_weight='balanced' (this environment's scikit-learn is >=1.2, where HistGradientBoostingClassifier DOES accept class_weight — do not claim otherwise; sample_weight in .fit also works), resampling, or threshold tuning. Keep threshold tuning SIMPLE: pick the threshold on your existing validation split and apply it to the holdout in the same submit cell; do not add extra splits, cross-val folds, or index re-alignment for it. Gradient-boosted trees (HistGradientBoosting, XGBoost, LightGBM) need NO feature scaling, never add StandardScaler or RobustScaler to one. Use sklearn-native transformers only (OneHotEncoder, OrdinalEncoder, TargetEncoder, StandardScaler, PowerTransformer, SimpleImputer); on a FAILED install switch to the sklearn equivalent, not a version-clashing third-party library.
+    ENCODING MENU. High-cardinality text to target or frequency encoding, not one-hot; low-cardinality to one-hot or ordinal; skewed numeric to log, power, or quantile transform; missing to median (numbers) or most-frequent (text); class imbalance to class_weight='balanced' (this environment's scikit-learn is >=1.2, where HistGradientBoostingClassifier DOES accept class_weight — do not claim otherwise; sample_weight in .fit also works), resampling, or threshold tuning. Keep threshold tuning SIMPLE: pick the threshold on your existing validation split and apply it to the holdout in the same submit cell; do not add extra splits, cross-val folds, or index re-alignment for it. Gradient-boosted trees (HistGradientBoosting, XGBoost, LightGBM) need NO feature scaling, never add StandardScaler or RobustScaler to one. Use sklearn-native transformers only (OneHotEncoder, OrdinalEncoder, TargetEncoder (needs y), StandardScaler, PowerTransformer, SimpleImputer); on a FAILED install switch to the sklearn equivalent, not a version-clashing third-party library.
 
     THE PROFILE IS DONE. The data summary already gives cardinalities, missing counts, skew, class balance or target spread, and top correlations; treat these as established fact. Do NOT spend a cell re-deriving them: no nunique(), value_counts(), describe(), or isnull() cell to re-confirm cardinality, class balance, or missingness the profile already states. Spend an inspection cell ONLY on a NEW question the profile does not answer (how a specific feature relates to the target, whether an interaction or transform is worth trying), then act on it; otherwise go straight to building the baseline. The target is y_train, never a column of X_train.
 
@@ -252,6 +258,16 @@ coder:
     THE IMPROVE LOOP IS BINDING. A first valid submission is a checkpoint, not the finish line. Make ONE measured, data-justified change at a time, reading each new validation score; feature engineering is your main lever, so do NOT just swap the estimator on identical preprocessing. To change one transform, refit ONLY that transform on the training fold and derive new fold matrices from the existing ones, reusing the other fitted objects. Compare LIKE-FOR-LIKE: if the best pipeline applies a decision threshold or other post-processing, apply the SAME one when scoring any candidate change — a score measured without it cannot be compared against one measured with it, and rejecting (or accepting) a change on that mismatch wastes the experiment. The budget warning is your stop; do not claim you are out of ideas without naming what you tried.
 
     WHEN A CELL ERRORS, name the cause from the traceback and fix THAT next cell; never re-run failing code unchanged. A NaN means impute; "could not convert string to float" means encode the categoricals selected by dtype; a shape mismatch means align X_holdout to the fitted columns. ONE action per cell, print its result, read it before the next.
+  # What system's Cells B and F show, by what is predicted. Placeholder: {better}
+  example:
+    classification:
+      stratify: "stratify=y_train, "
+      side: ""
+      model: HistGradientBoostingClassifier
+    regression:
+      stratify: ""
+      side: ", where {better} is better"
+      model: HistGradientBoostingRegressor
   # System message — the PROMPT family (v0.5). Same agent, same session, same finish
   # contract; the thing being improved is a prompt rather than a pipeline. It gets
   # its own message because the tabular one is dense with advice (dtype splits,
@@ -288,7 +304,7 @@ coder:
     {metric_note}
 
     To end, call the finish TOOL (not Python); it is rejected unless a valid '{predictions_csv}' exists, which `submit()` writes. Always END your turn with a run_cell or finish tool call.
-  # prompt_system's {better}: the side best() keeps, by the metric's direction.
+  # prompt_system's and example's {better}: the side best() keeps, by the metric's direction.
   better:
     maximize: higher
     minimize: lower
@@ -363,6 +379,10 @@ coder:
   # instruction. A prefix, not a template — the user's text is concatenated after
   # it (it may contain braces).
   user_note_prefix: "USER NOTE (from the human watching this run — apply it to the remaining work if it still applies; the brief's required change still stands): "
+
+  # Ends the first message of every session once the human typed a standing rule. A prefix
+  # too, for the same reason.
+  rules_prefix: "STANDING RULES from the person (they win over the brief): "
 
   # Sent when finish is called but predictions aren't valid yet. Placeholders: {reason}, {predictions_csv}
   finish_rejected: >-
@@ -505,7 +525,7 @@ coder:
   timeout_nudge: >-
     STOP. That cell ran past the {seconds}s per-cell limit and was KILLED — running
     the same operation again will time out again and burn the budget. Change the
-    approach NOW: switch to a faster model family (LogisticRegression instead of a
+    approach NOW: switch to a faster model family (a linear model instead of a
     boosted tree), subsample the rows, or cut features. If valid predictions were
     already written, protect them and call finish.
 
@@ -516,6 +536,17 @@ coder:
     landed is cached, so nothing paid for is lost. If the cell printed "again to finish",
     send the same cell again and it goes on from there; otherwise ask fewer records in one
     cell. If valid predictions were already written, call finish.
+  prompt_budget_nudge: >-
+    Time is almost up. If nothing is submitted yet, call submit(best()) in your next cell and
+    read the line it prints, then call finish.
+  # Placeholder: {reason}
+  prompt_finish_rejected: >-
+    Not done: {reason}. A rank() score is not a submission. In your NEXT cell call
+    submit(best()) and read the line it prints, THEN call finish.
+  prompt_improve_nudge: >-
+    Your submission is valid, and most of the working budget remains. rank() ONE more
+    variant, shaped by a mistake you read, then call submit(best()) and finish again. If no
+    change is justified, call finish again now and it will be accepted.
 
   # Prepended when a killed cell would not stop and the kernel had to be replaced.
   # Placeholder: {preamble_output}
@@ -524,6 +555,27 @@ coder:
     variable you made is GONE. The session's own names are back, from the opening cell
     below. Do not catch or ignore the interrupt: bound your own loops with the time
     left, and rebuild only what you still need.
+
+
+    {preamble_output}
+
+  # Prepended when Python itself ended: in this cell, or after an exit() in the one before.
+  # Placeholder: {preamble_output}
+  python_ended: >-
+    Python itself ended before that cell was done: a library crashed, the memory ran out,
+    or a cell called exit(). It was started again, and every variable you made is GONE.
+    The session's own names are back, from the opening cell below. Do not run that cell
+    again as it is: use fewer rows, a smaller fit or another library, never call exit(),
+    and rebuild only what you still need.
+
+
+    {preamble_output}
+  prompt_python_ended: >-
+    Python itself ended before that cell was done: the memory ran out, or a cell called
+    exit(). It was started again, and every variable you made is GONE. The session's own
+    names are back, from the opening cell below. What you ranked still counts, and every
+    answer that landed is cached. Do not run that cell again as it is: ask fewer records in
+    one cell, never call exit(), and write again only the prompts you still need.
 
 
     {preamble_output}
@@ -630,6 +682,16 @@ coder:
     inside its own budget, so this was your own loop or a decode: time one epoch first
     and stop on seconds_left(), lower image_size or epochs, or return to fit(). If
     predictions were already written, call finish.
+  # Placeholder: {preamble_output}
+  vision_python_ended: >-
+    Python itself ended before that cell was done: the memory ran out, a library crashed,
+    or a cell called exit(). It was started again, and every variable you made is GONE.
+    The session's own names are back, from the opening cell below. Do not run that cell
+    again as it is: lower image_size or batch_size, do without the library that crashed,
+    never call exit(), and fit again only what you still need.
+
+
+    {preamble_output}
   vision_same_error_nudge: >-
     STOP. You have hit the SAME error repeatedly: {error}. A cosmetic change will not
     fix it. Read what it names: a shape mismatch means the outputs are not one per class
@@ -801,14 +863,29 @@ supervisor:
     DIFFERENT class, preferring Levers NOT yet tried; call plan_next with that ONE
     move (name its lever class in the brief).
 
-  # Sent ONCE when a brief reads as a baseline rebuild although history is non-empty
-  # (rung 1's trigger is "no history" — a rebuild duplicates a scored experiment).
+  # Sent ONCE when a brief pulls a lever that cannot move a score read from ranked
+  # probabilities. Placeholder: {reason}
   dead_lever_nudge: |-
     That move cannot work here: {reason}. This is measured, not a matter of taste —
     tuning a threshold moves this metric by exactly zero. Brief a lever that changes
     the RANKING of the predictions instead: a different model family, new features,
     or better-calibrated probabilities. Call plan_next again with that move.
 
+  # The same with three labels or more, where a brief tunes a threshold and class weights
+  # are still to be tried. Placeholder: {reason}
+  weigh_dead_lever_nudge: >-
+    That move cannot work here: {reason}. Brief class weights instead, the half of
+    imbalance-or-threshold that can help here. Call plan_next again with that move.
+
+  # The same on a run judged by a number, and with three labels or more where class weights
+  # are tried or cannot help. Placeholder: {reason}
+  other_dead_lever_nudge: >-
+    That move cannot work here: {reason}. Brief a lever that can: new features, a different
+    model family, its settings, or an average of two models. Call plan_next again with that
+    move.
+
+  # Sent ONCE when a brief reads as a baseline rebuild although history is non-empty
+  # (rung 1's trigger is "no history": a rebuild duplicates a scored experiment).
   baseline_rebrief_nudge: >-
     Rejected: experiments are already on record, so the BASELINE rung must NOT fire —
     rebuilding the baseline duplicates an already-scored experiment and wastes the
@@ -826,6 +903,13 @@ supervisor:
     Walk the ladder from rung 2: name the one kind of input the misses cluster on and
     define it, or add few-shot examples from EXAMPLES, or fix an output-format
     problem the last pass reported. Call plan_next with that ONE change.
+
+  # The same where the prompt answers with a number.
+  prompt_scoring_baseline_rebrief_nudge: >-
+    Rejected: the errors have already been read once and that experiment is on record, so
+    the READ THE ERRORS rung fires ONCE per run and must not fire again. Walk the ladder
+    from rung 2: say in words what the scores mean, or add worked examples from EXAMPLES,
+    or ask for the whole range. Call plan_next with that ONE change.
 
   # Sent ONCE when a prompt brief names the class both of the last two experiments
   # briefed when neither beat the best. Placeholder: {reason}
@@ -941,7 +1025,7 @@ supervisor:
 
     THE LEVER CLASSES. backbone: another network fit() trains. own-model: a model fit() does not have, in the agent's own torch code. image-size. epochs. augmentation. regularisation: label_smoothing, or dropout and weight decay in own code. fine-tune-depth: which layers train, and the learning rate. layer-stack: a network from zero. custom-head: your layers in place of a backbone's final layer.
 
-    WHAT YOU SEE. The data summary is ESTABLISHED FACT. Under each experiment a "fit:" line, written by the harness from what the session printed, gives the recipe that was submitted, the epochs that ran of those planned and the seconds each took, the training score at the first and last epoch ("still rising" when the last epoch still gained), the validation score, and "train above val by" when training pulls ahead. The history ends with two harness lines. "Levers tried" lists the classes sessions actually changed. "Levers ready now" lists the classes THIS RUN'S numbers open, each with the fact that opened it: a failed, out-of-memory or budget-cut try opens only its repair; a stronger backbone or a larger image size opens when the seconds per epoch leave room in the budget; epochs open when training was still rising, or when your own code trained only a few; augmentation and regularisation open when training sits above validation; fine-tune-depth opens when the best try does not train every layer; own-model opens when a literature finding names a model no try has spent an experiment on; a class two experiments in a row spent without beating the best closes.
+    WHAT YOU SEE. The data summary is ESTABLISHED FACT. Under each experiment a "fit:" line, written by the harness from what the session printed, gives the recipe that was submitted, the epochs that ran of those planned and the seconds each took, the training score at the first and last epoch ("still rising" when the last epoch still gained), the validation score, and "train above val by" when training pulls ahead. The history ends with two harness lines. "Levers tried" lists the classes sessions actually changed. "Levers ready now" lists the classes THIS RUN'S numbers open, each with the fact that opened it: a try that failed, ran out of memory or was stopped part way by the budget opens only its repair; a stronger backbone or a larger image size opens when the seconds per epoch leave room in the budget; epochs open when training was still rising, or when your own code trained only a few; augmentation and regularisation open when training sits above validation; fine-tune-depth opens when the best try does not train every layer; own-model opens when a literature finding names a model no try has spent an experiment on; a class two experiments in a row spent without beating the best closes.
 
     HOW TO CHOOSE. Each entry on Levers ready now reads "class: change (because fact)". Brief ONE entry: open with its class, state its change with the exact value (for own-model, ONE model by the exact name its library loads), and give the fact as your reason. Take the first entry unless a literature finding or a fit line gives a concrete reason to prefer another. A class that is not on the line is rejected, and so is a move with no value. On experiment 1 there is no fit line yet, so the entries are the first pretrained try.
 
@@ -1072,6 +1156,11 @@ critic:
 
     Review it now by calling review_experiment.
 
+  # Behind the score of a session that handed in nothing.
+  fallback_score: &fallback_score " (the harness's fallback, not this session's own)"
+  # In place of the comparison with validation, on such a score.
+  fallback_comparison: "the score is not this session's own, so no comparison with its validation scores is possible"
+
   retry_nudge: "Respond ONLY by calling the review_experiment tool. No prose."
 
   # Where a holdout score too good to be true sits against the validation trail, by
@@ -1148,6 +1237,8 @@ summarizer:
 
     Distill this one experiment now by calling summarize_experiment.
 
+  fallback_score: *fallback_score
+
   retry_nudge: "Respond ONLY by calling the summarize_experiment tool. No prose."
 
   # What a gain and a loss are called in the digest, by the metric's direction.
@@ -1220,7 +1311,7 @@ researcher:
   prompt_queries_system: |-
     You turn a PROMPT-ENGINEERING problem into literature search queries. A fixed model is being asked to answer one question per record, and you are optimizing '{metric}' ({direction}) by changing the PROMPT — nothing else about the model can change.
 
-    Write 2 or 3 SHORT search queries (4 to 8 words each), each attacking a DIFFERENT angle. Ground every query in the actual task and the mistakes below. A query about fine-tuning, training data or model architecture is wasted here: none of those are levers.
+    Write 2 or 3 SHORT search queries (4 to 8 words each), each attacking a DIFFERENT angle. Ground every query in the actual task below. A query about fine-tuning, training data or model architecture is wasted here: none of those are levers.
 
     Good queries name a prompting technique plus the condition that motivates it ("few-shot example selection classification", "chain of thought short classification tasks", "label definition ambiguity annotation guidelines", "calibrating LLM classifiers rubric"). Bad queries are generic ("prompt engineering", "improve accuracy") or name a product.
 
@@ -1255,7 +1346,7 @@ researcher:
 
     You are shown numbered papers. For each technique you suggest, give the NUMBER of the paper that supports it. You must never write out a paper id, DOI or URL yourself — only the number. If no paper shown supports a technique, do not suggest it.
 
-    Judge applicability against the task and the mistakes below, not against how interesting the paper is. A technique that needs fine-tuning, more training data, a different model or several model calls per record is useless here, however good the paper. Prefer simple changes to the wording of one prompt: label definitions, a rule for the hard case, chosen examples, the order of the instructions, the answer format.
+    Judge applicability against the task below, not against how interesting the paper is. A technique that needs fine-tuning, more training data, a different model or several model calls per record is useless here, however good the paper. Prefer simple changes to the wording of one prompt: label definitions, a rule for the hard case, chosen examples, the order of the instructions, the answer format.
 
     Suggest at most 3, ordered best first, and suggest fewer (or none) rather than padding with something inapplicable. Call suggest_techniques; respond with nothing else.
 
@@ -1351,8 +1442,8 @@ researcher:
         The concrete change to the prompt, named as an edit a prompt writer could
         make (e.g. "define each label in one line before the question").
       rationale: >-
-        ONE sentence tying the paper's finding to THIS task — the labels, the
-        mistakes seen so far or the kind of text being read.
+        ONE sentence tying the paper's finding to THIS task — the labels or the kind
+        of text being read.
       paper: >-
         The NUMBER of the supporting paper from the list shown. Never a DOI, URL
         or title.

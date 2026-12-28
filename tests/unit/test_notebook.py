@@ -493,6 +493,22 @@ def test_save_best_model_code_winner_creates_run_dir(tmp_path: Path) -> None:
     assert saved["score"] == 0.82
 
 
+def test_best_json_says_where_the_harness_answered_in_the_place_of_the_winner(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    from iterate.cli import _save_best_model
+
+    winner = _experiment(code=_FN, score=0.82)
+    title = winner.candidate.description
+    floor = f"{title}, answered by the harness's own fallback"
+    for source, said in (("agent", title), ("fallback", floor)):
+        winner.candidate.changes["cells"] = [{"code": _FN, "source": source}]
+        _save_best_model(None, _run_result([winner]), "f1", tmp_path / "best_model.joblib")  # type: ignore[arg-type]
+        assert json.loads((tmp_path / "best.json").read_text())["description"] == said
+
+
 def test_the_last_lines_name_a_file_that_is_there(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

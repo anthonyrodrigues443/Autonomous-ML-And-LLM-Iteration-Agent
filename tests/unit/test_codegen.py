@@ -16,7 +16,7 @@ import pytest
 from sklearn.metrics import accuracy_score, f1_score, root_mean_squared_error
 
 from iterate.adapters.compute.runner import LocalCodeRunner
-from iterate.adapters.data.tabular import load_csv, load_split
+from iterate.adapters.data.tabular import dataset_from_frames, load_csv, load_split
 from iterate.core import codegen
 from iterate.core.prompt_runtime import (
     NO_REPLY,
@@ -508,6 +508,376 @@ def test_fallback_floor_writes_probabilities_only_when_asked() -> None:
     assert codegen.PROBABILITIES_CSV in with_proba
     # Probability metrics are classification-only, so a regression floor never needs it.
     assert codegen.PROBABILITIES_CSV not in codegen.fallback_baseline("regression", with_proba=True)
+
+
+def _asked(*cells: str) -> tuple[list[str], list[str]]:
+    """The calls a finished session is asked by, in their order: those that led to the write,
+    and the rest."""
+    head, tail = "_asked = __import__('pandas').DataFrame((_asked_of := ", ", dtype=float)"
+    each: tuple[list[str], list[str]] = ([], [])
+    for ask, on_the_way in codegen.asks_for_probabilities(cells):
+        call = ask.splitlines()[0].removeprefix(head).removesuffix(tail).replace(")", "", 1)
+        each[not on_the_way].append(call)
+    return each
+
+
+def test_the_call_that_made_the_answers_last_is_asked_first() -> None:
+    cells = [
+        "model = Model().fit(Xa, ya)\nprint(f1(yb, model.predict(Xb)))",
+        "held = other.predict_proba(Xh)[:, 1]",
+        "this is no Python",
+        "%matplotlib inline\nsaid = model.predict(pd.concat([a, b], axis=1)) + m.predict(X=Xh)\n"
+        "said.to_csv('predictions.csv')\nprint(f1(yc, model.predict(Xc)))",
+        "print(later.predict(Xh))",
+    ]
+    calls = {
+        "(_asked_of := m).predict_proba(X=Xh)": True,
+        "(_asked_of := model).predict_proba(pd.concat([a, b], axis=1))": True,
+        "(_asked_of := other).predict_proba(Xh)": False,
+        "(_asked_of := model).predict_proba(Xb)": False,
+    }
+    asking = [
+        f"_asked = __import__('pandas').DataFrame({call}, dtype=float)\n"
+        "if (_asked.idxmax(axis=1).nunique() > _asked.shape[1] - 2\n"
+        "        or list(_asked_of.classes_) == sorted(_pristine_inputs['y_train'].unique())):\n"
+        "    _asked.div(_asked.sum(axis=1), axis=0)"
+        ".to_csv('.iterate-probabilities.csv', index=False, header=False)"
+        for call in calls
+    ]
+    assert codegen.asks_for_probabilities(cells) == list(zip(asking, calls.values(), strict=True))
+    assert codegen.asks_for_probabilities(cells[:2]) == []
+
+
+_PUTS_DOWN = "pd.Series({}).to_csv('predictions.csv', index=False, header=False)"
+
+
+@pytest.mark.parametrize(
+    ("cells", "led", "rest"),
+    [
+        (
+            [
+                "p = cal.predict_proba(m.predict_proba(B)[:, 1].reshape(-1, 1))[:, 1]",
+                _PUTS_DOWN.format("(p > 0.3) * 1"),
+            ],
+            ["cal.predict_proba(m.predict_proba(B)[:, 1].reshape(-1, 1))", "m.predict_proba(B)"],
+            [],
+        ),
+        (
+            [_PUTS_DOWN.format("m.predict(\n    B\n)") + "; print(other.predict(A))"],
+            ["m.predict_proba(B)"],
+            [],
+        ),
+        (
+            [
+                "said = m.predict(B)",
+                f"{_PUTS_DOWN.format('said')}\nprint(km.predict(A)[:5])\n"
+                "print('predictions.csv is saved')",
+            ],
+            ["m.predict_proba(B)"],
+            [],
+        ),
+        (
+            [
+                f"{_PUTS_DOWN.format('m.predict(B)')}\np = better.predict_proba(B)[:, 1]",
+                _PUTS_DOWN.format("(p > 0.4) * 1"),
+            ],
+            ["better.predict_proba(B)"],
+            ["m.predict_proba(B)"],
+        ),
+        (
+            [
+                "said = m.predict(B)\nsaid[said > 9] = 0\nprint(ridge.predict(B)[:5])",
+                "groups = km.predict(B)\nother = Tree().fit(A, y).predict(B)",
+                _PUTS_DOWN.format("said"),
+            ],
+            ["m.predict_proba(B)"],
+            ["km.predict_proba(B)", "ridge.predict_proba(B)"],
+        ),
+        (
+            [
+                "def answer(model, rows):\n    return names[model.predict(rows)]",
+                "print(other.predict(B))",
+                _PUTS_DOWN.format("answer(model, B)"),
+            ],
+            ["model.predict_proba(rows)"],
+            ["other.predict_proba(B)"],
+        ),
+        (
+            ["print(m.predict(B)[:5])", "%%time\npd.Series(said).to_csv('predictions.csv')"],
+            [],
+            ["m.predict_proba(B)"],
+        ),
+        (
+            [
+                _PUTS_DOWN.format("m.predict(B)"),
+                "print(ridge.predict(A)[:5])\nprint(pd.read_csv('predictions.csv').shape)",
+            ],
+            ["m.predict_proba(B)"],
+            [],
+        ),
+        (
+            [
+                "file = 'predictions.csv'\npd.Series(m.predict(B)).to_csv(file)\n"
+                "print(ridge.predict(A)[:5])"
+            ],
+            [],
+            ["ridge.predict_proba(A)", "m.predict_proba(B)"],
+        ),
+        (
+            [
+                _PUTS_DOWN.format("m.predict(B)"),
+                "pd.Series(better.predict(B)).to_csv('new.csv')",
+                "if os.path.exists('new.csv'):\n    os.rename('new.csv', 'predictions.csv')",
+            ],
+            [],
+            ["better.predict_proba(B)", "m.predict_proba(B)"],
+        ),
+    ],
+    ids=[
+        *("one inside another", "over three lines", "a look behind the write"),
+        *("a write before it", "models in between", "a function of its own", "no way seen"),
+        *("a look in a later cell", "no write seen", "a file put in its place"),
+    ],
+)
+def test_what_led_to_the_write_is_asked_first_and_a_call_before_the_one_it_reads(
+    cells: list[str], led: list[str], rest: list[str]
+) -> None:
+    assert _asked(*cells) == (led, rest)
+
+
+@pytest.mark.parametrize(
+    ("code", "sure"),
+    [
+        (_PUTS_DOWN.format("m.predict(B)"), True),
+        (f"for m in some:\n    {_PUTS_DOWN.format('m.predict(B)')}", True),
+        (f"if s > best:\n    {_PUTS_DOWN.format('m.predict(B)')}", False),
+        (f"for m in some:\n    if s > best:\n        {_PUTS_DOWN.format('m.predict(B)')}", False),
+        (f"def put(m):\n    {_PUTS_DOWN.format('m.predict(B)')}", False),
+    ],
+)
+def test_a_write_under_an_if_is_not_a_sure_one(code: str, sure: bool) -> None:
+    assert codegen.writes_the_answers(code) is sure
+
+
+def test_the_cell_that_wrote_last_is_the_one_that_is_asked() -> None:
+    """A later one could have, and did not."""
+    wrote = f"m = One().fit(A, y)\n{_PUTS_DOWN.format('m.predict(B)')}"
+    could = f"n = Two().fit(A, y)\nif s > best:\n    {_PUTS_DOWN.format('n.predict(B)')}"
+    calls = [ask for ask, _ in codegen.asks_for_probabilities([wrote, could], 0)]
+    assert ["n)" in call or "m)" in call for call in calls] == [True]
+    assert "_asked_of := m)" in calls[0]
+    assert "_asked_of := n)" in codegen.asks_for_probabilities([wrote, could], 1)[0][0]
+
+
+def test_a_column_set_in_place_is_on_the_way_to_the_write() -> None:
+    made = "out = pd.DataFrame()\nout['y'] = m.predict(B)\nout.note = one.predict(B)"
+    cells = [made, "other = two.predict(B)", "out['y'].to_csv('predictions.csv', index=False)"]
+    assert _asked(*cells) == (
+        ["one.predict_proba(B)", "m.predict_proba(B)"],
+        ["two.predict_proba(B)"],
+    )
+
+
+@pytest.mark.parametrize(
+    ("said", "asked"),
+    [
+        ("search.fit(A, y).predict(B)", []),
+        ("GridSearchCV(m, grid).fit(A, y).best_estimator_.predict(B)", []),
+        ("lgb.train(params, rows).predict(B) > 0.5", []),
+        ("made(3).predict(B)", []),
+        ("meta.predict(np.c_[one.fit(A, y).predict_proba(B), two.predict_proba(B)])", []),
+        ("Rounds(m).predict(B)", ["Rounds(m).predict_proba(B)", "old.predict_proba(B)"]),
+        (
+            "m.predict(StandardScaler().fit(A).transform(B))",
+            ["m.predict_proba(StandardScaler().fit(A).transform(B))", "old.predict_proba(B)"],
+        ),
+        ("m.predict(ready(B))", ["m.predict_proba(ready(B))", "old.predict_proba(B)"]),
+    ],
+)
+def test_a_model_that_is_trained_in_the_call_is_not_asked_and_nor_is_one_before_it(
+    said: str, asked: list[str]
+) -> None:
+    """The one before it is another model, whose answers can be the same by chance. It made a
+    column that every call here reads."""
+    cells = [
+        "def made(depth):\n    return Tree(depth).fit(A, y)\n"
+        "def ready(rows):\n    return Imputer().fit(A).transform(rows)",
+        "B['old'] = old.predict(B)",
+    ]
+    assert _asked(*cells, _PUTS_DOWN.format(said)) == (asked, [])
+    no_write_seen = f"file = 'predictions.csv'\npd.Series({said}).to_csv(file)"
+    assert _asked(*cells, no_write_seen) == ([], asked)
+
+
+@pytest.mark.parametrize(
+    "behind",
+    [
+        "m = Tree(9).fit(A, y)",
+        "m.fit(A, y, sample_weight=w)",
+        "m.set_params(depth=9)",
+        "B = B[top]",
+        "B['more'] = 1",
+        "B.drop(columns=['a'], inplace=True)",
+        "for m in others:\n    print(m.score(A, y))",
+        "from kept import m",
+    ],
+)
+def test_a_model_that_is_another_since_the_write_is_not_asked(behind: str) -> None:
+    fits, writes = "m = Tree(3).fit(A, y)", _PUTS_DOWN.format("m.predict(B)")
+
+    assert _asked(fits, writes, behind) == ([], [])
+    assert _asked(fits, f"{writes}\n{behind}") == ([], [])
+    assert _asked(fits, behind, writes) == (["m.predict_proba(B)"], [])
+    assert _asked(fits, writes, "print([m for m in names], A.shape)") == (["m.predict_proba(B)"], [])
+
+
+@pytest.mark.parametrize(
+    ("code", "changed", "read"),
+    [
+        ("m = Tree(C=k).fit(A, y)", {"m"}, {"Tree", "k", "A", "y"}),
+        ("m.fit(A, y)\nprint(m.score(A, y))", {"m"}, {"m", "A", "y", "print"}),
+        ("steps['m'].fit(A, y)", {"steps"}, {"steps", "A", "y"}),
+        ("n = n + 1", {"n"}, {"n"}),
+        ("d.loc[rows, 'a'] = 1", {"d"}, {"d", "rows"}),
+        ("d.drop(columns=drop, inplace=True)", {"d"}, {"d", "drop"}),
+        ("d = X_train.copy()\nd['r'] = d['a'] / d['b']", {"d"}, {"X_train"}),
+        ("X_train['r'] = 1", set(), {"X_train"}),
+        ("import a.b\nfrom c import D as E", {"a", "E"}, set()),
+        ("for c in cols:\n    print(c)", {"c"}, {"cols", "print"}),
+        ("q = [c for c in cols if c in keep]", {"q"}, {"cols", "keep"}),
+        ("def f(a):\n    b = a + k\n    return b\nz = f(2)", {"f", "z"}, {"k"}),
+        ("rank(A)", {"best"}, {"rank", "A"}),
+        ("submit(best())", set(), {"submit", "best"}),
+        ("%matplotlib inline\nx = 1", {"x"}, {"get_ipython"}),
+        ("this is no Python", set(), set()),
+        ("return 3", set(), set()),
+    ],
+)
+def test_what_a_cell_changes_and_what_it_reads(
+    code: str, changed: set[str], read: set[str]
+) -> None:
+    assert (codegen.changes(code), codegen.reads(code)) == (changed, read)
+
+
+def test_the_frames_every_cell_starts_with_are_those_the_prefix_sets() -> None:
+    assert codegen.changes(codegen.RESET_INPUTS) == set()
+    assert codegen._changed_by(codegen._statements(codegen.RESET_INPUTS)) == codegen._FRAMES
+
+
+_SAFE = _PUTS_DOWN.format("m.predict(B)")
+
+
+def test_how_far_a_cell_ran_is_told_in_whole_statements() -> None:
+    code = "\n\na = 1\nb = dict(\n    x=1,\n    y=no,\n)\nfor c in d:\n    e = c\nprint(e)"
+    assert [codegen.lines_that_ran(code, line) for line in range(3, 11)] == [
+        (0, 3),
+        *[(3, 7)] * 4,
+        *[(7, 9)] * 2,
+        (9, 10),
+    ]
+    assert codegen.lines_that_ran(code, 0) == (0, 0)
+    assert codegen.lines_that_ran("this is no Python", 1) == (0, 0)
+
+
+@pytest.mark.parametrize(
+    ("code", "set_by_then", "trained"),
+    [
+        ("for c in grid:\n    m = Tree(c).fit(A, y)", {"c", "m"}, {"c", "m", "grid", "A", "y"}),
+        ("m = Tree(9).fit(A, y)", set(), {"m", "A", "y"}),
+        ("train(net, epochs=9)", set(), {"net"}),
+        ("def f():\n    return g(1)", set(), {"f"}),
+        ("", set(), set()),
+    ],
+)
+def test_what_a_statement_that_did_not_end_can_have_changed(
+    code: str, set_by_then: set[str], trained: set[str]
+) -> None:
+    assert codegen.half_done(code, training=False) == set_by_then
+    assert codegen.half_done(code, training=True) == trained
+
+
+@pytest.mark.parametrize(
+    ("code", "stood", "lines"),
+    [
+        (f"m.fit(A, y)\n{_SAFE}\nsearch.fit(A, y)", 3, 2),
+        (f"m.fit(A, y)\n{_SAFE}\nsearch.fit(A, y)", 0, 2),
+        (f"\n\nm.fit(A, y)\n{_SAFE}\nsearch.fit(A, y)", 5, 4),
+        ("m.fit(A, y)\npd.Series(\n    m.predict(B)\n).to_csv('predictions.csv')\nx = 1", 5, 4),
+        # A better one that the search would have written, reached and not reached.
+        (f"{_SAFE}\nsearch.fit(A, y)\nif search.best_score_ > s:\n    {_SAFE}\nq.fit(A)", 2, 1),
+        (f"{_SAFE}\nsearch.fit(A, y)\nif search.best_score_ > s:\n    {_SAFE}\nq.fit(A)", 5, 4),
+        (f"{_SAFE}\nsearch.fit(A, y)\nif search.best_score_ > s:\n    {_SAFE}\nq.fit(A)", 0, 1),
+        (f"\n\n{_SAFE}\nsearch.fit(A, y)\n{_SAFE}", 4, 3),
+        (f"{_SAFE}\nfor c in grid:\n    n = Tree(c).fit(A, y)\n    {_SAFE}\nprint(1)", 3, 4),
+        (f"old = pd.read_csv('predictions.csv')\nm.fit(A, y)\n{_SAFE}\nq.fit(A)", 0, 3),
+        ("m.fit(A, y)\nwith open('predictions.csv', 'w') as f:\n    f.write(said)\nq.fit(A)", 4, 3),
+        ("print(open('predictions.csv').read())\nsubmit(f)\ng = fit(epochs=9)", 0, 2),
+        (f"{_SAFE}\njobs = [pool.submit(score, c) for c in grid]", 2, 1),
+        (f"def save(m):\n    {_SAFE}\nm.fit(A, y)\nsave(m)\nq.fit(A)", 5, 5),
+        (
+            "os.rename('predictions.csv', 'old.csv')\nm.fit(A, y)\n"
+            "shutil.move('new.csv', 'predictions.csv')\nq.fit(A)",
+            *(0, 3),
+        ),
+        ("%%time\nm.fit(A, y)\n" + _SAFE + "\nq.fit(A)", 4, 4),
+        ("this is no Python", 0, 1),
+    ],
+    ids=[
+        *("a search behind it", "nobody knows the line", "empty lines on top", "over three lines"),
+        *("a second one not reached", "a second one reached", "nobody knows which of two"),
+        *("a second one under empty lines", "a loop that writes"),
+        *("a read before it", "an open file", "a photo's submit", "the submit of a pool"),
+        "its own function",
+        *("a file put in its place", "a magic", "no Python"),
+    ],
+)
+def test_a_cell_counts_up_to_the_statement_that_wrote_the_answers(
+    code: str, stood: int, lines: int
+) -> None:
+    """All of it does where nobody can see which statement that was."""
+    assert codegen.lines_to_the_write(code, stood) == lines
+
+
+@pytest.mark.parametrize(
+    ("labels", "said", "rows", "gives"),
+    [
+        ([0, 1], [0, 1, 1, 0], [".9,.1", ".2,.8", ".4,.6", ".6,.4"], True),
+        # One cut-off of its own, between .1 and .4.
+        ([0, 1], [0, 1, 1, 1], [".9,.1", ".2,.8", ".4,.6", ".6,.4"], True),
+        ([0, 1], [0, 1, 0, 1], [".9,.1", ".2,.8", ".4,.6", ".6,.4"], False),
+        ([0, 1], [0, 1, 1, 0], [".9,.1", ".2,.8", ".6,.4", ".6,.4"], False),
+        ([0, 1], [1, 0, 0, 1], [".9,.1", ".2,.8", ".4,.6", ".6,.4"], False),
+        # No row of the other label tells where the cut-off was.
+        ([0, 1], [0, 0, 0, 0], [".9,.1", ".8,.2", ".7,.3", ".6,.4"], True),
+        ([0, 1], [0, 0, 0, 0], [".9,.1", ".2,.8", ".4,.6", ".6,.4"], False),
+        (["yes", "no"], ["no", "yes", "yes", "no"], [".9,.1", ".2,.8", ".4,.6", ".6,.4"], True),
+        ([0, 1], [0, 1, 1, 0], [".9,.1", ".2,.8", ".4,.6"], False),
+        ([0, 1], [0, 1, 1, 0], [".1", ".8", ".6", ".4"], False),
+        ([0, 1], [0, 1, 1, 0], ["a,b"] * 4, False),
+        ([0, 1], [0, 0, 0, 0], ["nan,nan"] * 4, False),
+        (["a", "b", "c"], ["a", "c", "b", "a"], [".5,.2,.3", "0,0,1", "0,1,0", "1,0,0"], True),
+        (["a", "b", "c"], ["c", "c", "b", "a"], [".5,.2,.3", "0,0,1", "0,1,0", "1,0,0"], False),
+        (["a", "b", "c"], ["a", "b", "b", "a"], ["1,0", "0,1", "0,1", "1,0"], False),
+    ],
+)
+def test_probabilities_are_kept_only_where_they_say_the_very_answers(
+    labels: list[Any], said: list[Any], rows: list[str], gives: bool
+) -> None:
+    train = pd.DataFrame({"a": range(20), "y": (labels * 20)[:20]})
+    dataset = dataset_from_frames(train, train[:4], "y")
+    probabilities, predictions = ("\n".join(map(str, x)).encode() for x in (rows, said))
+    assert codegen.give_the_answers(probabilities, predictions, dataset) == gives
+    assert not codegen.give_the_answers(None, predictions, dataset)
+    assert not codegen.give_the_answers(probabilities, b"no\nlabel\nof\nit", dataset)
+
+
+def test_a_file_the_coder_wrote_may_hold_the_last_of_two_labels_alone() -> None:
+    train = pd.DataFrame({"a": range(20), "y": [0, 1] * 10})
+    dataset, odds = dataset_from_frames(train, train[:4], "y"), b".1\n.8\n.6\n.4"
+    assert codegen.give_the_answers(odds, b"0\n1\n1\n0", dataset, own=True)
+    assert not codegen.give_the_answers(odds, b"1\n0\n0\n1", dataset, own=True)
+    assert not codegen.give_the_answers(odds, b"0\n1\n1\n0", dataset)
+    assert not codegen.give_the_answers(b"10\n80\n60\n40", b"0\n1\n1\n0", dataset, own=True)
 
 
 def test_postamble_tuple_return_is_the_opt_in_proba_contract() -> None:

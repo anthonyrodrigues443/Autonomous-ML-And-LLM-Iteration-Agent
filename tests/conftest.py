@@ -138,6 +138,34 @@ def _no_gcp_key_and_no_google(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _no_paper_source_is_asked(monkeypatch: pytest.MonkeyPatch) -> None:
+    """OpenAlex counts the free searches of a whole network, so no test asks it or arXiv, none
+    waits between two searches, and none finds the developer's key. A test of a search passes its
+    own client, and is told of a refusal as if its run were the first of this process."""
+    import httpx
+
+    from iterate.config import Settings
+
+    monkeypatch.delenv("OPENALEX_API_KEY", raising=False)
+    monkeypatch.setattr(
+        "iterate.adapters.research.papers.get_settings", lambda: Settings(_env_file=None)
+    )
+    monkeypatch.setattr("iterate.adapters.research.papers._told", set())
+    monkeypatch.setattr("iterate.adapters.research.papers._opens", {})
+    monkeypatch.setattr(
+        "iterate.adapters.research.papers.ArxivClient._be_polite", lambda self: None
+    )
+
+    def refused(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(418, json={"error": f"no test reaches {request.url.host}"})
+
+    monkeypatch.setattr(
+        "iterate.adapters.research.papers._client",
+        lambda timeout: httpx.Client(transport=httpx.MockTransport(refused)),
+    )
+
+
+@pytest.fixture(autouse=True)
 def _no_price_list_is_fetched_in_the_background(monkeypatch: pytest.MonkeyPatch) -> None:
     """A run starts a child process that fetches GCP's and AWS's lists when their caches
     are a day old. No test starts one; a test of the start passes its own."""

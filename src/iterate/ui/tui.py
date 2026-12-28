@@ -92,6 +92,7 @@ _COMMANDS: tuple[tuple[str, str], ...] = (
 # a callback through run_supervised, which is a bigger change than the problem.
 _SPECIALIST_MARKS: tuple[tuple[str, str], ...] = (
     ("researched", "bold cyan"),
+    ("paper search:", "bold cyan"),
     ("critic:", "bold yellow"),
     ("summarizer:", "bold blue"),
     ("dropped what-helped claims", "bold yellow"),

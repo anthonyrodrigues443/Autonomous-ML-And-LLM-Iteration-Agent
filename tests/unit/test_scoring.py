@@ -391,6 +391,11 @@ def test_the_importable_name_reaches_the_guidance() -> None:
     assert "f1_score" in metric_guidance("f1")  # threshold metrics get it too
 
 
+def test_the_import_the_guidance_names_works_for_every_metric() -> None:
+    for name in REGISTRY:
+        exec(metric_guidance(name).split("`")[1])
+
+
 # ─── a score about one label ─────────────────────────────────────────────────
 
 
@@ -710,6 +715,21 @@ def test_the_worked_call_gives_the_harness_number(labels: list[Any]) -> None:
         )
         call = own_call(name, labels)
         assert _printed(call, cell) == pytest.approx(harness[name]), (name, call)
+
+
+@pytest.mark.parametrize("metric", sorted(REGRESSION_METRICS))
+def test_the_worked_call_on_a_number_gives_the_harness_number(metric: str) -> None:
+    from types import SimpleNamespace
+
+    rng = np.random.default_rng(0)
+    truth = pd.Series(rng.uniform(100, 900, 60))
+    said = truth.to_numpy() * rng.uniform(0.8, 1.2, 60)
+    func, call = own_call(metric, truth.tolist())
+    names = {"model": SimpleNamespace(predict=lambda rows: said), "Xb": None, "yb": truth}
+    exec(f"from {metric_module(metric)} import {func}", names)
+
+    harness = score("regression", truth, said, include=(metric,))[metric]
+    assert float(eval(call, names)) == pytest.approx(harness)
 
 
 @pytest.mark.parametrize("metric", ONE_LABEL)

@@ -225,6 +225,27 @@ def test_summarize_dataset_includes_a_profile(tmp_path: Path) -> None:
     assert "Class balance:" in summary
 
 
+def _skew_line(tmp_path: Path, **columns: list[float | None]) -> str:
+    """What the profile of these columns says about skew."""
+    path = tmp_path / "d.csv"
+    pd.DataFrame({**columns, "churn": [i % 2 for i in range(80)]}).to_csv(path, index=False)
+    summary = summarize_dataset(load_csv(path, target="churn"))
+    return "".join(ln for ln in summary.splitlines() if ln.startswith("Skewed"))
+
+
+def test_a_flag_is_never_called_skewed_and_a_skewed_number_still_is(tmp_path: Path) -> None:
+    flag = [int(i % 10 == 0) for i in range(80)]
+    calls = [int(i % 8 == 0) + int(i % 16 == 0) for i in range(80)]
+
+    assert _skew_line(tmp_path, senior=flag, calls=calls) == "Skewed numeric (|skew|>1): calls."
+
+
+def test_a_table_whose_only_uneven_column_is_a_flag_has_no_skew_line(tmp_path: Path) -> None:
+    flag = [None if i == 5 else int(i % 10 == 0) for i in range(80)]
+
+    assert _skew_line(tmp_path, senior=flag, age=list(range(80))) == ""
+
+
 def test_the_data_checks_line_is_appended_only_when_there_are_facts() -> None:
     import tempfile
     from dataclasses import replace

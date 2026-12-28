@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from typing import TYPE_CHECKING, Any, Protocol
 from urllib.parse import quote_plus
 
 import httpx
+
+from iterate.config import get_settings
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -20,14 +24,22 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-# OpenAlex asks callers to identify themselves for its faster "polite pool". It is
-# courtesy, not authentication — no account exists to create. We send the project
-# URL rather than a user's address so nothing personal leaves the machine.
+# Who asks, as a courtesy: the project's URL rather than a user's address, so nothing
+# personal leaves the machine.
 _POLITE_ID = "https://github.com/anthonyrodrigues443/Autonomous-ML-And-LLM-Iteration-Agent"
+# OpenAlex takes a key as `api_key` in the address too, but addresses end up in logs.
+_KEY_HEADER = "Authorization"
+# How a search ends when its key is no good: refused, or no header can hold it.
+_KEY_REFUSED = frozenset({"HTTP 401", "HTTP 403", "UnicodeEncodeError", "LocalProtocolError"})
 # arXiv's terms ask for no more than one request every three seconds.
 _ARXIV_MIN_INTERVAL = 3.0
 _ABSTRACT_CAP = 1200
 _DEFAULT_TIMEOUT = 20.0
+# The sources the user was told of. One run is one process, and more than one Researcher in
+# it asks, each with clients of its own.
+_told: set[str] = set()
+# From when on a source that refused takes searches again, where it said so.
+_opens: dict[str, datetime] = {}
 
 
 @dataclass(frozen=True)
@@ -117,8 +129,81 @@ def _clip(text: str) -> str:
     return text if len(text) <= _ABSTRACT_CAP else text[:_ABSTRACT_CAP] + "…"
 
 
+def _now() -> datetime:
+    """Now, by the user's clock."""
+    return datetime.now().astimezone()
+
+
+def _say(source: str, how: str) -> None:
+    """Tell the user that a source brought nothing back, once a run for each source."""
+    level = logging.DEBUG if source in _told else logging.INFO
+    _told.add(source)
+    log.log(level, "paper search: %s %s", source, how)
+
+
+def _why(exc: Exception, timeout: float, *, key: str = "") -> str:
+    """How a search ended that brought nothing back, for the user. Never in the exception's own
+    words, which can quote the key."""
+    if isinstance(exc, httpx.TimeoutException):
+        return f"did not answer a search within {timeout:g} seconds"
+    answer = exc.response if isinstance(exc, httpx.HTTPStatusError) else None
+    cause = type(exc).__name__ if answer is None else f"HTTP {answer.status_code}"
+    if key and cause in _KEY_REFUSED:
+        return f"cannot be asked with the key in OPENALEX_API_KEY ({cause})"
+    if answer is None:
+        return f"did not answer a search ({cause})"
+    if _reason(answer) == "daily_budget":
+        whose = "your key's" if key else "its free"
+        return f"refused, {whose} searches for today are used up{_again(answer)}"
+    how = "refused" if answer.status_code < 500 or answer.status_code == 503 else "did not answer"
+    return f"{how} a search ({cause}){_again(answer)}"
+
+
+def _reason(answer: httpx.Response) -> str:
+    """The word OpenAlex gives for a refusal, or "" where the answer holds none."""
+    with contextlib.suppress(ValueError, AttributeError):
+        return str(answer.json().get("reason") or "")
+    return ""
+
+
+def _opens_at(answer: httpx.Response) -> datetime | None:
+    """From when on the source takes searches again, by the user's clock, or None where it does
+    not say."""
+    told, now = answer.headers.get("retry-after", ""), _now()
+    try:
+        at = now + timedelta(seconds=int(told)) if told.isdigit() else parsedate_to_datetime(told)
+        return at.astimezone() if at > now else None
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def _again(answer: httpx.Response) -> str:
+    """The same for the user, or ""."""
+    at = _opens_at(answer)
+    if at is None:
+        return ""
+    # Rounded up, so that at the minute shown the source takes searches.
+    shown = at + timedelta(seconds=59)
+    days = (shown.date() - _now().date()).days
+    day = {0: "", 1: "tomorrow "}.get(days, f"{shown:%b %d, }")
+    return f", again from {day}{shown:%H:%M}"
+
+
+def _keep_out(source: str, exc: Exception) -> None:
+    """Remember that a source takes no search for more than a minute, so none waits for it."""
+    at = _opens_at(exc.response) if isinstance(exc, httpx.HTTPStatusError) else None
+    if at is not None and at - _now() > timedelta(minutes=1):
+        _opens[source] = at
+
+
+def _is_shut(source: str) -> bool:
+    """Whether the source said it takes no search yet."""
+    return source in _opens and _now() < _opens[source]
+
+
 class OpenAlexClient:
-    """~320M works, keyless. Returns DOIs and citation counts."""
+    """~320M works. Returns DOIs and citation counts. A key of the user's own is sent where
+    there is one, and none is needed."""
 
     name = "openalex"
 
@@ -137,17 +222,22 @@ class OpenAlexClient:
         cached = self._cache.get(self.name, query, limit)
         if cached is not None:
             return cached
+        if _is_shut(self.name):
+            return []
         url = (
             "https://api.openalex.org/works"
             f"?search={quote_plus(query)}&per-page={limit}"
             f"&select=title,doi,publication_year,cited_by_count,abstract_inverted_index"
             f"&mailto={quote_plus(_POLITE_ID)}"
         )
+        key = (get_settings().openalex_api_key or "").strip()
+        headers = {_KEY_HEADER: f"Bearer {key}"} if key else None
         try:
-            payload = _get_json(url, timeout=self._timeout, client=self._client)
-            papers = [p for p in (self._parse(w) for w in payload.get("results", [])) if p]
+            answer = _get(url, timeout=self._timeout, client=self._client, headers=headers)
+            papers = [p for p in (self._parse(w) for w in answer.json().get("results", [])) if p]
         except Exception as exc:
-            log.debug("openalex search failed (%s): %s", type(exc).__name__, exc)
+            _keep_out(self.name, exc)
+            _say("OpenAlex", _why(exc, self._timeout, key=key))
             return []
         self._cache.put(self.name, query, limit, papers)
         return papers
@@ -203,6 +293,8 @@ class ArxivClient:
         cached = self._cache.get(self.name, query, limit)
         if cached is not None:
             return cached
+        if _is_shut(self.name):
+            return []
         self._be_polite()
         url = (
             # https directly: the http endpoint 301-redirects, costing a round trip
@@ -212,10 +304,11 @@ class ArxivClient:
             f"&start=0&max_results={limit}&sortBy=relevance"
         )
         try:
-            text = _get_text(url, timeout=self._timeout, client=self._client)
-            papers = [p for p in (self._parse(e) for e in _entries(text)) if p]
+            answer = _get(url, timeout=self._timeout, client=self._client)
+            papers = [p for p in (self._parse(e) for e in _entries(answer.text)) if p]
         except Exception as exc:
-            log.debug("arxiv search failed (%s): %s", type(exc).__name__, exc)
+            _keep_out(self.name, exc)
+            _say("arXiv", _why(exc, self._timeout))
             return []
         self._cache.put(self.name, query, limit, papers)
         return papers
@@ -255,22 +348,21 @@ def _entries(xml_text: str) -> list[ET.Element]:
     return root.findall("{http://www.w3.org/2005/Atom}entry")
 
 
-def _get_json(url: str, *, timeout: float, client: Any | None) -> dict[str, Any]:
-    if client is not None:
-        return dict(client.get(url, timeout=timeout).json())
-    with httpx.Client(timeout=timeout, follow_redirects=True) as http:
-        response = http.get(url)
-        response.raise_for_status()
-        return dict(response.json())
+def _client(timeout: float) -> httpx.Client:
+    return httpx.Client(timeout=timeout, follow_redirects=True)
 
 
-def _get_text(url: str, *, timeout: float, client: Any | None) -> str:
-    if client is not None:
-        return str(client.get(url, timeout=timeout).text)
-    with httpx.Client(timeout=timeout, follow_redirects=True) as http:
-        response = http.get(url)
-        response.raise_for_status()
-        return response.text
+def _get(
+    url: str,
+    *,
+    timeout: float,
+    client: httpx.Client | None,
+    headers: dict[str, str] | None = None,
+) -> httpx.Response:
+    """The whole answer. Raises where the source refused or did not answer."""
+    with _client(timeout) if client is None else contextlib.nullcontext(client) as http:
+        response = http.get(url, timeout=timeout, headers=headers)
+    return response.raise_for_status()
 
 
 def search_all(
@@ -294,9 +386,7 @@ def search_all(
         try:
             results = source.search(query, limit=limit)
         except Exception as exc:
-            log.info(
-                "research source %r failed (%s: %s)", getattr(source, "name", source), type(exc).__name__, exc
-            )
+            _say(str(getattr(source, "name", source)), f"failed ({type(exc).__name__})")
             continue
         for paper in results:
             if paper.identifier in seen:

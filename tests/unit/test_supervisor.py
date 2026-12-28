@@ -6,8 +6,10 @@ import contextlib
 import dataclasses
 from typing import TYPE_CHECKING, Any
 
+import pandas as pd
 import pytest
 
+from iterate.core.evals import STAMP
 from iterate.core.memory import InMemoryMemory, SqliteMemory
 from iterate.core.supervisor import Supervisor, SupervisorError, lever_markers_for_brief
 from iterate.schemas.experiment import (
@@ -399,6 +401,217 @@ def test_carried_threshold_is_none_when_unresolvable() -> None:
     assert _carried_threshold(code) is None
 
 
+_RETUNE = "next: imbalance-or-threshold: tune the decision threshold on validation."
+
+
+@pytest.mark.parametrize("cut", ["> 0.5", ">= 0.50", "> cut"])
+def test_answers_cut_at_a_plain_half_hold_no_tuned_threshold(cut: str) -> None:
+    """That is where predict() cuts, so tuning it is a new step."""
+    from iterate.core.supervisor import _carried_threshold, _recommissions_banked_work
+
+    code = (
+        f"cut = 0.5\npreds = (model.predict_proba(Xh)[:, 1] {cut}).astype(int)\n"
+        "pd.Series(preds).to_csv('predictions.csv', index=False, header=False)\n"
+    )
+    assert _carried_threshold(code) is None
+    assert _recommissions_banked_work(_RETUNE, _scored_experiment("plain", 0.61, code)) is None
+
+
+_WEIGHTED = (
+    "model = HistGradientBoostingClassifier(class_weight='balanced').fit(Xa, ya)\n"
+    "pd.Series(model.predict(Xh)).to_csv('predictions.csv', index=False, header=False)\n"
+)
+_WEIGHTED_AND_CUT = _WEIGHTED.replace("model.predict(Xh)", "model.predict_proba(Xh)[:, 1] > 0.31")
+
+
+@pytest.mark.parametrize(
+    "order",
+    [
+        "with class_weight='balanced' in place, tune the decision threshold on validation.",
+        "class_weight='balanced' helped (0.4902 -> 0.7105), so now tune the decision threshold.",
+        "tune the decision threshold of the class_weight='balanced' model.",
+    ],
+)
+def test_a_threshold_on_top_of_the_bests_class_weights_is_a_new_step(order: str) -> None:
+    """It is the other half of that lever. Once the best has both, the order is a repeat."""
+    from iterate.core.supervisor import _recommissions_banked_work
+
+    brief = f"next: imbalance-or-threshold: {order}"
+    weighted = _scored_experiment("weights", 0.61, _WEIGHTED)
+    assert _recommissions_banked_work(brief, weighted) is None
+    both = _scored_experiment("weights and a threshold", 0.62, _WEIGHTED_AND_CUT)
+    assert _recommissions_banked_work(brief, both) is not None
+    again = "next: imbalance-or-threshold: train with class_weight='balanced'."
+    assert "class_weight is already set" in str(_recommissions_banked_work(again, weighted))
+
+
+@pytest.mark.parametrize(
+    ("order", "again"),
+    [
+        ("use a tuned decision threshold instead of the default 0.5.", True),
+        ("apply a validation-tuned threshold to the predicted probabilities.", True),
+        ("replace the 0.5 cutoff with a decision threshold tuned on validation.", True),
+        ("search the cut-off that gives the best f1.", True),
+        ("search the threshold between 0.2 and 0.6 for the best f1.", True),
+        ("wrap the model in TunedThresholdClassifierCV.", True),
+        ("tune the decision threshold on a separate validation set.", True),
+        ("optimize the threshold by the f1 for each threshold from 0.1 to 0.9.", True),
+        ("lower the decision threshold to 0.2 to find more of the leavers.", False),
+        ("fit with a focal loss and apply the same cutoff.", False),
+        ("weight the leavers 3 to 1 and use the tuned threshold.", False),
+        ("weight the leavers three times in the loss, using the same threshold rule.", False),
+        ("set the weights to 1:4 instead of balanced.", False),
+        ("calibrate the probabilities, then tune the threshold on them.", False),
+        ("tune a separate threshold for each contract type.", False),
+        ("tune one threshold per contract type.", False),
+    ],
+)
+def test_an_order_to_find_the_best_threshold_again_is_a_repeat_and_another_one_is_not(
+    order: str, again: bool
+) -> None:
+    from iterate.core.supervisor import _recommissions_banked_work
+
+    best = _scored_experiment("weights and a threshold", 0.62, _WEIGHTED_AND_CUT)
+    said = _recommissions_banked_work(f"next: imbalance-or-threshold: {order}", best)
+    assert ("a tuned decision threshold (0.31)" in str(said)) is again
+    assert (said is None) is not again
+
+
+_MEASURES_A_THRESHOLD = (
+    "probs = model.predict_proba(Xb)[:, 1]\n"
+    "best_t = 0.5\n"
+    "for t in np.arange(0.1, 0.9, 0.05):\n"
+    "    if f1_score(yb, (probs > t).astype(int)) > best_f: best_t = t\n"
+    "print(best_t, f1_score(yb, (probs > best_t).astype(int)))\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("answers", "applied"),
+    [
+        ("preds = model.predict(Xh)\n", None),
+        ("preds = (model.predict_proba(Xh)[:, 1] > best_t).astype(int)\n", "tuned"),
+        ("preds = with_threshold(model, Xh, best_t)\n", "tuned"),
+        ("preds = FixedThresholdClassifier(model, threshold=best_t).predict(Xh)\n", "tuned"),
+        ("Xh = Xh[Xh['tenure'] > 0]\npreds = model.predict(Xh)\n", None),
+    ],
+    ids=["plain predict", "the threshold", "a function", "a class", "another comparison"],
+)
+def test_a_threshold_that_the_answers_do_not_use_is_not_applied(
+    answers: str, applied: str | None
+) -> None:
+    """It was found and printed, before or behind the answers, so applying it is a new step."""
+    from iterate.core.supervisor import _carried_threshold, _recommissions_banked_work
+
+    written = answers + "pd.Series(preds).to_csv('predictions.csv', index=False, header=False)\n"
+    for code in (_MEASURES_A_THRESHOLD + written, written + _MEASURES_A_THRESHOLD):
+        prior = _scored_experiment("weights", 0.61, code)
+        assert _carried_threshold(code) == applied
+        assert (_recommissions_banked_work(_RETUNE, prior) is None) is (applied is None)
+
+
+@pytest.mark.parametrize("name", ["t", "pred", "thr"])
+def test_a_threshold_with_a_short_name_is_looked_up_as_a_word(name: str) -> None:
+    """Its name stands inside "predict" or "threshold" too."""
+    from iterate.core.supervisor import _carried_threshold
+
+    measured = f"{name} = 0.35\nprint(f1_score(yb, model.predict_proba(Xb)[:, 1] > {name}))\n"
+    write = "pd.Series(answers).to_csv('predictions.csv', index=False, header=False)\n"
+    plain = f"{measured}answers = model.predict(Xh)\n{write}"
+    assert _carried_threshold(plain) is None
+    cut = f"FixedThresholdClassifier(model, threshold={name}).predict"
+    applied = plain.replace("model.predict(Xh)", f"{cut}(Xh)")
+    probe = f"print((model.predict_proba(Xb)[:, 1] > 0.5).mean() > {name})\n"
+    assert _carried_threshold(applied) == _carried_threshold(applied + probe) == "0.35"
+
+
+@pytest.mark.parametrize(
+    "answers",
+    [
+        "preds = (model.predict_proba(Xh)[:, 1] > best_t).astype(int)\n",
+        "preds = FixedThresholdClassifier(model, threshold=best_t).predict(Xh)\n",
+    ],
+)
+def test_a_threshold_probed_behind_the_answers_is_not_theirs(answers: str) -> None:
+    from iterate.core.supervisor import _carried_threshold
+
+    written = answers + "pd.Series(preds).to_csv('predictions.csv', index=False, header=False)\n"
+    probe = "p2 = m2.predict_proba(Xb)[:, 1]\nprint(f1_score(yb, (p2 > 0.5).astype(int)))\n"
+    assert _carried_threshold(_MEASURES_A_THRESHOLD + written + probe) == "tuned"
+
+
+def _searches(*sets: str) -> str:
+    """A best try's code whose threshold starts at 0.5 and is then set by these lines."""
+    return "\n".join(
+        [
+            "best_f1 = 0",
+            "best_t = 0.5",
+            "for t in np.arange(0.1, 0.9, 0.05):",
+            "    f1 = f1_score(yb, (probs >= t).astype(int))",
+            *sets,
+            "h_probs = model.predict_proba(Xh)[:, 1]",
+            "h_preds = (h_probs >= best_t).astype(int)",
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    "sets",
+    [
+        ("    if f1 > best_f1:", "        best_f1 = f1", "        best_t = t"),
+        ("    if f1 > best_f1: best_f1, best_t = f1, t",),
+        ("    if f1 > best_f1: best_f1 = f1; best_t = t",),
+        ("best_t, best_f1 = max(found, key=lambda pair: pair[1])",),
+        ("best_t = float(grid[np.argmax(scores)])  # not 0.5",),
+    ],
+    ids=["a loop", "a pair on one line", "two on one line", "a pair from a list", "an argmax"],
+)
+def test_a_threshold_a_search_found_is_called_tuned_and_not_by_its_start_value(
+    sets: tuple[str, ...],
+) -> None:
+    prior = _scored_experiment("threshold search", 0.61, _searches(*sets))
+    fake = _FakeLLM(
+        [
+            _plan(False, "again", _RETUNE),
+            _plan(False, "select", "next: feature-selection: drop noisy one-hots."),
+        ]
+    )
+
+    d = Supervisor(fake, metric="f1").decide(
+        data_summary="d", baseline=_baseline(), history=[prior], carried_best=prior
+    )
+
+    assert d.brief == (
+        "so far: best f1=0.6100 via 'threshold search' (a tuned decision threshold is already "
+        "applied). next: feature-selection: drop noisy one-hots."
+    )
+    assert (
+        "a tuned decision threshold is already applied in the carried best; re-tuning it "
+        "re-produces the incumbent — name a different technique"
+    ) in str(fake.calls[1][-1].content)
+
+
+@pytest.mark.parametrize(
+    "last", ["best_t = 0.2859", "best_t = 0.2859  # the loop's best"], ids=["plain", "a comment"]
+)
+def test_a_plain_threshold_written_after_a_search_keeps_its_number(last: str) -> None:
+    from iterate.core.supervisor import _recommissions_banked_work
+
+    code = _searches("    if f1 > best_f1:", "        best_t = t", last)
+    prior = _scored_experiment("threshold search", 0.61, code)
+    fake = _FakeLLM([_plan(False, "select", "next: feature-selection: drop noisy one-hots.")])
+
+    d = Supervisor(fake, metric="f1").decide(
+        data_summary="d", baseline=_baseline(), history=[prior], carried_best=prior
+    )
+
+    assert "(decision threshold 0.2859 already applied)" in d.brief
+    assert _recommissions_banked_work(_RETUNE, prior) == (
+        "a tuned decision threshold (0.2859) is already applied in the carried best; re-tuning it "
+        "re-produces the incumbent — name a different technique"
+    )
+
+
 def test_a_persistent_guard_violation_falls_back_to_an_untried_lever() -> None:
     # run 16 i7: the measured-lost guard fired, the model re-emitted the same lever
     # on the retry, and the known re-commission was accepted. Now the harness
@@ -470,6 +683,24 @@ def test_history_marks_a_floor_banked_score_so_the_lever_is_not_credited() -> No
     Supervisor(fake, metric="f1").decide(data_summary="d", baseline=_baseline(), history=[banked])
     sent = "\n".join(m.content or "" for m in fake.calls[0])
     assert "[floor: harness fallback submission" in sent
+
+
+@pytest.mark.parametrize(
+    "why",
+    [
+        "1 cell(s) ended Python; last: 'svm.fit(Xa, ya)'",
+        "2 cell(s) timed out; last killed: 'search.fit(Xa, ya)'",
+        "1 cell(s) errored; last: ValueError: could not convert string to float: 'Yes'",
+    ],
+)
+def test_the_history_says_why_a_session_was_lost(why: str) -> None:
+    from iterate.core.supervisor import _format_history
+
+    error = f"code-gen contract: no predictions file produced ({why})"
+    lost = _scored_experiment("svm", 0.5, "x = 1").model_copy(
+        update={"result": ExperimentResult(experiment_id="f", error=f"{error}\nmore")}
+    )
+    assert _format_history([lost], "f1") == [f"- svm -> FAILED ({error})"]
 
 
 def test_history_shows_components_to_the_supervisor() -> None:
@@ -582,6 +813,36 @@ def test_baseline_rebrief_with_history_is_rejected_once_and_retried() -> None:
     assert len(fake.calls) == 2
     sent = "\n".join(m.content or "" for m in fake.calls[1])
     assert "BASELINE rung must NOT fire" in sent
+
+
+@pytest.mark.parametrize(
+    ("scored", "brief", "runs"),
+    [
+        (True, "next: baseline: one-hot, median-impute, HGB.", False),
+        (True, "next: rebuild the baseline with a fixed seed.", False),
+        (True, "next: preprocessing: encode the text columns and fit HGB.", False),
+        (True, "next: refine-best: it beats the baseline by 0.06, so lower learning_rate.", True),
+        (False, "next: repair: the baseline failed on the text columns, so encode them.", True),
+        (False, "next: baseline: encode the text columns first, then fit HGB.", True),
+    ],
+    ids=[
+        *("a rebuild", "with no tag", "by its title", "only named"),
+        *("the repair of one that failed", "a second go"),
+    ],
+)
+def test_only_a_baseline_that_was_scored_is_refused_a_second_time(
+    scored: bool, brief: str, runs: bool
+) -> None:
+    prior = _scored_experiment("first", 0.58, "x = 1")
+    if not scored:
+        prior.result = ExperimentResult(experiment_id="f", error="could not convert 'Yes'")
+    title = "Baseline Model" if "preprocessing" in brief else "Plan"
+    plans = [_plan(False, title, brief), _plan(False, "tune", "next: tune the learning rate.")]
+    fake = _FakeLLM(plans)
+    decision = Supervisor(fake, metric="f1").decide(
+        data_summary="d", baseline=_baseline(), history=[prior]
+    )
+    assert decision.title == ("Plan" if runs else "tune")
 
 
 def test_baseline_rebrief_on_the_last_attempt_falls_back_to_an_untried_lever() -> None:
@@ -699,6 +960,103 @@ def test_recurring_dead_end_outlives_a_flood_of_one_offs() -> None:
     ]
     line = _dead_ends(hist)
     assert "tenure_monthly interaction" in line  # 2 occurrences -> sticks despite the flood
+
+
+def _said_to_hurt(*notes: str) -> Experiment:
+    return _scored_experiment("a try", 0.6, "x = 1").model_copy(
+        update={"digest": ExperimentDigest(what_hurt=list(notes))}
+    )
+
+
+_ONLY_CRASHED = [
+    "num_impuer variable: NameError during transition to log-transformed data.",
+    "Cell 11 and 12: NameErrors due to inconsistent variable naming during holdout update.",
+    "PowerTransformer (initial): Failed due to NotFittedError on a non-fitted instance",
+    "XGBClassifier: XGBoostError on the text columns",
+    "TargetEncoder (cell 15): Failed due to missing 'y' argument in fit_transform.",
+    "PowerTransformer: failed due to unsupported 'random_state' argument in constructor",
+    "VotingClassifier(predict_proba=True): Error due to incorrect parameter name.",
+    "GradientBoostingClassifier: error due to unexpected keyword argument 'class_weight'",
+    "TargetEncoder (cell 10): Failed due to 'target_col' argument error.",
+    "using min_samples_leaf with uniform(0.1, 0.5): invalid parameter",
+    "quantile binning: the wrong argument for n_bins",
+    "Missing 'y' argument in TargetEncoder.fit_transform.",
+    "Unexpected keyword argument 'cv_folds' in TargetEncoder.",
+    "TargetEncoder.fit_transform() missing 1 required positional argument: 'y'",
+    "TargetEncoder: failed, missing the 'y' argument in fit_transform",
+]
+_MEASURED_OR_UNSAID = [
+    "TargetEncoder on city, once its TypeError was fixed: f1 0.61",
+    "TargetEncoder on city, once its TypeError was fixed: rmse 426.7",
+    "TargetEncoder on city, once its TypeError was fixed: 24310 -> 25120",
+    "BaggingRegressor: 307.94 -> 324.25 (increased variance/error)",
+    "a deeper grid: MeanSquaredError went up",
+    "three instructions in the prompt failed to improve on the baseline",
+    "SelectFromModel: Failed due to missing feature_importances_ attribute",
+    "None of the ratio features helped",
+    "Imputing missing values with the strategy='mean' parameter: worse than the median.",
+    "An incorrect class weight parameter made recall worse.",
+    "max_depth 12: worse, unexpected for this parameter",
+]
+
+
+@pytest.mark.parametrize("note", _ONLY_CRASHED)
+def test_an_idea_that_only_crashed_is_no_dead_end(note: str) -> None:
+    """It broke in the code and was never measured, so nothing says that it does not help."""
+    from iterate.core.supervisor import _dead_ends
+
+    assert _dead_ends([_said_to_hurt(note)]) == ""
+    assert _dead_ends([_said_to_hurt("robustscaler pass: no change", note)]) == (
+        "Known dead ends this run (do NOT retry): robustscaler pass: no change."
+    )
+
+
+@pytest.mark.parametrize("note", _MEASURED_OR_UNSAID)
+def test_a_measured_loss_and_a_bare_failed_are_still_dead_ends(note: str) -> None:
+    from iterate.core.supervisor import _dead_ends
+
+    assert _dead_ends([_said_to_hurt(note)]) == (
+        f"Known dead ends this run (do NOT retry): {note}."
+    )
+
+
+def test_a_note_tells_of_a_crash_only_with_an_error_and_no_score() -> None:
+    from iterate.core.supervisor import crashed_never_measured
+
+    assert [note for note in _ONLY_CRASHED if not crashed_never_measured(note)] == []
+    assert [note for note in _MEASURED_OR_UNSAID if crashed_never_measured(note)] == []
+
+
+@pytest.mark.parametrize(
+    "note",
+    [
+        "None identified; PowerTransform successfully improved the score.",
+        "None (Baseline run)",
+        "none, every change raised f1 from 0.55 to 0.61",
+    ],
+)
+def test_a_note_that_says_none_is_no_dead_end(note: str) -> None:
+    from iterate.core.supervisor import _dead_ends
+
+    assert _dead_ends([_said_to_hurt(note)]) == ""
+
+
+def test_an_idea_that_crashed_and_also_lost_is_told_by_its_loss() -> None:
+    """The crash still counts for the idea, so it stays ahead of ideas that lost once."""
+    from iterate.core.supervisor import _dead_ends
+
+    run = [
+        _said_to_hurt("TargetEncoder on the city column: 0.62 -> 0.60"),
+        _said_to_hurt("TargetEncoder on the city column: TypeError, missing argument 'y'"),
+        _said_to_hurt("robustscaler pass: no change"),
+        _said_to_hurt("polynomial expansion: no gain"),
+        _said_to_hurt("quantile binning: no gain"),
+    ]
+
+    assert _dead_ends(run) == (
+        "Known dead ends this run (do NOT retry): TargetEncoder on the city column: 0.62 -> 0.60; "
+        "quantile binning: no gain; polynomial expansion: no gain."
+    )
 
 
 def test_no_digests_means_no_dead_ends_line() -> None:
@@ -826,6 +1184,182 @@ def test_rung_labeled_grid_rebriefs_are_rejected_without_the_class_name() -> Non
         assert d.title == "enc", move
         sent = "\n".join(m.content or "" for m in fake.calls[1])
         assert "already searched" in sent
+
+
+_GRID = "param_grid = {'learning_rate': [0.05, 0.1], 'max_depth': [3, 5]}\n"
+_SEARCH = "search = GridSearchCV(HGB(), param_grid, cv=5).fit(Xa, ya)\n"
+_CORRECTED = "param_grid_2 = {'max_iter': [100]}\nGridSearchCV(HGB(), param_grid_2).fit(Xa, ya)"
+_RANDOM = "search = RandomizedSearchCV(HGB(), dists).fit(Xa, ya)"
+_INLINE = f"search = GridSearchCV(\n    HGB(),\n    {_GRID.strip()},\n)\n"
+_ANSWERS = "pd.Series(model.predict(Xh)).to_csv('predictions.csv', index=False)\n"
+
+
+@pytest.mark.parametrize(
+    ("cells", "searched"),
+    [
+        ([(_GRID + _SEARCH, {})], "learning_rate/max_depth"),
+        ([(_GRID, {}), (_SEARCH, {})], "learning_rate/max_depth"),
+        (
+            [
+                (_GRID + _SEARCH + "print(search.best_score)", {"error": "AttributeError: no"}),
+                ("print(search.best_score_)", {}),
+            ],
+            "learning_rate/max_depth",
+        ),
+        ([(_GRID + "for n in param_grid['max_depth']: fit(n)", {})], "learning_rate/max_depth"),
+        ([(_GRID + _SEARCH, {"timed_out": True})], None),
+        ([(_GRID + _SEARCH, {"timed_out": True, "ended": True})], None),
+        ([(_GRID + _SEARCH, {"error": "ValueError: Invalid parameter"})], None),
+        ([(_GRID, {}), (_SEARCH, {"timed_out": True})], None),
+        (
+            [
+                (_GRID + "search = GridSearchCV(HGB(), param_grid)", {}),
+                ("search.fit(Xa, ya)", {"timed_out": True}),
+                ("model = HGB().fit(Xa, ya)", {}),
+            ],
+            None,
+        ),
+        (
+            [
+                (_GRID + _SEARCH, {"error": "ValueError: Invalid parameter"}),
+                (_CORRECTED, {}),
+            ],
+            "max_iter",
+        ),
+        (
+            [(_GRID + _SEARCH, {"error": "ValueError: a word"}), ("Xa = coded\n" + _SEARCH, {})],
+            "learning_rate/max_depth",
+        ),
+        (
+            [
+                (_RANDOM, {}),
+                (_GRID + _SEARCH, {"timed_out": True}),
+                ("print(search.best_params_)", {}),
+            ],
+            None,
+        ),
+        (
+            [
+                (_RANDOM, {}),
+                (_GRID + "grid" + _SEARCH.removeprefix("search"), {"timed_out": True}),
+                ("print(search.best_params_)", {}),
+            ],
+            None,
+        ),
+        (
+            [(_GRID + "search = GridSearchCV(HGB(), param_grid)", {}), ("search.fit(Xa, ya)", {})],
+            "learning_rate/max_depth",
+        ),
+        (
+            [
+                ("search = RandomizedSearchCV(HGB(), dists)", {}),
+                ("search.fit(Xa, ya)", {}),
+                (_GRID + _SEARCH, {"timed_out": True}),
+            ],
+            None,
+        ),
+        ([(_INLINE + "search.fit(Xa, ya)", {})], "learning_rate/max_depth"),
+        ([(_INLINE.replace("\n", "") + ".fit(Xa, ya)", {})], "learning_rate/max_depth"),
+        ([(_INLINE, {}), ("search.fit(Xa, ya)", {"timed_out": True})], None),
+        ([(_INLINE + "search.fit(Xa, ya)", {"timed_out": True})], None),
+        ([(_RANDOM, {}), (_GRID, {}), (_SEARCH, {"timed_out": True})], None),
+        (
+            [
+                ("other" + _RANDOM.removeprefix("search"), {}),
+                (_GRID + _SEARCH + "print(oops)", {"error": "NameError: oops"}),
+                ("print(search.best_score_)", {}),
+            ],
+            "learning_rate/max_depth",
+        ),
+        (
+            [
+                (_GRID + "search = GridSearchCV(HGB(), param_grid)", {}),
+                ("search.fit(Xa, ya)", {"timed_out": True}),
+                (_RANDOM, {}),
+                ("print(search.best_params_)", {}),
+            ],
+            None,
+        ),
+    ],
+    ids=[
+        *("it ran", "it ran in two cells", "its cell failed behind it", "a loop"),
+        *("stopped", "Python ended", "it failed", "the grid stands, its search was stopped"),
+        *("the search stands, its fit was stopped", "a second one ran"),
+        *("its grid stands in a cell that failed", "another of its name ran", "another ran"),
+        *("its fit in a cell of its own", "another one's fit in a cell of its own"),
+        *("in the call, ran", "in the call on one line, ran"),
+        *("in the call, its fit was stopped", "in the call, stopped"),
+        *("another ran, the grid stands", "another ran, its cell failed behind it"),
+        "another took its name",
+    ],
+)
+def test_only_a_search_that_ran_to_its_end_counts_as_searched(
+    cells: list[tuple[str, dict[str, Any]]], searched: str | None
+) -> None:
+    from iterate.core.supervisor import _so_far
+
+    submit = "pd.Series(model.predict(Xh)).to_csv('predictions.csv', index=False)"
+    prior = _scored_experiment("best", 0.62, "\n\n".join([*(c for c, _ in cells), submit]))
+    prior.candidate.changes["cells"] = [
+        {"code": code, "source": "agent", "error": None, "stdout": "", "timed_out": False, **how}
+        for code, how in [*cells, (submit, {})]
+    ]
+    told = _so_far("f1", 0.57, prior).partition("already grid-searched: ")[2]
+    assert told == (f"{searched})." if searched else "")
+    names = (searched or "learning_rate/max_depth").replace("/", " and ")
+    fake = _FakeLLM(
+        [
+            _plan(False, "search", f"next: hyperparameter-search: grid-search {names}, all of it."),
+            _plan(False, "enc", "next: categorical-encoding: frequency-encode PaymentMethod."),
+        ]
+    )
+    decision = Supervisor(fake, metric="f1").decide(
+        data_summary="d", baseline=_baseline(), history=[prior], carried_best=prior
+    )
+    assert decision.title == ("enc" if searched else "search")
+
+
+@pytest.mark.parametrize(
+    ("grid", "order", "again"),
+    [
+        ("'max_iter': [100, 300], 'max_depth': [3, 5]", "n_estimators and max_depth", True),
+        ("'n_estimators': [100, 300], 'max_depth': [3, 5]", "max_iter and max_depth", True),
+        ("'max_iter': [100, 300], 'max_depth': [3, 5]", "n_estimators and max_bins", False),
+        ("'max_bins': [63, 255], 'max_depth': [3, 5]", "n_estimators and max_depth", False),
+    ],
+)
+def test_the_rounds_of_a_searched_grid_go_by_either_name(
+    grid: str, order: str, again: bool
+) -> None:
+    """HistGradientBoosting has max_iter where the other boosters have n_estimators."""
+    from iterate.core.supervisor import _recommissions_banked_work
+
+    prior = _scored_experiment("best", 0.62, f"param_grid = {{{grid}}}\n{_SEARCH}")
+    said = _recommissions_banked_work(f"next: hyperparameter-search: tune {order}.", prior)
+    assert (said is not None) is again
+
+
+@pytest.mark.parametrize("how", [{"timed_out": True}, {"error": "NameError: x"}])
+@pytest.mark.parametrize(
+    ("code", "counts", "ran"),
+    [
+        (_GRID + _SEARCH + _ANSWERS + "x", _GRID + _SEARCH + _ANSWERS, True),
+        (_ANSWERS + _GRID + _SEARCH, _ANSWERS, False),
+        (_GRID + _SEARCH, "", False),
+    ],
+    ids=["the search before the answers", "the answers before the search", "no answers"],
+)
+def test_a_search_in_the_lines_that_count_of_a_cut_cell_ran(
+    how: dict[str, Any], code: str, counts: str, ran: bool
+) -> None:
+    from iterate.core.supervisor import _so_far
+
+    prior = _scored_experiment("best", 0.62, code)
+    lines = len(counts.splitlines())
+    cut = {"code": code, "source": "agent", "error": None, "counts": lines, **how}
+    prior.candidate.changes["cells"] = [{"code": "import numpy as np", "source": "agent"}, cut]
+    told = "already grid-searched: learning_rate/max_depth" in _so_far("f1", 0.57, prior)
+    assert told is ran
 
 
 def test_a_threshold_refine_move_is_not_mistaken_for_a_grid_re_search() -> None:
@@ -1057,6 +1591,349 @@ def test_rebriefing_an_engineered_feature_the_best_already_builds_is_rejected() 
     assert d.title == "sel"
     sent = "\n".join(m.content or "" for m in fake.calls[1])
     assert "'Tenure_Monthly' already exists" in sent
+
+
+_LAPTOP_COLUMNS = (
+    "out['Ram_GB'] = frame['Ram'].str.extract(r'(\\d+)').astype(float)\n"
+    "out['Weight_kg'] = frame['Weight'].str.extract(r'([0-9.]+)').astype(float)\n"
+    "out['Pixel_Count'] = out['Width'] * out['Height']\n"
+    "touch = frame['Touchscreen'] == 'yes'\n"
+    "param_grid = {'learning_rate': [0.05, 0.1], 'max_depth': [3, 5]}\n"
+    "model = HistGradientBoostingClassifier(class_weight='balanced').fit(Xa, ya)\n"
+    "preds = (model.predict_proba(Xh)[:, 1] >= 0.28).astype(int)\n"
+)
+
+
+@pytest.mark.parametrize(
+    "order",
+    [
+        "add a Ram_GB to Weight_kg ratio.",
+        "add a Ram_GB-to-Weight_kg ratio.",
+        "add a Ram_GB over Weight_kg ratio.",
+        "add a Ram_GB-per-Weight_kg feature.",
+        "add a Ram_GB × Weight_kg interaction.",  # noqa: RUF001
+        "add Ram_GB x Weight_kg.",
+        "add Ram_GB * Weight_kg.",
+        "add `Ram_GB` / `Weight_kg`.",
+        "add Ram_GB times Weight_kg.",
+        "add Ram_GB divided by Weight_kg.",
+        "add the ratio of Ram_GB to Weight_kg.",
+        "add the ratio of Ram_GB over the weight.",
+        "add the difference between Ram_GB and its median.",
+        "add the interaction of Ram_GB with Weight_kg.",
+        "add a Ram_GB and Weight_kg interaction.",
+        "add Ram_GB per inch.",
+        "add a Ram_GB_per_Inch column.",
+        "add a Ram_GB_x_Inch column.",
+        "add a Ram_GB_times_Inch column.",
+        "add a Ram_GB_to_Weight_kg_ratio column.",
+        "add a Ram_GB_x_Weight_kg_interaction.",
+        "divide Ram_GB by Weight_kg.",
+        "combine Ram_GB with Weight_kg.",
+        "parsed Ram_GB helped, so keep the best pipeline and add a Ram_GB-to-Weight_kg ratio.",
+        "target-encode Touchscreen.",
+    ],
+)
+def test_a_feature_made_from_a_column_the_best_has_is_new(order: str) -> None:
+    prior = _scored_experiment("best", 0.6264, _LAPTOP_COLUMNS)
+    fake = _FakeLLM([_plan(False, "new", f"next: interactions-or-ratios: {order}")])
+    d = Supervisor(fake, metric="f1").decide(
+        data_summary="d", baseline=_baseline(), history=[prior], carried_best=prior
+    )
+    assert d.title == "new"
+    assert len(fake.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "order",
+    [
+        "add the Pixel_Count interaction feature.",
+        "add Pixel_Count to capture interaction effects.",
+        "add Pixel_Count = Width × Height.",  # noqa: RUF001
+        "add Pixel_Count, width times height.",
+        "create 'Pixel_Count' by multiplying Width and Height.",
+        "add Cpu_Speed, Pixel_Count and Disk_Size.",
+        "add Pixel_Count and another ratio.",
+        "add the interaction of Pixel_Count to the best pipeline.",
+        "Pixel_Count tells screens apart; add it to the best pipeline.",
+        "keep the best pipeline (one-hot, boosting) and add Pixel_Count.",
+        "keep the best pipeline with the Pixel_Count interaction added.",
+        "keep the best pipeline + Pixel_Count.",
+        "keep the best pipeline + Pixel_Count as an input of the model.",
+        "the best model uses boosting. Add Pixel_Count to it; measure on validation.",
+        "keep the best pipeline, adding Pixel_Count.",
+        "keep adding Pixel_Count and its square.",
+    ],
+)
+def test_a_feature_the_best_builds_is_refused_however_it_is_asked_for(order: str) -> None:
+    from iterate.core.supervisor import _recommissions_banked_work
+
+    prior = _scored_experiment("best", 0.6264, _LAPTOP_COLUMNS)
+    assert _recommissions_banked_work(f"next: interactions-or-ratios: {order}", prior) == (
+        "the engineered feature 'Pixel_Count' already exists in the carried best"
+    )
+
+
+@pytest.mark.parametrize(
+    "order",
+    [
+        "add a Ram_GB to Weight_kg ratio.",
+        "add the ratio of Ram_GB to the Weight_kg.",
+        "add the interaction of Ram_GB with the Weight_kg.",
+        "add a Ram_GB_per_Weight_kg_ratio.",
+        "add Weight_kg × Ram_GB.",  # noqa: RUF001
+    ],
+)
+def test_a_feature_made_from_two_columns_is_refused_once_the_best_builds_it(order: str) -> None:
+    from iterate.core.supervisor import _recommissions_banked_work
+
+    brief = f"next: interactions-or-ratios: {order}"
+    without = _scored_experiment("best", 0.6264, _LAPTOP_COLUMNS)
+    built = _LAPTOP_COLUMNS + "out['Power'] = out['Ram_GB'] / (out['Weight_kg'] + 0.1)\n"
+    assert _recommissions_banked_work(brief, without) is None
+    assert _recommissions_banked_work(brief, _scored_experiment("best", 0.6264, built)) == (
+        "the engineered feature 'Power' already exists in the carried best"
+    )
+
+
+@pytest.mark.parametrize(
+    "order",
+    [
+        "keep the best pipeline (Ram_GB, Pixel_Count) and target-encode Company.",
+        "keep the Ram_GB + Pixel_Count pipeline and bag it.",
+        "keep existing features (Ram_GB, Pixel_Count) and bag the model.",
+        "keep everything else (Ram_GB, Pixel_Count) and bag the model.",
+        "keep remaining columns (Ram_GB, Pixel_Count) and bag the model.",
+        "keep the best pipeline (boosting with class_weight='balanced') and target-encode Company.",
+        "keep the tuned threshold and target-encode Company.",
+        "keep the best pipeline (grid-searched learning_rate, max_depth) and bag it.",
+        "hyperparameter-search: keep the best pipeline (max_leaf_nodes=31) and raise the rounds.",
+        "the current best model uses boosting with the 'Pixel_Count' feature; bag it.",
+    ],
+)
+def test_what_a_brief_keeps_is_no_order_to_do_it_again(order: str) -> None:
+    from iterate.core.supervisor import _recommissions_banked_work
+
+    prior = _scored_experiment("best", 0.6264, _LAPTOP_COLUMNS)
+    assert _recommissions_banked_work(f"next: refine-best: {order}", prior) is None
+
+
+@pytest.mark.parametrize(
+    ("order", "again"),
+    [
+        ("keep the best pipeline and train with class_weight balanced.", "class_weight is already"),
+        ("keep the best pipeline + class_weight='balanced'.", "class_weight is already"),
+        ("keep the best pipeline + class_weight='balanced' on the final model.", "class_weight is"),
+        ("keep everything the same except set class_weight='balanced'.", "class_weight is already"),
+        ("keep the best pipeline and refine the threshold sweep.", "a tuned decision threshold"),
+        ("tune the decision threshold on validation.", "a tuned decision threshold"),
+        ("re-tune the threshold in finer steps.", "a tuned decision threshold"),
+        ("fine-tune the decision threshold.", "a tuned decision threshold"),
+        ("keep the best pipeline and tune learning_rate and max_depth.", "a learning_rate/max"),
+        ("keep grid-searching learning_rate.", "a learning_rate/max"),
+    ],
+)
+def test_work_the_best_has_is_refused_after_a_word_on_what_stays(order: str, again: str) -> None:
+    from iterate.core.supervisor import _recommissions_banked_work
+
+    prior = _scored_experiment("best", 0.6264, _LAPTOP_COLUMNS)
+    said = _recommissions_banked_work(f"next: refine-best: {order}", prior)
+    assert said is not None
+    assert said.startswith(again)
+
+
+_CHANGE_BEGINS = (
+    *(" and ", " but ", " then ", " so ", " while ", " with ", " plus ", " by ", " except "),
+    *(" add ", " use "),
+    *(" adding ", " applying ", " swapping ", " training ", " tuning ", " using "),
+    *(", ", "; ", ": ", ". ", "\n", " + ", " - ", " \u2014 ", " \u2013 "),
+)
+
+
+@pytest.mark.parametrize(
+    ("stays", "then"),
+    [
+        *(("keep", then) for then in _CHANGE_BEGINS),
+        *((stays, " and ") for stays in ("keeping", "retain", "preserving", "maintain")),
+    ],
+)
+def test_what_stays_ends_where_the_change_begins(stays: str, then: str) -> None:
+    from iterate.core.supervisor import _ordered
+
+    said = f"tune it, {stays} the best pipeline (boosting(lr=0.05), a ratio) at 0.35 cutoff"
+    assert _ordered(f"{said}{then}the forest.") == f"tune it,  {then}the forest."
+
+
+@pytest.mark.parametrize("then", [". ", ": ", "\n", " but ", " then ", " so ", " add ", " use "])
+def test_what_the_best_uses_ends_where_the_change_begins(then: str) -> None:
+    from iterate.core.supervisor import _ordered
+
+    said = f"the best model uses np.log1p, a forest{then}the ratio; bag it."
+    assert _ordered(said) == said
+
+
+@pytest.mark.parametrize("word", ["a", "an", "the", "in", "on", "of", "to", "for", "as"])
+def test_a_plus_behind_what_stays_begins_the_change_though_the_model_is_named(word: str) -> None:
+    from iterate.core.supervisor import _ordered
+
+    said = f"keep the best pipeline + price ratio {word} model"
+    assert _ordered(said) == f"  + price ratio {word} model"
+
+
+@pytest.mark.parametrize(
+    ("move", "ordered"),
+    [
+        ("keep the log target and 0.35 threshold; bag it.", " ; bag it."),
+        ("keep the log target and the 0.35 threshold; bag it.", " ; bag it."),
+        ("keep the log target + forest pipeline; bag it.", " ; bag it."),
+        ("bag it, keeping the log target", "bag it,  "),
+        ("the best model uses the log, a forest; bag it.", "the  ; bag it."),
+        ("the best model uses np.log1p; bag it.", "the  ; bag it."),
+        ("the best model uses the log, a forest", "the best model uses the log, a forest"),
+        ("keep the best pipeline (one-hot and bag it.", "keep the best pipeline (one-hot and bag it."),
+    ],
+    ids=[
+        *("a number after and", "the number after and", "a plus before the noun", "at the end"),
+        *("the best uses", "a dot in a name", "the best uses, no end told", "a bracket left open"),
+    ],
+)
+def test_only_what_a_brief_says_stays_is_left_out_of_its_order(move: str, ordered: str) -> None:
+    from iterate.core.supervisor import _ordered
+
+    assert _ordered(move) == ordered
+
+
+_BUILT = (
+    "out['FamilySize'] = out['SibSp'] + out['Parch']\n"
+    "param_grid = {'learning_rate': [0.05, 0.1], 'max_depth': [3, 5]}\n"
+    "model = HistGradientBoostingClassifier(class_weight='balanced').fit(Xa, ya)\n"
+)
+_TUNED_BEST = _BUILT + _searches("    if f1 > best_f1: best_f1, best_t = f1, t")
+
+
+@pytest.mark.parametrize(
+    "move",
+    [
+        "feature-selection: keep the best pipeline with its tuned decision threshold, drop gender.",
+        "numeric-transform: keep the tuned threshold with the weights and take the log of tenure.",
+        "model-swap: swap in a CatBoost model and tune the decision threshold for it.",
+        "feature-selection: the target is imbalanced (73/27), so drop the weakest columns.",
+        "ensembling: weigh the balanced booster at 0.7 against a RandomForest.",
+        "categorical-encoding: use TargetEncoder on City to improve balanced_accuracy.",
+        "feature-selection: learning_rate and max_depth were searched, so drop gender.",
+        "categorical-encoding: a grid over the smoothing of a TargetEncoder on City.",
+        "hyperparameter-search: tune max_leaf_nodes on the pipeline that has FamilySize.",
+        "categorical-encoding: target-encode FamilySize instead of leaving it a number.",
+        "refine-best: the target is imbalanced, so calibrate the model for balanced accuracy.",
+    ],
+)
+def test_a_guard_on_repeats_judges_only_a_brief_on_its_own_lever(move: str) -> None:
+    """The best has class weights, a tuned threshold, a searched grid and FamilySize."""
+    from iterate.core.supervisor import _recommissions_banked_work
+
+    prior = _scored_experiment("best", 0.62, _TUNED_BEST)
+    assert _recommissions_banked_work(f"next: {move}", prior) is None
+
+
+@pytest.mark.parametrize(
+    ("move", "again"),
+    [
+        ("train with class_weight balanced.", "class_weight is already set"),
+        ("weigh the classes, balanced by their share.", "class_weight is already set"),
+        ("tune the decision threshold on validation.", "a tuned decision threshold is already"),
+        ("search learning_rate and max_depth once more.", "a learning_rate/max_depth grid was"),
+        ("add FamilySize.", "the engineered feature 'FamilySize' already exists"),
+        ("add FamilySize to the already encoded table.", "the engineered feature 'FamilySize'"),
+        ("add FamilySize since SibSp is already there.", "the engineered feature 'FamilySize'"),
+        ("tune the decision threshold that is already applied.", "a tuned decision threshold is"),
+    ],
+)
+def test_a_guard_on_repeats_judges_a_brief_that_names_no_lever(move: str, again: str) -> None:
+    from iterate.core.supervisor import _recommissions_banked_work
+
+    said = _recommissions_banked_work(
+        f"next: refine-best: {move}", _scored_experiment("best", 0.62, _TUNED_BEST)
+    )
+    assert said is not None
+    assert said.startswith(again)
+
+
+@pytest.mark.parametrize(
+    "move",
+    [
+        "keep the best pipeline with its tuned decision threshold and oversample the churners.",
+        "the best applies a tuned decision threshold, so undersample the majority class.",
+        "the best has its threshold tuned on validation, so undersample the majority class.",
+        "instead of re-tuning the threshold, raise the sample_weight of the churners to 3.",
+        "the target is imbalanced (73/27), so oversample the churners.",
+        "swap in a BalancedRandomForestClassifier, which samples each tree evenly.",
+    ],
+)
+def test_what_the_best_has_is_no_order_to_do_it_again_on_the_same_lever(move: str) -> None:
+    from iterate.core.supervisor import _recommissions_banked_work
+
+    prior = _scored_experiment("best", 0.62, _TUNED_BEST)
+    assert _recommissions_banked_work(f"next: imbalance-or-threshold: {move}", prior) is None
+
+
+_WEIGHTED_BEST = _BUILT + (
+    "pd.Series(model.predict(Xh)).to_csv('predictions.csv', index=False, header=False)\n"
+)
+_AGAIN_WEIGHTS = "next: imbalance-or-threshold: train with class_weight balanced."
+
+
+@pytest.mark.parametrize(
+    ("best", "first", "second"),
+    [
+        (
+            _WEIGHTED_BEST,
+            _AGAIN_WEIGHTS,
+            "imbalance-or-threshold: class_weight is already set, so tune the decision threshold.",
+        ),
+        (
+            _TUNED_BEST,
+            _RETUNE,
+            "feature-selection: the carried best already applies a tuned decision threshold, so "
+            "keep it and drop gender.",
+        ),
+        (
+            _TUNED_BEST,
+            _AGAIN_WEIGHTS,
+            "numeric-transform: class_weight is already set in the carried best, so keep it and "
+            "take the log of tenure.",
+        ),
+        (
+            _TUNED_BEST,
+            "next: hyperparameter-search: grid-search learning_rate and max_depth.",
+            "hyperparameter-search: learning_rate and max_depth were already grid-searched, so "
+            "search l2_regularization.",
+        ),
+        (
+            _TUNED_BEST,
+            "next: interactions-or-ratios: add FamilySize.",
+            "interactions-or-ratios: FamilySize already exists (SibSp, Parch), so add an Age bin.",
+        ),
+        (
+            _TUNED_BEST,
+            "next: model-swap: try a RandomForest.",
+            "model-swap: RandomForest was already measured (0.5800), so try an ExtraTrees forest.",
+        ),
+    ],
+    ids=["weights", "a threshold", "weights, another lever", "a grid", "a column", "a lost model"],
+)
+def test_a_second_plan_may_give_the_reason_the_first_was_sent_back_for(
+    best: str, first: str, second: str
+) -> None:
+    prior = _scored_experiment("best", 0.62, best)
+    lost = _scored_experiment("forest", 0.58, "x = 1").model_copy(
+        update={"hypothesis": "so far: x. next: model-swap: swap in a RandomForest."}
+    )
+    fake = _FakeLLM([_plan(False, "again", first), _plan(False, "new", f"next: {second}")])
+    decision = Supervisor(fake, metric="f1").decide(
+        data_summary="d", baseline=_baseline(), history=[prior, lost], carried_best=prior
+    )
+    assert len(fake.calls) == 2
+    assert decision.title == "new"
 
 
 def test_novel_moves_pass_the_banked_guard_untouched() -> None:
@@ -1315,6 +2192,154 @@ def test_a_probe_whose_variable_is_named_predictions_is_not_held() -> None:
     assert "'randomforest'" in reason
 
 
+_LOG_BEST = (
+    "probe = RandomForestRegressor(n_estimators=50).fit(Xa, ya)\n"
+    "scaled = PowerTransformer().fit_transform(Xa)\n"
+    "Xa['kg_ratio'] = Xa['weight'] / Xa['inches']\n"
+    "threshold = 0.35\n"
+    "model = GradientBoostingRegressor(n_estimators=300).fit(Xa, np.log1p(ya))\n"
+    "pd.Series(np.expm1(model.predict(Xh))).to_csv('predictions.csv', index=False)\n"
+)
+
+
+def _lost_to_the_log_best(*orders: str) -> tuple[list[Experiment], Experiment]:
+    """The tries that ran these orders and lost, and the best they lost to: boosting on the log
+    of the price, with a forest and a power transform it only probed."""
+    best = _rmse_experiment("log", 169.05, code=_LOG_BEST)
+    lost = [_rmse_experiment(o, 178.08, f"so far: x. next: {o}") for o in orders]
+    return [*lost, best], best
+
+
+@pytest.mark.parametrize(
+    "order",
+    [
+        "ensembling: keep the best pipeline (boosting, log1p target) and average 5 bootstrap fits.",
+        "ensembling: bag 7 boosting models, averaging their log1p predictions before expm1.",
+        "feature-selection: keep the best pipeline (kg ratio, log1p target) and drop laptop_ID.",
+        "feature-selection: drop laptop_ID, keeping the best features and 0.35 threshold.",
+    ],
+)
+def test_what_the_best_does_or_a_brief_keeps_is_no_retry_of_a_lost_try(order: str) -> None:
+    """The three lost tries named the log, the cutoff and the ratio."""
+    history, best = _lost_to_the_log_best(
+        "numeric-transform: apply a log1p transformation to the price.",
+        "imbalance-or-threshold: tune the decision threshold.",
+        "interactions-or-ratios: add a price ratio.",
+    )
+    fake = _FakeLLM([_plan(False, "goes on", f"next: {order}")])
+    d = Supervisor(fake, metric="rmse").decide(
+        data_summary="d",
+        baseline=ExperimentResult(
+            experiment_id="b",
+            metrics=Metrics(values={"rmse": 220.62}, primary="rmse", direction="minimize"),
+        ),
+        history=history,
+        carried_best=best,
+    )
+    assert d.title == "goes on"
+    assert len(fake.calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("order", "refused"),
+    [
+        ("model-swap: keep the RandomForest and raise n_estimators to 600.", "randomforest"),
+        ("model-swap: keep the best RandomForest and raise n_estimators.", "randomforest"),
+        ("numeric-transform: keep the best pipeline and add a PowerTransformer.", "powertransformer"),
+        ("numeric-transform: keep the best pipeline + a PowerTransformer.", "powertransformer"),
+        ("numeric-transform: keep the best pipeline, add a PowerTransformer.", "powertransformer"),
+        ("imbalance-or-threshold: keep the best pipeline with a finer threshold.", "threshold"),
+        ("imbalance-or-threshold: keep tuning the threshold in finer steps.", "threshold"),
+        ("imbalance-or-threshold: keep lowering the threshold.", "threshold"),
+        (
+            "numeric-transform: the best model uses boosting. Try a PowerTransformer; compare.",
+            "powertransformer",
+        ),
+        ("categorical-encoding: keep the OrdinalEncoder and add Cpu to it.", "ordinalencoder"),
+    ],
+    ids=[
+        *("a forest it only probed", "called the best", "ordered after it", "with a plus"),
+        *("after a comma", "with a new one", "keep tuning", "keep lowering", "the next sentence"),
+        "the best has none",
+    ],
+)
+def test_a_lost_technique_is_refused_beside_a_word_on_what_stays(order: str, refused: str) -> None:
+    from iterate.core.supervisor import _recommissions_a_measured_lost_technique
+
+    history, best = _lost_to_the_log_best(
+        "model-swap: swap the estimator for RandomForestRegressor.",
+        "numeric-transform: apply a PowerTransformer.",
+        "imbalance-or-threshold: tune the decision threshold.",
+        "categorical-encoding: use an OrdinalEncoder.",
+    )
+    assert _recommissions_a_measured_lost_technique(f"next: {order}", history, best) == (
+        f"'{refused}' was already measured this run (holdout 178.0800, did not beat 169.0500); "
+        "pick a different technique"
+    )
+
+
+@pytest.mark.parametrize(
+    ("order", "refused"),
+    [
+        ("feature-selection: keep the OrdinalEncoder and drop laptop_ID.", None),
+        ("feature-selection: the forest and its threshold lost, so drop laptop_ID.", None),
+        ("ensembling: average the best with a RandomForest.", None),
+        ("hyperparameter-search: PowerTransformer lost, so search the best configuration.", None),
+        ("model-swap: average nothing, try a RandomForest.", "randomforest"),
+        ("ensembling: average the best with a LogisticRegression once more.", "logisticregression"),
+        ("refine-best: go back to the RandomForest.", "randomforest"),
+    ],
+    ids=[
+        *("an encoder it keeps", "why it drops a column", "a model that lost alone", "a search"),
+        *("its own lever", "a model the same lever lost with", "no lever"),
+    ],
+)
+def test_a_lost_technique_speaks_only_against_a_brief_on_its_lever(
+    order: str, refused: str | None
+) -> None:
+    """A vote with a linear model that lost speaks against the same vote, though the model's
+    name is another lever's."""
+    from iterate.core.supervisor import _recommissions_a_measured_lost_technique
+
+    history, best = _lost_to_the_log_best(
+        "model-swap: swap the estimator for RandomForestRegressor.",
+        "numeric-transform: apply a PowerTransformer.",
+        "imbalance-or-threshold: tune the decision threshold.",
+        "categorical-encoding: use an OrdinalEncoder.",
+        "ensembling: soft-vote the best with a LogisticRegression.",
+        "feature-selection: with the OrdinalEncoder in place, drop the weak columns.",
+    )
+    said = _recommissions_a_measured_lost_technique(f"next: {order}", history, best)
+    assert (said and said.split(" was ")[0]) == (refused and f"'{refused}'")
+
+
+@pytest.mark.parametrize("word", ["configuration", "iterations", "calibration"])
+def test_a_word_that_ends_like_ratio_names_no_ratio(word: str) -> None:
+    from iterate.core.supervisor import _recommissions_a_measured_lost_technique
+
+    best = _rmse_experiment("plain", 169.05, code=_LAPTOP_BEST)
+    brief = f"next: refine-best: search the {word} of the best further."
+    lost = _rmse_experiment("a ratio", 178.08, "next: interactions-or-ratios: add a price ratio.")
+    again = _rmse_experiment("again", 178.08, brief)
+    assert _recommissions_a_measured_lost_technique(brief, [lost, again, best], best) is None
+    ratio = brief.replace(word, "ratio")
+    assert _recommissions_a_measured_lost_technique(ratio, [lost, best], best) is not None
+
+
+def test_a_lost_try_did_not_measure_what_its_brief_kept_of_the_best() -> None:
+    from iterate.core.supervisor import _recommissions_a_measured_lost_technique
+
+    again = "next: interactions-or-ratios: add a second ratio, price per inch."
+    kept = "feature-selection: keep the best pipeline (kg ratio, boosting) and drop laptop_ID."
+    history, best = _lost_to_the_log_best(kept)
+    assert _recommissions_a_measured_lost_technique(again, history, best) is None
+
+    plain = _rmse_experiment("plain", 169.05, code=_LAPTOP_BEST)
+    said = _recommissions_a_measured_lost_technique(again, [*history[:-1], plain], plain)
+    assert said is not None  # the best has no ratio, so the one the try kept lost with it
+    assert "'ratio' was already measured this run" in said
+
+
 def test_plain_words_in_a_prompt_brief_do_not_trip_the_lost_guard() -> None:
     from iterate.core.supervisor import _recommissions_a_measured_lost_technique
 
@@ -1322,26 +2347,26 @@ def test_plain_words_in_a_prompt_brief_do_not_trip_the_lost_guard() -> None:
     lost = Experiment(
         candidate=Candidate(description="examples", changes={"code": "x"}, rationale="r"),
         target="t",
-        hypothesis="so far: x. next: add two demonstrations of ironic exaggeration.",
+        hypothesis="so far: x. next: add two examples of an interaction that turned ironic.",
         status="completed",
         result=ExperimentResult(
             experiment_id="l",
             metrics=Metrics(values={"f1": 0.7778}, primary="f1", direction="maximize"),
         ),
     )
-    brief = "next: name exaggeration as the plainest sign of irony."
+    brief = "next: say that an interaction between friends is where irony shows most."
     reason = _recommissions_a_measured_lost_technique(brief, [best, lost], best)
     assert reason is not None
-    assert "'ratio'" in reason
+    assert "'interaction'" in reason
     for family in ("prompt", "prompt_scoring"):
         fake = _FakeLLM([
-            _plan(False, "exaggeration", brief),
+            _plan(False, "friends", brief),
             _plan(False, "literal", "next: ask for the literal meaning before the label."),
         ])
         d = Supervisor(fake, metric="f1", family=family).decide(
             data_summary="d", baseline=_baseline(), history=[best, lost], carried_best=best
         )
-        assert d.title == "exaggeration", family
+        assert d.title == "friends", family
         assert len(fake.calls) == 1, family
 
 
@@ -1375,6 +2400,48 @@ def test_a_move_fusing_two_lever_classes_is_rejected() -> None:
     assert "two lever classes" in sent
 
 
+@pytest.mark.parametrize(
+    ("tag", "reason", "lever"),
+    [
+        ("ensembling: ", "cannot move mae, so average two boosters", "ensembling"),
+        ("ensembling: ", "does not apply to a price, so average two boosters", "ensembling"),
+        ("ensembling: ", "already lost, so average two boosters", "ensembling"),
+        ("refine-best: ", "cannot move mae, so lower learning_rate", None),
+        ("ensembling: ", "is out, so average two boosters", "ensembling"),
+        ("ensembling: ", "has been pulled twice, so average two boosters", "ensembling"),
+        ("", "is the strongest lever here: train with class weights", "imbalance-or-threshold"),
+        ("", "has not been tried: train with class weights", "imbalance-or-threshold"),
+        ("", "is untried, so train with class weights", "imbalance-or-threshold"),
+        ("", "has not been tried yet, so train with class weights", "imbalance-or-threshold"),
+    ],
+)
+def test_a_lever_a_move_only_gives_a_reason_about_is_not_its_order(
+    tag: str, reason: str, lever: str | None
+) -> None:
+    from iterate.core.supervisor import _move_lint, dead_lever_reason, lever_class_for_brief
+
+    said = f"next: {tag}imbalance-or-threshold {reason}."
+    assert lever_class_for_brief(said) == lever
+    assert (dead_lever_reason(said, "mae") is None) is (lever != "imbalance-or-threshold")
+    assert _move_lint(said, baseline_score=0.5, carried=None) is None
+
+
+@pytest.mark.parametrize(
+    "fused",
+    [
+        "ensembling: imbalance-or-threshold as well: average two boosters.",
+        "feature-selection: drop gender, plus a model-swap to XGBClassifier.",
+        "feature-selection: drop gender; then model-swap: XGBClassifier.",
+    ],
+)
+def test_two_levers_ordered_in_any_words_are_two(fused: str) -> None:
+    from iterate.core.supervisor import _move_lint, lever_class_for_brief
+
+    said = _move_lint(f"next: {fused}", baseline_score=0.5, carried=None)
+    assert "two lever classes" in str(said)
+    assert lever_class_for_brief(f"next: {fused}") == fused.partition(":")[0]
+
+
 def test_a_move_citing_the_real_best_or_baseline_passes_the_lint() -> None:
     prior = _scored_experiment("best", 0.6251, "model = HGB().fit(Xa, ya)")
     fake = _FakeLLM([
@@ -1384,6 +2451,131 @@ def test_a_move_citing_the_real_best_or_baseline_passes_the_lint() -> None:
         data_summary="d", baseline=_baseline(), history=[prior], carried_best=prior
     )
     assert d.title == "ok"
+    assert len(fake.calls) == 1
+
+
+_QUOTES = "next: ensembling: keep the best pipeline (previous best {}) and average it with a Ridge."
+
+
+@pytest.mark.parametrize(
+    ("best", "said"),
+    [
+        (58493.8123, "58,493.81"),
+        (58493.8123, "58493.8123"),
+        (370.0651, "370.07"),
+        (0.6251, "0.63"),
+        (0.6251, "0.625"),
+        (0.6251, ".6251"),
+        (-0.1234, "-0.12"),
+    ],
+)
+def test_a_brief_that_quotes_the_best_score_in_fewer_decimals_passes(best: float, said: str) -> None:
+    from iterate.core.supervisor import _move_lint
+
+    prior = _rmse_experiment("best", best)
+    assert _move_lint(_QUOTES.format(said), baseline_score=best + 9, carried=prior) is None
+    assert _move_lint(_QUOTES.format(said), baseline_score=best, carried=None) is None
+
+
+@pytest.mark.parametrize(
+    ("best", "said"),
+    [
+        (58493.8123, "58,120.44"),
+        (58493.8123, "493.81"),
+        (370.0651, "370.70"),
+        (370.0651, "0.07"),
+        (0.6251, "0.62"),
+        (0.6251, "0.6552"),
+        (0.6251, "1.6251"),
+    ],
+)
+def test_a_made_up_score_is_refused_whatever_its_size(best: float, said: str) -> None:
+    from iterate.core.supervisor import _move_lint
+
+    prior = _rmse_experiment("best", best)
+    assert _move_lint(_QUOTES.format(said), baseline_score=best + 9, carried=prior) == (
+        f"the move claims a best/previous score ({said}) that is neither the banked best nor the "
+        "baseline"
+    )
+
+
+@pytest.mark.parametrize(
+    ("said", "passes"),
+    [
+        ("keep the best pipeline (best val MAE 197.50) and tune it.", True),
+        ("keep the best pipeline (validation 197.5) and tune it.", True),
+        ("the best try reached 197.496 on validation, so tune it.", True),
+        ("the best pipeline scored 201.13 val mae before that.", True),
+        ("keep the best pipeline (best val MAE 197.51) and tune it.", False),
+        ("keep the best pipeline (best val MAE 150.00) and tune it.", False),
+        ("keep the best pipeline (previous best 197.50) and tune it.", False),
+        ("the best value was 197.50, so tune it.", False),
+    ],
+)
+def test_a_validation_score_of_the_best_may_be_quoted_as_one(said: str, passes: bool) -> None:
+    """The Supervisor is shown them beside the holdout score, as printed."""
+    from iterate.core.supervisor import _move_lint
+
+    best = _rmse_experiment("best", 185.34)
+    best.candidate.changes["cells"] = [
+        {"code": "x", "source": "agent", "error": None, "stdout": f"val rmse {score}"}
+        for score in (201.1312, 197.4959)
+    ]
+    reason = _move_lint(
+        f"next: hyperparameter-search: {said}", baseline_score=220.62, carried=best
+    )
+    assert (reason is None) is passes
+
+
+@pytest.mark.parametrize(
+    ("best", "said", "passes"),
+    [
+        (0.8324, "83.24%", True),
+        (0.8324, "83.20%", True),
+        (0.8324, "84.10%", False),
+        (83.24, "83.24%", True),
+        (5.3172, "5.32%", True),
+        (5.3172, "7.10%", False),
+    ],
+)
+def test_a_score_quoted_in_percent_is_a_share_or_a_score_in_percent(
+    best: float, said: str, passes: bool
+) -> None:
+    from iterate.core.supervisor import _move_lint
+
+    prior = _scored_experiment("best", best, "x = 1")
+    reason = _move_lint(_QUOTES.format(said), baseline_score=0.5, carried=prior)
+    assert (reason is None) is passes
+
+
+@pytest.mark.parametrize(
+    "move",
+    [
+        "keep the best features and 0.35 threshold.",
+        "keep the best pipeline (threshold 0.35).",
+        "keep the best pipeline at a cutoff of 0.35.",
+    ],
+)
+def test_a_cutoff_beside_the_word_best_is_not_read_as_a_score(move: str) -> None:
+    from iterate.core.supervisor import _move_lint
+
+    prior = _scored_experiment("best", 0.6251, "x = 1")
+    assert _move_lint(f"next: feature-selection: {move}", baseline_score=0.57, carried=prior) is None
+    scored = "next: feature-selection: the best threshold run scored 0.65, so build on it."
+    assert _move_lint(scored, baseline_score=0.57, carried=prior) is not None
+
+
+def test_a_brief_that_quotes_the_best_score_in_thousands_passes() -> None:
+    best = _rmse_experiment("best", 58493.8123)
+    baseline = ExperimentResult(
+        experiment_id="b",
+        metrics=Metrics(values={"rmse": 61002.5}, primary="rmse", direction="minimize"),
+    )
+    fake = _FakeLLM([_plan(False, "average", _QUOTES.format("58,493.81"))])
+    d = Supervisor(fake, metric="rmse").decide(
+        data_summary="d", baseline=baseline, history=[best], carried_best=best
+    )
+    assert d.title == "average"
     assert len(fake.calls) == 1
 
 
@@ -1557,6 +2749,80 @@ def test_history_shows_within_session_validation_trail() -> None:
     assert "val tries: 0.5800 -> 0.6100 -> 0.5900" in sent
 
 
+@pytest.mark.parametrize(
+    ("printed", "trail"),
+    [
+        (["Best threshold 0.3 gives f1 0.6364", "Validation f1: 0.6100"], "0.6364 -> 0.6100"),
+        (["val f1 0.6533 threshold 0.5836", "val f1 0.6601 threshold 0.41"], "0.6533 -> 0.6601"),
+        (["Validation f1: 0.6100"], None),
+        (["train f1: 0.9912", "rows: 12.5"], None),
+    ],
+    ids=["a score by its name", "a threshold behind the score", "one alone", "no score"],
+)
+def test_a_table_try_shows_the_supervisor_the_scores_the_critic_reads(
+    printed: list[str], trail: str | None
+) -> None:
+    from iterate.core.supervisor import _format_history
+
+    exp = _held("a forest", (45, 0))
+    assert exp.result is not None
+    exp.result.metrics = Metrics(values={"f1": 0.6}, primary="f1", direction="maximize")
+    exp.candidate.changes["cells"] = [{"source": "agent", "stdout": out} for out in printed]
+
+    (line,) = _format_history([exp], "f1")
+
+    assert (f"(val tries: {trail})" in line) if trail else ("val tries" not in line)
+
+
+_LOADED = (
+    "sample check: 100 of 960 training rows; label shares within 0.4 points; median length 80 vs "
+    "76 characters; missing values 0% vs 0%"
+)
+_RANKED = "sample score {} for {} on 100 records; 1st of 2 ranked so far"
+_CHECKED = (
+    "best: top 2 checked on 200 records: v3 0.7778, v1 0.7561; v3 wins\n"
+    "submitted 240 answers for the holdout"
+)
+
+
+@pytest.mark.parametrize("family", ["prompt", "prompt_scoring"])
+@pytest.mark.parametrize(
+    ("printed", "trail"),
+    [
+        (
+            [_RANKED.format(0.7664, "BASE"), _RANKED.format(0.8246, "v3"), _CHECKED],
+            " (val tries: 0.7778)",
+        ),
+        (
+            [_RANKED.format(0.7664, "BASE"), _RANKED.format(0.7133757961783439, "v1")],
+            " (val tries: 0.7664 -> 0.7134)",
+        ),
+        ([_RANKED.format(0.7664, "BASE")], " (val tries: 0.7664)"),
+        (
+            [_RANKED.format(f"0.{n}", f"v{n}") for n in (79, *range(71, 79))],
+            " (val tries: 0.7900 -> 0.7200 -> 0.7300 -> 0.7400 -> 0.7500 -> 0.7600 -> 0.7700"
+            " -> 0.7800)",
+        ),
+        (["tweet  verdict\nironic  51"], ""),
+    ],
+    ids=["the top 2 checked", "ranked only", "one ranked", "the last and the best", "none"],
+)
+def test_a_prompt_try_shows_the_supervisor_the_scores_the_critic_reads(
+    printed: list[str], trail: str, family: str
+) -> None:
+    """The load cell prints numbers that are no scores, and says "values"."""
+    tried = _prompt_try(_READ, 0.7542)
+    tried.candidate.changes["cells"] = [
+        {"source": "preamble", "stdout": _LOADED},
+        *({"source": "agent", "stdout": out} for out in printed),
+    ]
+
+    _, fake = _prompt_decide([tried], tried, _RULE, family=family)
+
+    sent = str(fake.calls[0][1].content).splitlines()
+    assert f"- read-the-mistakes: rank the baseli -> f1=0.7542{trail}" in sent
+
+
 # ─── Interactive (v0.3): guidance, routing, Q&A ──────────────────────────────
 
 
@@ -1704,6 +2970,84 @@ def test_answer_reads_a_notebook_and_answers() -> None:
     assert "validation f1 0.61" in flat
 
 
+@pytest.mark.parametrize(
+    ("marks", "digest"),
+    [
+        ({}, "digest: helped=500 trees | hurt=the log | takeaway=stick with it"),
+        ({"critic_rejected": "leak: it reads y"}, "digest: helped=- | hurt=the log | takeaway=-"),
+        (
+            {STAMP: "finds clearly fewer with y = yes than the base"},
+            "digest: helped=- | hurt=the log | takeaway=-",
+        ),
+    ],
+    ids=["it counts", "it leaked", "a bar threw it out"],
+)
+def test_a_question_reads_no_help_from_a_try_that_does_not_count(
+    marks: dict[str, Any], digest: str
+) -> None:
+    exp = _qa_experiment(1, 0.60)
+    exp.candidate.changes.update(marks)
+    exp.digest = ExperimentDigest(
+        what_helped=["500 trees"], what_hurt=["the log"], takeaway="stick with it"
+    )
+    asks = ToolCall(id="n", name="read_notebook", arguments={"iteration": 1})
+    fake = _FakeLLM([
+        ChatResponse(model="fake-model", content="", tool_calls=[asks]),
+        ChatResponse(model="fake-model", content="so"),
+    ])
+    Supervisor(fake, metric="f1").answer("did it help?", history=[exp], baseline=_baseline())
+
+    first, *_ = str(fake.calls[1][-1].content).splitlines()
+    assert digest in str(fake.calls[1][-1].content).splitlines()
+    assert first.endswith("]") is bool(marks)
+
+
+_STOPPED = (
+    "STOPPED: this cell ran past the time limit for one cell",
+    "STOPPED: Python itself ended before this cell was done",
+)
+
+
+def test_a_question_reads_which_cells_were_stopped() -> None:
+    """In the words the Summarizer reads, of a finished try and of the session that runs."""
+    from iterate.core.coder import Cell
+    from iterate.core.supervisor import _render_experiment, render_live_cells
+
+    cells = [
+        Cell("print(1)", "1", "", None, "agent"),
+        Cell("search.fit(Xa, ya)", "fold 1", "", None, "agent", timed_out=True),
+        Cell("svm.fit(Xa, ya)", "", "", None, "agent", timed_out=True, ended=True),
+        Cell("model.fit(Xa)", "", "", "TypeError: no y", "agent"),
+    ]
+    said = [
+        *("--- cell 1 (agent) ---", "print(1)", "output: 1"),
+        *("--- cell 2 (agent) ---", "search.fit(Xa, ya)", "output: fold 1", _STOPPED[0]),
+        *("--- cell 3 (agent) ---", "svm.fit(Xa, ya)", _STOPPED[1]),
+        *("--- cell 4 (agent) ---", "model.fit(Xa)", "ERROR: TypeError: no y"),
+    ]
+    exp = _qa_experiment(1, 0.6)
+    exp.candidate.changes["cells"] = [dataclasses.asdict(cell) for cell in cells]
+    assert _render_experiment([exp], 1).splitlines()[2:] == said
+    assert render_live_cells(cells).splitlines() == said
+
+
+def test_a_question_reads_of_a_stopped_cell_behind_the_cut_of_a_long_record() -> None:
+    from iterate.core.supervisor import _render_experiment
+
+    long = {"code": "x = 1  # " + "a" * 600, "stdout": "b" * 300, "error": None, "source": "agent"}
+    exp = _qa_experiment(1, 0.6)
+    exp.candidate.changes["cells"] = [
+        *[long] * 12,
+        long | {"timed_out": True},
+        long | {"timed_out": True, "ended": True},
+    ]
+    record = _render_experiment([exp], 1)
+    assert "--- cell 13 " not in record
+    assert record.splitlines()[-3:] == [
+        *("...(truncated)", f"cell 13 {_STOPPED[0]}", f"cell 14 {_STOPPED[1]}"),
+    ]
+
+
 def test_answer_survives_a_backend_error() -> None:
     answer = Supervisor(_BoomLLM(), metric="f1").answer(  # type: ignore[arg-type]
         "what happened?", history=[], baseline=_baseline()
@@ -1715,7 +3059,9 @@ def test_guided_banked_rebrief_is_still_rejected() -> None:
     # Guidance steers toward work the carried best already contains; the banked
     # guard must still bounce it — guards outrank guidance.
     carried = _qa_experiment(1, 0.60)
-    carried.candidate.changes["code"] = "model = HistGradientBoostingClassifier(class_weight='balanced')"
+    carried.candidate.changes = {
+        "code": "model = HistGradientBoostingClassifier(class_weight='balanced')"
+    }
     fake = _FakeLLM([
         _plan(False, "cw", "next: imbalance-or-threshold: set class_weight balanced"),
         _plan(False, "te", "next: encoding-of-categoricals: target encode the cats"),
@@ -1754,25 +3100,349 @@ def test_answer_grounds_on_the_dataset_profile_and_live_session() -> None:
     assert "Training fold shape: (4506, 19)" in flat
 
 
-def test_a_threshold_lever_is_dead_on_multiclass_whatever_the_metric() -> None:
-    """Carry-in 4, measured 2026-08-10 before shipping the guard, per the standing
-    rule that no guard ships unmeasured.
-
-    Across 57 class-prior reweightings on a 4-class target the BEST achievable move
-    was +0.0000 on both f1_macro and accuracy — against +0.0036 and +0.0022 on the
-    same experiment run as binary. The prediction is an argmax over classes, so
-    there is no single decision threshold to tune, whatever the metric.
-    """
+@pytest.mark.parametrize(
+    ("move", "refused"),
+    [
+        ("tune the decision threshold on validation", True),
+        ("pick the best cut-off for each fold", True),
+        ("the classes are imbalanced (3/9/22/66), so tune the decision threshold", True),
+        ("keep the best (class_weight='balanced') and tune the decision threshold", True),
+        ("class weighting already helped, so tune a threshold for each rare label", True),
+        ("class weights did not help, so set the threshold to 0.3 for the rare one", True),
+        ("class weights are in, so instead optimize per-class thresholds", True),
+        ("f1_macro weights each class the same, so search a cut-off per class", True),
+        ("the rare label has 48 samples, so lower its threshold", True),
+        ("with imbalanced classes and 48 samples the rare one needs a cut-off", True),
+        ("train with class_weight='balanced' and tune the decision threshold", True),
+        ("keep the best (class_weight='balanced') plus a per-class threshold", True),
+        ("set class_weight='balanced' on the final model", False),
+        ("give the rare label more weight", False),
+        ("oversample the rare label with SMOTE, no threshold", False),
+        ("class balance 3/9/22/66, help the rare one", False),
+        ("no single threshold fits four labels, so weigh the rare one more", False),
+        ("train with class_weight='balanced' instead of tuning a threshold", False),
+        ("we cannot tune the threshold here, so oversample the rare label", False),
+        ("a threshold is one number, so undersample the common label", False),
+        ("use class_weight='balanced' at the usual 0.5 threshold", False),
+        ("keep the tuned threshold and train with class_weight='balanced'", False),
+        ("a tuned threshold gave nothing, so weigh the classes", False),
+        ("weigh the classes, scored on the validation set at the usual threshold", False),
+    ],
+)
+@pytest.mark.parametrize("metric", ["f1_macro", "accuracy"])
+def test_with_three_labels_or_more_only_a_threshold_is_refused(
+    metric: str, move: str, refused: bool
+) -> None:
+    """No single threshold decides between three labels. Weighting them does find more of a
+    rare one. What counts is the step the brief orders: not a word on the weights it keeps or
+    has tried, and not a threshold it rules out."""
     from iterate.core.supervisor import dead_lever_reason
 
-    brief = "next: imbalance-or-threshold: tune the decision threshold on validation"
+    brief = f"next: imbalance-or-threshold: {move}"
 
-    # accuracy is NOT threshold-free, so the binary guard lets this through
-    assert dead_lever_reason(brief, "accuracy") is None
-    # but on multiclass it cannot move the number at all
-    reason = dead_lever_reason(brief, "accuracy", multiclass=True)
-    assert reason is not None
-    assert "argmax" in reason
+    assert dead_lever_reason(brief, metric) is None  # two labels
+    reason = dead_lever_reason(brief, metric, multiclass=True)
+    assert reason == (
+        "with three labels or more the answer is the likeliest label, so there is no single "
+        "decision threshold to tune"
+        if refused
+        else None
+    )
+
+
+_NO_THRESHOLD = (
+    "That move cannot work here: with three labels or more the answer is the likeliest label, so "
+    "there is no single decision threshold to tune. "
+)
+_WEIGH_INSTEAD = (
+    "Brief class weights instead, the half of imbalance-or-threshold that can help here. Call "
+    "plan_next again with that move."
+)
+_ANOTHER_LEVER = (
+    "Brief a lever that can: new features, a different model family, its settings, or an average "
+    "of two models. Call plan_next again with that move."
+)
+
+
+@pytest.mark.parametrize(
+    ("metric", "tried", "balance", "rules", "order"),
+    [
+        ("f1_macro", "x = 1", "66%, 22%, 9%, 3%", (), _WEIGH_INSTEAD),
+        ("f1_macro", "m = HGB(class_weight='balanced')", "66%, 22%, 9%, 3%", (), _ANOTHER_LEVER),
+        ("f1_macro", "x = 1", "25%, 25%, 25%, 25%", (), _ANOTHER_LEVER),
+        ("f1_macro", "x = 1", "66%, 22%, 9%, 3%", ("no class weights",), _ANOTHER_LEVER),
+        ("accuracy", "x = 1", "66%, 22%, 9%, 3%", (), _ANOTHER_LEVER),
+    ],
+    ids=["weights are left", "weights are tried", "equal labels", "a typed rule", "accuracy"],
+)
+def test_a_threshold_between_three_labels_is_answered_with_one_order(
+    metric: str, tried: str, balance: str, rules: tuple[str, ...], order: str
+) -> None:
+    """The whole message: never that weights can work and that they cannot, and never the words
+    for a score that is read from a ranking."""
+    shares = ", ".join(f"{n}: {share}" for n, share in enumerate(balance.split(", ")))
+    fake = _FakeLLM([_plan(False, "t", _RETUNE), _plan(False, "s", "next: feature-selection: x.")])
+    scored = Metrics(values={metric: 0.5}, primary=metric, direction="maximize")
+    result = ExperimentResult(experiment_id="b", metrics=scored)
+    Supervisor(fake, metric=metric, multiclass=True, outputs=4).decide(
+        data_summary=f"Rows: 100.\nClass balance: {shares}.\nData checks: none.",
+        baseline=result,
+        history=[_scored_experiment("a", 0.5, tried).model_copy(update={"result": result})],
+        standing_rules=rules,
+    )
+    assert fake.calls[1][-1].content == _NO_THRESHOLD + order
+
+
+@pytest.mark.parametrize("multiclass", [True, False], ids=["as a run on a table passes it", "not"])
+@pytest.mark.parametrize("metric", ["mae", "rmse", "r2"])
+def test_class_weights_on_a_number_are_refused_in_words_for_a_number(
+    metric: str, multiclass: bool
+) -> None:
+    weights = _plan(False, "w", "next: imbalance-or-threshold: train with class_weight balanced")
+    fake = _FakeLLM([weights, _plan(False, "r", "next: feature-selection: drop the noise")])
+    result = ExperimentResult(
+        experiment_id="b", metrics=Metrics(values={metric: 0.5}, primary=metric, direction="minimize")
+    )
+    decision = Supervisor(fake, metric=metric, multiclass=multiclass).decide(
+        data_summary="d",
+        baseline=result,
+        history=[_scored_experiment("a", 0.5, "x = 1").model_copy(update={"result": result})],
+    )
+    assert decision.title == "r"
+    assert (fake.calls[1][-1].content or "").strip() == (
+        f"That move cannot work here: imbalance-or-threshold cannot move {metric}: the answer is "
+        "a number, so there are no labels to weigh and no decision threshold to tune. Brief a "
+        "lever that can: new features, a different model family, its settings, or an average of "
+        "two models. Call plan_next again with that move."
+    )
+
+
+def test_the_title_of_the_best_so_far_is_not_the_move_of_a_brief() -> None:
+    """A try that the harness ordered carries its lever's name in its title, and the title
+    stands in every later brief."""
+    from iterate.core.supervisor import lever_class_for_brief
+
+    brief = (
+        "so far: best mae=182.4318 via 'untried lever: imbalance-or-threshold'. "
+        "next: feature-selection: keep the 30 best columns with SelectKBest."
+    )
+    assert lever_class_for_brief(brief) == "feature-selection"
+    assert "class_weight" not in lever_markers_for_brief(brief)
+
+
+def test_the_dead_ends_the_harness_puts_behind_a_brief_are_no_part_of_its_move() -> None:
+    """A try that a bar threw out is named there by its title, which holds a lever's name."""
+    from iterate.core.supervisor import _dead_ends, lever_class_for_brief
+
+    thrown = _held("untried lever: imbalance-or-threshold", (45, 0))
+    ends = _dead_ends([thrown])
+    assert "imbalance-or-threshold" in ends
+    brief = f"next: feature-selection: keep the 30 best columns. {ends}"
+    assert lever_class_for_brief(brief) == "feature-selection"
+    assert "selectkbest" in lever_markers_for_brief(brief)
+    assert lever_class_for_brief(f"next: refine-best: train longer. {ends}") is None
+
+
+@pytest.mark.parametrize(
+    "ends",
+    [
+        "Known dead ends: RandomForest (0.58), imbalance-or-threshold.",
+        "Known dead ends this run (do NOT retry): RandomForest; imbalance-or-threshold.",
+        "KNOWN DEAD ENDS so far are RandomForest and imbalance-or-threshold.",
+    ],
+)
+@pytest.mark.parametrize("behind", [True, False], ids=["behind the order", "before it"])
+def test_dead_ends_in_a_models_own_words_are_no_part_of_its_move(ends: str, behind: bool) -> None:
+    from iterate.core.supervisor import (
+        _move_lint,
+        _recommissions_a_measured_lost_technique,
+        lever_class_for_brief,
+    )
+
+    best = _scored_experiment("best", 0.62, "x = 1")
+    lost = _scored_experiment("forest", 0.58, "x = 1").model_copy(
+        update={"hypothesis": "so far: x. next: model-swap: swap in a RandomForest."}
+    )
+    order = "next: model-swap: try an ExtraTrees forest."
+    brief = f"{order} {ends}" if behind else f"{ends} {order}"
+    assert lever_class_for_brief(brief) == "model-swap"
+    assert _move_lint(brief, baseline_score=0.5, carried=best) is None
+    assert _recommissions_a_measured_lost_technique(brief, [best, lost], best) is None
+    again = brief.replace("an ExtraTrees forest", "a RandomForest")
+    assert _recommissions_a_measured_lost_technique(again, [best, lost], best) is not None
+
+
+_BY_HAND = [
+    ("categorical-encoding", "X['city_n'] = X['city'].map(counts)"),
+    ("numeric-transform", "Xa['fare'] = np.sqrt(Xa['fare'])"),
+    ("imbalance-or-threshold", "m = HistGradientBoostingClassifier().fit(Xa, ya, sample_weight=w)"),
+    ("imbalance-or-threshold", "preds = (proba[:, 1] >= best_t).astype(int)"),
+    ("interactions-or-ratios", "return pd.DataFrame({'ppi': (diag / inches).values}, index=df.index)"),
+    ("interactions-or-ratios", "Xa['spend'] = Xa['monthly'] * Xa['tenure']"),
+    ("feature-selection", "Xa = Xa.drop(columns=['laptop_ID'])"),
+    ("feature-selection", "cats = [c for c in cat_cols if c != 'native_country']"),
+    ("feature-selection", "Xa_small = Xa[top]"),
+    ("feature-selection", "Xb_sel = Xb[selected_features]"),
+    ("feature-selection", "Xa6 = pd.concat([Xa_num, Xa_cat[keep]], axis=1)"),
+    ("feature-selection", "m.fit(Xa.loc[:, mask], ya)"),
+    ("ensembling", "p = np.mean([m.predict(Xb) for m in models], axis=0)"),
+    ("ensembling", "p = 0.6*p_boost + 0.4*p_forest"),
+    ("ensembling", "p = (m1.predict_proba(Xb)[:, 1] + m2.predict_proba(Xb)[:, 1]) / 2"),
+    ("ensembling", "p = w * p_boost + (1 - w) * p_forest"),
+    ("ensembling", "votes = m1.predict(Xb) + m2.predict(Xb) + m3.predict(Xb)"),
+    ("ensembling", "for m in models:\n    p += m.predict_proba(Xb)[:, 1] / 5"),
+    ("ensembling", "meta = LogisticRegression().fit(np.column_stack([a, b]), ya)"),
+    ("ensembling", "Z = np.column_stack([oof_boost, oof_forest])"),
+    ("hyperparameter-search", "for lr in [0.03, 0.1]:\n    m = Boost(learning_rate=lr).fit(Xa, ya)"),
+    ("hyperparameter-search", "for how in settings:\n    m = Boost(**how)\n    m.fit(Xa, ya)"),
+    ("hyperparameter-search", "for lr in rates:\n    m = Boost(\n        learning_rate=lr,\n    )"),
+    ("hyperparameter-search", "for name, how in tries.items():\n    m = Boost(random_state=1, **how)"),
+    ("hyperparameter-search", "for d in (3, 5):\n    how['max_depth'] = d\n    m = train(how, Xa)"),
+    ("model-swap", "m = Ridge(alpha=2.0).fit(Xa, ya)"),
+]
+_NOT_IT = [
+    ("categorical-encoding", "print(X['city'].value_counts())"),
+    ("numeric-transform", "print(np.mean(ya))"),
+    ("imbalance-or-threshold", "weights = 1.0"),
+    ("interactions-or-ratios", "print(diag / inches)"),
+    ("interactions-or-ratios", "p = 0.5*p_a\nprint(100 * score)\nf(*args)"),
+    ("feature-selection", "num_cols = X.select_dtypes(include='number').columns.tolist()"),
+    ("feature-selection", "Xa_num = Xa[num_cols]"),
+    ("feature-selection", "Xa = Xa[features]"),
+    ("feature-selection", "Xs = X_arr[idx]\nys = y_arr[mask]"),
+    ("feature-selection", "Xa_te = te.fit_transform(Xa[hc], ya)"),
+    ("ensembling", "print(np.mean(scores))\np = m.predict(Xb)"),
+    ("ensembling", "from sklearn.ensemble import RandomForestClassifier\nm = Forest().fit(Xa, ya)"),
+    ("hyperparameter-search", "for s in range(5):\n    m = Boost(random_state=s).fit(Xa, ya)"),
+    ("hyperparameter-search", "for s in range(5):\n    m = Boost(random_state=s, max_depth=5)"),
+    ("hyperparameter-search", "for tr, va in folds.split(Xa):\n    m.fit(Xa.iloc[tr], ya.iloc[tr])"),
+    ("hyperparameter-search", "for t in cuts:\n    s = f1(yb, p >= t)\n    best_t, best = t, s"),
+    ("hyperparameter-search", "for part in (Xa, Xb):\n    part['age'] = part['age'].fillna(0)"),
+    ("hyperparameter-search", "for name, cols in kinds:\n    f = pd.DataFrame(X[cols], columns=cols)"),
+    ("model-swap", "m = HistGradientBoostingClassifier(random_state=1).fit(Xa, ya)"),
+]
+
+
+@pytest.mark.parametrize(
+    ("lever", "code", "ran"),
+    [
+        *((lever, code, True) for lever, code in _BY_HAND),
+        *((lever, code, False) for lever, code in _NOT_IT),
+    ],
+)
+def test_a_change_that_is_written_by_hand_counts_as_run(lever: str, code: str, ran: bool) -> None:
+    from iterate.core.coder import Cell, lever_executed
+
+    markers = lever_markers_for_brief(f"next: {lever}: make the change.")
+    assert lever_executed([Cell(code, "", "", None, "agent")], markers, None) is ran
+
+
+_ASKS_FOR_LEAVES = (
+    "next: hyperparameter-search: keep learning_rate=0.1 and test a larger min_samples_leaf."
+)
+
+
+@pytest.mark.parametrize(
+    ("brief", "cell", "ran"),
+    [
+        (_ASKS_FOR_LEAVES, "m = Boost(min_samples_leaf=40).fit(Xa, ya)", True),
+        (_ASKS_FOR_LEAVES, "tries = {'a': dict(min_samples_leaf=40)}", True),
+        (_ASKS_FOR_LEAVES, "tries = [{'min_samples_leaf': [30, 60]}]", True),
+        (_ASKS_FOR_LEAVES, "again = Boost(min_samples_leaf=20).fit(Xb, yb)", False),
+        (_ASKS_FOR_LEAVES, "again = Boost(min_samples_leaf=200).fit(Xb, yb)", True),
+        (_ASKS_FOR_LEAVES, "m = Boost(learning_rate=0.05).fit(Xa, ya)", False),
+        (_ASKS_FOR_LEAVES, "m = Boost(max_depth=3).fit(Xa, ya)", False),
+        ("next: hyperparameter-search: sweep depth.", "m = Boost(min_samples_leaf=40)", False),
+        ("next: model-swap: a forest with min_samples_leaf 9.", "Boost(min_samples_leaf=9)", False),
+    ],
+    ids=[
+        *("typed in", "one of a few", "a grid", "as the best has it", "not as the best has it"),
+        *("a setting the brief keeps", "another setting", "none is named", "another lever"),
+    ],
+)
+def test_a_setting_the_brief_names_counts_where_a_cell_gives_it_another_value(
+    brief: str, cell: str, ran: bool
+) -> None:
+    """Told that its change is missing, a session that made it by hand runs a whole grid too."""
+    from iterate.core.coder import Cell, lever_executed
+
+    best = "m = Boost(min_samples_leaf=20, learning_rate=0.1).fit(Xa, ya)"
+    markers = lever_markers_for_brief(brief, best)
+    assert lever_executed([Cell(cell, "", "", None, "agent")], markers, best) is ran
+
+
+def test_a_search_written_as_a_loop_over_a_grid_counts_as_one() -> None:
+    from iterate.core.coder import Cell, lever_executed
+
+    cell = Cell("for p in ParameterGrid(grid):\n    fit(p)", "", "", None, "agent")
+    markers = lever_markers_for_brief("next: hyperparameter-search: sweep l2 and max_depth.")
+    assert lever_executed([cell], markers, None)
+
+
+@pytest.mark.parametrize("metric", ["f1", "mae"])
+def test_the_order_to_drop_weak_features_can_be_carried_out_on_the_default_model(
+    metric: str,
+) -> None:
+    """To the letter, with labels in words or a number and a text column behind an encoder: on
+    the encoded columns, and on the table's own."""
+    from sklearn.compose import make_column_transformer
+    from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
+    from sklearn.inspection import permutation_importance
+    from sklearn.pipeline import make_pipeline
+    from sklearn.preprocessing import OneHotEncoder
+
+    from iterate.core.supervisor import canonical_moves
+
+    assert canonical_moves(metric)["feature-selection"] == (
+        "drop the features whose permutation_importance on at most 1,000 rows of the validation "
+        "split is not above zero, and re-measure"
+    )
+    rows = 400
+    table = pd.DataFrame(
+        {
+            "city": ["Rome" if i % 2 else "Oslo" for i in range(rows)],
+            "colour": [("red", "blue", "green")[i * 7 % 3] for i in range(rows)],
+            "same": [1.0] * rows,
+        }
+    )
+    answer = table["city"].map({"Rome": 9.5, "Oslo": 1.5})
+    model = HistGradientBoostingRegressor(random_state=0, max_iter=5)
+    if metric == "f1":
+        answer = table["city"].map({"Rome": "stays", "Oslo": "leaves"})
+        model = HistGradientBoostingClassifier(random_state=0, max_iter=5)
+    text = ["city", "colour"]
+    encoder = make_column_transformer(
+        (OneHotEncoder(sparse_output=False), text),
+        remainder="passthrough",
+        verbose_feature_names_out=False,
+    ).set_output(transform="pandas")
+    train, validation = table[:300], table[300:]
+    piped = make_pipeline(encoder, model).fit(train, answer[:300])
+    ranked = permutation_importance(piped, validation, answer[300:], random_state=0)
+    assert list(table.columns[ranked.importances_mean > 0]) == ["city"]
+
+    encoded, held = encoder.transform(train), encoder.transform(validation)
+    before = model.fit(encoded, answer[:300]).score(held, answer[300:])
+    ranked = permutation_importance(model, held, answer[300:], random_state=0)
+    kept = held.columns[ranked.importances_mean > 0]
+    assert set(kept) <= {"city_Oslo", "city_Rome"}
+    after = model.fit(encoded[kept], answer[:300]).score(held[kept], answer[300:])
+    assert after == pytest.approx(before)
+
+
+def test_carrying_out_the_order_to_drop_weak_features_tries_no_other_lever() -> None:
+    from iterate.core.supervisor import run_ledger
+
+    plain = _scored_experiment("plain", 0.5, "enc = OneHotEncoder()\nm = HGB().fit(Xa, ya)")
+    dropped = _scored_experiment(
+        "drop",
+        0.5,
+        "found = permutation_importance(m, Xb, yb, random_state=0).importances_mean\n"
+        "kept = Xa.columns[found > 0]\n"
+        "m = HGB().fit(Xa[kept], ya)",
+    )
+    tried = run_ledger([plain, dropped]).tried_levers
+    assert tried == {"categorical-encoding", "feature-selection"}
 
 
 def test_the_binary_threshold_guard_is_unchanged() -> None:
@@ -1784,6 +3454,345 @@ def test_the_binary_threshold_guard_is_unchanged() -> None:
 
     assert dead_lever_reason(brief, "f1") is None  # legal on binary f1
     assert dead_lever_reason(brief, "roc_auc") is not None  # ranking metric, still dead
+
+
+_NEVER_HELPS = ["rmse", "mae", "r2", "roc_auc"]
+
+
+def _fell_back(
+    metric: str, *tried: str, multiclass: bool = False
+) -> tuple[SupervisorDecision, _FakeLLM]:
+    """What the harness orders itself, after two plans that make a score up, on a run whose
+    tries used these."""
+    sense = "minimize" if metric in ("rmse", "mae") else "maximize"
+    result = ExperimentResult(
+        experiment_id="b", metrics=Metrics(values={metric: 0.5}, primary=metric, direction=sense)
+    )
+    history = [
+        _scored_experiment(code, 0.5, code).model_copy(update={"result": result}) for code in tried
+    ]
+    fake = _FakeLLM([_plan(False, "made up", _QUOTES.format("0.1234")) for _ in range(2)])
+    decision = Supervisor(fake, metric=metric, multiclass=multiclass).decide(
+        data_summary="d", baseline=result, history=history
+    )
+    assert len(fake.calls) == 2
+    return decision, fake
+
+
+@pytest.mark.parametrize("metric", _NEVER_HELPS)
+def test_the_harness_never_orders_class_weights_where_they_cannot_help(metric: str) -> None:
+    decision, _ = _fell_back(metric, "enc = OneHotEncoder()", multiclass=metric != "roc_auc")
+    assert decision.title == "untried lever: feature-selection"
+    assert "class_weight" not in decision.brief
+
+
+@pytest.mark.parametrize("metric", _NEVER_HELPS)
+def test_the_line_of_untried_levers_leaves_out_class_weights_where_they_cannot_help(
+    metric: str,
+) -> None:
+    _, fake = _fell_back(metric, "enc = OneHotEncoder()", multiclass=metric != "roc_auc")
+    sent = "\n".join(m.content or "" for m in fake.calls[0])
+    assert (
+        "Levers tried: categorical-encoding | Levers NOT yet tried: numeric-transform, "
+        "interactions-or-ratios, feature-selection, ensembling, hyperparameter-search, model-swap"
+    ) in sent.splitlines()
+
+
+_ORDERS_WEIGHTS = (
+    "untried lever: imbalance-or-threshold",
+    "next: imbalance-or-threshold: train with class_weight='balanced' on the current best "
+    "pipeline.",
+)
+_ORDERS_NEITHER = (
+    "untried lever: feature-selection",
+    "next: feature-selection: drop the features whose permutation_importance on at most 1,000 "
+    "rows of the validation split is not above zero, and re-measure.",
+)
+
+
+@pytest.mark.parametrize(
+    ("metric", "multiclass", "order"),
+    [
+        *[(metric, False, _ORDERS_WEIGHTS) for metric in ("f1", "f1 of 1", "f1_macro")],
+        *[(metric, False, _ORDERS_WEIGHTS) for metric in ("recall of 1", "balanced_accuracy")],
+        *[(metric, False, _ORDERS_NEITHER) for metric in ("accuracy", "f1_weighted")],
+        *[(metric, False, _ORDERS_NEITHER) for metric in ("precision of 1", "precision_macro")],
+        ("f1_macro", True, _ORDERS_WEIGHTS),
+        *[(metric, True, _ORDERS_NEITHER) for metric in ("accuracy", "f1_micro")],
+        ("precision_macro", True, _ORDERS_NEITHER),
+    ],
+)
+def test_the_harness_orders_class_weights_only_where_they_can_help_the_score(
+    metric: str, multiclass: bool, order: tuple[str, str]
+) -> None:
+    """Weights buy finds of a rare label with false alarms, which works against accuracy and
+    precision. The line of untried levers still offers the lever, and a model's own brief for
+    weights runs."""
+    decision, fake = _fell_back(metric, "enc = OneHotEncoder()", multiclass=multiclass)
+    title, brief = order
+    assert decision.title == title
+    assert decision.brief.endswith(f". {brief}")
+    sent = "\n".join(m.content or "" for m in fake.calls[0])
+    assert "| Levers NOT yet tried: numeric-transform, imbalance-or-threshold, " in sent
+    fake = _FakeLLM([_plan(False, "its own", _WEIGHTS)])
+    result = _scored_experiment("a", 0.5, "x = 1")
+    asked = Supervisor(fake, metric=metric, multiclass=multiclass).decide(
+        data_summary="d", baseline=_baseline(), history=[result], carried_best=result
+    )
+    assert asked.title == "its own"
+
+
+def _summary(
+    target: list[Any], *, numeric: int = 2, words: int = 1, task: str = "classification"
+) -> str:
+    """What every agent reads of a table with this target and so many columns of each kind."""
+    from iterate.adapters.data.tabular import TabularDataset
+    from iterate.core.proposer import summarize_dataset
+
+    rows = range(len(target))
+    columns: dict[str, list[Any]] = {
+        f"n{i}": [float(r * (i + 1) % 7) for r in rows] for i in range(numeric)
+    }
+    columns |= {f"w{i}": [f"v{r % 3}" for r in rows] for i in range(words)}
+    table, answer = pd.DataFrame(columns), pd.Series(target)
+    dataset = TabularDataset(
+        table, answer, table[:0], answer[:0], "y", list(columns), 0, 0.2, "", task=task
+    )
+    return summarize_dataset(dataset)
+
+
+def _shares(*shares: int) -> list[str]:
+    return [f"label {n}" for n, share in enumerate(shares) for _ in range(share)]
+
+
+@pytest.mark.parametrize(
+    ("target", "even"),
+    [
+        (_shares(50, 50), True),
+        (_shares(55, 45), True),
+        (_shares(56, 44), False),
+        (_shares(25, 25, 25, 25), True),
+        (_shares(27, 26, 24, 23), True),
+        (_shares(37, 33, 30), False),
+        (_shares(35, 36, 29), False),
+        (_shares(38, 31, 31), False),
+        (_shares(*[10] * 10), True),
+        (_shares(*[14] * 6, *[4] * 4), False),
+        (_shares(*[46] * 6, 24), False),
+    ],
+    ids=[
+        *("two halves", "the edge", "past the edge", "four alike", "four about alike"),
+        *("one a little common", "one a little rare", "one that stands out", "ten alike"),
+        *("four rare behind the six it names", "a rare seventh"),
+    ],
+)
+def test_the_harness_orders_no_weights_where_the_labels_are_equally_common(
+    target: list[str], even: bool
+) -> None:
+    """Read off the data summary as a run writes it, which names the six most common labels."""
+    from iterate.core.supervisor import canonical_moves
+
+    known = {"labels": len(set(target)), "data_summary": _summary(target)}
+    assert ("imbalance-or-threshold" not in canonical_moves("f1_macro", **known)) is even
+
+
+@pytest.mark.parametrize(
+    ("numeric", "words", "left_out"),
+    [
+        (2, 1, set()),
+        (12, 10, set()),
+        (3, 0, {"categorical-encoding"}),
+        (0, 3, {"numeric-transform", "interactions-or-ratios"}),
+        (1, 2, {"interactions-or-ratios"}),
+    ],
+)
+def test_the_harness_orders_no_step_that_the_table_has_no_column_for(
+    numeric: int, words: int, left_out: set[str]
+) -> None:
+    from iterate.core.supervisor import canonical_moves
+
+    summary = _summary(_shares(73, 27), numeric=numeric, words=words)
+    menu = canonical_moves("f1", labels=2, data_summary=summary)
+    assert canonical_moves("f1").keys() - menu.keys() == left_out
+
+
+def test_a_run_hands_its_data_and_its_label_count_to_the_harness_own_orders() -> None:
+    """Ten labels alike and numbers alone, so neither an encoding nor weights comes first."""
+    prior = _scored_experiment("first", 0.58, "x = 1")
+    fake = _FakeLLM([_plan(False, "again", "next: baseline: rebuild it.") for _ in range(2)])
+    decision = Supervisor(fake, metric="f1_macro", multiclass=True, outputs=10).decide(
+        data_summary=_summary(_shares(*[10] * 10), words=0), baseline=_baseline(), history=[prior]
+    )
+    assert decision.title == "untried lever: feature-selection"
+
+
+def test_the_harness_gives_each_of_its_orders_once() -> None:
+    """No try here leaves a word of its lever in its code, and some failed or were thrown out.
+    Behind the last order the refused plan runs."""
+    history = [_scored_experiment("first", 0.58, "x = 1")]
+    ends: list[dict[str, Any]] = [{}, {STAMP: "finds fewer"}, {"critic_rejected": "a leak"}]
+    given = []
+    for n in range(9):
+        fake = _FakeLLM([_plan(False, "again", "next: baseline: rebuild it.") for _ in range(2)])
+        decision = Supervisor(fake, metric="f1").decide(
+            data_summary="d", baseline=_baseline(), history=history, carried_best=history[0]
+        )
+        given.append(decision.title.removeprefix("untried lever: "))
+        tried = _scored_experiment(decision.title, 0.5, "x = 1")
+        tried.candidate.changes.update(ends[n % 3])
+        if n == 3:
+            tried.result = ExperimentResult(experiment_id="f", error="lost")
+        history.append(tried)
+    assert given == [
+        "categorical-encoding",
+        "imbalance-or-threshold",
+        "feature-selection",
+        "interactions-or-ratios",
+        "hyperparameter-search",
+        "model-swap",
+        "ensembling",
+        "numeric-transform",
+        "again",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("family", "brief"),
+    [
+        ("tabular", "next: baseline: rebuild it."),
+        ("prompt", "next: read-the-mistakes: rank the baseline again."),
+    ],
+)
+def test_the_log_says_that_a_refused_plan_runs_for_want_of_an_order(
+    family: str, brief: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    from iterate.core.supervisor import _CANONICAL_MOVES, _PROMPT_MOVES
+
+    word, orders = ("move", _PROMPT_MOVES) if family == "prompt" else ("lever", _CANONICAL_MOVES)
+    history = [_scored_experiment(f"untried {word}: {lever}", 0.5, "x = 1") for lever in orders]
+    fake = _FakeLLM([_plan(False, "Baseline", brief) for _ in range(2)])
+    with caplog.at_level("INFO", logger="iterate.core.supervisor"):
+        decision = Supervisor(fake, metric="f1", family=family).decide(
+            data_summary="d", baseline=_baseline(), history=history
+        )
+    assert decision.title == "Baseline"
+    assert caplog.messages == [
+        "supervisor: rejected a baseline re-brief ('Baseline')",
+        "supervisor: baseline re-brief ('Baseline') persisted; nothing is left to order in its "
+        "place, so that plan runs all the same",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("rule", "forbidden"),
+    [
+        ("never use xgboost", "model-swap"),
+        ("don't swap the model", "model-swap"),
+        ("don\u2019t change the estimator", "model-swap"),
+        ("no class weights please", "imbalance-or-threshold"),
+        ("never drop a column", "feature-selection"),
+        ("keep all my columns", "feature-selection"),
+        ("no feature engineering", "interactions-or-ratios"),
+        ("don't add new columns", "interactions-or-ratios"),
+        ("work without grid search", "hyperparameter-search"),
+        ("skip the ensembles", "ensembling"),
+        ("no logistic regression", "ensembling"),
+        ("no other library", "model-swap"),
+        ("use only linear models", "model-swap"),
+        ("stick to lightgbm", "model-swap"),
+        ("use only HistGradientBoosting", "model-swap"),
+        ("only gradient boosting", None),
+        ("we cannot use xgboost here", "model-swap"),
+        ("stop adding features", "interactions-or-ratios"),
+        ("never transform the numbers", "numeric-transform"),
+        ("leave the encoding as it is, don't touch it", "categorical-encoding"),
+        ("keep the encoding of City", "categorical-encoding"),
+        ("never one-hot encode", None),
+        ("do not tune the threshold", None),
+        ("not every column matters", None),
+        ("never use lightgbm", None),
+        ("xgboost is worth a try", None),
+        ("keep trying new models", None),
+        ("always keep it simple", None),
+    ],
+)
+def test_the_harness_orders_nothing_that_a_typed_rule_forbids(
+    rule: str, forbidden: str | None
+) -> None:
+    from iterate.core.supervisor import _CANONICAL_MOVES, _fallback_move
+
+    history = [_scored_experiment("first", 0.58, "x = 1")]
+    given = []
+    while (order := _fallback_move(history, "f1", rules=("be quick", rule))) is not None:
+        given.append(order[0].removeprefix("untried lever: "))
+        history.append(_scored_experiment(order[0], 0.5, "x = 1"))
+    left_out = [lever for lever in _CANONICAL_MOVES if lever not in given]
+    assert left_out == ([forbidden] if forbidden else [])
+
+
+def test_a_typed_rule_can_name_every_order_the_harness_can_give() -> None:
+    from iterate.core.supervisor import _CANONICAL_MOVES, _IN_A_RULE, _PROMPT_MOVES, _SCORING_MOVES
+
+    assert _IN_A_RULE.keys() == (_CANONICAL_MOVES | _PROMPT_MOVES | _SCORING_MOVES).keys()
+
+
+@pytest.mark.parametrize(
+    ("family", "rule", "order"),
+    [
+        ("tabular", "never use xgboost", "untried lever: ensembling"),
+        ("tabular", "use xgboost next", "untried lever: model-swap"),
+        ("prompt", "never put examples into it", "untried move: output-discipline"),
+        ("prompt_scoring", "no worked examples", "untried move: fix-the-compression"),
+    ],
+)
+def test_a_typed_rule_reaches_the_harness_own_order(family: str, rule: str, order: str) -> None:
+    """The orders before it have been given."""
+    given = [
+        *(f"untried lever: {lever}" for lever in ("categorical-encoding", "feature-selection")),
+        *("untried lever: imbalance-or-threshold", "untried lever: interactions-or-ratios"),
+        *("untried lever: hyperparameter-search", "untried move: define-the-hard-case"),
+        "untried move: describe-the-scale",
+    ]
+    fake = _FakeLLM([_plan(False, "Baseline", "next: rebuild the baseline.") for _ in range(2)])
+    decision = Supervisor(fake, metric="f1", family=family).decide(
+        data_summary="d",
+        baseline=_baseline(),
+        history=[_scored_experiment(title, 0.5, "x = 1") for title in given],
+        standing_rules=(rule,),
+    )
+    assert decision.title == order
+
+
+@pytest.mark.parametrize(
+    ("untried", "order"),
+    [
+        (
+            "model-swap",
+            "next: model-swap: swap the estimator for XGBRegressor with defaults, same "
+            "preprocessing.",
+        ),
+        (
+            "ensembling",
+            "next: ensembling: average the current best model with a Ridge in a VotingRegressor on "
+            "the same features.",
+        ),
+    ],
+)
+def test_on_a_number_the_harness_orders_a_regressor_and_an_average(
+    untried: str, order: str
+) -> None:
+    """The steps for labels were a classifier and a vote. The change a try makes on this order
+    also holds a word the check on the Coder's code looks for."""
+    from iterate.core.supervisor import _CANONICAL_MOVES, _LEVER_MARKERS, canonical_moves
+
+    tried = [m[0] for lever, m in _LEVER_MARKERS.items() if lever != untried]
+    decision, _ = _fell_back("mae", *tried)
+    assert decision.title == f"untried lever: {untried}"
+    assert decision.brief.endswith(order)
+    assert any(m in order.lower() for m in lever_markers_for_brief(order))
+    assert list(canonical_moves("mae")) == [k for k in _CANONICAL_MOVES if "threshold" not in k]
+    for words in canonical_moves("mae").values():
+        assert not any(w in words for w in ("Classifier", "Logistic", "vote ", "class_weight"))
 
 
 def test_the_loops_own_best_settles_the_dead_ends() -> None:
@@ -1813,6 +3822,47 @@ def test_the_loops_own_best_settles_the_dead_ends() -> None:
     # Above the loop's best it lost to no one: the stored 0.75 is not the ruler.
     assert "a shorter system prompt" in _dead_ends([fewer, between])
     assert "a shorter system prompt" not in _dead_ends([fewer, between], banked)
+
+
+@pytest.mark.parametrize(
+    ("marks", "lost_by"),
+    [
+        ({}, "its holdout was 0.8014, not the best"),
+        ({"failed_eval": "finds fewer than the base"}, "thrown out, it finds fewer than the base"),
+    ],
+    ids=["it scored lower", "a bar threw it out"],
+)
+def test_the_prompt_a_won_switch_carries_is_no_dead_end(
+    marks: dict[str, Any], lost_by: str
+) -> None:
+    """The switch asked the prompt of try 1 at another model and won, so the best scores higher
+    than the try that wrote its prompt. What that try said to hurt stays, and so does what
+    helped a try whose prompt the switch does not carry."""
+
+    def session(iteration: int, brief: str, score: float, **said: list[str]) -> Experiment:
+        digest = ExperimentDigest(**said)  # type: ignore[arg-type]
+        return _prompt_try(brief, score).model_copy(
+            update={"iteration": iteration, "digest": digest}
+        )
+
+    wrote = session(
+        1, _READ, 0.8014, what_helped=["v3 (rule on venting): 0.7928"], what_hurt=["v5: 0.7664"]
+    )
+    wrote.candidate.changes.update(marks)
+    switch = _prompt_try("the prompt from iteration 1, asked at b in place of a", 0.8070)
+    later = session(3, _FEW_SHOT, 0.8059, what_helped=["four quoted insults: 0.7810"])
+
+    def dead_ends(prompt_from: int, *run: Experiment) -> str:
+        switch.candidate.changes["switch"] = {"outcome": "switched", "prompt_from": prompt_from}
+        decision, _ = _prompt_decide([*run], switch, _RULE)
+        return decision.brief.split("Known dead ends this run (do NOT retry): ")[1]
+
+    assert dead_ends(1, wrote, switch) == "v5: 0.7664."
+    assert dead_ends(1, wrote, switch, later) == (
+        "four quoted insults: 0.7810 — settled: its holdout was 0.8059, not the best; v5: 0.7664."
+    )
+    # A switch that carries the starting prompt speaks for no try.
+    assert f"v3 (rule on venting): 0.7928 — settled: {lost_by}" in dead_ends(0, wrote, switch)
 
 
 # ─── the prompt dead-lever guard (v0.7 Day 13c) ──────────────────────────────
@@ -1864,6 +3914,49 @@ def _prompt_decide(
         this_run=run,
     )
     return decision, fake
+
+
+@pytest.mark.parametrize(
+    ("family", "rung"),
+    [("prompt", "READ THE MISTAKES"), ("prompt_scoring", "READ THE ERRORS")],
+)
+def test_a_prompt_brief_that_starts_over_is_answered_by_its_own_ladder(
+    family: str, rung: str
+) -> None:
+    again = "next: baseline: rebuild the baseline prompt and rank it."
+    best = _prompt_try(_READ, 0.80)
+    _, fake = _prompt_decide([best], best, again, _RULE, family=family)
+    nudge = str(fake.calls[1][-1].content)
+    assert f"so the {rung} rung fires ONCE per run and must not fire again" in nudge
+    assert "lever class" not in nudge
+
+
+@pytest.mark.parametrize(
+    ("brief", "starts_over"),
+    [
+        ("next: read-the-mistakes: rank the baseline prompt on SAMPLE again.", True),
+        ("next: read-the-errors: rank the baseline on SAMPLE again.", True),
+        ("next: baseline: rank the baseline prompt.", True),
+        ("next: rank the baseline prompt and print the wrong rows.", True),
+        ("next: rank it on SAMPLE again and print every row that is wrong: the baseline.", True),
+        ("next: read the mistakes: rank the baseline prompt on SAMPLE again.", True),
+        ("next: Output Discipline: the baseline answers in a sentence, so ask for a word.", False),
+        ("next: reader-role: the baseline speaks to nobody, so name who reads it.", False),
+        ("next: decision-rule: the baseline never said what irony is, so add a rule.", False),
+        ("next: role-framing: the baseline prompt has no role, so give it one.", False),
+        ("next: fix-the-bias: the baseline errors lean high, so say that 1 is common.", False),
+        ("next: few-shot: ground the baseline with three examples from EXAMPLES.", False),
+        ("next: reframe: the baseline asks for a label, so split the judgement in two.", False),
+        ("next: repair: the baseline session failed to submit, so call submit(best()).", False),
+    ],
+)
+def test_only_the_first_rung_of_a_prompt_ladder_starts_over(brief: str, starts_over: bool) -> None:
+    """The model reads of a baseline prompt to beat in every message, so it uses the word."""
+    best = _prompt_try(_READ, 0.80)
+    decision, fake = _prompt_decide([best], best, brief, _RULE)
+    assert len(fake.calls) == (2 if starts_over else 1)
+    asked = brief.split(":")[1].strip()
+    assert decision.title == ("decision-rule" if starts_over else asked)
 
 
 def test_a_prompt_class_that_lost_twice_running_is_nudged_off_a_third_brief() -> None:
@@ -2114,10 +4207,8 @@ _STSB = (
 def test_the_recorded_stsb_run_is_stopped_once_two_scale_briefs_have_lost() -> None:
     """Carry-in 4's replay. Iterations 2 to 4 all briefed describe-the-scale and all three
     scored below iteration 1. The guard is quiet on the briefs of iterations 2 and 3, sends
-    back the one of iteration 4, and when the model repeats it the harness briefs a prompt
-    class the run never tried."""
-    from iterate.core.supervisor import _PROMPT_MOVES
-
+    back the one of iteration 4, and when the model repeats it the harness briefs the next
+    rung of the scoring ladder, which the run never tried."""
     run = [_prompt_try(brief, score, metric="pearson") for brief, score in _STSB]
     baseline = ExperimentResult(
         experiment_id="b",
@@ -2142,8 +4233,70 @@ def test_the_recorded_stsb_run_is_stopped_once_two_scale_briefs_have_lost() -> N
         "'describe-the-scale' lost twice running this run: pearson 0.9201 then 0.9165, "
         "and the best is 0.9222"
     ) in nudge
-    assert decision.title.removeprefix("untried move: ") in _PROMPT_MOVES
+    assert decision.title == "untried move: anchor-with-examples"
     assert "describe-the-scale" not in decision.brief.split("next:", 1)[1]
+
+
+_CLAIMS_A_SCORE = "next: read-the-errors: the previous best was 0.1234, so look at the misses again."
+
+
+@pytest.mark.parametrize("metric", ["mae", "pearson"])
+def test_a_prompt_that_answers_with_a_number_gets_the_steps_of_its_own_ladder(metric: str) -> None:
+    """The guard fires twice, and the harness orders the rungs that need no errors read, one a
+    try: never a step for a table, nor one about the edge between two answers."""
+    from iterate.core.scoring import direction
+    from iterate.prompts import PROMPTS
+
+    sense = direction(metric)
+    baseline = ExperimentResult(
+        experiment_id="b", metrics=Metrics(values={metric: 0.9}, primary=metric, direction=sense)
+    )
+    run = [_prompt_try(_READ, 0.8, metric=metric, sense=sense)]
+    ordered = []
+    for _ in range(4):
+        decision, fake = _prompt_decide(
+            run,
+            run[0],
+            _CLAIMS_A_SCORE,
+            _CLAIMS_A_SCORE,
+            family="prompt_scoring",
+            metric=metric,
+            baseline=baseline,
+        )
+        assert len(fake.calls) == 2
+        ordered.append((decision.title, decision.brief.split("next: ", 1)[1]))
+        step = f"next: {ordered[-1][1]}"
+        run.append(_prompt_try(step, 0.8, metric=metric, sense=sense))
+
+    assert ordered == [
+        (
+            "untried move: describe-the-scale",
+            "describe-the-scale: say in the system message what the lowest, the middle and the "
+            "highest score mean in words, so the model does not invent a scale of its own.",
+        ),
+        (
+            "untried move: anchor-with-examples",
+            "anchor-with-examples: add 3 to 6 worked examples drawn from EXAMPLES, the training "
+            "rows never measured, chosen to span the range rather than cluster in the middle.",
+        ),
+        (
+            "untried move: fix-the-compression",
+            "fix-the-compression: ask the model to use the whole range and commit to extremes "
+            "when they are warranted.",
+        ),
+        # Nothing is left to order, so the model's own brief goes through.
+        ("read-the-errors", _CLAIMS_A_SCORE.removeprefix("next: ")),
+    ]
+    ladder = PROMPTS["supervisor"]["prompt_scoring_system"]
+    steps = [title.removeprefix("untried move: ").replace("-", " ") for title, _ in ordered[:3]]
+    rungs = [ladder.index(f". {step.upper()}. ") for step in steps]
+    assert rungs == sorted(rungs)
+
+
+def test_a_prompt_that_answers_with_a_label_keeps_its_own_steps() -> None:
+    run = [_prompt_try(_READ, 0.8)]
+    decision, _ = _prompt_decide(run, run[0], _CLAIMS_A_SCORE, _CLAIMS_A_SCORE)
+    assert decision.title == "untried move: define-the-hard-case"
 
 
 # ─── a try that broke a bar (v0.8 Day 2) ─────────────────────────────────────
@@ -2278,6 +4431,23 @@ def test_an_idea_that_never_ran_is_briefed_again_as_a_new_one(marks: dict[str, A
     assert "dead ends" not in decision.brief
 
 
+def test_a_change_that_never_ran_was_not_measured_by_the_score_beside_it() -> None:
+    """The model that try handed in was."""
+    from iterate.core.supervisor import _recommissions_a_measured_lost_technique
+
+    best = _scored_experiment("best", 0.62, "x = 1")
+    lost = _scored_experiment("a try", 0.58, _hands_in(_FOREST))
+    lost = lost.model_copy(update={"hypothesis": _WEIGHTS})
+    assert "'class_weight' was already measured" in str(
+        _recommissions_a_measured_lost_technique(_WEIGHTS, [best, lost], best)
+    )
+    lost.candidate.changes.update(_NEVER_RAN)
+    assert _recommissions_a_measured_lost_technique(_WEIGHTS, [best, lost], best) is None
+    assert "'randomforest' was already measured" in str(
+        _recommissions_a_measured_lost_technique(_FOREST_REBRIEF, [best, lost], best)
+    )
+
+
 def test_what_helped_beside_an_idea_that_never_ran_is_a_dead_end() -> None:
     from iterate.core.supervisor import _dead_ends
 
@@ -2286,6 +4456,18 @@ def test_what_helped_beside_an_idea_that_never_ran_is_a_dead_end() -> None:
 
     assert _dead_ends([broke]) == (
         f"Known dead ends this run (do NOT retry): the log of z — settled: thrown out, it {_BROKE}."
+    )
+
+
+def test_what_helped_a_thrown_out_try_is_a_dead_end_though_it_names_an_error() -> None:
+    """That error was put right and the idea ran. A digest that says None names no idea."""
+    from iterate.core.supervisor import _dead_ends
+
+    fixed = "TargetEncoder, once its TypeError was fixed"
+    digest = ExperimentDigest(what_helped=["None", fixed])
+
+    assert _dead_ends([_held("class weights", (45, 0), digest=digest)]) == (
+        f"Known dead ends this run (do NOT retry): {fixed} — settled: thrown out, it {_BROKE}."
     )
 
 
@@ -2513,6 +4695,23 @@ def test_a_broken_bar_is_said_beside_the_other_marks(marks: dict[str, Any], besi
     ]
 
 
+@pytest.mark.parametrize("marks", [_FALLBACK, _AGAIN, _NEVER_RAN])
+def test_a_suspicious_gain_does_not_hide_that_the_score_is_not_the_levers_own(
+    marks: dict[str, Any],
+) -> None:
+    from iterate.core.supervisor import _format_history
+
+    (alone,) = _format_history([_held("a forest", (62, 60), **marks)], "f1 of yes")
+    own = alone[alone.index(" [") :]
+    flagged = {"critic_flagged": "suspicious gain: over every score", "over_budget": 147.0}
+    (line,) = _format_history([_held("a forest", (62, 60), **marks, **flagged)], "f1 of yes")
+
+    assert line == (
+        f"{alone.removesuffix(own)} [suspicious gain: over every score] [over the serving budget "
+        f"at $147 a month: a real score, but never the winner]{own}"
+    )
+
+
 def test_a_leaked_score_is_never_called_a_real_one() -> None:
     from iterate.core.supervisor import _experiment_index, _format_history
 
@@ -2537,6 +4736,47 @@ def test_a_leak_is_not_a_dead_end_for_the_bar_it_broke_too() -> None:
 
     assert "the log of z — settled: thrown out, it " in _dead_ends([broke])
     assert _dead_ends([leaked]) == ""
+
+
+@pytest.mark.parametrize(
+    ("found", "marks", "earlier", "builds_on_it"),
+    [
+        ((45, 0), {}, False, False),
+        ((60, 40), {"critic_rejected": "leak: it reads y"}, False, False),
+        ((60, 40), {"critic_rejected": "leak: it reads y"}, True, False),
+        ((45, 0), {}, True, True),
+        ((60, 40), {"over_budget": 147.0}, False, True),
+        ((60, 40), {}, False, True),
+    ],
+    ids=[
+        *("thrown out", "leaked", "leaked in an earlier run", "a bar of an earlier run"),
+        *("over the budget", "it can win"),
+    ],
+)
+def test_only_a_try_that_counts_says_what_helped_and_what_to_do_next(
+    found: tuple[int, int], marks: dict[str, Any], earlier: bool, builds_on_it: bool
+) -> None:
+    """The line above says the try is no result, so no line below it says to stick with it. What
+    its data showed and what hurt it hold all the same."""
+    from iterate.core.supervisor import _format_history
+
+    digest = ExperimentDigest(
+        data_insights=["27 of 100 leave"],
+        what_helped=["500 trees beat boosting"],
+        what_hurt=["KNN"],
+        takeaway="stick with the forest",
+    )
+    exp = _held("a forest", found, digest=digest, **marks)
+
+    _, *told = _format_history([exp], "f1 of yes", earlier=earlier)
+
+    helped, next_idea = "    helped: 500 trees beat boosting", "    next-idea: stick with the forest"
+    assert told == [
+        "    data: 27 of 100 leave",
+        *([helped] if builds_on_it else []),
+        "    hurt: KNN",
+        *([next_idea] if builds_on_it else []),
+    ]
 
 
 def test_an_earlier_runs_broken_bar_is_said_of_that_run() -> None:
