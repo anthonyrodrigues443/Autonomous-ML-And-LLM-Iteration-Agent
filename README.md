@@ -61,7 +61,7 @@ v0.7.0 said that network costs about $37 a month, three times too low. At v0.7.1
 iterate run --data plant-seedlings --metric accuracy --max-iterations 8 --patience 8
 ```
 
-The agents picked the same network by themselves in try 1, at accuracy 0.9579. On try 5 they moved to a bigger one, ViT-B/16, which the Researcher had found in [a paper on telling weeds from crops](https://doi.org/10.3390/rs14030592). It reached 0.9747 on try 6 of 8: 926 of 950 photos right. At the same traffic it would cost about $217 a month to serve. I have not sent it to Kaggle.
+The agents picked the same network by themselves in try 1, at accuracy 0.9579. On try 5 they moved to a bigger one, ViT-B/16, which the Researcher had found in [a paper on telling weeds from crops](https://doi.org/10.3390/rs14030592). It reached 0.9747 on try 6 of 8: 926 of 950 photos right. It looks at every photo three times, so at the same traffic it would cost about $650 a month to serve. I have not sent it to Kaggle.
 
 The record behind these numbers is in [evals/CLAIMS.md](https://github.com/anthonyrodrigues443/Autonomous-ML-And-LLM-Iteration-Agent/blob/main/evals/CLAIMS.md).
 

@@ -456,9 +456,8 @@ def test_the_summary_prints_the_line_after_the_stop_reason_and_before_the_verdic
     lines = [line.strip() for line in captured.get().splitlines() if line.strip()]
     said = [i for i, line in enumerate(lines) if line.startswith("operating:")]
     assert len(said) == 1
-    assert (
-        lines.index("stopped: patience") < said[0] < lines.index("no candidate beat the baseline.")
-    )
+    verdict = lines.index("no try was finished, so the baseline stays.")
+    assert lines.index("stopped: patience") < said[0] < verdict
     with cli_module.console.capture() as captured:
         cli_module._render_summary(result, "f1")
     assert "operating:" not in captured.get()

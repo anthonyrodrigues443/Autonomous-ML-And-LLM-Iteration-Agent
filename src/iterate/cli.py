@@ -12902,7 +12902,8 @@ def _render_summary(
                     "baseline.[/dim]"
                 )
             else:
-                console.print("[dim]no candidate beat the baseline.[/dim]")
+                for line in _no_winner(result):
+                    console.print(line, style="dim", markup=False, highlight=False, soft_wrap=True)
     for line in int8.lines if int8 is not None else ():
         console.print(line, style="dim", markup=False, highlight=False)
     if int8 is not None and int8.path is not None:
@@ -13120,6 +13121,37 @@ def _why_not_the_highest(
     elif not above:
         lines.append(f"no try was kept: none finds {finds}, and neither does {judge.base}.")
     return lines
+
+
+def _no_winner(result: RunResult) -> list[str]:
+    """How a run ends that kept its baseline: whether anything was tried, and how close the
+    best of the tries came that nothing else kept from winning."""
+    from iterate.core.critic import REJECTED
+    from iterate.core.evals import STAMP
+
+    of = result.baseline.metrics
+    if of is None:
+        return ["the baseline has no score, so nothing was tried."]
+    if not result.history:
+        return ["no try was finished, so the baseline stays."]
+    lines, many = ["no candidate beat the baseline."], len(result.history)
+    scored = [(score, e) for e in result.history if (score := _scored(e.result)) is not None]
+    if not scored:
+        none = f"None of the {many} tries has a" if many > 1 else "The only try has no"
+        return [*lines, f"{none} score."]
+    out = (REJECTED, STAMP, "over_budget")
+    fair = [(score, e) for score, e in scored if not any(map(e.candidate.changes.get, out))]
+    if not fair:
+        return lines
+    _, top = max(fair, key=lambda one: one[0])
+    assert top.result is not None
+    assert top.result.metrics is not None
+    here, base = f"{top.result.metrics.primary_value:.4f}", f"{of.primary_value:.4f}"
+    which = f"Try {top.iteration}"
+    if many > 1:
+        which = f"The closest of {many} tries, try {top.iteration},"
+    got = "got the same score" if here == base else f"got {here} against {base}"
+    return [*lines, f"{which} {got}."]
 
 
 def _over_budget_beat(result: RunResult) -> bool:

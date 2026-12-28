@@ -3804,7 +3804,7 @@ def test_a_run_the_wall_never_touched_closes_as_before() -> None:
         cli_module._render_summary(_over_budget_result("patience"), "f1", wall=wall)
     text = _plain(captured.get())
 
-    assert "no candidate beat the baseline." in text
+    assert "no try was finished, so the baseline stays." in text
     assert "serving budget" not in text
 
 
@@ -4980,11 +4980,80 @@ def test_the_summary_names_the_budget_the_run_ended_with() -> None:
     assert cli_module._tuning_block(spend)["budget_usd"] == 0.05
 
 
-def test_a_baseline_that_failed_for_another_reason_closes_as_before() -> None:
+def test_a_baseline_that_failed_for_another_reason_blames_no_money_and_no_try() -> None:
     said = _spend_said(_spend_result("baseline_failed", scored=False), None)
 
     assert "cannot pay" not in said
-    assert "no candidate beat the baseline." in said
+    assert "the baseline has no score, so nothing was tried." in said
+    assert "no candidate beat" not in said
+
+
+def _no_winner_of(*scores: float | None, direction: Any = "maximize", **changes: Any) -> str:
+    """The last lines of a run whose tries scored these against a baseline of 0.7000."""
+    from iterate.core.orchestrator import RunResult
+
+    name = "f1" if direction == "maximize" else "mae"
+
+    def result(score: float | None) -> ExperimentResult:
+        if score is None:
+            return ExperimentResult(experiment_id="e", error="not scored: x")
+        values = Metrics(values={name: score}, primary=name, direction=direction, n_samples=100)
+        return ExperimentResult(experiment_id="e", metrics=values)
+
+    tries = [
+        Experiment(
+            candidate=Candidate(
+                description="a try", changes={"code": "x = 1"} | changes, rationale="r"
+            ),
+            target="t",
+            hypothesis="h",
+            iteration=number,
+            result=result(score),
+        )
+        for number, score in enumerate(scores, 1)
+    ]
+    run = RunResult(result(0.7), history=tries, best=None, stopped_because="max_iterations")
+    return " | ".join(cli_module._no_winner(run))
+
+
+@pytest.mark.parametrize(
+    ("direction", "scores", "said"),
+    [
+        ("maximize", (0.61, 0.6993, 0.65), "The closest of 3 tries, try 2, got 0.6993 against"),
+        ("minimize", (0.81, 0.7206, 0.9), "The closest of 3 tries, try 2, got 0.7206 against"),
+        ("maximize", (0.61,), "Try 1 got 0.6100 against"),
+    ],
+    ids=["higher is better", "lower is better", "one try"],
+)
+def test_a_run_with_no_winner_says_how_close_the_best_try_came(
+    direction: str, scores: tuple[float, ...], said: str
+) -> None:
+    assert _no_winner_of(*scores, direction=direction) == (
+        f"no candidate beat the baseline. | {said} 0.7000."
+    )
+
+
+def test_a_try_as_good_as_the_baseline_is_not_told_with_two_equal_numbers() -> None:
+    assert _no_winner_of(0.7, 0.6) == (
+        "no candidate beat the baseline. | The closest of 2 tries, try 1, got the same score."
+    )
+    assert _no_winner_of(0.69998).endswith("| Try 1 got the same score.")
+
+
+def test_tries_without_a_score_are_told_as_that() -> None:
+    assert _no_winner_of(None, None) == (
+        "no candidate beat the baseline. | None of the 2 tries has a score."
+    )
+    assert _no_winner_of(None) == "no candidate beat the baseline. | The only try has no score."
+
+
+@pytest.mark.parametrize("mark", ["critic_rejected", "failed_eval", "over_budget"])
+def test_a_try_kept_from_winning_is_never_called_the_closest(mark: str) -> None:
+    assert _no_winner_of(0.65, **{mark: "x"}) == "no candidate beat the baseline."
+
+
+def test_a_run_stopped_before_its_first_try_was_done_says_so() -> None:
+    assert _no_winner_of() == "no try was finished, so the baseline stays."
 
 
 def test_the_loop_reads_the_stored_stop_at_its_baseline_and_weighs_an_experiment_after_it(

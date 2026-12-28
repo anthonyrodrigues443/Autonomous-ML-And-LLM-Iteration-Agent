@@ -607,7 +607,8 @@ def test_a_number_that_no_try_reaches_is_said(monkeypatch: pytest.MonkeyPatch) -
 
 
 def test_a_run_with_no_finished_try_blames_no_number(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert _ends_on(monkeypatch, _judge(_FIND)) == ["no candidate beat the baseline."]
+    said = ["no try was finished, so the baseline stays."]
+    assert _ends_on(monkeypatch, _judge(_FIND)) == said
 
 
 _BESIDE = pytest.mark.parametrize("winner", [False, True], ids=["no try kept", "another winner"])
