@@ -204,6 +204,7 @@ markers = [
     "unit: fast unit tests",
     "integration: integration tests (may hit external APIs via VCR)",
     "slow: tests that take >5s",
+    "eval_builder: the Eval Builder is asked, by a client the test scripts",
 ]
 filterwarnings = [
     "ignore::DeprecationWarning",

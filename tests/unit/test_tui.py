@@ -11,7 +11,8 @@ import threading
 import time
 
 import pytest
-from textual.widgets import Input
+from textual import events
+from textual.widgets import Input, RichLog
 
 from iterate.core.interactive import RunController
 from iterate.ui.tui import IterateTUI, _WidgetLogHandler
@@ -42,6 +43,21 @@ def test_widget_log_handler_never_raises() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_line_wraps_at_the_edge_of_a_narrow_screen() -> None:
+    release = threading.Event()
+    app = IterateTUI(lambda: release.wait(timeout=10), RunController(), title="t")
+    line = "evals: Not fine with you? Type: Churn = 0 must not get worse"
+    async with app.run_test(size=(48, 20)) as pilot:
+        await pilot.pause()
+        app.post_line(line)
+        await pilot.pause()
+        shown = [strip.text.rstrip() for strip in app.query_one(RichLog).lines]
+        release.set()
+    assert " ".join(shown).endswith(line)
+    assert max(map(len, shown)) <= 48
+
+
+@pytest.mark.asyncio
 async def test_typed_message_reaches_the_controller() -> None:
     ctrl = RunController()
     release = threading.Event()
@@ -63,6 +79,51 @@ async def test_typed_message_reaches_the_controller() -> None:
     assert ctrl.take_brief_notes() == ["prefer catboost"]
     assert app.result == "done"
     assert app.error is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("pasted", "sent", "waits"),
+    [
+        ("group 1 must not get worse\ndrop group 2\n", 2, ""),
+        ("group 1 must not get worse\r\n\r\ndrop group 2\r\nyes", 2, "yes"),
+        ("one line", 0, "one line"),
+        ("one line\n", 0, "one line"),
+    ],
+    ids=["whole lines", "the last one not ended", "one line", "one whole line"],
+)
+async def test_pasted_lines_are_sent_one_by_one(pasted: str, sent: int, waits: str) -> None:
+    ctrl = RunController()
+    release = threading.Event()
+    app = IterateTUI(lambda: release.wait(timeout=10), ctrl, title="t")
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        box = app.query_one(Input)
+        box.focus()
+        box.post_message(events.Paste(pasted))
+        await pilot.pause()
+        assert box.value == waits
+        release.set()
+        await pilot.pause(0.2)
+    assert ctrl.take_lines() == ["group 1 must not get worse", "drop group 2"][:sent]
+
+
+@pytest.mark.asyncio
+async def test_what_stood_in_the_box_goes_with_the_first_pasted_line() -> None:
+    ctrl = RunController()
+    release = threading.Event()
+    app = IterateTUI(lambda: release.wait(timeout=10), ctrl, title="t")
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        box = app.query_one(Input)
+        box.focus()
+        box.value = "drop group "
+        box.cursor_position = len(box.value)
+        box.post_message(events.Paste("1\ndrop group 2\n"))
+        await pilot.pause()
+        release.set()
+        await pilot.pause(0.2)
+    assert ctrl.take_lines() == ["drop group 1", "drop group 2"]
 
 
 @pytest.mark.asyncio
@@ -342,7 +403,8 @@ def test_the_caller_is_told_when_the_loop_may_still_be_running(
     monkeypatch: pytest.MonkeyPatch, quit_now: bool
 ) -> None:
     """A hard quit hands back the snapshot while the loop's thread may still be inside a
-    cell: the caller stops the run's spend before it re-scores anything."""
+    cell: the caller stops the run's spend before it re-scores anything, and no line typed
+    before the quit moves the best after it."""
     from iterate.ui import tui
 
     class _App:
@@ -361,9 +423,12 @@ def test_the_caller_is_told_when_the_loop_may_still_be_running(
 
     monkeypatch.setattr(tui, "IterateTUI", _App)
     ctrl = RunController()
-    ctrl.snapshot = lambda: "snapshot"
+    ctrl.snapshot = lambda: "snapshot" if ctrl.over else "too early"
+    ctrl.submit_line("drop group 1")
 
     shown = tui.run_in_tui(lambda: None, ctrl, title="t", configure_logging=lambda **kw: None)
 
     assert shown == ("snapshot" if quit_now else "finished")
     assert ctrl.quit_now is quit_now
+    late = ["the run is over, so this came too late: drop group 1"]
+    assert ctrl.last_words == (late if quit_now else [])

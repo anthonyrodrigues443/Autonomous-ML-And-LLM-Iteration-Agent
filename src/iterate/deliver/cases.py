@@ -16,7 +16,7 @@ from rich.table import Table
 from rich.text import Text
 
 from iterate.core import weak_spots
-from iterate.core.evals import Evals, answers_of, read_reply
+from iterate.core.evals import answers_of
 from iterate.core.weak_spots import FEWEST, Paid
 
 if TYPE_CHECKING:
@@ -25,7 +25,6 @@ if TYPE_CHECKING:
 
     from iterate.core.evals import Judge
     from iterate.core.orchestrator import RunResult
-    from iterate.schemas.experiment import Experiment
 
 GROUPS_CSV = "leaderboard_by_group.csv"
 # Past this many labels the table shows fewer, and the csv holds them all.
@@ -82,7 +81,7 @@ def build(result: RunResult, judge: Judge) -> Cases | None:
         else:
             counts = [float((said == truth)[rows].sum()) for _, said in tries]
         group = evals.groups[number - 1] if number else None
-        words = group.words or group.rule if group is not None else ""
+        words = group.shown if group is not None else ""
         on = group.on if group is not None else ("", label)
         return Line(label, int(rows.sum()), tuple(counts), number, words, on in barred)
 
@@ -117,7 +116,7 @@ def build(result: RunResult, judge: Judge) -> Cases | None:
         if changed and not lost:
             changed[-1] += " Nothing got clearly worse."
         stop = judge.to_stop([*paid, *alone], new)
-        if stop is not None and _stops(judge, stop, result.best):
+        if stop is not None and judge.stops(stop, result.best):
             changed.append(f"{_OFFER}{stop}")
     return Cases(judge.look.target, numbers, names, best, tuple(out), tuple(changed))
 
@@ -129,17 +128,6 @@ def _paid(number: int, label: str, old: np.ndarray, new: np.ndarray) -> Paid:
     spread = math.sqrt(max(1.0, won + lost - (won - lost) ** 2 / max(1, len(had))))
     before, after = int(had.sum()), int(has.sum())
     return Paid(label, len(had), before, after, (won - lost) / spread, number=number)
-
-
-def _stops(judge: Judge, line: str, winner: Experiment) -> bool:
-    """Whether this line, typed at the pause, would have kept the winner from winning."""
-    evals = read_reply(line, judge.evals, judge.look)
-    if not isinstance(evals, Evals):
-        return False
-    # The judge writes on the try it stamps, and this one has won.
-    candidate = winner.candidate.model_copy(update={"changes": {}})
-    again = winner.model_copy(update={"candidate": candidate})
-    return replace(judge, evals=evals, broken={}).stamp(again) is not None
 
 
 def _told_apart(labels: Iterable[str]) -> dict[str, str]:

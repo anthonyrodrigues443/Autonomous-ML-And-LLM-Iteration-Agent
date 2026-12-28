@@ -39,6 +39,7 @@ log = logging.getLogger(__name__)
 # The roles, in the order a run reaches them.
 LINKER = "linker"
 SETUP = "setup"
+EVAL_BUILDER = "eval builder"
 RECONSTRUCTOR = "reconstructor"
 PROPOSER = "proposer"
 RESEARCHER = "researcher"
@@ -46,7 +47,18 @@ SUPERVISOR = "supervisor"
 CODER = "coder"
 SUMMARIZER = "summarizer"
 CRITIC = "critic"
-ROLES = (LINKER, SETUP, RECONSTRUCTOR, PROPOSER, RESEARCHER, SUPERVISOR, CODER, SUMMARIZER, CRITIC)
+ROLES = (
+    LINKER,
+    SETUP,
+    EVAL_BUILDER,
+    RECONSTRUCTOR,
+    PROPOSER,
+    RESEARCHER,
+    SUPERVISOR,
+    CODER,
+    SUMMARIZER,
+    CRITIC,
+)
 
 BEFORE_THE_LOOP = 0
 NO_API_FEES = "no API fees"
@@ -1482,6 +1494,7 @@ __all__ = [
     "BEFORE_THE_LOOP",
     "CODER",
     "CRITIC",
+    "EVAL_BUILDER",
     "LINKER",
     "NO_API_FEES",
     "OPERATING_TABLES",

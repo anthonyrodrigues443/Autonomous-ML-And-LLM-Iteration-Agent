@@ -127,6 +127,14 @@ def test_only_better_models_are_counted_and_the_bar_throws_out_those_that_find_f
     )
 
 
+def test_no_model_is_counted_where_code_picks_no_labels_f1(monkeypatch: pytest.MonkeyPatch) -> None:
+    """As on a table where the base finds next to nothing."""
+    picked = replace(evals.by_code(evals.look_at(fx.table())), main="f1_macro")
+    monkeypatch.setattr(evals, "by_code", lambda look: picked)
+
+    assert replay_evals.thrown_out(fx.table()) == Count(0, 0, ("the main score is f1_macro",))
+
+
 @pytest.mark.parametrize(
     ("question", "at_the_floor", "past_it"),
     [

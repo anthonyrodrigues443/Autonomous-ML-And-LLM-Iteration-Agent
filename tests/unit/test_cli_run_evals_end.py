@@ -14,6 +14,8 @@ import os
 import signal
 import sqlite3
 import sys
+import threading
+import time
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -38,7 +40,7 @@ from tests.unit.prompt_fixtures import keep_import_hooks
 from tests.unit.test_cli_run import _Models, _on_a_terminal, _submits, _the_real_run, app, runner
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Iterator, Sequence
 
     from iterate.schemas.experiment import Experiment, ExperimentResult
 
@@ -47,7 +49,9 @@ pytestmark = pytest.mark.unit
 _METRIC = "f1 of yes"
 _BAR = "group 2 must not get worse"
 _FIND = "find at least 70% of y = yes"
-_FEWER = "finds clearly fewer with y = no where plan is year than the base"
+# A group has its number only in the run that shows it.
+_GROUP = "y = no where plan is year"
+_FEWER = f"finds clearly fewer with {_GROUP} than the base"
 _FEWER_NO = "finds clearly fewer with y = no than the base"
 _WHY = "It is kept because it finds at least 70 of 100 with y = yes, which the base does not."
 _THROWN_OUT = "thrown-out.ipynb"
@@ -186,8 +190,11 @@ class _Person:
         self._chats.append(chat)
         return chat
 
+    def types(self, line: str) -> None:
+        self._chats[0].submit_line(line)
+
     def stop(self) -> None:
-        self._chats[0].submit_line("stop")
+        self.types("stop")
 
     def ctrl_c(self) -> None:
         self._handlers[signal.SIGINT](signal.SIGINT, None)
@@ -255,6 +262,67 @@ def _play(
     return _Ran(result.exit_code, result.output, run, left or files(), roles.asked)
 
 
+def test_a_line_typed_while_the_table_is_written_is_answered_behind_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    person, render = _Person("yes"), leaderboard.render
+
+    class _Slow:
+        """A part of the table that is not there before somebody has typed a line and the answer
+        to it waits."""
+
+        def __rich_console__(self, *_: Any) -> Iterator[str]:
+            threading.Thread(target=person.types, args=("no trees",), daemon=True).start()
+            until = time.monotonic() + 60
+            while not cli_module._REPLIES.waiting and time.monotonic() < until:
+                time.sleep(0.01)
+            yield "the slow part"
+
+    monkeypatch.setattr(leaderboard, "render", lambda *x, **y: [_Slow(), *render(*x, **y)])
+    ran = _play(tmp_path / "run", "better", person=person)
+    lines = ran.output.splitlines()
+    late = lines.index(">> the run is over, so this came too late: no trees")
+    table = [n for n, line in enumerate(lines) if line.startswith(("the slow part", "beside it: "))]
+    assert len(table) == 2
+    assert late > max(table)
+    assert late == len(lines) - 1
+
+
+@pytest.mark.parametrize("who", ["the run itself", "another thread"])
+def test_the_last_lines_never_wait_for_an_answer_that_is_being_printed(
+    who: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A second Ctrl-C has the run write them from the middle of any line, an answer too."""
+    replies, printed = cli_module._Replies(), []
+    begun, done = threading.Event(), threading.Event()
+
+    def last_lines() -> None:
+        with replies.held():
+            replies.say("late")
+            # A second Ctrl-C in the middle of the table has it written once more.
+            with replies.held():
+                replies.say("later")
+                printed.append("the table")
+        done.set()
+
+    def printing(text: str) -> None:
+        printed.append(text)
+        if text == "an answer":
+            begun.set()
+            if who == "the run itself":
+                last_lines()
+            done.wait(10)
+
+    monkeypatch.setattr(replies, "_print", printing)
+    threading.Thread(target=replies.say, args=("an answer",), daemon=True).start()
+    assert begun.wait(5)
+    if who == "another thread":
+        threading.Thread(target=last_lines, daemon=True).start()
+    assert done.wait(5)
+    assert printed == ["an answer", "the table", "late", "later"]
+    assert replies.waiting is None
+
+
 def _on_the_same_memory(folder: Path) -> tuple[str, str]:
     return "--memory", str(folder / "m.db")
 
@@ -319,7 +387,7 @@ def _rows(text: str, *names: str) -> list[tuple[str, ...]]:
             2,
             1,
             f"Try 1 scored higher ({{bold:.4f}}) and broke a bar: it {_FEWER}.",
-            "drop the bar on group 2",
+            f"drop the bar on {_GROUP}",
         ),
         (
             ["shy", "bold", "fewer"],
@@ -328,7 +396,7 @@ def _rows(text: str, *names: str) -> list[tuple[str, ...]]:
             2,
             "no try was kept. 2 tries beat the base on f1 of yes and broke a bar. The highest,"
             f" try 2 ({{bold:.4f}}), {_FEWER}.",
-            "drop the bar on group 2",
+            f"drop the bar on {_GROUP}",
         ),
         (
             ["bold"],
@@ -337,7 +405,7 @@ def _rows(text: str, *names: str) -> list[tuple[str, ...]]:
             1,
             "no try was kept. Try 1 beat the base on f1 of yes ({bold:.4f}) and broke 2 bars: it"
             f" {_FEWER} and {_FEWER_NO}.",
-            "drop the bar on group 2, then drop the bar on y = no",
+            f"drop the bar on {_GROUP}, then drop the bar on y = no",
         ),
         (
             ["bold"],
@@ -346,7 +414,7 @@ def _rows(text: str, *names: str) -> list[tuple[str, ...]]:
             1,
             "no try was kept. Try 1 beat the base on f1 of yes ({bold:.4f}) and broke 3 bars: it"
             f" finds under 95 of 100 with y = yes and {_FEWER} and {_FEWER_NO}.",
-            "drop the bar on y = yes, then drop the bar on group 2, then drop the bar on y = no",
+            f"drop the bar on y = yes, then drop the bar on {_GROUP}, then drop the bar on y = no",
         ),
         (
             ["shy", "reach"],
@@ -364,7 +432,7 @@ def _rows(text: str, *names: str) -> list[tuple[str, ...]]:
             1,
             "no try was kept. Try 1 finds at least 70 of 100 with y = yes, and broke another bar:"
             f" it {_FEWER}.",
-            "drop the bar on group 2",
+            f"drop the bar on {_GROUP}",
         ),
         # Both are under the base. With its bar gone the first still finds 70 of 100.
         (
@@ -373,7 +441,7 @@ def _rows(text: str, *names: str) -> list[tuple[str, ...]]:
             2,
             1,
             f"Try 1 scored higher ({{costly:.4f}}) and broke a bar: it {_FEWER}.",
-            "drop the bar on group 2",
+            f"drop the bar on {_GROUP}",
         ),
     ],
     ids=[
@@ -430,7 +498,7 @@ def test_a_run_that_saves_no_notebook_names_none(tmp_path: Path) -> None:
 
     assert ran.last == [
         f"no try was kept. Try 1 beat the base on f1 of yes ({_f1('bold'):.4f}) and broke a bar:"
-        f" it {_FEWER}. To let it win, at your next run type: drop the bar on group 2"
+        f" it {_FEWER}. To let it win, at your next run type: drop the bar on {_GROUP}"
     ]
     assert not [name for name in ran.files if name.endswith(".ipynb")]
 
@@ -449,9 +517,9 @@ def test_a_leak_is_told_with_no_way_to_let_it_win(
         " found a leak in it."
     ]
     assert _THROWN_OUT not in ran.files
-    why = "finds 110 of the 168 with y = no where plan is year, the base 140"
-    mark = f"thrown out: {why}, not kept: the Critic found a leak"
+    mark = "not kept: the Critic found a leak"
     assert _rows(ran.files["leaderboard.csv"], "mark", "error")[2] == (mark, "")
+    assert "thrown out: " not in ran.output
 
 
 # ─── the last lines of a run made by hand ────────────────────────────────────
@@ -563,7 +631,7 @@ def test_a_narrow_screen_breaks_neither_the_path_nor_the_words_to_type(
 
     assert said[-1].endswith(
         f" and broke a bar: it {_FEWER}. Its notebook: {notebook}. To let it win, at your next"
-        " run type: drop the bar on group 2"
+        f" run type: drop the bar on {_GROUP}"
     )
 
 
@@ -733,8 +801,8 @@ def test_your_number_beside_two_broken_bars(monkeypatch: pytest.MonkeyPatch) -> 
 
     assert _ends_on(monkeypatch, judge, _tried(judge, "low")) == [
         "no try was kept. Try 1 finds at least 70 of 100 with y = yes, and broke 2 other bars: it"
-        f" {_FEWER} and {_FEWER_NO}. To let it win, at your next run type: drop the bar on group"
-        " 2, then drop the bar on y = no"
+        f" {_FEWER} and {_FEWER_NO}. To let it win, at your next run type: drop the bar on"
+        f" {_GROUP}, then drop the bar on y = no"
     ]
 
 
@@ -861,7 +929,7 @@ def test_the_line_that_stops_a_win_stops_it(tmp_path: Path) -> None:
     lines = ran.output.splitlines()
     better = f"Better: {yes.right[1] - yes.right[0]} more of the {yes.records} with y = yes."
     worse = f"Worse: {lost} fewer of the {no.records} with y = no. All of them are in group 2."
-    stop = f"Not fine with you? At your next run, type: {_BAR}"
+    stop = f"Not fine with you? At your next run, type: {_GROUP} must not get worse"
     at = lines.index(better)
     assert lines[at + 1 : at + 3] == [worse, stop]
 
@@ -880,7 +948,7 @@ _YES = weak_spots.Paid("yes", 182, 124, 104, -4.0)
 @pytest.mark.parametrize(
     ("typed", "paid", "line"),
     [
-        ([], [dataclasses.replace(_NO, number=2)], "group 2 must not get worse"),
+        ([], [dataclasses.replace(_NO, number=2)], f"{_GROUP} must not get worse"),
         ([], [_NO], "y = no must not get worse"),
         (
             ["drop all bars"],
@@ -909,6 +977,17 @@ def test_the_line_that_stops_a_win_names_what_paid(
         assert len(settled.bars) == len(judge.evals.bars) + 1
 
 
+def test_a_group_has_its_number_while_the_run_goes() -> None:
+    """The next run can show other groups, or these in another order."""
+    judge = _judge(_BAR)
+    bold, paid = _tried(judge, "bold"), [dataclasses.replace(_YES, number=1)]
+
+    assert judge.to_drop(bold.id, now=True) == "drop the bar on group 2"
+    assert judge.to_drop(bold.id) == f"drop the bar on {_GROUP}"
+    assert judge.to_stop(paid, now=True) == "group 1 must not get worse"
+    assert judge.to_stop(paid) == "y = yes where plan is year must not get worse"
+
+
 def test_a_group_the_base_finds_nobody_in_asks_for_a_number() -> None:
     """A bar that holds a try to the base there could never break, so one is refused."""
     judge = _judge()
@@ -917,7 +996,7 @@ def test_a_group_the_base_finds_nobody_in_asks_for_a_number() -> None:
 
     line = judge.to_stop([dataclasses.replace(_YES, number=1)])
 
-    assert line == "find at least 1 in 10 of group 1"
+    assert line == "find at least 1 in 10 of y = yes where plan is year"
     settled = evals.read_reply(line, judge.evals, judge.look)
     assert isinstance(settled, evals.Evals)
     assert [bar.floor for bar in settled.bars] == [None, 0.1]
@@ -947,6 +1026,78 @@ def _counted(*tries: str) -> list[_Row]:
         where = "plan is year" if group else ""
         out.append(_Row(label, group, where, int(rows.sum()), tuple(right), bar))
     return out
+
+
+_CHANGED = "You changed the bars after try 1. Every try here is judged by the new ones."
+
+
+def test_a_bar_typed_after_a_try_moves_the_winner_and_its_files(tmp_path: Path) -> None:
+    person = _Person("yes", asks=_BAR)
+
+    ran = _play(tmp_path / "run", "bold", "better", person=person)
+
+    assert (
+        f"Done: {_BAR.replace('group 2', 'group 2 (y = no where plan is year)')}. Every try was "
+        "judged again. Try 1 is thrown out, and the base is the best again. Up to 1 more try can "
+        "come. (undo takes it back)"
+    ) in " ".join(ran.output.split())
+    assert ran.last[0] == _won(2, "better")[0]
+    marks = _rows(ran.files["leaderboard.csv"], "iter", "mark")
+    assert [(name, mark.split(":")[0]) for name, mark in marks] == [
+        *[("base", ""), ("1", "thrown out"), ("2", "best")]
+    ]
+    assert [line for line in ran.output.splitlines() if line == _CHANGED] == [_CHANGED]
+    assert _cells(ran.files["best.ipynb"]) == [_submits("better")]
+    assert _cells(ran.files[_THROWN_OUT]) == [_submits("bold")]
+    heads = {
+        name: nbformat.reads(ran.files[name], as_version=4).cells[0].source
+        for name in ("best.ipynb", _THROWN_OUT)
+    }
+    assert "thrown out, so it could not win: it finds clearly fewer" in heads[_THROWN_OUT]
+    assert "thrown out" not in heads["best.ipynb"]
+    # The next run starts from the bars as they were in the end.
+    bars = json.loads(ran.files["evals.json"])["bars"]
+    assert [(bar["label"], bar["by"]) for bar in bars] == [("yes", "code"), ("no", "you")]
+
+
+def test_a_bar_typed_during_the_last_try_leaves_no_winner(tmp_path: Path) -> None:
+    ran = _play(tmp_path / "run", "bold", person=_Person("yes", asks=_BAR))
+
+    said = " ".join(ran.output.split())
+    assert "and the base is the best again. That was the last try." in said
+    # Nothing reads an undo any more.
+    assert "undo takes it back" not in said
+    assert ran.last[0].startswith("no try was kept. Try 1 beat the base on f1 of yes")
+    _holds_the_winner(ran, None, "")
+    assert _CHANGED in ran.output.splitlines()
+
+
+def test_a_bar_typed_just_before_a_stop_moves_nothing(tmp_path: Path) -> None:
+    """The table, the files and the memory name one winner, and the person reads why."""
+    person = _Person("yes")
+
+    def ends() -> None:
+        person.types(_BAR)
+        person.stop()
+
+    ran = _play(tmp_path / "run", "bold", [ends], person=person)
+
+    said = " ".join(ran.output.split())
+    assert f">> the run is over, so this came too late: {_BAR}" in said
+    assert "Every try was judged again" not in said
+    assert ran.last[0] == _won(1, "bold")[0]
+    assert [bar["by"] for bar in json.loads(ran.files["evals.json"])["bars"]] == ["code"]
+
+
+@pytest.mark.parametrize("notebooks", ["best", "none"])
+def test_a_try_let_in_again_gets_its_files(tmp_path: Path, notebooks: str) -> None:
+    person = _Person("yes", asks="drop the bar on y = yes")
+
+    ran = _play(tmp_path / "run", "shy", person=person, flags=("--notebooks", notebooks))
+
+    assert ran.last == _won(1, "shy")
+    wanted = {"best.json", *["best.ipynb"][: notebooks == "best"]}
+    assert {name for name in ran.files if name.startswith("best")} == wanted
 
 
 @pytest.mark.parametrize(
@@ -986,7 +1137,7 @@ def test_every_end_of_a_run_says_the_same(
         *_won(2, "better"),
         f"Try 1 scored higher ({_f1('bold'):.4f}) and broke a bar: it {_FEWER}. Its notebook:"
         f" {ran.folder / _THROWN_OUT}. To let it win, at your next run type: drop the bar on"
-        " group 2",
+        f" {_GROUP}",
         *["stopped before best.json was written; the winner is in best.ipynb"][:by_hand],
     ]
 

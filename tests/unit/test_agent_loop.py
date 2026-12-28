@@ -2040,14 +2040,14 @@ def _judged_loop(
         [SupervisorDecision(False, f"try {n}", "next: a try") for n in range(1, len(tries) + 1)]
     )
     parts: dict[str, Any] = {
+        "target": _KeptTarget(),
+        "make_coder": lambda: next(sessions),
         "terminator": MaxIterations(len(tries)),
         "memory": InMemoryMemory(),
     }
     result = run_supervised(
-        target=_KeptTarget(),
         dataset=object(),  # type: ignore[arg-type]
         supervisor=planner,
-        make_coder=lambda: next(sessions),  # type: ignore[arg-type,return-value]
         data_summary="d",
         judge=judge,
         **(parts | given),
@@ -2251,37 +2251,6 @@ class _RoutingSupervisor(_GuidedSupervisor):
         return "steer_now"
 
 
-@pytest.mark.parametrize(
-    "line",
-    [
-        "y = no must not get worse",
-        "group 4 must not get worse",
-        "find at least 70% of y = yes",
-        "drop all bars",
-        "main is f1_macro",
-        "start over",
-    ],
-)
-def test_a_bar_typed_while_the_run_goes_waits_for_the_next_pause(line: str) -> None:
-    from iterate.core.interactive import RunController
-
-    said: list[str] = []
-    ctrl = RunController(reply=said.append)
-    ctrl.submit_line(line)
-    ctrl.submit_line("prefer smaller models")
-    judge = _one_bar()
-
-    _, supervisor, _ = _judged_loop(judge, (60, 40), supervisor=_RoutingSupervisor, controller=ctrl)
-
-    assert said[-2:] == [
-        "This does not change how tries are judged. Type it at the pause of the next run.",
-        "folding into the next experiment's brief",
-    ]
-    assert supervisor.routed == ["prefer smaller models"]
-    assert supervisor.seen_guidance == ["prefer smaller models"]
-    assert judge.evals == _one_bar().evals
-
-
 def test_a_typed_line_the_judge_cannot_read_is_still_delivered(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2290,7 +2259,7 @@ def test_a_typed_line_the_judge_cannot_read_is_still_delivered(
     def boom(*_: object) -> bool:
         raise RuntimeError("boom")
 
-    monkeypatch.setattr(Judge, "for_the_pause", boom)
+    monkeypatch.setattr(Judge, "read", boom)
     ctrl = RunController()
     ctrl.submit_line("prefer smaller models")
 

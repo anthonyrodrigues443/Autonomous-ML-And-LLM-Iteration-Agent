@@ -18,6 +18,7 @@ from rich.table import Table
 from rich.text import Text
 
 from iterate.core import codegen
+from iterate.core.critic import REJECTED
 from iterate.core.scoring import (
     AVERAGES,
     direction,
@@ -205,7 +206,7 @@ def add_evals(board: Board, result: RunResult, judge: Judge) -> None:
     board.thrown = {
         str(exp.iteration): "; ".join(verdict.why for verdict in judge.broken[exp.id])
         for exp in result.history
-        if exp.id in judge.broken
+        if exp.id in judge.broken and not exp.candidate.changes.get(REJECTED)
     }
     board.cases = cases.build(result, judge)
 

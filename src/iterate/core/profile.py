@@ -250,5 +250,16 @@ def of_100(share: float) -> str:
     return "over 99 of 100" if 99.5 <= many < 100 else f"{many:.0f} of 100"
 
 
+def rounded(numbers: Sequence[float]) -> list[float]:
+    """The numbers in two digits, or in as many as keep them apart: 2008 to 2018, not 2000 to
+    2000."""
+    spread = max(numbers) - min(numbers)
+    out = []
+    for number in numbers:
+        size = min((x for x in (abs(number), spread) if x > 0), default=1.0)
+        out.append(round(number, 1 - math.floor(math.log10(size))))
+    return out
+
+
 def _number(value: float) -> str:
-    return f"{value:,.0f}" if abs(value) >= 1000 else f"{value:.4g}"
+    return f"{value:,.0f}" if abs(value) >= 1000 else f"{value + 0.0:.4g}"

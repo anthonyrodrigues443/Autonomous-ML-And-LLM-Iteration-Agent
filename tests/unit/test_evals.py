@@ -9,6 +9,7 @@ import json
 import logging
 import re
 import shlex
+from collections import Counter
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
@@ -30,7 +31,7 @@ from sklearn.metrics import (
 from iterate.adapters.data.tabular import dataset_from_frames
 from iterate.core import codegen, evals, groups
 from iterate.core.scoring import REGISTRY
-from iterate.core.weak_spots import Spot
+from iterate.core.weak_spots import First, Spot
 from tests.unit.evals_fixtures import base, churn_look, judged, look, moved, sides, tried
 
 if TYPE_CHECKING:
@@ -55,13 +56,13 @@ def _counted(train: Mapping[Any, int], holdout: Mapping[Any, int]) -> evals.Look
     return evals.Look(sides(*both))
 
 
-def _weak(seen: evals.Look, *found: tuple[str, str, str, float, float]) -> evals.Look:
-    """With these groups found, the surest first: a rule, its label, how it reads, and what the
-    base misses there and elsewhere."""
+def _weak(seen: evals.Look, *found: tuple[Any, ...]) -> evals.Look:
+    """With these groups found, the surest first: a rule, its label, how it reads, what the base
+    misses there and elsewhere, and how many records it holds where that is not 50."""
     rows = seen.dataset.train_features
     spots = [
-        Spot(groups.read(rule, rows), label, words, 50, 30, here, elsewhere, 5.0)
-        for rule, label, words, here, elsewhere in found
+        Spot(groups.read(rule, rows), label, words, *(many or [50]), 30, here, elsewhere, 5.0)
+        for rule, label, words, here, elsewhere, *many in found
     ]
     return replace(seen, spots=tuple(spots))
 
@@ -411,6 +412,7 @@ def test_the_careful_line_agrees_with_scikit_learn(rows: dict[str, int]) -> None
     for main, scorer in asked.items():
         best = max(float(scorer(model, blank, truth)) for model in same)
         said = _screen(evals.Evals(main, why=evals.AS_ASKED), seen)["main"][1:]
+        said = [line for line in said if "a few sure rows" not in line]
         assert said == ([CAREFUL.format(best)] if best > 0.5 else []), main
 
 
@@ -531,6 +533,102 @@ def test_four_groups_are_watched_one_of_each_label_first() -> None:
     ]
 
 
+def test_the_groups_with_the_most_mistakes_are_the_ones_watched() -> None:
+    """Counted beside as many rows elsewhere: 0.5 over on 30 records is 15 mistakes, and 0.2 over
+    on 200 is 40, though the first is the surer one."""
+    rows = {"no": 60, "yes": 60}
+    found = [
+        ("a > 0", "yes", "", 0.9, 0.4, 30),
+        ("a > 1", "yes", "", 0.5, 0.3, 200),
+        ("a > 2", "yes", "", 0.6, 0.3, 100),
+        ("a > 3", "yes", "", 0.4, 0.3, 50),
+        ("a > 4", "no", "", 0.2, 0.1, 40),
+    ]
+    watched = evals.by_code(_weak(_counted(rows, rows), *found)).groups
+    # "a > 3" holds more than "a > 4", which is the only one of its label.
+    assert [(group.rule, group.label) for group in watched] == [
+        ("a > 4", "no"),
+        ("a > 1", "yes"),
+        ("a > 2", "yes"),
+        ("a > 0", "yes"),
+    ]
+
+
+def _based(label_said: Mapping[tuple[str, str], int], held: int = 400) -> evals.Look:
+    """A file whose base says these: how many rows have a true label and an answer."""
+    truth, said = zip(*[x for x, many in label_said.items() for _ in range(many)], strict=True)
+    seen = _counted(
+        Counter(truth), {y: held * many // len(truth) for y, many in Counter(truth).items()}
+    )
+    first = First(np.array(said, object), np.array(truth, object), None, np.arange(len(truth)))
+    return replace(seen, first=first)
+
+
+@pytest.mark.parametrize(
+    ("found", "false", "main"),
+    [
+        # Of 200 "yes" in 1,000 one answer for every row gets f1 2 * 0.2 / 1.2 = 0.333.
+        pytest.param(100, 100, "f1 of yes", id="f1 0.5"),
+        pytest.param(60, 82, "f1_macro", id="f1 0.351"),
+        pytest.param(60, 20, "f1 of yes", id="f1 0.429"),
+        pytest.param(0, 0, "f1_macro", id="finds none"),
+    ],
+)
+def test_a_score_that_one_answer_wins_is_not_picked(found: int, false: int, main: str) -> None:
+    seen = _based(
+        {
+            ("yes", "yes"): found,
+            ("yes", "no"): 200 - found,
+            ("no", "yes"): false,
+            ("no", "no"): 800 - false,
+        }
+    )
+    written = evals.by_code(seen)
+    assert written.main == main
+    line = _screen(written, seen)["main"][0]
+    assert ("a try that says yes for every row would do about as well" in line) is (
+        main == "f1_macro"
+    )
+    # What the user typed is theirs.
+    assert evals.by_code(seen, "f1 of yes").main == "f1 of yes"
+
+
+@pytest.mark.parametrize(
+    ("found", "false", "held", "wins"),
+    [
+        pytest.param(100, 100, 400, False, id="right on 50 of 100 it calls"),
+        pytest.param(100, 320, 400, True, id="right on 24 of 100, the label is 20 of 100"),
+        pytest.param(40, 35, 400, False, id="30 of the holdout called"),
+        pytest.param(40, 34, 400, True, id="29.6 of the holdout called"),
+        pytest.param(40, 34, 1000, False, id="the same on a larger holdout"),
+        pytest.param(0, 0, 400, True, id="calls none"),
+    ],
+)
+def test_precision_needs_a_base_that_calls_enough_rows(
+    found: int, false: int, held: int, wins: bool
+) -> None:
+    seen = _based(
+        {
+            ("yes", "yes"): found,
+            ("yes", "no"): 200 - found,
+            ("no", "yes"): false,
+            ("no", "no"): 800 - false,
+        },
+        held,
+    )
+    assert evals.one_answer_wins("precision of yes", seen) is wins
+
+
+def test_a_score_of_no_one_label_is_not_won_by_one_answer() -> None:
+    seen = _based({("yes", "no"): 200, ("no", "no"): 800})
+    assert not evals.one_answer_wins("f1_macro", seen)
+    assert not evals.one_answer_wins("f1 of yes", replace(seen, first=None))
+    # The base is asked about a part of a big file, and that part can miss a label.
+    assert seen.first is not None
+    unseen = replace(seen.first, truth=np.array(["no"] * 1000, object))
+    assert evals.one_answer_wins("f1 of yes", replace(seen, first=unseen))
+
+
 @pytest.mark.parametrize(
     ("rows", "labels"),
     [
@@ -574,7 +672,7 @@ def test_the_screen_of_churn() -> None:
         (
             "important",
             [
-                "Churn = 1 has a bar, because a better f1 can hide a loss there. A try that finds"
+                "Code put a bar on Churn = 1, because a better f1 can hide a loss there. A try that finds"
                 " clearly fewer than the base is thrown out."
             ],
         ),
@@ -585,11 +683,11 @@ def test_the_screen_of_churn() -> None:
         (
             "groups",
             [
-                "The base does worst on these. They decide nothing until you give one a bar.",
+                "The base gets these wrong more often than the rest. They decide nothing until you give one a bar.",
                 "of 100 with Churn = 1 it gets wrong",
-                ("  1  ", "Contract is One year or Two year", "  99 (elsewhere 41)"),
+                ("  1  ", "tenure over 10", "  66 (elsewhere 30)"),
                 ("  2  ", "OnlineSecurity is No internet service or Yes", "  82 (elsewhere 38)"),
-                ("  3  ", "tenure over 10", "  66 (elsewhere 30)"),
+                ("  3  ", "InternetService is DSL", "  70 (elsewhere 40)"),
                 "of 100 with Churn = 0 it gets wrong",
                 ("  4  ", "Contract is Month-to-month", "  24 (elsewhere 1)"),
             ],
@@ -609,20 +707,20 @@ ONLY_MAIN = "so only the main score decides."
             look,
             None,
             [],
-            f"y = yes has a bar, because a better f1 can hide a loss there. {NO_WORSE}",
+            f"Code put a bar on y = yes, because a better f1 can hide a loss there. {NO_WORSE}",
         ),
         (
             look,
             "accuracy",
             [],
-            f"y = yes has a bar, because a better accuracy can hide a loss there. {NO_WORSE}",
+            f"Code put a bar on y = yes, because a better accuracy can hide a loss there. {NO_WORSE}",
         ),
         (
             _quiet,
             None,
             [],
-            f"y = yes has a bar, because a better f1 can hide a loss there. {NO_WORSE} But the"
-            " base finds {finds} of 100, so this can hardly stop a try. You can ask for a"
+            f"Code put a bar on y = yes, because a better f1_macro can hide a loss there. {NO_WORSE} But"
+            " the base finds {finds} of 100, so this can hardly stop a try. You can ask for a"
             " number, such as: find at least 1 in 10 of y = yes",
         ),
         (
@@ -650,7 +748,8 @@ ONLY_MAIN = "so only the main score decides."
             None,
             ["find at least 1 in 10 of y = yes"],
             "y = yes has a bar, as you asked: a try must find at least 10 of 100. The base finds"
-            " {finds} of 100.",
+            " {finds} of 100. A try may then find fewer than the base, as long as it finds that"
+            " many.",
         ),
         (
             look,
@@ -799,17 +898,17 @@ def test_the_groups_stand_under_their_label() -> None:
         ("a < 30", "no", "a under 30", 0.236, 0.009),
     )
     head, *rows = [
-        "The base does worst on these. They decide nothing until you give one a bar.",
+        "The base gets these wrong more often than the rest. They decide nothing until you give one a bar.",
         "of 100 with y = yes it gets wrong",
-        ("  1  ", "a over 50", "   87 (elsewhere 40)"),
-        ("  2  ", "a at most 9", "  100 (elsewhere 43)"),
+        ("  1  ", "a at most 9", "  100 (elsewhere 43)"),
+        ("  2  ", "a over 50", "   87 (elsewhere 40)"),
         "of 100 with y = no it gets wrong",
         ("  3  ", "a under 30", "   24 (elsewhere 1)"),
     ]
     assert _screen(evals.by_code(seen), seen)["groups"] == [head, *rows]
     held = _typed(seen, None, "group 3 must not get worse")
     assert _screen(held, seen)["groups"] == [
-        "The base does worst on these. Only one with a bar can throw a try out.",
+        "The base gets these wrong more often than the rest. Only one with a bar can throw a try out.",
         *rows[:-1],
         ("  3  ", "a under 30", "   24 (elsewhere 1)  has a bar"),
     ]
@@ -817,7 +916,10 @@ def test_the_groups_stand_under_their_label() -> None:
 
 def test_one_group_is_spoken_of_as_one() -> None:
     first, second, _ = _screen(evals.by_code(_prices()), _prices())["groups"]
-    assert first == "The base does worst on this one. It decides nothing until you give it a bar."
+    assert first == (
+        "The base is further off on this one than on the rest. It decides nothing until you give"
+        " it a bar."
+    )
     assert second == "off by, on average, beside other rows with about the same prediction"
 
 
@@ -1285,6 +1387,15 @@ def test_a_count_over_a_thousand_is_written_with_its_comma() -> None:
 # ─── the file, and the steps the loops take ──────────────────────────────────
 
 
+def test_words_with_a_sign_that_no_file_takes_are_written_all_the_same(tmp_path: Path) -> None:
+    said = evals.Evals("f1", notes=evals.Notes(use="I use it to call them \ud83d", use_by="you"))
+    path = said.write(tmp_path)
+    back = evals.Evals.read(json.loads(path.read_text("utf-8")))
+    assert back is not None
+    assert back.notes is not None
+    assert back.notes.use == "I use it to call them ?"
+
+
 def test_the_evals_are_written_and_read_back_whole(tmp_path: Path) -> None:
     bars = (
         evals.Bar("yes"),
@@ -1300,7 +1411,7 @@ def test_the_evals_are_written_and_read_back_whole(tmp_path: Path) -> None:
     assert "café" in text
     assert evals.Evals.read(json.loads(text)) == whole
 
-    left = evals.Evals(whole.main, bars[1:], watched[1:], why=whole.why)
+    left = evals.Evals(whole.main, bars[1:], watched[1:], why=whole.why, main_by="you")
     part = evals.Evals("f1_macro", bars[:1], watched[:1], "you", "because", left, off=off)
     assert evals.Evals.read(json.loads(json.dumps(part.kept()))) == whole
     same_main = replace(part, aside=replace(left, main="", why=""))

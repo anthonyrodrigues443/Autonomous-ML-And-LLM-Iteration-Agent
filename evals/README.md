@@ -284,6 +284,7 @@ replay_screen.py    the model screen's choice, replayed on recorded runs
 replay_settings.py  how far one setting moves from itself, replayed on recorded runs
 replay_switch.py    how often a switch between two tied (model, setting) pairs wins
 replay_evals.py     whether the groups and bars code writes for a table hold on its holdout
+builder.py          how well a model does the Eval Builder's jobs, on cases of builder_cases.json
 ```
 
 `.work/` (per-cell memory dbs and logs) and `results.db` are gitignored. `RESULTS.md`
@@ -301,3 +302,15 @@ evals.replay_evals` takes about two minutes for the six it knows, names those th
 on this machine (churn is in the repo), and exits with 1 when one of its four floors is not
 kept. Run it after any change to how groups are found or bars are held. Each one's numbers
 are in the BUILD_LOG.md entry that built it, with the runs or tables it read.
+
+`builder.py` asks a real model: `python -m evals.builder MODEL [--backend NAME]`, a Claude
+model with `--backend openai-compatible --base-url https://api.anthropic.com/v1/`. Its cases
+are 24 made-up tables whose owner fears a miss, a false alarm or neither, 48 lines on what an
+answer is used for, and 84 sentences people could type at the pause or while a run goes, each
+with the lines it may come to. At the pause only churn's 24 of the 84 are read from a clone:
+the other four tables are not in the repo, and the check names them. The cases were written
+after the first prompts. How typed words are sorted and read was rebuilt after a first round on
+them: gpt-6-luna then read 7 of the 18 on a mistake or a label. When a prompt is changed
+because of them, write new ones. gpt-6-luna needs some minutes and about 13 cents, a local
+model an hour or two. Run it before another model becomes the default, and after a change to
+what the agent is told.

@@ -7,6 +7,7 @@ identically. Sqlite-specific tests verify on-disk persistence + roundtrip.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -20,6 +21,7 @@ from iterate.core.memory import (
     Memory,
     ProposerFailure,
     SqliteMemory,
+    cannot_keep,
     record_stop,
     saved_evals,
 )
@@ -131,6 +133,33 @@ def test_unknown_run_id_raises(memory: Memory) -> None:
         memory.record("does-not-exist", _experiment("a.A", 0.7))
 
 
+def test_a_rewritten_experiment_keeps_its_place(memory: Memory) -> None:
+    run_id = memory.start_run("t", _baseline())
+    # The base a prompt run stood on is filed under another name.
+    first, second = _experiment("a.A", 0.7), _experiment("b.B", 0.8)
+    memory.record(run_id, first, target_name="elsewhere")
+    memory.record(run_id, second)
+    changed = first.model_copy(deep=True)
+    changed.candidate.changes["failed_eval"] = "it broke a bar"
+
+    memory.rewrite(run_id, changed)
+
+    assert memory.history("elsewhere", run_id) == [changed]
+    assert memory.history("t", run_id) == [second]
+
+
+def test_an_experiment_the_run_never_recorded_is_not_rewritten(memory: Memory) -> None:
+    run_id, other = (memory.start_run("t", _baseline()) for _ in range(2))
+    kept = _experiment("a.A", 0.7)
+    memory.record(run_id, kept)
+
+    for run, one in ((run_id, _experiment("a.A", 0.7)), (other, kept)):
+        with pytest.raises(ValueError, match="recorded no experiment"):
+            memory.rewrite(run, one)
+
+    assert memory.history("t") == [kept]
+
+
 # ─── Sqlite-specific ─────────────────────────────────────────────────────
 
 
@@ -147,6 +176,27 @@ def test_sqlite_persists_across_instances(tmp_path: Path) -> None:
     history = second.history("t")
     assert len(history) == 1
     assert history[0].candidate.changes["model"] == "xgboost.XGBClassifier"
+
+
+def test_sqlite_keeps_the_order_and_the_hour_of_a_rewritten_experiment(tmp_path: Path) -> None:
+    path = tmp_path / "memory.db"
+    memory = SqliteMemory(path)
+    run_id = memory.start_run("t", _baseline())
+    tries = [_experiment(name, 0.7) for name in ("a.A", "b.B", "c.C")]
+    for one in tries:
+        memory.record(run_id, one)
+
+    def hours() -> list[tuple[str, str]]:
+        with sqlite3.connect(path) as db:
+            return db.execute("SELECT id, created_at FROM experiments ORDER BY rowid").fetchall()
+
+    before = hours()
+    tries[0].candidate.changes["failed_eval"] = "it broke a bar"
+    memory.rewrite(run_id, tries[0])
+    memory.close()
+
+    assert hours() == before
+    assert SqliteMemory(path).history("t") == tries
 
 
 def test_sqlite_creates_parent_dir_and_schema_on_first_use(tmp_path: Path) -> None:
@@ -449,3 +499,64 @@ def test_a_0_7_1_database_opens_and_keeps_its_names(tmp_path: Path) -> None:
     now = Metrics(values={"f1 of 1": 0.6}, primary="f1 of 1", direction="maximize")
     new = memory.start_run("tabular-model", ExperimentResult(experiment_id="b", metrics=now))
     assert memory.earlier_runs("tabular-model", exclude=new) == [run]
+
+
+# ─── whether a run can keep its tries ────────────────────────────────────────
+
+
+def test_a_file_a_run_can_write_to_is_left_as_it_is(tmp_path: Path) -> None:
+    db, new = tmp_path / "m.db", tmp_path / "not" / "there" / "m.db"
+    SqliteMemory(db).start_run("t", _baseline())
+    before = db.read_bytes()
+    assert [cannot_keep(path) for path in (db, new)] == ["", ""]
+    assert db.read_bytes() == before
+    assert [path.name for path in tmp_path.iterdir()] == ["m.db"]
+
+
+def test_a_file_that_is_no_memory_says_so_and_can_be_put_aside(tmp_path: Path) -> None:
+    db = tmp_path / "m.db"
+    db.write_text("text and more text. " * 100)
+    assert cannot_keep(db) == "file is not a database"
+    assert cannot_keep(db, anew=True) == ""
+    assert cannot_keep(db / "m.db") == f"{db} cannot be written to"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can write anywhere")
+@pytest.mark.parametrize("there", [True, False], ids=["a file", "no file yet"])
+def test_a_folder_that_takes_no_file_is_named(tmp_path: Path, there: bool) -> None:
+    folder = tmp_path / "kept"
+    folder.mkdir()
+    db = folder / "m.db"
+    if there:
+        SqliteMemory(db).start_run("t", _baseline())
+    folder.chmod(0o500)
+    try:
+        assert cannot_keep(db) == cannot_keep(db, anew=True) == f"{folder} cannot be written to"
+    finally:
+        folder.chmod(0o700)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can write anywhere")
+def test_a_file_that_can_only_be_read_is_told_in_sqlites_words(tmp_path: Path) -> None:
+    db = tmp_path / "m.db"
+    SqliteMemory(db).start_run("t", _baseline())
+    db.chmod(0o400)
+    assert cannot_keep(db) == "attempt to write a readonly database"
+
+
+def test_a_file_another_run_writes_to_right_now_is_no_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = tmp_path / "m.db"
+    SqliteMemory(db).start_run("t", _baseline())
+    connect = sqlite3.connect
+    other = connect(db, isolation_level=None)
+    other.execute("BEGIN EXCLUSIVE")
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **k: connect(*a, **k | {"timeout": 0.01}))
+    assert cannot_keep(db) == ""
+    other.close()
+
+
+def test_a_try_waits_a_minute_for_another_process_that_holds_the_file(tmp_path: Path) -> None:
+    (waits,) = SqliteMemory(tmp_path / "m.db")._conn.execute("PRAGMA busy_timeout").fetchone()
+    assert waits == 60_000

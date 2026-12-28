@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import time
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import nbformat
 
-from iterate.deliver.notebook import build_notebook, save_notebook, slug
+from iterate.deliver.notebook import build_notebook, save_eval_builder, save_notebook, slug
 from iterate.schemas.experiment import Candidate, Experiment, ExperimentResult, Metrics
 
 if TYPE_CHECKING:
@@ -266,6 +267,56 @@ def test_session_notebook_skips_hypothesis_and_findings_when_absent() -> None:
     text = "\n".join(c.source for c in nb.cells if c.cell_type == "markdown")
     assert "## Hypothesis" not in text
     assert "## Findings" not in text
+
+
+def _eval_builder(*ran: dict[str, Any], **of: Any) -> Any:
+    """The Eval Builder's session as its notebook reads it: the cells it ran, on churn."""
+    names = {"target": "Churn", "said": "base_said", "missed": "wrong", "labels": (0, 1)}
+    return SimpleNamespace(ran=list(ran), rows=5634, **names | of)
+
+
+def test_what_the_eval_builder_ran_is_written_with_its_real_outputs(tmp_path: Path) -> None:
+    shown = {"type": "execute_result", "data": {"text/plain": "0.21"}, "execution_count": 2}
+    failed = {
+        "type": "error", "ename": "KeyError", "evalue": "'x'",
+        "traceback": ["Cell In[3], line 1\n----> 1 train['x']", "KeyError: 'x'"],
+    }
+    session = _eval_builder(
+        {"code": "train.wrong.mean()", "error": None, "source": "agent", "outputs": [shown]},
+        {"code": "train['x']", "error": "KeyError: 'x'", "source": "agent", "outputs": [failed]},
+    )
+    path = save_eval_builder(tmp_path / "runs" / "r1", session)
+    assert path == tmp_path / "runs" / "r1" / "eval_builder.ipynb"
+    nb = nbformat.read(path, as_version=4)
+    nbformat.validate(nb)
+    assert nb.cells[0].source.startswith("# What the Eval Builder ran\n")
+    held = nb.cells[1].source
+    assert "`train` holds 5,634 training rows" in held
+    assert "answer to each in `base_said`" in held
+    assert "a 1 in `wrong` where that is not the row's `Churn`" in held
+    assert "No row of the holdout was in it" in held
+    first, second = (cell for cell in nb.cells if cell.cell_type == "code")
+    assert (first.source, second.source) == ("train.wrong.mean()", "train['x']")
+    assert first.outputs[0].data["text/plain"] == "0.21"
+    assert first.execution_count == first.outputs[0].execution_count
+    assert f"In[{second.execution_count}]" in second.outputs[0].traceback[0]
+
+
+def test_the_eval_builders_notebook_says_how_far_off_a_number_is_and_its_own_names(
+    tmp_path: Path,
+) -> None:
+    cell = {"code": "len(train)", "error": None, "source": "agent", "outputs": []}
+    session = _eval_builder(cell, target="price", labels=(), said="base_said_2", missed="off_by")
+    path = save_eval_builder(tmp_path, session)
+    assert path is not None
+    held = nbformat.read(path, as_version=4).cells[1].source
+    assert "answer to each in `base_said_2`" in held
+    assert "how far that is from the row's `price` in `off_by`" in held
+
+
+def test_no_notebook_is_written_where_the_eval_builder_ran_no_cell(tmp_path: Path) -> None:
+    assert save_eval_builder(tmp_path / "r1", _eval_builder()) is None
+    assert not (tmp_path / "r1").exists()
 
 
 def test_save_round_trips(tmp_path: Path) -> None:

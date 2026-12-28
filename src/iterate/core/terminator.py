@@ -53,6 +53,10 @@ class MaxIterations:
     def update_and_check(self, state: LoopState) -> str | None:
         return "max_iterations" if state.iteration >= self._n else None
 
+    def left(self, done: int) -> int:
+        """How many iterations may still come after ``done`` of them."""
+        return max(0, self._n - done)
+
 
 class Patience:
     """Stop after `k` consecutive non-improvements (proposer_error counts)."""
@@ -69,6 +73,10 @@ class Patience:
         else:
             self._streak += 1
         return "patience" if self._streak >= self._k else None
+
+    def restart(self) -> None:
+        """Count anew: the best to beat is another one."""
+        self._streak = 0
 
 
 class Deadline:
@@ -145,6 +153,19 @@ class Composite:
             if reason is not None:
                 return reason
         return None
+
+    def left(self, done: int) -> int | None:
+        """How many iterations may still come after ``done`` of them, None where no part
+        counts them."""
+        return min(
+            (t.left(done) for t in self._terminators if isinstance(t, MaxIterations)), default=None
+        )
+
+    def restart(self) -> None:
+        """Give the run its patience back."""
+        for part in self._terminators:
+            if isinstance(part, Patience):
+                part.restart()
 
 
 def default_terminator(

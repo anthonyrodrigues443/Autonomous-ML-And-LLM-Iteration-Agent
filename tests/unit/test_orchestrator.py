@@ -164,6 +164,25 @@ def test_proposer_error_counts_toward_patience_no_history_entry() -> None:
     assert len(proposer.calls) == 2
 
 
+def test_a_server_that_is_gone_costs_the_try_and_not_the_run() -> None:
+    class Gone(_FakeProposer):
+        def propose(self, **asked: Any) -> Candidate:
+            found = super().propose(**asked)
+            if len(self.calls) == 2:
+                raise ConnectionError("the server closed the connection")
+            return found
+
+    target = _FakeTarget(baseline_score=0.70, results={"a.A": 0.72, "c.C": 0.75})
+    memory = InMemoryMemory()
+    proposer = Gone([_cand("a.A"), _cand("b.B"), _cand("c.C")])
+    res = _orch(target, proposer, MaxIterations(3), memory).run()
+    assert res.stopped_because == "max_iterations"
+    assert [e.candidate.changes["model"] for e in res.history] == ["a.A", "c.C"]
+    assert res.best is res.history[-1]
+    (failed,) = memory.proposer_failures("fake-target")
+    assert failed.error == "the server closed the connection"
+
+
 def test_best_is_none_when_all_proposals_fail() -> None:
     target = _FakeTarget(baseline_score=0.70, results={"a.A": None, "b.B": None})
     proposer = _FakeProposer([_cand("a.A"), _cand("b.B")])

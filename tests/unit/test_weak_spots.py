@@ -121,6 +121,55 @@ def test_a_planted_weakness_is_found(
     assert ws.find(data, _asked(data, _dealt(np.where(inside, 0.11, 0.02)))) == []
 
 
+@functools.cache
+def _sizes() -> TabularDataset:
+    """Each of 100 sizes on as many rows."""
+    sides = [np.random.default_rng(n).permutation(1200) % 100 for n in (0, 1)]
+    return _mostly_yes(*(pd.DataFrame({"size": side}) for side in sides))
+
+
+def _evenly(data: TabularDataset, twelfths: Any) -> ws.First:
+    """A base that misses this many of each 12 rows of a size, so no part is weaker by luck."""
+    size, yes = data.train_features["size"], _is(data)
+    place = size[yes].groupby(size[yes]).cumcount().reindex(size.index, fill_value=12)
+    return _asked(data, (place < twelfths).to_numpy())
+
+
+@pytest.mark.parametrize(
+    ("words", "missed"),
+    [("size over 95", 7), ("size over 90", 5), ("size at most 5", 7), ("size at most 10", 5)],
+    ids=["last twentieth", "last tenth", "first twentieth", "first tenth"],
+)
+def test_the_end_of_a_number_is_named_where_no_quarter_is_weak(words: str, missed: float) -> None:
+    data = _sizes()
+    rule = read(words, data.train_features)
+    there = rule.mask(data.train_features)
+    (spot,) = ws.find(data, _evenly(data, np.where(there, missed, 3)))
+    assert (spot.words, spot.rule, spot.label) == (words, rule, "yes")
+    assert spot.records == (there & _is(data)).sum()
+
+    # With the rest of its quarter weak as well, the end alone would leave most of the misses out.
+    size = data.train_features["size"]
+    around = size > 74 if "over" in words else size <= 25
+    (spot,) = ws.find(data, _evenly(data, np.select([there, around], [11, 6], 3)))
+    assert np.array_equal(spot.rule.mask(data.train_features), around)
+
+
+def test_luck_gets_to_pick_the_ends_of_a_number_too(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each number adds four groups, and the best of more groups is a luckier one."""
+    given: list[str] = []
+    by_luck = ws._Marks.by_luck
+
+    def asked(marks: Any, groups: list[tuple[Rule, str]], *rest: Any) -> np.ndarray:
+        given.extend(words for _, words in groups)
+        return by_luck(marks, groups, *rest)
+
+    monkeypatch.setattr(ws._Marks, "by_luck", asked)
+    ws.find(_sizes(), _asked(_sizes(), _is(_sizes()) & (np.arange(1200) % 5 == 0)))
+    assert given[-4:] == ["size at most 5", "size at most 10", "size over 90", "size over 95"]
+    assert len(given) == 8 + 4
+
+
 @pytest.mark.parametrize(
     ("shares", "words"),
     [
@@ -174,7 +223,13 @@ def test_a_group_is_big_and_clearly_worse_or_not_named(
     shares = np.where(year, missed / inside, elsewhere / (records - inside))
     wrong = _dealt(np.where(yes, shares, 0))
     assert (wrong[year].sum(), wrong[~year].sum()) == (missed, elsewhere)
-    assert _words(ws.find(data, _asked(data, wrong))) == ["plan is year"] * named
+    first = _asked(data, wrong)
+    assert _words(ws.find(data, first)) == ["plan is year"] * named
+
+    # The same of a group that somebody names, not only of one that is found.
+    spot = ws.measure(data, first, listed("plan", ["year"]), "yes", "")
+    assert spot is not None
+    assert ws.weak_test(data, first)(spot) is named
 
 
 def test_what_a_column_can_name() -> None:
@@ -522,11 +577,12 @@ def test_the_holdout_is_only_counted() -> None:
         assert ("no", "plan is year") in spots
 
 
-def _prices(times: float) -> tuple[TabularDataset, ws.First]:
+def _prices(times: float, new: float = 0.25) -> tuple[TabularDataset, ws.First]:
     """A base that is off by about a tenth of the price it says. ``brand`` is dear where that
-    price is high. A new ``seller`` sells at any price, and there it is ``times`` as far off."""
+    price is high. A ``new`` share of the sellers sells at any price, and there it is ``times`` as
+    far off."""
     rng, rows = np.random.default_rng(0), 1500
-    said, seller = rng.uniform(100, 2000, rows), rng.choice(["new", "old"], rows, p=[0.25, 0.75])
+    said, seller = rng.uniform(100, 2000, rows), rng.choice(["new", "old"], rows, p=[new, 1 - new])
     off = said * rng.uniform(0.05, 0.15, rows) * np.where(seller == "new", times, 1)
     frame = pd.DataFrame(
         {"brand": np.where(said > 1100, "dear", "cheap"), "seller": seller, "y": said + off}
@@ -587,9 +643,9 @@ def test_the_groups_of_churn() -> None:
         of_100 = round(100 * spot.here), round(100 * spot.elsewhere)
         shown.append((group.label, number, group.words, *of_100, spot.holdout))
     assert shown == [
-        ("1", 1, "Contract is One year or Two year", 99, 41, 45),
+        ("1", 1, "tenure over 10", 66, 30, 171),
         ("1", 2, "OnlineSecurity is No internet service or Yes", 82, 38, 86),
-        ("1", 3, "tenure over 10", 66, 30, 171),
+        ("1", 3, "InternetService is DSL", 70, 40, 97),
         ("0", 4, "Contract is Month-to-month", 24, 1, 444),
     ]
 
@@ -606,6 +662,162 @@ def test_a_kept_group_is_weighed_as_a_found_one() -> None:
             assert again == replace(spot, cause="", there=0.0, overall=0.0)
     for nobody in (listed("Contract", ["Weekly"]), listed("Contract", ["Weekly"], out=True)):
         assert ws.measure(look.dataset, look.first, nobody, "1", "") is None
+
+
+def test_a_found_group_passes_the_test_of_one_that_somebody_names() -> None:
+    look, (prices, off) = fx.churn_look(), _prices(1.6)
+    assert look.first is not None
+    for data, first, spots in (
+        (look.dataset, look.first, look.spots),
+        (prices, off, ws.find(prices, off)),
+    ):
+        is_weak = ws.weak_test(data, first)
+        assert spots
+        assert all(map(is_weak, spots))
+        assert is_weak(replace(spots[0], holdout=30))
+        assert not is_weak(replace(spots[0], holdout=29))
+    # A number has to be a fifth further off, and here it is 15 in 100.
+    prices, off = _prices(1.15)
+    new = ws.measure(prices, off, listed("seller", ["new"]), "", "")
+    assert new is not None
+    assert new.clear > 5
+    assert not ws.weak_test(prices, off)(new)
+
+
+def test_a_big_group_of_a_number_is_as_weak_as_its_two_numbers_say() -> None:
+    # Nearly half of the rows are 30 in 100 further off than the rest, so 15 in 100 than all.
+    prices, off = _prices(1.3, new=0.45)
+    spot = ws.measure(prices, off, listed("seller", ["new"]), "", "")
+    assert spot is not None
+    assert 0.2 < spot.here / spot.elsewhere - 1 < 0.4
+    assert ws.weak_test(prices, off)(spot)
+
+
+def test_a_base_that_is_right_everywhere_else_has_a_weak_group() -> None:
+    prices, off = _prices(1.5)
+    new = (prices.train_features["seller"] == "new").to_numpy()
+    exact = replace(off, said=np.where(new, off.said, off.truth))
+    spot = ws.measure(prices, exact, listed("seller", ["new"]), "", "")
+    assert spot is not None
+    assert spot.elsewhere == 0
+    assert ws.weak_test(prices, exact)(spot)
+
+
+def test_the_words_of_a_group_stand_on_one_line() -> None:
+    rows = fx.frame(1200).rename(columns={"plan": "the\nplan"})
+    rows["the\nplan"] = rows["the\nplan"].map({"year": "one\r\nyear", "month": "month"})
+    data = dataset_from_frames(rows, rows.copy(), "y")
+    year = (data.train_features["the\nplan"] == "one\r\nyear").to_numpy()
+    first = _asked(data, _dealt(np.where(year & _is(data), 0.7, 0.05)))
+    found = ws.find(data, first)[0]
+    typed = ws.measure(data, first, found.rule, "yes", "the\nplan is  one\r\nyear")
+    assert typed is not None
+    assert found.words == typed.words == "the plan is one year"
+
+
+def test_the_shuffles_run_once_for_the_groups_somebody_names(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    look, ran = fx.churn_look(), []
+    assert look.first is not None
+    spot, other = look.spots[:2]
+
+    def luck(looks: Sequence[ws._Look]) -> float:
+        ran.append([one.label for one in looks])
+        return min(spot.clear, other.clear)
+
+    monkeypatch.setattr(ws, "_luck", luck)
+    is_weak = ws.weak_test(look.dataset, look.first)
+    assert not is_weak(replace(spot, holdout=0))
+    assert ran == []
+    assert is_weak(spot)
+    assert is_weak(other)
+    # What luck finds anywhere in the table is the bar, whatever label the group is of.
+    assert [sorted(labels) for labels in ran] == [["0", "1"]]
+
+    monkeypatch.setattr(ws, "_luck", lambda looks: spot.clear + 0.01)
+    assert not ws.weak_test(look.dataset, look.first)(spot)
+
+
+# ─── the worst part of a group ───────────────────────────────────────────────
+
+
+def _parted(rows: int = 1600, north: float = 0.3) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """A year or a month, in the north or not, and a number that says nothing."""
+
+    def side(seed: int) -> pd.DataFrame:
+        rng = np.random.default_rng(seed)
+        return pd.DataFrame(
+            {
+                "plan": rng.choice(["year", "month"], rows, p=[0.4, 0.6]),
+                "area": rng.choice(["north", "south", "west"], rows, p=[north, 0.4, 0.6 - north]),
+                "z": rng.normal(size=rows),
+            }
+        )
+
+    return side(0), side(1)
+
+
+def _worst(
+    data: TabularDataset, year: float, north: float, elsewhere: float = 0.1
+) -> tuple[ws.Spot, ws.Spot | None, np.ndarray]:
+    """The group of a year and its worst part, where a base misses these shares of the "yes"."""
+    x, yes = data.train_features, _is(data)
+    a_year = (x["plan"] == "year").to_numpy()
+    there = a_year & (x["area"] == "north").to_numpy()
+    first = _asked(data, _dealt(np.select([~yes, there, a_year], [0, north, year], elsewhere)))
+    spot = ws.measure(data, first, listed("plan", ["year"]), "yes", "plan is year")
+    assert spot is not None
+    return spot, ws.worst_part(data, first, spot), there & yes
+
+
+def test_the_worst_part_of_a_group_is_told_by_another_column() -> None:
+    data = _mostly_yes(*_parted())
+    spot, part, there = _worst(data, 0.4, 0.8)
+    assert part is not None
+    assert (part.label, part.words) == ("yes", "plan is year and area is north")
+    assert np.array_equal(part.rule.mask(data.train_features) & _is(data), there)
+    assert read(part.words, data.train_features) == part.rule
+    assert part.records == there.sum() < spot.records
+    held = data.test_features[data.test_target == "yes"]
+    assert part.holdout == ((held["plan"] == "year") & (held["area"] == "north")).sum()
+    # Beside every other row of the label, as the group itself is.
+    assert part.here == pytest.approx(0.8, abs=0.01)
+    assert part.elsewhere < spot.here
+
+
+@pytest.mark.parametrize(
+    ("year", "north", "share"),
+    [(0.4, 0.4, 0.3), (0.4, 0.48, 0.3), (0.2, 0.8, 0.03)],
+    ids=["as weak all over", "less than 10 points", "too few rows"],
+)
+def test_a_group_with_no_worse_part_has_none(year: float, north: float, share: float) -> None:
+    _, part, _ = _worst(_mostly_yes(*_parted(north=share)), year, north)
+    assert part is None
+
+
+def test_the_worst_part_has_to_be_measured_on_the_holdout() -> None:
+    train, held = _parted()
+    there = (held["plan"] == "year") & (held["area"] == "north")
+    for left, named in ((30, True), (29, False)):
+        kept = held[~there | (there.cumsum() <= left)]
+        # The last 20 rows are the other label's.
+        _, part, _ = _worst(_mostly_yes(train, pd.concat([kept, held[~there].head(20)])), 0.4, 0.8)
+        assert (part is not None) is named
+
+
+def test_the_worst_part_of_a_number_is_compared_on_its_own_level() -> None:
+    """``brand`` is dear where the price is high, and so is the miss. ``seller`` is what tells."""
+    data, first = _prices(1.6)
+    everywhere = data.train_features.assign(land=np.resize(["nl", "de"], len(first.said)))
+    data = replace(
+        data, train_features=everywhere, test_features=everywhere, test_target=data.train_target
+    )
+    nl = ws.measure(data, first, listed("land", ["nl"]), "", "land is nl")
+    assert nl is not None
+    part = ws.worst_part(data, first, nl)
+    assert part is not None
+    assert (part.label, part.words) == ("", "land is nl and seller is new")
 
 
 # ─── why a group is weak ─────────────────────────────────────────────────────
@@ -806,6 +1018,16 @@ def test_who_paid_names_where_a_right_record_is_lost_most(
     (no, _) = ws.who_paid(frame, truth, before, after, watched)
     assert (no.words, no.number, no.group) == (words, number, group)
     assert no.lost == group[1] - group[2]
+
+
+@pytest.mark.parametrize(("inside", "words"), [(200, "plan is year"), (201, "")])
+def test_who_paid_names_no_group_that_is_most_of_its_label(inside: int, words: str) -> None:
+    """ "114 of them are among nearly all of them" tells nobody where to look."""
+    frame = pd.DataFrame({"plan": ["year"] * inside + ["month"] * (400 - inside)})
+    truth = np.array(["no"] * 400, dtype=object)
+    after = np.where((np.arange(400) < 100), "yes", truth)
+    (paid,) = ws.who_paid(frame, truth, truth, after)
+    assert (paid.fell, paid.words) == (True, words)
 
 
 def test_who_paid_finds_the_rows_of_a_group_once(monkeypatch: pytest.MonkeyPatch) -> None:

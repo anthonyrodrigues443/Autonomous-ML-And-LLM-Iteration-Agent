@@ -44,9 +44,11 @@ sandboxed = pytest.mark.skipif(
 @pytest.fixture(autouse=True)
 def _fresh_probe() -> Iterator[None]:
     confine.sandbox_available.cache_clear()
+    confine._keeps_apart.cache_clear()
     confine._import_path.cache_clear()
     yield
     confine.sandbox_available.cache_clear()
+    confine._keeps_apart.cache_clear()
 
 
 # ─── the profile ───────────────────────────────────────────────────────────
@@ -71,6 +73,13 @@ def test_profile_quotes_awkward_paths_and_lists_every_folder(tmp_path: Path) -> 
         assert f'(literal "{real}/a.db{side}")' in read_rule
         assert f'(literal "{real}/a.db{side}")' in write_rule
     assert "network" not in text
+
+
+def test_the_terminals_are_closed_though_the_other_devices_open(tmp_path: Path) -> None:
+    text = confine.profile(tmp_path / "work", tmp_path / "scratch", confine.Confinement())
+    assert (
+        '(subpath "/dev")' in text.partition('(deny file-read-data (regex #"^/dev/(tty|pty)"))')[0]
+    )
 
 
 def test_an_import_path_that_holds_home_or_a_protected_path_is_not_opened(
@@ -171,6 +180,27 @@ def test_no_sandbox_when_the_probe_carrying_a_deny_is_refused(
     confine.sandbox_available.cache_clear()
     assert confine.sandbox_available() is False
     assert "(deny " in seen[0][2]
+
+
+@pytest.mark.parametrize("known", [True, False])
+def test_rules_this_macos_does_not_know_are_left_out(
+    known: bool, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    real = subprocess.run
+
+    def probed(cmd: list[str], **more: Any) -> subprocess.CompletedProcess[Any]:
+        if cmd[0] != confine.SANDBOX_EXEC:
+            return real(cmd, **more)
+        refused = "same-sandbox" in cmd[2] and not known
+        return subprocess.CompletedProcess(cmd, 65 if refused else 0)
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(Path, "exists", lambda self: True)
+    monkeypatch.setattr(subprocess, "run", probed)
+    assert confine.sandbox_available() is True
+    text = confine.profile(tmp_path / "work", tmp_path / "scratch", confine.Confinement())
+    assert ("(deny signal)" in text) is known
+    assert ("kern.procargs" in text) is known
 
 
 # ─── reading a refusal ─────────────────────────────────────────────────────
@@ -676,6 +706,66 @@ def test_a_cell_cannot_run_an_installer_or_a_binary_it_wrote(
     _cell(kernel, "import shutil, os\nshutil.copy('/bin/echo', 'echo2'); os.chmod('echo2', 0o755)")
     assert _cell(kernel, code.format("./echo2")).startswith("PermissionError")
     assert _cell(kernel, "import platform; print(platform.uname().system)") == "Darwin"
+
+
+@sandboxed
+def test_a_cell_cannot_read_what_is_typed_in_another_window(
+    boot: Callable[..., LocalKernel],
+) -> None:
+    mine, theirs = os.openpty()
+    try:
+        os.write(mine, b"typed elsewhere\n")
+        opens = f"os.open({os.ttyname(theirs)!r}, os.O_RDONLY | os.O_NONBLOCK)"
+        said = _cell(boot(), f"import os; print(os.read({opens}, 99))")
+    finally:
+        os.close(mine)
+        os.close(theirs)
+    assert said.startswith("PermissionError: [Errno 1]")
+
+
+@sandboxed
+def test_a_cell_gets_nothing_past_the_rules_on_files(boot: Callable[..., LocalKernel]) -> None:
+    kernel = boot()
+    ends = "import subprocess; print(subprocess.run({}, capture_output=True, text=True))"
+    # The board of the ruler, which nobody uses, and never the clipboard itself.
+    assert "returncode=1" in _cell(kernel, ends.format(["pbpaste", "-pboard", "ruler"]))
+    assert "returncode=1" in _cell(kernel, ends.format(["defaults", "read", "-g", "AppleLocale"]))
+    found = _cell(kernel, ends.format(["mdfind", "-count", "kMDItemFSName == Calculator.app"]))
+    assert "stdout=''" in found
+    # Asked of the sandbox itself: a program that opened would stand on the screen.
+    asks = "import ctypes, os; print(ctypes.CDLL(None).sandbox_check(os.getpid(), b'lsopen', 0))"
+    assert _cell(kernel, asks) == "1"
+
+
+@sandboxed
+def test_a_cell_cannot_read_the_run_or_end_it(boot: Callable[..., LocalKernel]) -> None:
+    kernel = boot()
+    of_the_run = "import os, psutil\nprint(psutil.Process(os.getppid()).{}())"
+    for what in ("cmdline", "environ"):
+        assert _cell(kernel, of_the_run.format(what)).startswith("AccessDenied")
+    end = "import os, signal\nos.kill(os.getppid(), signal.{})"
+    for name in ("SIGCONT", "SIGURG"):
+        assert _cell(kernel, end.format(name)).startswith("PermissionError")
+
+
+@sandboxed
+def test_a_cell_still_finds_and_ends_the_processes_it_starts(
+    boot: Callable[..., LocalKernel],
+) -> None:
+    kernel = boot()
+    ended = (
+        "import os, signal, subprocess, psutil\n"
+        "p = subprocess.Popen(['/bin/sleep', '60'], start_new_session=True)\n"
+        "print([c.cmdline()[0] for c in psutil.Process().children()])\n"
+        "os.killpg(p.pid, signal.SIGTERM)\n"
+        "print(p.wait(10))"
+    )
+    assert _cell(kernel, ended) == "['/bin/sleep']\n-15"
+    pool = "from joblib import Parallel, delayed\nprint(Parallel(2)(delayed({})(n) for n in {}))"
+    assert _cell(kernel, pool.format("abs", [-1, 2])) == "[1, 2]"
+    # joblib looks for its workers and ends them after one of them failed.
+    assert "bad operand" in _cell(kernel, pool.format("abs", ["x", -1]))
+    assert _cell(kernel, pool.format("abs", [-1, 2])) == "[1, 2]"
 
 
 @sandboxed

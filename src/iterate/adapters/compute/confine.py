@@ -50,6 +50,15 @@ _INSTALLER = re.compile(
 # sandbox_apply refuses any profile with a deny rule inside an outer sandbox, while
 # a bare (allow default) still applies there, so the probe must carry a deny.
 _PROBE = '(version 1)(allow default)(deny file-read-data (literal "/private/var/empty/iterate"))'
+# A cell reads and ends the processes of its own sandbox and no others. The run's command line
+# names the files of the holdout, and its environment holds the keys the shell exported.
+_APART = (
+    "(deny process-info*)",
+    "(allow process-info* (target same-sandbox))",
+    '(deny sysctl-read (sysctl-name-prefix "kern.procargs"))',
+    "(deny signal)",
+    "(allow signal (target same-sandbox))",
+)
 # Inherited overrides would send torch or Hugging Face past the weights folder.
 WEIGHTS_OVERRIDES = (
     "HF_HUB_CACHE",
@@ -75,11 +84,22 @@ class Confinement:
 
 @functools.cache
 def sandbox_available() -> bool:
+    return _applies(_PROBE)
+
+
+@functools.cache
+def _keeps_apart() -> bool:
+    """Whether this macOS knows the rules on processes. One it does not know refuses the whole
+    profile, and no kernel starts."""
+    return _applies(_PROBE + "".join(_APART))
+
+
+def _applies(rules: str) -> bool:
     if sys.platform != "darwin" or not Path(SANDBOX_EXEC).exists():
         return False
     try:
         probe = subprocess.run(
-            [SANDBOX_EXEC, "-p", _PROBE, "/usr/bin/true"],
+            [SANDBOX_EXEC, "-p", rules, "/usr/bin/true"],
             capture_output=True,
             timeout=10,
             check=False,
@@ -219,10 +239,17 @@ def profile(workdir: Path, scratch: Path, confinement: Confinement) -> str:
         "(allow default)",
         "(deny file-read-data)",
         f'(allow file-read-data (literal "/") {_subpaths(readable)} {literals})',
+        # What a person types in another window is read at its terminal.
+        '(deny file-read-data (regex #"^/dev/(tty|pty)"))',
         "(deny file-write*)",
         f'(allow file-write* (literal "/dev/null") {_subpaths(writable)} {literals})',
         "(deny appleevent-send)",
+        # A program that macOS opens for a cell runs outside the sandbox. The settings, the
+        # clipboard and the search of the disk are read past the rules on files.
+        "(deny lsopen user-preference-read)",
+        '(deny mach-lookup (global-name-regex #"^com\\.apple\\.(pasteboard|metadata)\\."))',
         f"(deny process-exec {_subpaths(writable)} {programs})",
+        *(_APART if _keeps_apart() else ()),
     ]
     return "\n".join(rules) + "\n"
 

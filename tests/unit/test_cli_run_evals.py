@@ -250,10 +250,8 @@ def test_a_slow_look_says_what_it_is_doing(
 ) -> None:
     """A slow look ends while the line about it is still being written. That line goes on once
     the run waits for it, or once something else is on the screen."""
-    slow = (
-        "looking at 1,200 training rows to work out how every try will be judged. A big file"
-        " can take a minute."
-    )
+    looks = "looking at your 1,200 training rows to work out how every try will be judged"
+    slow = "a big file can take a few minutes"
     screen = f"{_HEAD}worked out by code in 4 s from a random 100 of 1,200 training rows"
     broke = (
         "the evals could not be worked out (MemoryError: too many rows), so only the main score"
@@ -298,10 +296,74 @@ def test_a_slow_look_says_what_it_is_doing(
     judge = cli_module._settle_evals(made.table(), metric=None, average=None, yes=True, memory=None)
 
     assert set(threading.enumerate()) <= running
-    first = {"well": [slow, screen], "badly": [slow, broke], "at once": [screen]}[ends]
+    then = {"well": [slow, screen], "badly": [slow, broke], "at once": [screen]}[ends]
+    first = [looks, *then]
     said = [line.rstrip() for line in capsys.readouterr().out.splitlines() if line.strip()]
     assert said[: len(first)] == first
     assert (judge is None) == (ends == "badly")
+
+
+@pytest.mark.parametrize("ends", ["no", "Ctrl-C"])
+def test_a_ctrl_c_held_down_does_not_cut_the_way_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ends: str
+) -> None:
+    """What the question came to is said as the run leaves, and one more press would end that."""
+    _terminal(monkeypatch)
+    handled: list[tuple[Any, ...]] = []
+    monkeypatch.setattr(signal, "signal", lambda *args: handled.append(args))
+
+    def pressed(*args: Any, **kwargs: Any) -> str:
+        raise KeyboardInterrupt
+
+    if ends == "Ctrl-C":
+        monkeypatch.setattr(typer, "prompt", pressed)
+    result = _run(tmp_path, monkeypatch, _Roles(), *_yes_and_no(tmp_path), typed="no\n")
+
+    assert result.exit_code == (1 if ends == "no" else 130), result.output
+    assert handled[-1] == (signal.SIGINT, signal.SIG_IGN)
+
+
+@pytest.mark.parametrize("flags", [(), ("--fresh",)], ids=["as it is", "put aside"])
+def test_a_memory_that_can_keep_no_try_is_said_before_a_model_is_asked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flags: tuple[str, ...]
+) -> None:
+    mine = tmp_path / "mine.txt"
+    mine.write_text("my own notes. " * 300)
+    models = _Roles([_submits("said")])
+    files = ["--memory", "mine.txt", *_yes_and_no(tmp_path), *flags]
+    before = _everything(tmp_path)
+
+    result = _run(tmp_path, monkeypatch, models, *files)
+
+    if flags:
+        assert result.exit_code == 0, result.output
+        assert before["mine.txt"] in _everything(tmp_path).values()
+        return
+    assert result.exit_code == 2, result.output
+    assert (
+        "this run could not keep its tries in mine.txt: file is not a database. --memory FILE"
+        " keeps them in another file"
+    ) in result.output
+    assert (_everything(tmp_path), models.tools) == (before, [])
+
+
+def test_a_sign_the_output_has_no_bytes_for_ends_no_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from typer.testing import CliRunner
+
+    monkeypatch.setitem(globals(), "runner", CliRunner(charset="ascii"))
+    train, held = (
+        side.assign(y=side["y"].replace("yes", "s\u00ed"))
+        for side in (made.frame(400), made.frame(200, seed=1))
+    )
+    files = _files(tmp_path, train, held)
+
+    result = _run(tmp_path, monkeypatch, _Roles([_submits("said")]), *files)
+
+    assert result.exit_code == 0, result.output
+    assert "y = s?" in result.output
+    assert "Run summary" in result.output
 
 
 @pytest.mark.parametrize("word", ["no", "n", "stop", "quit", "exit", " No. ", None])
@@ -347,7 +409,8 @@ def test_a_change_shows_the_whole_screen_again(
         [*first[1][:measured], mine, *first[1][measured:]],
     )
     assert over == first
-    assert result.output.count("\nI could not read that. I can read: yes, no, ") == 1
+    assert result.output.count("\nI could not read that: no column 'the'; the columns are ") == 1
+    assert result.output.count(". I can read: yes, no, ") == 1
     assert len(asked) == 4
 
 
@@ -398,7 +461,7 @@ def test_the_screen_loses_no_word(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         )
     )
 
-    assert "important   y = [yes] has a bar, because" in wide
+    assert "important   Code put a bar on y = [yes], because" in wide
     assert "I can read: yes, no, " in wide
     assert "y = [no] must not get worse" in wide
     assert narrow.split() == wide.split()
@@ -443,6 +506,57 @@ def test_the_screen_loses_no_letter_at_any_width(
     # A group's words wrap beside its counts, so the letters of a row can change places.
     assert sorted("".join(shown.get().split())) == sorted("".join(whole.split()))
     assert max(map(cell_len, shown.get().splitlines())) <= columns
+
+
+def test_a_name_with_a_line_break_breaks_no_line(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("COLUMNS", "200")
+    row = evals.Row("  1  ", "price\nin euros over 40", "  60 (elsewhere 20)")
+    rows = [("main", ["f1 of left\r\n us = 1"]), ("groups", ["with left\n\tus = 1", row])]
+    cli_module._show_evals("worked out by code", rows)
+    cli_module._say("Done: left\nus = 1 must not get worse.")
+    assert capsys.readouterr().out.splitlines()[3:] == [
+        "main        f1 of left us = 1",
+        "groups      with left us = 1",
+        "              1  price in euros over 40  60 (elsewhere 20)",
+        "Done: left us = 1 must not get worse.",
+    ]
+
+
+@pytest.mark.parametrize(("columns", "breaks"), [(80, True), (100, True), (130, False)])
+def test_what_to_type_is_not_broken_where_it_fits_a_line(
+    monkeypatch: pytest.MonkeyPatch, columns: int, breaks: bool
+) -> None:
+    read = "I read y = 1 as: customers who left; 0 as: customers who stayed with us."
+    asks, one = "Is one of them worse?", "to say 0 where y = 1 is worse"
+    other = "to say 1 where the_target_column = 0 is worse"
+    add, stop = "To add one, type: y = no must not get worse", "To stop that, type: watch y = yes"
+    none, wins = "No bar, because no label is rare.", "A try that finds no y = yes at all can win."
+    rows = [
+        ("main", [f"{read} Wrong? Type: 1 means ...", f"{asks} Type: {one}   or: {other}"]),
+        ("important", [f"{none} So only the main score decides. {add}", f"{none} {wins} {stop}"]),
+    ]
+    monkeypatch.setenv("COLUMNS", str(columns))
+    with cli_module.console.capture() as shown:
+        cli_module._show_evals("worked out by code", rows)
+
+    lines = [line[12:].strip() for line in shown.get().splitlines() if line[:12] != _HEAD[:12]]
+    hints = ["Wrong? Type: 1 means ...", f"{asks} Type: {one}", f"or: {other}", add, stop]
+    assert [hint in lines for hint in hints] == [breaks] * 5
+    if not breaks:
+        assert lines[-4:] == [line for _, said in rows for line in said]
+
+
+def test_a_number_to_ask_for_is_not_broken_where_it_fits_a_line(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bar = "The base finds 1 of 100 of them, so this can hardly stop a try."
+    asks = "You can ask for a number, such as: find at least 1 in 10 of y = yes"
+    monkeypatch.setenv("COLUMNS", "80")
+    with cli_module.console.capture() as shown:
+        cli_module._show_evals("worked out by code", [("important", [f"{bar} {asks}"])])
+    assert [line[12:].strip() for line in shown.get().splitlines()[-2:]] == [bar, asks]
 
 
 def _nth(call: int, home: Any, part: str, error: Exception) -> Callable[..., Any]:
@@ -555,7 +669,22 @@ def test_a_script_is_never_asked(
     assert result.exit_code == 0, result.output
     assert asked == []
     assert _screens(result.output) == _screens(person.output)
+    says = "Nobody can be asked here, so the run starts. At a terminal it waits for your yes."
+    assert says in result.output.splitlines()
     assert "best: try 1 (f1 of yes = 1.0000" in result.output
+
+
+def test_a_script_with_a_yes_is_told_of_that(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _terminal(monkeypatch, reads=False, shows=False)
+    result = _run(
+        tmp_path, monkeypatch, _Roles([_submits("said")]), *_yes_and_no(tmp_path), "--yes"
+    )
+    assert result.exit_code == 0, result.output
+    says = "--yes starts the run as it stands. At a terminal, leave it out to change that."
+    assert says in result.output.splitlines()
+    assert "Nobody can be asked" not in result.output
 
 
 def test_yes_skips_the_pause_on_a_csv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -583,6 +712,8 @@ def test_yes_skips_the_pause_on_a_csv(tmp_path: Path, monkeypatch: pytest.Monkey
     assert result.exit_code == 0, result.output
     assert asked == []
     assert _screens(result.output) == _screens(person.output)
+    says = "--yes starts the run as it stands. At a terminal, leave it out to change that."
+    assert says in result.output.splitlines()
     out = f"1 thrown out: finds {found} of the {many} with y = yes, the base {found + 6}"
     assert out in result.output.splitlines()
     kept = (
@@ -1355,6 +1486,7 @@ def test_prompt_and_photo_runs_are_as_on_day_1(
     asked = _at_each_question(monkeypatch)
     looked: list[Any] = []
     monkeypatch.setattr(evals, "look_at", lambda *args: looked.append(args))
+    monkeypatch.setattr(cli_module, "_eval_builder", lambda *args, **given: looked.append(args))
     flags = ("--metric", "f1", *yes)
     if kind == "photo":
         result, folder = _a_picture_winner(tmp_path, monkeypatch, *flags)
@@ -1547,7 +1679,7 @@ def _in_india(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
             "y = no must not get worse\n",
             {"bars": [{}]},
             _BY_CODE,
-            "the evals of your last run here could not be read ('label'), so code wrote new ones",
+            "the evals of your last run here could not be read ('label'), so these are new",
         ),
     ],
     ids=["a change typed", "nothing typed", "code picks another score now", "nobody can read them"],
@@ -1613,5 +1745,7 @@ def test_a_spec_run_asks_for_a_starting_model_after_the_yes(
     assert models.tools[:2] == ["plan_queries", "choose_setup"]
     question = json.loads(models.asked[1][1])[0][-1]["content"]
     assert "Allowed metric names (choose exactly one, spelled exactly as here):\nf1\n\n" in question
+    # The papers it reads are looked for with the score that was settled.
+    assert "You are optimizing 'f1 of yes' (" in models.asked[0][1]
     assert "\nstarting model: sklearn.svm.SVC\n" in result.output
     assert "Running on tabular-model; target='y', metric=f1 of yes, mode=spec" in result.output

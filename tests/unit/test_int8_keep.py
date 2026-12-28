@@ -40,8 +40,8 @@ _FLOWERS = 1636
 
 @pytest.fixture(autouse=True)
 def _no_stop_outlives_its_test() -> Iterator[None]:
-    """A stop typed with no step running marks the run as quitting, for os._exit to
-    follow; a test that stubs os._exit would carry the mark into the next one."""
+    """A stop typed with no step running is kept for the step, which would carry it into the
+    next test."""
     int8._STATE.clear()
     yield
     int8._STATE.clear()
@@ -872,9 +872,8 @@ def test_a_ctrl_c_the_run_ignores_stays_ignored_through_the_step(
 def test_a_stop_typed_before_the_step_starts_means_it_never_starts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The stop finds no step running, so the run quits through os._exit; a step that
-    reaches its start before that makes no temp folder, starts no child and writes no
-    block."""
+    """The stop finds no step running. One that begins after it makes no temp folder and
+    starts no child, and says that it was stopped by hand."""
     monkeypatch.setattr(int8, "torch_here", lambda: True)
     assert int8.stop_by_hand() is False
     recorded: list[Any] = []
@@ -882,9 +881,10 @@ def test_a_stop_typed_before_the_step_starts_means_it_never_starts(
     outcome, said = _made(
         tmp_path, monkeypatch, _step(), _RESNET, removed=removed, record=recorded.append
     )
-    assert said == []
-    assert recorded == []
-    assert outcome == int8.Outcome(lines=removed)
+    assert said == [int8.STOPPED]
+    block = int8._skipped_block(int8.BY_HAND)
+    assert recorded == [block]
+    assert outcome == int8.Outcome(block, (int8.STOPPED, *removed))
 
 
 def test_a_stop_asked_for_on_the_thread_that_holds_the_lock_does_not_hang() -> None:

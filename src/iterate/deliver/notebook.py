@@ -26,11 +26,14 @@ if TYPE_CHECKING:
 
     from nbformat import NotebookNode
 
+    from iterate.core.eval_cells import Cells
     from iterate.schemas.experiment import Candidate, Experiment
 
 # nbclient and Jupyter's Run All read this tag: a cell carrying it may raise without
 # stopping the cells after it. A session's dead ends are the reason Run All stopped.
 RAISES = "raises-exception"
+
+EVAL_BUILDER = "eval_builder.ipynb"
 
 _SETUP_MD = (
     "## Setup (added by iterate, not part of the session)\n\n"
@@ -308,6 +311,29 @@ def save_notebook(node: NotebookNode, path: Path) -> Path:
     return path
 
 
+def save_eval_builder(folder: Path, cells: Cells) -> Path | None:
+    """Write the cells the Eval Builder ran before the first try into a run's folder. None,
+    and no file, where it ran none."""
+    if not cells.ran:
+        return None
+    if cells.labels:
+        missed = f"a 1 in `{cells.missed}` where that is not the row's `{cells.target}`"
+    else:
+        missed = f"how far that is from the row's `{cells.target}` in `{cells.missed}`"
+    held = (
+        f"`train` holds {cells.rows:,} training rows with all their columns, the first model's"
+        f" answer to each in `{cells.said}`, and {missed}. No row of the holdout was in it, and"
+        " the session it lived in is closed, so these cells are here to read, not to run."
+    )
+    nb = build_session_notebook(cells.ran, title="What the Eval Builder ran", metric="")
+    for node in nb.cells:
+        if node.cell_type == "code":
+            # The session's first cell read `train`, and the outputs count it.
+            node.execution_count += 1
+    nb.cells.insert(1, new_markdown_cell(held))
+    return save_notebook(nb, folder / EVAL_BUILDER)
+
+
 def slug(text: str, *, limit: int = 40) -> str:
     """A filesystem-safe slug from a free-text description."""
     cleaned = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
@@ -423,4 +449,11 @@ def _rationale_md(candidate: Candidate) -> str:
     return f"### Rationale\n\n{candidate.rationale.strip() or '(none given)'}"
 
 
-__all__ = ["build_notebook", "build_session_notebook", "save_inputs", "save_notebook", "slug"]
+__all__ = [
+    "build_notebook",
+    "build_session_notebook",
+    "save_eval_builder",
+    "save_inputs",
+    "save_notebook",
+    "slug",
+]

@@ -1613,6 +1613,53 @@ class _BoomLLM:
         raise RuntimeError("backend down")
 
 
+class _SortingLLM(_FakeLLM):
+    """Keeps the tools it was sent too."""
+
+    def __init__(self, *replies: ChatResponse) -> None:
+        super().__init__([*replies])
+        self.kinds: list[str] = []
+
+    def chat(self, messages: list[Message], **sent: Any) -> ChatResponse:
+        (tool,) = sent["tools"]
+        self.kinds.append(tool.parameters["properties"]["kind"]["description"])
+        return super().chat(messages, **sent)
+
+
+def test_a_change_of_the_evals_is_a_kind_only_where_it_is_offered() -> None:
+    without, offered = _SortingLLM(_route_reply("rule")), _SortingLLM(_route_reply("evals"))
+    Supervisor(without, metric="f1").route_message("hmm", live_session=True)
+    said = Supervisor(offered, metric="f1").route_message("hmm", live_session=True, evals=True)
+    assert said == "evals"
+    assert without.kinds == ["One of: question | steer_now | steer_later | rule."]
+    assert offered.kinds == ["One of: question | steer_now | steer_later | rule | evals."]
+
+    plain, fifth = (llm.calls[0][0].content or "" for llm in (without, offered))
+    assert "exactly one kind:\n- question: " in plain
+    assert "exactly one kind:\n- evals: wants to change how the tries are JUDGED" in fifth
+    assert "evals" not in plain
+    # The kinds of a run without evals to change are told in the same words in both.
+    assert fifth.endswith(plain.partition("exactly one kind:")[2])
+
+
+@pytest.mark.parametrize(
+    ("offered", "kinds"),
+    [(False, "steer_now, steer_later, or rule"), (True, "steer_now, steer_later, rule, or evals")],
+)
+def test_a_reply_with_no_kind_is_told_every_kind_it_can_be(offered: bool, kinds: str) -> None:
+    fake = _FakeLLM([_text(), _route_reply("rule")])
+    sup = Supervisor(fake, metric="f1")
+    assert sup.route_message("hmm", live_session=True, evals=offered) == "rule"
+    told = fake.calls[1][-1].content or ""
+    assert told.endswith(f"with a 'kind' of question, {kinds}. No prose.")
+
+
+def test_a_kind_that_was_not_offered_is_not_taken() -> None:
+    fake = _FakeLLM([_route_reply("evals"), _route_reply("evals")])
+    sup = Supervisor(fake, metric="f1")
+    assert sup.route_message("group 2 can go", live_session=True) == "steer_now"
+
+
 def test_route_message_survives_a_backend_error() -> None:
     kind = Supervisor(_BoomLLM(), metric="f1").route_message("do it", live_session=True)  # type: ignore[arg-type]
     assert kind == "steer_now"
@@ -2383,9 +2430,50 @@ def test_both_lists_of_tries_say_which_was_thrown_out() -> None:
         f"- a forest -> f1 of yes = 0.6207 {broke}",
     ]
     assert _experiment_index(run).splitlines() == [
-        "iter 1: 'boosting' -> 0.6000",
+        "iter 1: 'boosting' -> 0.6000 (the best so far)",
         f"iter 2: 'a forest' -> 0.6207 {broke}",
     ]
+
+
+@pytest.mark.parametrize(
+    ("tries", "said"),
+    [
+        (
+            [((60, 40), {}), ((70, 40), {}), ((65, 40), {})],
+            ["0.6000", "0.6667 (the best so far)", "0.6341"],
+        ),
+        (
+            [((60, 40), {}), ((70, 40), {"critic_rejected": "leak: it reads y"})],
+            [
+                "0.6000 (the best so far)",
+                "0.6667 [REJECTED, leak: it reads y — this number is not a result]",
+            ],
+        ),
+        (
+            [((60, 40), {}), ((70, 40), {"over_budget": 147.0})],
+            [
+                "0.6000 (the best so far)",
+                "0.6667 [over the serving budget at $147 a month: a real score, but never the"
+                " winner]",
+            ],
+        ),
+        # The base gets 0.5455.
+        ([((60, 62), {})], ["0.5405", "None of them is kept as better than the baseline so far."]),
+    ],
+    ids=["the highest", "a leak above it", "a dear one above it", "none"],
+)
+def test_a_question_about_the_best_try_finds_it_in_the_index(
+    tries: list[tuple[tuple[int, int], dict[str, Any]]], said: list[str]
+) -> None:
+    run = [_held("a try", found, iteration=n, **marks) for n, (found, marks) in enumerate(tries, 1)]
+    fake = _FakeLLM([ChatResponse(model="fake-model", content="that one")])
+
+    supervisor = Supervisor(fake, metric="f1 of yes")
+    supervisor.answer("what is the best so far?", history=run, baseline=_finds(60, 60))
+
+    (messages,) = fake.calls
+    index = messages[-1].content.split("Experiment index (finished experiments):\n")[1]
+    assert [line.split("'a try' -> ")[-1] for line in index.splitlines()] == said
 
 
 def test_a_suspicious_gain_that_broke_a_bar_still_reads_as_thrown_out() -> None:
@@ -2434,7 +2522,21 @@ def test_a_leaked_score_is_never_called_a_real_one() -> None:
         "- a forest -> f1 of yes = 0.6207 [REJECTED, leak: it reads y — this number is not a "
         "result]"
     ]
-    assert "thrown out" not in _experiment_index([leaked])
+    assert _experiment_index([leaked]).splitlines()[0] == (
+        "iter 1: 'a forest' -> 0.6207 [REJECTED, leak: it reads y — this number is not a result]"
+    )
+
+
+def test_a_leak_is_not_a_dead_end_for_the_bar_it_broke_too() -> None:
+    """Nothing about that score is real, a loss there no more than a gain."""
+    from iterate.core.supervisor import _dead_ends
+
+    digest = ExperimentDigest(what_helped=["the log of z"])
+    broke = _held("class weights", (45, 0), digest=digest)
+    leaked = _held("class weights", (45, 0), digest=digest, critic_rejected="leak: it reads y")
+
+    assert "the log of z — settled: thrown out, it " in _dead_ends([broke])
+    assert _dead_ends([leaked]) == ""
 
 
 def test_an_earlier_runs_broken_bar_is_said_of_that_run() -> None:
@@ -2476,8 +2578,8 @@ def test_a_typed_question_is_answered_knowing_who_reached_your_number(
     reached = _held("a lower cutoff", (75, 150), at_least=0.7, **marks)
     said = _experiment_index([_held("boosting", (60, 40)), reached]).splitlines()
 
-    assert said[0] == "iter 1: 'boosting' -> 0.6000"
-    assert said[1].startswith("iter 1: 'a lower cutoff' -> 0.4615 [")
+    assert said[0].startswith("iter 1: 'boosting' -> 0.6000")
+    assert said[1].startswith("iter 1: 'a lower cutoff' -> 0.4615")
     assert said[1].endswith(
         f"[it finds at least 70 of 100 with y = yes, which the base does not{wins}]"
     )

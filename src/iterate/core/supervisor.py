@@ -563,18 +563,24 @@ class Supervisor:
             block += " " + str(_PROMPTS["over_budget_unpriced_note"])
         return block
 
-    def route_message(self, text: str, *, live_session: bool) -> str:
+    def route_message(self, text: str, *, live_session: bool, evals: bool = False) -> str:
         """Classify ONE line the human typed mid-run: ``question`` | ``steer_now``
-        | ``steer_later`` | ``rule``. The harness executes the routing; this only
+        | ``steer_later`` | ``rule``, and ``evals`` where the run holds its tries to bars.
+        The harness executes the routing; this only
         labels intent. Never raises — the safest default is a steer for the work
         in front of us (plus next-brief visibility, applied by the caller)."""
+        kinds = (*_ROUTE_KINDS, "evals") if evals else _ROUTE_KINDS
+        fifth = "\n" + _PROMPTS["route_evals"] if evals else ""
+        nudge = _PROMPTS["route_retry_nudge"].format(
+            kinds=f"{', '.join(kinds[:-1])}, or {kinds[-1]}"
+        )
         situation = (
             "An experiment session is RUNNING right now."
             if live_session
             else "The loop is BETWEEN experiments right now."
         )
         messages = [
-            Message(role="system", content=_PROMPTS["route_system"]),
+            Message(role="system", content=_PROMPTS["route_system"].format(evals=fifth)),
             # Concatenation, not str.format — the user's text may contain braces.
             Message(role="user", content=situation + "\n\nThe message:\n" + text.strip()),
         ]
@@ -582,7 +588,7 @@ class Supervisor:
             try:
                 response = self._client.chat(
                     messages,
-                    tools=[ROUTE_MESSAGE],
+                    tools=[_build_route_tool(kinds)],
                     temperature=0.0,
                     max_tokens=256,
                 )
@@ -592,9 +598,9 @@ class Supervisor:
             call = next((c for c in response.tool_calls if c.name == ROUTE_MESSAGE.name), None)
             if call is not None:
                 kind = str(call.arguments.get("kind") or "").strip().lower()
-                if kind in _ROUTE_KINDS:
+                if kind in kinds:
                     return kind
-            messages.append(Message(role="user", content=_PROMPTS["route_retry_nudge"]))
+            messages.append(Message(role="user", content=nudge))
         log.info("supervisor: route_message unusable after retry; defaulting to a steer")
         return "steer_now"
 
@@ -624,7 +630,9 @@ class Supervisor:
         ]
         if data_summary.strip():
             parts.append("Dataset profile (established facts):\n" + data_summary.strip())
-        parts.append("Experiment index (finished experiments):\n" + _experiment_index(history))
+        parts.append(
+            "Experiment index (finished experiments):\n" + _experiment_index(history, baseline)
+        )
         if live_session:
             parts.append(
                 "Experiment RUNNING RIGHT NOW (unfinished, not in the index — its cells so far):\n"
@@ -676,7 +684,7 @@ class Supervisor:
         return "(no answer — the model did not produce one)"
 
 
-_ROUTE_KINDS = frozenset({"question", "steer_now", "steer_later", "rule"})
+_ROUTE_KINDS = ("question", "steer_now", "steer_later", "rule")
 # The controller clips each note to 200 chars and each rule to 90 BEFORE they
 # arrive here; these ceilings only bound the joined lines (3 notes / 3 rules)
 # so what the user was acked is exactly what the model sees — never a re-cut.
@@ -689,14 +697,15 @@ _INSPECTION_CHARS = 700  # facts are terser than prose, and this is the point of
 _RULES_SHOWN = 3
 
 
-def _build_route_tool() -> ToolSpec:
+def _build_route_tool(kinds: Sequence[str]) -> ToolSpec:
     tool = _PROMPTS["route_tool"]
+    kind = tool["fields"]["kind"].format(kinds=" | ".join(kinds))
     return ToolSpec(
         name=tool["name"],
         description=tool["description"],
         parameters={
             "type": "object",
-            "properties": {"kind": {"type": "string", "description": tool["fields"]["kind"]}},
+            "properties": {"kind": {"type": "string", "description": kind}},
             "required": ["kind"],
         },
     )
@@ -717,7 +726,7 @@ def _build_qa_tool() -> ToolSpec:
     )
 
 
-ROUTE_MESSAGE = _build_route_tool()
+ROUTE_MESSAGE = _build_route_tool(_ROUTE_KINDS)
 READ_NOTEBOOK = _build_qa_tool()
 
 
@@ -749,12 +758,30 @@ def _thrown_out(exp: Experiment, *, earlier: bool = False) -> str:
     return f" [thrown out, it {broke}: a real score, but {lost}]"
 
 
-def _experiment_index(history: list[Experiment]) -> str:
+def _rejected(exp: Experiment) -> str:
+    """The mark of a score the Critic rejected, or ""."""
+    if not (reason := exp.candidate.changes.get("critic_rejected")):
+        return ""
+    return f" [REJECTED, {reason} — this number is not a result]"
+
+
+def _too_dear(exp: Experiment) -> str:
+    """The mark of a real score the user cannot afford to serve, or "". Worded for the run that
+    recorded it and for a later run reading it back from memory."""
+    if not (over := exp.candidate.changes.get("over_budget")):
+        return ""
+    return (
+        f" [over the serving budget at ${float(over):,.0f} a month: a real "
+        "score, but never the winner]"
+    )
+
+
+def _experiment_index(history: list[Experiment], baseline: ExperimentResult | None = None) -> str:
     """One line per recorded experiment — code-composed, so the Q&A turn starts
     from facts (real scores, real flags), not recall."""
     if not history:
         return "(no experiments recorded yet)"
-    lines = []
+    lines, best = [], best_of_run(history, baseline)
     for exp in history:
         score = _holdout_score(exp)
         shown = f"{score:.4f}" if score is not None else "FAILED"
@@ -763,13 +790,17 @@ def _experiment_index(history: list[Experiment]) -> str:
             flags.append("duplicate submission")
         if exp.candidate.changes.get("lever_unmeasured"):
             flags.append("lever unmeasured")
+        if exp is best:
+            flags.append("the best so far")
         note = f" ({', '.join(flags)})" if flags else ""
-        note += _thrown_out(exp)
+        note += (_rejected(exp) or _too_dear(exp)) + _thrown_out(exp)
         if reached := exp.candidate.changes.get(REACHED):
             lost = any(map(exp.candidate.changes.get, ("critic_rejected", "over_budget", STAMP)))
             wins = "" if lost else ", so it beats the baseline whatever it scores"
             note += f" [it {reached}{wins}]"
         lines.append(f"iter {exp.iteration}: {exp.candidate.description!r} -> {shown}{note}")
+    if best is None:
+        lines.append("None of them is kept as better than the baseline so far.")
     return "\n".join(lines)
 
 
@@ -1256,7 +1287,9 @@ def _dead_ends(history: list[Experiment], best: Experiment | None = None) -> str
     executed_ok = _executed_ok_corpus(history)
     settled = _best_holdout(history, best)
     for exp in history:
-        broke = exp.candidate.changes.get(STAMP)
+        # A leak is the reason before any bar: nothing about that score is real.
+        leaked = exp.candidate.changes.get("critic_rejected")
+        broke = None if leaked else exp.candidate.changes.get(STAMP)
         if exp.digest is None and not broke:
             continue
         entries = list(exp.digest.what_hurt) if exp.digest is not None else []
@@ -1978,22 +2011,17 @@ def _format_history(
         result = exp.result
         if result is not None and result.succeeded and result.metrics is not None:
             outcome = equals(metric, result.metrics.primary_value)
-            if reason := exp.candidate.changes.get("critic_rejected"):
+            if leaked := _rejected(exp):
                 # NOT optional context. Without this the supervisor reads a leaked
                 # 0.81 as the run's high-water mark and pushes that direction, so
                 # omitting it would leave the scoreboard actively lying. Same
                 # reasoning as the floor and duplicate markers below.
-                outcome += f" [REJECTED, {reason} — this number is not a result]"
+                outcome += leaked
             elif flagged := exp.candidate.changes.get("critic_flagged"):
                 outcome += f" [{flagged}]"
-            elif over := exp.candidate.changes.get("over_budget"):
-                # A real score the user could not afford to serve: the loop never banked
-                # it, and the supervisor must not build on it as the best. Worded for the
-                # run that recorded it and for a later run reading it back from memory.
-                outcome += (
-                    f" [over the serving budget at ${float(over):,.0f} a month: a real "
-                    "score, but never the winner]"
-                )
+            elif over := _too_dear(exp):
+                # The loop never banked it, and the supervisor must not build on it as the best.
+                outcome += over
             elif _was_floor_banked(exp):
                 # The score came from the harness's fallback submit, not the lever —
                 # the supervisor must not credit the lever for it.
