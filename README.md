@@ -101,7 +101,7 @@ What happens in a run:
 - **You get the winner as a notebook that runs again**, or as `prompts.yaml` on a prompt run.
 - **The agents run on a free local model or a paid API.** The tweet and EuroSAT runs above used gemma4:12b on my Mac, and the plant runs used Claude.
 
-10,127 unit tests across 158 files; 65 of them need torch, a few need a Mac, and CI runs the rest on every pull request and every push to main.
+11,516 unit tests across 159 files; 65 of them need torch, a few need a Mac, and CI runs the rest on every pull request and every push to main.
 
 | v0.7 today | On the roadmap |
 |---|---|
@@ -110,7 +110,7 @@ What happens in a run:
 | **It trains image models, on the same loop.** Point `--data` at a folder of images laid out however it came, or at a CSV of image paths, and the run starts from a plain CNN trained from zero; the agent then fine-tunes pretrained backbones or writes its own torch code. Classes and numbers, scored on the same sealed holdout a table gets, delivered as a runnable notebook | One-sentence input (v1.0) |
 | **It iterates LLM prompts, not only models.** Pass `--task` with a labelled eval set and the agent writes a prompt, measures it on training rows, reads the misses, and rewrites it. Classification and regression, scored on the same sealed holdout a model gets, delivered as `prompts.yaml` | |
 | **You no longer pick the metric.** Omit `--metric` and the agent reads your data, searches the literature, and chooses one, then tells you why. Your own choice always wins over that one. Since v0.8 a run on a table has an agent for it, the Eval Builder: it studies the training rows, says which mistake it thinks costs you more and which groups of rows to watch, and you can answer in your own words before the first try | |
-| **A Critic reviews every experiment for leakage**, so a pipeline that fits on the holdout does not get to bank its score; **a Researcher grounds proposals in real papers** (OpenAlex + arXiv, no API key), citing work it actually retrieved | |
+| **A Critic reviews every experiment for leakage**, so a pipeline that fits on the holdout does not get to bank its score; **a Researcher grounds proposals in real papers** (OpenAlex + arXiv, no API key), citing work it actually retrieved. Since v0.8 the run says when one of the two refuses a search or does not answer, and a free OpenAlex key of your own is used when `OPENALEX_API_KEY` holds one. The searches are written from the names of your columns and labels (on photos, of your classes) and the words of `--task`; `--no-research` sends none | |
 | A stack of fixed checks catches a weak model's wasted tries (work already done, a change that never reached the code, a session that ends without submitting) and outranks everything else: a user steer can shape a brief but never bypass a gate, and no agent can overturn a guard; talk to the run while it runs; winner ships as a runnable notebook | |
 
 ## Why I built this
@@ -156,7 +156,7 @@ After v1.0 no new agent features are planned. The work turns to the product: a r
 
 You give it a prepared CSV and the target column; a metric is optional (leave it out and the run picks one from your data and says why: [how every try is judged](#how-every-try-is-judged)). `--data` takes a CSV or a folder that is already on this machine, not a link: a Kaggle or Hugging Face link is refused, so download the data first and pass the file. The agent does the rest: builds its own baseline, then runs one briefed experiment per iteration, cell by cell, against a sealed holdout it gets without the answers. The split is yours if you want it to be: pass `--train` and `--holdout` instead of `--data` and the holdout is sealed exactly as you gave it, its rows shuffled once so their order cannot carry a label. Since v0.6 the data can be images too: a folder laid out however it came, a CSV of image paths, or your own `--train` and `--holdout` pair goes through the same loop, from a plain CNN baseline to fine-tuned pretrained backbones and the agent's own torch code ([What v0.6 adds](#what-v06-adds-images-same-loop)).
 
-What a live run looks like, in a few of the lines a run on the churn example printed on 2026-12-27, on the v0.8 code (three iterations, 36 minutes, a local gemma4:12b on an Apple M5). The screen it starts with, before that yes, is under [How every try is judged](#how-every-try-is-judged).
+What a live run looks like, in a few of the lines a run on the churn example printed on 2026-12-27, on the v0.8 code (three iterations, 36 minutes, a local gemma4:12b on an Apple M5). The tries' roc_auc, average_precision, log_loss and brier were added a day later, by playing the same cells again. The screen it starts with, before that yes, is under [How every try is judged](#how-every-try-is-judged).
 
 ```
 yes to start, no to stop, or type a change (--yes skips this): yes
@@ -180,22 +180,21 @@ Run summary, 1,409 holdout rows. main: f1 of 1 (Churn = 1), higher is better
 
                                          main           important  measured
                                            f1              recall        f1  precision
-iter  what was tried                     of 1  vs base       of 1      of 0       of 1  accuracy
-────────────────────────────────────────────────────────────────────────────────────────────────
-base  baseline                         0.5676              0.5107    0.8643     0.6388    0.7935
-   1  Baseline Model                   0.5651  -0.0025     0.5107    0.8627     0.6325    0.7913
-   2  Balanced Class Weights  ← best   0.5965  +0.0289     0.6364    0.8406     0.5613    0.7715
-   3  Feature Selection - High Signal  0.5965  +0.0289     0.6364    0.8406     0.5613    0.7715
+iter  what was tried                     of 1  vs base       of 1      of 0       of 1  accuracy  roc_auc
+─────────────────────────────────────────────────────────────────────────────────────────────────────────
+base  baseline                         0.5676              0.5107    0.8643     0.6388    0.7935   0.8346
+   1  Baseline Model                   0.5651  -0.0025     0.5107    0.8627     0.6325    0.7913   0.8303
+   2  Balanced Class Weights  ← best   0.5965  +0.0289     0.6364    0.8406     0.5613    0.7715   0.8266
+   3  Feature Selection - High Signal  0.5965  +0.0289     0.6364    0.8406     0.5613    0.7715   0.8266
 
-      precision  recall
-iter       of 0    of 0
-───────────────────────
-base     0.8351  0.8957
-   1     0.8347  0.8928
-   2     0.8619  0.8203
-   3     0.8619  0.8203
-
-only the baseline has roc_auc, average_precision of 1, log_loss, brier: no try wrote probabilities
+        average
+      precision                    precision  recall
+iter       of 1  log_loss   brier       of 0    of 0
+────────────────────────────────────────────────────
+base     0.6449    0.4352  0.1408     0.8351  0.8957
+   1     0.6348    0.4441  0.1426     0.8347  0.8928
+   2     0.6332    0.4906  0.1621     0.8619  0.8203
+   3     0.6332    0.4906  0.1621     0.8619  0.8203
 
 rows each try got right                          rows   base   try 1   try 2, best   try 3   vs base
 ────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -252,6 +251,7 @@ main        f1 of Churn = 1
 important   Code put a bar on Churn = 1, because a better f1 can hide a loss there. A try that finds
             clearly fewer than the base is thrown out.
 measured    accuracy, and f1, precision and recall of every label. They decide nothing.
+            roc_auc, average_precision, log_loss and brier too, where a try's model gives them.
 groups      The base gets these wrong more often than the rest. They decide nothing until you give
             one a bar.
             of 100 with Churn = 1 it gets wrong
@@ -268,7 +268,7 @@ yes to start, no to stop, or type a change (--yes skips this): yes
 `your data` counts only the rows that train, not your whole file.
 
 - **main** picks the winner. The agent says what you probably use the answer for and which mistake is then worse, and code makes the score from it: the f1 of the rarer label where a miss is worse, its precision where a false alarm is, and `f1_macro` where neither is, or where a try could win that score too easily: one answer for every row does about as well as the base, or the base says the label too seldom. That needs a column with exactly two labels, each on 30 holdout rows or more. On other columns code picks: `f1_macro`, or the f1 of a rare label where only two of the labels have 30 holdout rows, and `mae` on a number. With `--metric` it is the one you named.
-- **important** can throw a try out. Code puts a bar on the rare label and on one whose precision is the main score. Where it puts none, as on a number, the screen says why. Any other bar is a line you type. A try is held against the base on the same holdout rows, and it is out when it finds fewer by more than twice what luck usually gives, however good its main score is. If no try is left, the base stays the best. If one that beat it was thrown out, the last lines name the highest of them, its saved notebook, and what to type to let one like it win.
+- **important** can throw a try out. Code puts a bar on the rare label and on one whose precision is the main score. Where it puts none, as on a number, the screen says why. Any other bar is a line you type. A try is held against the base on the same holdout rows, and it is out when it finds fewer by more than twice what luck usually gives, however good its main score is. One exception: where a false alarm is the worse mistake, and the precision of a label is the main score, a try that finds fewer of it stays in if it saves at least as many false alarms. The same holds where that precision would be won too easily and `f1_macro` decides in its place. A bar you type there, `Churn = 1 must not get worse`, has no exception. If no try is left, the base stays the best. If one that beat it was thrown out, the last lines name the highest of them, its saved notebook, and what to type to let one like it win.
 - **groups** are the kinds of rows the base gets wrong much more often than the rest. Code finds them one column at a time for each label. The agent picks up to four, its own ideas among them, which code measures first, and names them. Where its picks leave out too many of the mistakes, code puts its own back. The rule stands beside a name that does not say all of it. They keep their numbers to the end, where a table shows how many rows of each group every try got right.
 
 The agent can't know your business, so it says what it assumes and you put it right. Type a change in your own words, or one of these lines:
@@ -335,7 +335,7 @@ On a terminal, `iterate run` opens an interactive session view: the run streams 
 
 - **Questions** ("did we complete an iteration?", "why did iteration 3 fail?") get answered by the Supervisor from the run's actual recorded notebooks, not from model recall.
 - **Instructions** ("try a smaller learning rate") reach the RUNNING session at its next cell, and the next brief sees them too. "next run, try catboost" waits for the next experiment.
-- **Standing rules** ("from now on, never use lightgbm") are carried into every later experiment's planning, capped and lean.
+- **Standing rules** ("from now on, never use lightgbm") are carried into every later brief and coding session, capped and lean.
 - **A change of how tries are judged** ("month to month customers must not get worse"), on a table since v0.8, has every finished try judged again. One that a model had to read waits for your yes first: [how every try is judged](#how-every-try-is-judged).
 - **`pause` / `resume`** park and continue the run at the next cell boundary, kernel kept alive (e2b leases included) and every clock suspended. **`/stop`** (or a double Ctrl-C) quits immediately and still prints the run summary of everything finished so far; a single Ctrl-C winds down gracefully first (the in-flight attempt banks its floor). Type **`/`** for the command palette: arrow keys move, Enter completes into the input box, a second Enter sends.
 

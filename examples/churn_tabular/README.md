@@ -26,8 +26,9 @@ iterate run --data examples/churn_tabular/data.clean.csv --target Churn \
 
 What a run prints, trimmed: three iterations (`--max-iterations 3`) on 2026-12-27, on the
 v0.8 code, with a local gemma4:12b on an Apple M5. The screen before that yes, how every try
-will be judged, is in the repo's `README.md`. Exact levers and scores vary run to run; the
-loop and its guards are what is deterministic.
+will be judged, is in the repo's `README.md`. The tries' roc_auc, average_precision, log_loss
+and brier were added a day later, by playing the same cells again. Exact levers and scores
+vary run to run; the loop and its guards are what is deterministic.
 
 ```
 yes to start, no to stop, or type a change (--yes skips this): yes
@@ -42,22 +43,21 @@ Run summary, 1,409 holdout rows. main: f1 of 1 (Churn = 1), higher is better
 
                                          main           important  measured
                                            f1              recall        f1  precision
-iter  what was tried                     of 1  vs base       of 1      of 0       of 1  accuracy
-────────────────────────────────────────────────────────────────────────────────────────────────
-base  baseline                         0.5676              0.5107    0.8643     0.6388    0.7935
-   1  Baseline Model                   0.5651  -0.0025     0.5107    0.8627     0.6325    0.7913
-   2  Balanced Class Weights  ← best   0.5965  +0.0289     0.6364    0.8406     0.5613    0.7715
-   3  Feature Selection - High Signal  0.5965  +0.0289     0.6364    0.8406     0.5613    0.7715
+iter  what was tried                     of 1  vs base       of 1      of 0       of 1  accuracy  roc_auc
+─────────────────────────────────────────────────────────────────────────────────────────────────────────
+base  baseline                         0.5676              0.5107    0.8643     0.6388    0.7935   0.8346
+   1  Baseline Model                   0.5651  -0.0025     0.5107    0.8627     0.6325    0.7913   0.8303
+   2  Balanced Class Weights  ← best   0.5965  +0.0289     0.6364    0.8406     0.5613    0.7715   0.8266
+   3  Feature Selection - High Signal  0.5965  +0.0289     0.6364    0.8406     0.5613    0.7715   0.8266
 
-      precision  recall
-iter       of 0    of 0
-───────────────────────
-base     0.8351  0.8957
-   1     0.8347  0.8928
-   2     0.8619  0.8203
-   3     0.8619  0.8203
-
-only the baseline has roc_auc, average_precision of 1, log_loss, brier: no try wrote probabilities
+        average
+      precision                    precision  recall
+iter       of 1  log_loss   brier       of 0    of 0
+────────────────────────────────────────────────────
+base     0.6449    0.4352  0.1408     0.8351  0.8957
+   1     0.6348    0.4441  0.1426     0.8347  0.8928
+   2     0.6332    0.4906  0.1621     0.8619  0.8203
+   3     0.6332    0.4906  0.1621     0.8619  0.8203
 
 rows each try got right                          rows   base   try 1   try 2, best   try 3   vs base
 ────────────────────────────────────────────────────────────────────────────────────────────────────
