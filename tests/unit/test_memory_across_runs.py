@@ -627,7 +627,7 @@ def test_what_a_coder_reads_of_earlier_tries_never_comes_from_an_earlier_run(
     assert "PolynomialFeatures" not in sessions[1].brief
     assert "Known dead ends" not in sessions[1].brief
     # The session's one cell holds no class weights.
-    line = "- try 1 (t): 0.5000 -> 0.7000, the best so far, the change asked for never ran."
+    line = "- try 1 (t): 0.5000 -> 0.7000, the best so far, the change asked for was not seen."
     assert sessions[1].earlier_tries == (line if lines else "")
 
 

@@ -88,7 +88,7 @@ def earlier_tries(
         why = str(exp.candidate.changes.get("critic_rejected") or exp.candidate.changes.get(STAMP))
         if ended.startswith("thrown out") and (same := reasons.setdefault(why, n)) != n:
             ended = f"thrown out for the same reason as try {history[same].iteration}"
-        ended += ", the change asked for never ran" if never_ran(exp) else ""
+        ended += ", the change asked for was not seen" if never_ran(exp) else ""
         scores = _scores(exp, before, baseline)
         lines.append(f"- try {exp.iteration} ({_cut(title, _TITLE)}): {scores}{ended}")
         found.append(ideas)
@@ -229,7 +229,9 @@ def _that_ran(cell: dict[str, Any]) -> str:
 def _cut(text: str, limit: int) -> str:
     """A text on one line, cut at a word. The dots say that it was."""
     line = " ".join(text.split()).rstrip(".")
-    return line if len(line) <= limit else line[: limit - 4].rsplit(" ", 1)[0] + " ..."
+    if len(line) <= limit:
+        return line
+    return line[: limit - 4].rsplit(" ", 1)[0].rstrip(" ,;:") + " ..."
 
 
 # ─── Tables ───────────────────────────────────────────────────────────────────────────────
@@ -289,7 +291,8 @@ def _measured(
 
 
 def _idea(note: str, metric: str, cells: list[dict[str, Any]], start: list[float]) -> str:
-    """A note cut to the idea and its scores: "NAME: 0.55 -> 0.58", or a sentence up to them.
+    """A note cut to the idea and its scores: "NAME: 0.55 -> 0.58", or a sentence up to them. A
+    long name is cut and keeps its scores.
     "" where it does not come down to that, speaks of another score than the run's, or where
     the cells do not bear it out."""
     name, _, rest = note.partition(": ")
@@ -313,6 +316,9 @@ def _idea(note: str, metric: str, cells: list[dict[str, Any]], start: list[float
     if len(idea) > _IDEA:
         idea = re.sub(rf"\s*{_BRACKETS}", "", idea)
     idea = re.sub(r"\d+\.\d{5,}", lambda long: f"{float(long[0]):.4f}", " ".join(idea.split()))
+    if len(idea) > _IDEA and (last := [*_SCORES.finditer(idea)]):
+        front, scores = idea[: last[-1].start()].rstrip(" :"), idea[last[-1].start() :]
+        idea = f"{_cut(front, _IDEA - len(scores) - 2)}: {scores}"
     apart = "v" in found[0]  # "0.6231 vs 0.6280" does not say which was measured first
     return idea if len(idea) <= _IDEA and _borne_out(name, numbers, cells, start, apart) else ""
 

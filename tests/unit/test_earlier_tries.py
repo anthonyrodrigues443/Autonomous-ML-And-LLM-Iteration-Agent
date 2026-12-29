@@ -33,9 +33,10 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.unit
 
 _HEADING = (
-    "EARLIER TRIES of this run, each with the best holdout score before it -> its own, then what "
-    "it measured on its own validation rows. A record, not a ban: do not repeat one as it stands, "
-    "but an idea that lost can win beside another change."
+    "EARLIER TRIES of this run, each under the change it was asked for: the best holdout score "
+    "before it -> that of all it handed in, which can hold more changes or leave that one out. "
+    "Then what it measured on its own validation rows. A record, not a ban: do not repeat one as "
+    "it stands, but an idea that lost can win beside another change."
 )
 _BAR = "finds clearly fewer with y = yes than the base"
 
@@ -445,7 +446,7 @@ def test_a_change_never_ran_only_where_nothing_speaks_against_it(
     marked = _try(1, 0.54, brief=brief, cells=cells, hurt=hurt, lever_unmeasured=True)
 
     assert never_ran(marked) is said
-    assert (", not better, the change asked for never ran." in _lines(marked)[0]) is said
+    assert (", not better, the change asked for was not seen." in _lines(marked)[0]) is said
     del marked.candidate.changes["lever_unmeasured"]
     assert not never_ran(marked)
 
@@ -541,7 +542,19 @@ def _printed(*scores: float) -> list[dict[str, Any]]:
         ("KBest: 0.5568 -> 0.5654", [_FIRST, _TUNED, _LATER], "KBest: 0.5568 -> 0.5654"),
         ("Tuned threshold: 0.5568 -> 0.6387", [_FIRST, _TUNED], None),
         ("Cutoff search: 0.5568 -> 0.6387", [_FIRST, _TUNED], "Cutoff search: 0.5568 -> 0.6387"),
-        ("x" * 95 + ": 0.5568 -> 0.5521", _printed(0.5568, 0.5521), None),
+        # A long name is cut, and the scores stay.
+        (
+            "x" * 95 + ": 0.5568 -> 0.5521",
+            _printed(0.5568, 0.5521),
+            "x" * 88 + " ...: 0.5568 -> 0.5521",
+        ),
+        (
+            "Ordinal-encoding categoricals with HistGradientBoosting native categorical_features, "
+            "with Product excluded and log target: val f1 0.5568 -> 0.5821 (best)",
+            _printed(0.5568, 0.5821),
+            "Ordinal-encoding categoricals with HistGradientBoosting native categorical_features "
+            "...: 0.5568 -> 0.5821",
+        ),
         # What the harness's own cell printed is nothing the try measured.
         (
             "SVC: 0.5568 -> 0.5521",

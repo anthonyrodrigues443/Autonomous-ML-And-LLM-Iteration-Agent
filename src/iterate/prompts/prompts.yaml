@@ -340,9 +340,10 @@ coder:
     Hold your own validation score against that, not against the one on the sealed holdout.
   # Heads the lines on this run's earlier tries, in front of the best so far.
   earlier_tries: >-
-    EARLIER TRIES of this run, each with the best holdout score before it -> its own, then
-    what it measured on its own validation rows. A record, not a ban: do not repeat one as it
-    stands, but an idea that lost can win beside another change.
+    EARLIER TRIES of this run, each under the change it was asked for: the best holdout score
+    before it -> that of all it handed in, which can hold more changes or leave that one out.
+    Then what it measured on its own validation rows. A record, not a ban: do not repeat one as
+    it stands, but an idea that lost can win beside another change.
   # The FREE look. A separate system message rather than the coding one with a
   # sentence bolted on: the coder's prompt is dense with instructions to write a
   # model and submit predictions, and on a floor model those instructions get
@@ -993,7 +994,7 @@ supervisor:
         where the gain is.
 
   # The ideas of every search of the run, on each brief after the first while one is untried.
-  ideas_prefix: "Ideas from the papers this run searched, and what became of each. You may brief one that is not tried yet, or ignore them if a better move is already clear:\n"
+  ideas_prefix: "Ideas from the papers this run searched, and what became of each. A score is that of the whole try: the history says what helped and what hurt in it. You may brief one that is not tried yet, or ignore them if a better move is already clear:\n"
 
   # The free look you asked for. Deliberately worded as facts rather than as
   # advice: an inspection prints what is true about the data, and choosing the
@@ -1299,7 +1300,7 @@ summarizer:
   # Placeholders: {metric}, {description}, {score}, {techniques}, {val_trail}, {session}
   user_template: |-
     Experiment: {description}
-    Final score ({metric}): {score}
+    Final score ({metric}) on the sealed holdout, other rows than the validation scores below: {score}
     Components detected: {techniques}
     Validation scores printed, in order: {val_trail}
 

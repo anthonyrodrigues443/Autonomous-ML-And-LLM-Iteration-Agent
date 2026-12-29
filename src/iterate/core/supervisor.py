@@ -950,7 +950,8 @@ def _what_became(
 
     exp = max(took, key=tells)
     if ordered and _never_ran(exp):
-        return f"asked for in try {exp.iteration}, but it never ran"
+        why = "it handed nothing in" if _was_floor_banked(exp) else "no cell was seen to make it"
+        return f"asked for in try {exp.iteration}, but {why}"
     changes = exp.candidate.changes
     tried = f"{'tried in' if ordered else 'stands in the code of'} try {exp.iteration}"
     if (score := _holdout_score(exp)) is None:
@@ -2411,9 +2412,15 @@ def its_move(brief: str) -> str:
     return _RULED_OUT.sub(" ", move)
 
 
+_PLAIN_FIRST = re.compile(r"\W*baseline\s*:")
+
+
 def ideas_taken(ideas: Sequence[str], title: str, brief: str) -> list[str]:
-    """The ideas of the papers that a table's try was sent for. The title names the one step of
-    its try, where a brief can speak of one that the best has already."""
+    """The ideas of the papers that a table's try was sent for, none where it is the plain first
+    model. The title names the one step of its try, where a brief can speak of one that the best
+    has already."""
+    if _PLAIN_FIRST.match(_move_text(_without_the_facts(brief))):
+        return []
     lever = lever_class_for_brief(brief)
     by_title = taken_up(ideas, its_move(title), lever=lever)
     return by_title or taken_up(ideas, its_move(brief), lever=lever)
@@ -3300,6 +3307,13 @@ _WEIGHS = re.compile(
 )
 # What gives a setting its value: "max_depth=4", "'max_depth': [3, 4]".
 _A_VALUE = r"['\"]? ?[=:] ?[\[(]?\d[\w.]*"
+# The levers an order to parse a text stands under, each with the words of an order for something
+# else there: "one ratio, parsed from ScreenResolution".
+_PARSE_LEVERS = {
+    "numeric-transform": r"(?!)",
+    "interactions-or-ratios": r"\b(?:divid|interact|ratio)",
+    "categorical-encoding": r"encod|one-hot",
+}
 # An order to make numbers of a text, "parse Ram to its GB value", and code that does.
 _PARSES = re.compile(r"\b(?:convert|extract|pars)\w*|\bsplit\b[^.;:,]* into\b")
 _PARSED = re.compile(r"\.str\.(?!(?:len|lower|strip|upper)\()\w+\(|\bre\.\w+\(|to_numeric\(")
@@ -3323,7 +3337,8 @@ def lever_markers_for_brief(
     if lever in _THRESHOLD_LEVERS and _SETS_WEIGHTS.search(move) and not _orders_a_cutoff(move):
         # The other half of that lever is another change: a cutoff weighs nothing.
         return ("class_weight", _WEIGHS)
-    if lever == "numeric-transform" and _PARSES.search(its_move(brief)):
+    other = _PARSE_LEVERS.get(lever)
+    if other and _PARSES.search(said := its_move(brief)) and not re.search(other, said):
         return (*marks, _PARSED)
     named = {*_SNAKE_PARAM.findall(move)} - {"random_state", "n_jobs"}
     if lever != "hyperparameter-search" or not named:

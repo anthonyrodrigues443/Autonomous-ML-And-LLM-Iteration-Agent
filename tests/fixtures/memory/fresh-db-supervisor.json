@@ -76,7 +76,7 @@
      },
      {
       "role": "user",
-      "content": "Ideas from the papers this run searched, and what became of each. You may brief one that is not tried yet, or ignore them if a better move is already clear:\n- frequency-encode the 41-level plan column: not tried yet",
+      "content": "Ideas from the papers this run searched, and what became of each. A score is that of the whole try: the history says what helped and what hurt in it. You may brief one that is not tried yet, or ignore them if a better move is already clear:\n- frequency-encode the 41-level plan column: not tried yet",
       "name": null,
       "tool_calls": [],
       "tool_call_id": null
@@ -133,7 +133,7 @@
      },
      {
       "role": "user",
-      "content": "Ideas from the papers this run searched, and what became of each. You may brief one that is not tried yet, or ignore them if a better move is already clear:\n- frequency-encode the 41-level plan column: not tried yet",
+      "content": "Ideas from the papers this run searched, and what became of each. A score is that of the whole try: the history says what helped and what hurt in it. You may brief one that is not tried yet, or ignore them if a better move is already clear:\n- frequency-encode the 41-level plan column: not tried yet",
       "name": null,
       "tool_calls": [],
       "tool_call_id": null
@@ -190,7 +190,7 @@
      },
      {
       "role": "user",
-      "content": "Ideas from the papers this run searched, and what became of each. You may brief one that is not tried yet, or ignore them if a better move is already clear:\n- frequency-encode the 41-level plan column: not tried yet",
+      "content": "Ideas from the papers this run searched, and what became of each. A score is that of the whole try: the history says what helped and what hurt in it. You may brief one that is not tried yet, or ignore them if a better move is already clear:\n- frequency-encode the 41-level plan column: not tried yet",
       "name": null,
       "tool_calls": [],
       "tool_call_id": null
@@ -254,7 +254,7 @@
      },
      {
       "role": "user",
-      "content": "Ideas from the papers this run searched, and what became of each. You may brief one that is not tried yet, or ignore them if a better move is already clear:\n- frequency-encode the 41-level plan column: not tried yet",
+      "content": "Ideas from the papers this run searched, and what became of each. A score is that of the whole try: the history says what helped and what hurt in it. You may brief one that is not tried yet, or ignore them if a better move is already clear:\n- frequency-encode the 41-level plan column: not tried yet",
       "name": null,
       "tool_calls": [],
       "tool_call_id": null
@@ -311,7 +311,7 @@
      },
      {
       "role": "user",
-      "content": "Ideas from the papers this run searched, and what became of each. You may brief one that is not tried yet, or ignore them if a better move is already clear:\n- frequency-encode the 41-level plan column: not tried yet",
+      "content": "Ideas from the papers this run searched, and what became of each. A score is that of the whole try: the history says what helped and what hurt in it. You may brief one that is not tried yet, or ignore them if a better move is already clear:\n- frequency-encode the 41-level plan column: not tried yet",
       "name": null,
       "tool_calls": [],
       "tool_call_id": null

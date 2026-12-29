@@ -507,6 +507,17 @@ def test_a_move_is_a_try_of_the_nearest_of_two_ideas_for_one_step() -> None:
     # Alike in what they are, and not in how it is done.
     how = ["target-encode the city, smoothed by counts", "target-encode the city, out of folds"]
     assert taken_up(how, "target-encode the city with means out of the folds") == how[1:]
+    # A live try of the first was told as one of the second, whose opening words are few.
+    shrunk = (
+        "Regularized (shrinkage) out-of-fold target encoding of Cpu, Gpu, Product and Weight, "
+        "blending each level's mean price toward the global mean by its count"
+    )
+    for_trees = (
+        "Use a target encoder designed for tree-based regressors (e.g. a gradient-boosted model "
+        "fed with target-encoded Cpu, Gpu, Memory and ScreenResolution instead of one-hot columns)"
+    )
+    move = "out-of-fold, count-shrunk target encoding of Cpu, Gpu, Product and Weight"
+    assert taken_up([for_trees, shrunk], move) == [shrunk]
     findings = Findings([Suggestion(idea, "r", f"doi:{idea[:3]}") for idea in ideas])
     assert credited(findings, plain) == ["doi:tar"]
 

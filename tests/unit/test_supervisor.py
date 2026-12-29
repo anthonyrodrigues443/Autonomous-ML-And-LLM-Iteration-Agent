@@ -2972,6 +2972,10 @@ _IDEAS = {
         ),
         ("keep the best model, the only change is target encoding for City.", "encoded"),
         ("keep the best model, its only change target encoding for City.", "encoded"),
+        # The plain first model says how it is scored.
+        ("baseline: fit the default model and score f1 at the default 0.5 cut-off.", ""),
+        ("train with class_weight='balanced' and hold it against the baseline.", "weights"),
+        ("baseline recall is 0.52, so train with class_weight='balanced'.", "weights"),
     ],
 )
 def test_an_idea_a_brief_rules_out_or_keeps_was_not_sent_for(brief: str, sent_for: str) -> None:
@@ -2980,6 +2984,14 @@ def test_an_idea_a_brief_rules_out_or_keeps_was_not_sent_for(brief: str, sent_fo
     named = {idea: name for name, idea in _IDEAS.items()}
     taken = ideas_taken([*named], "One step", f"next: {brief}")
     assert [named[idea] for idea in taken] == ([sent_for] if sent_for else [])
+
+
+def test_the_title_of_the_best_makes_no_brief_the_plain_first_model() -> None:
+    from iterate.core.supervisor import ideas_taken
+
+    facts = "so far: best f1 of 1=0.6201 via 'next: baseline: one-hot encode all' (used: HGB)."
+    brief = f"{facts} next: imbalance-or-threshold: train with class_weight='balanced'."
+    assert ideas_taken([_IDEAS["weights"]], "One step", brief) == [_IDEAS["weights"]]
 
 
 def test_a_move_fusing_two_lever_classes_is_rejected() -> None:
@@ -4154,8 +4166,40 @@ def test_an_order_to_parse_a_text_is_done_by_code_that_does(
     """A live run was told twice that its change never ran, and those were its two best tries."""
     from iterate.core.coder import Cell, lever_executed
 
-    markers = lever_markers_for_brief(f"next: numeric-transform: keep the best and {order}")
-    assert lever_executed([Cell(cell, "", "", None, "agent")], markers, None) is ran
+    for lever in ("numeric-transform", "interactions-or-ratios", "categorical-encoding"):
+        markers = lever_markers_for_brief(f"next: {lever}: keep the best and {order}")
+        assert lever_executed([Cell(cell, "", "", None, "agent")], markers, None) is ran
+
+
+@pytest.mark.parametrize(
+    ("order", "cell"),
+    [
+        (
+            "interactions-or-ratios: add pixels per inch, parsed from ScreenResolution divided by "
+            "Inches.",
+            "kg = df['Weight'].str.extract(r'([0-9.]+)')[0]",
+        ),
+        (
+            "categorical-encoding: convert Contract from one-hot to out-of-fold target encoding.",
+            "charges = pd.to_numeric(df['TotalCharges'])",
+        ),
+    ],
+)
+def test_an_order_that_only_speaks_of_a_parse_is_not_done_by_one(order: str, cell: str) -> None:
+    from iterate.core.coder import Cell, lever_executed
+
+    markers = lever_markers_for_brief(f"next: {order}")
+    assert not lever_executed([Cell(cell, "", "", None, "agent")], markers, None)
+
+
+def test_a_search_on_parsed_columns_is_not_done_by_parsing_them() -> None:
+    from iterate.core.coder import Cell, lever_executed
+
+    order = "next: hyperparameter-search: on the parsed Ram and Memory set max_depth to 3."
+    parsed = Cell("gb = df['Ram'].str.extract(r'(\\d+)')[0]", "", "", None, "agent")
+    markers = lever_markers_for_brief(order)
+    assert not lever_executed([parsed], markers, None)
+    assert lever_executed([Cell("m = HGB(max_depth=3)", "", "", None, "agent")], markers, None)
 
 
 def test_a_search_written_as_a_loop_over_a_grid_counts_as_one() -> None:

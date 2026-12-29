@@ -879,8 +879,8 @@ def taken_up(
     techniques: Iterable[str], move: str, *, networks: bool = False, lever: str | None = None
 ) -> list[str]:
     """The suggestions that a move is a try of. Of several on one step it is a try of the nearest
-    alone, by the part of its telling words that the move has: smoothed target means are no try
-    of an encoder for the rare values."""
+    alone, by the part of the telling words that the move has, of those that say what it is and
+    of all: smoothed target means are no try of an encoder for the rare values."""
     ideas = dict.fromkeys(techniques)
     took = [t for t in ideas if takes_up(t, move, networks=networks, lever=lever)]
     if networks:
@@ -892,7 +892,7 @@ def taken_up(
     said, near = _telling(_spaced(move)), {}
     for idea in took:
         parts = (_first_part(text := _idea_of(idea), _steps(text))[0], text)
-        near[idea] = [len(_telling(p) & said) / max(1, len(_telling(p))) for p in parts]
+        near[idea] = sum(len(_telling(p) & said) / max(1, len(_telling(p))) for p in parts)
     return [t for t in took if all(near[t] >= near[o] for o in took if steps[t] & steps[o])]
 
 

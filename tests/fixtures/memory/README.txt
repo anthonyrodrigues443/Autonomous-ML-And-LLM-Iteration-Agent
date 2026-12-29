@@ -38,3 +38,7 @@ one line on each earlier try". Both seeds were byte-identical again, and nothing
 Recorded again on 2026-12-29, the same way: in requests 2 to 6 of the table run the scoreboard
 credits a score to what the answers of that try rest on, read off its code, where it listed
 every technique the try had named. Both seeds were byte-identical again, and nothing else changed.
+
+Changed by hand on 2026-12-29: in requests 2 to 6 of the table run the line above the list of
+ideas says that a score is that of the whole try. The test holds the file against what the code
+sends, byte for byte.

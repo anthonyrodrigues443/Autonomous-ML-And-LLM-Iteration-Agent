@@ -172,7 +172,8 @@ def test_an_idea_nobody_tried_is_in_every_later_decision() -> None:
     assert _IDEAS not in first
     assert len(later) >= 3
     for brief in later:
-        assert f"{_IDEAS} You may brief one" in brief
+        whole = "A score is that of the whole try: the history says what helped and what hurt in it."
+        assert f"{_IDEAS} {whole} You may brief one" in brief
         assert f"clear:\n- {_SPLINES}: not tried yet\n- {_BANDS}: not tried yet" in brief
         assert _PAPERS_NOW not in brief
 
@@ -229,7 +230,8 @@ def test_the_ideas_are_still_there_after_the_coder_died() -> None:
             "tried in try 2, which handed in an earlier try's answers again",
         ),
         (None, {}, "tried in try 2, it failed"),
-        (0.61, {"lever_unmeasured": True}, "asked for in try 2, but it never ran"),
+        (0.61, {"lever_unmeasured": True}, "asked for in try 2, but no cell was seen to make it"),
+        (0.61, {"cells": [{"source": "fallback"}]}, "asked for in try 2, but it handed nothing in"),
     ],
 )
 def test_the_list_says_how_the_try_of_an_idea_ended(
@@ -240,7 +242,7 @@ def test_the_list_says_how_the_try_of_an_idea_ended(
     said = ideas_so_far(_found(_SPLINES, _BANDS), [tried], "f1", None, _scored(0.50))
 
     assert f"- {_SPLINES}: {became}" in said.splitlines()
-    never_ran = "never ran" in became
+    never_ran = became.startswith("asked for")
     assert said.startswith(f"- {_SPLINES if never_ran else _BANDS}: ")
 
 
