@@ -188,6 +188,30 @@ def test_a_column_made_by_hand_from_two_others_tries_the_interactions(
     assert led.tried_levers == (frozenset({"interactions-or-ratios"}) if tried else frozenset())
 
 
+@pytest.mark.parametrize(
+    ("changes", "tried"),
+    [({}, True), ({"lever_unmeasured": True}, False), ({"code": None}, False)],
+    ids=["it ran", "it never ran", "no code ran"],
+)
+def test_a_lever_a_try_was_sent_for_is_tried_where_its_change_ran(
+    changes: dict[str, Any], tried: bool
+) -> None:
+    """A live run: two models averaged by hand made the best try, and the next plan read
+    "Levers NOT yet tried: ..., ensembling". No marker knows a blend that has no name."""
+    from iterate.core.supervisor import _lever_ledger
+
+    code = "p = (m1.predict_proba(X)[:, 1] + m2.predict_proba(X)[:, 1]) / 2"
+    blend = _exp(code)
+    blend.candidate.changes.update(changes)
+    sent = blend.model_copy(
+        update={"hypothesis": "so far: x. next: ensembling: average the best with a forest."}
+    )
+
+    assert ("ensembling" in run_ledger([sent]).tried_levers) is tried
+    assert ("ensembling" in run_ledger([sent]).untried_levers) is not tried
+    assert ("ensembling" in _lever_ledger([sent]).split("NOT yet tried: ")[1]) is not tried
+
+
 def test_the_fallback_menu_drops_levers_that_cannot_move_the_metric() -> None:
     """Measured across five datasets: threshold tuning moves f1 by ~0.02 and moves
     average_precision / roc_auc by EXACTLY 0.0000. On a threshold-free metric that

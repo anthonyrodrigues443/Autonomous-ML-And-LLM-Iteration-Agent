@@ -13,6 +13,7 @@ import json
 import textwrap
 import warnings
 from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -36,6 +37,7 @@ from iterate.deliver import leaderboard
 from iterate.prompts import PROMPTS
 from iterate.schemas.llm import ChatResponse, Message, ToolCall
 from iterate.targets.model import ModelTarget
+from tests.unit.ollama_fixtures import GARBLED_ANSWER, GARBLED_CELLS, error_of
 from tests.unit.prompt_fixtures import (
     InProcessKernel,
     TargetUnderTest,
@@ -1275,6 +1277,73 @@ def test_a_model_that_answered_no_cell_still_fails_the_try(
     agent = CodingAgent(_StopsAnswering(replies), kernel, metric="f1")  # type: ignore[arg-type]
     with pytest.raises(httpx.HTTPStatusError):
         agent.run(dataset=_dataset(tmp_path), brief="b", experiment_id="e")
+
+
+class _Garbles(_FakeLLM):
+    """Its replies in turn, an error among them raised."""
+
+    def __init__(self, turns: list[ChatResponse | Exception]) -> None:
+        super().__init__([])
+        self._turns = turns
+
+    def chat(self, messages: list[Message], **kwargs: Any) -> ChatResponse:
+        self.calls.append(list(messages))
+        turn = self._turns.pop(0)
+        if isinstance(turn, Exception):
+            raise turn
+        return turn
+
+
+@pytest.mark.parametrize("garbled", [*GARBLED_CELLS, GARBLED_ANSWER])
+def test_a_model_whose_call_could_not_be_read_is_told_so_and_its_session_goes_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, garbled: str
+) -> None:
+    keep_import_hooks(monkeypatch)
+    kernel: Any = InProcessKernel(tmp_path / "kernel")
+    unread = error_of(garbled)
+    fake = _Garbles([_run("x = 1"), unread, unread, _run(_FIT_AND_WRITE), _finish(), _finish()])
+    out = CodingAgent(fake, kernel, metric="f1 of 1").run(
+        dataset=_dataset(tmp_path), brief="b", experiment_id="e"
+    )
+    assert out.result.succeeded, out.result.error
+    assert [c.source for c in out.cells] == ["preamble", "agent", "agent"]
+    told = [[m.content for m in asked if m.role == "user"][1:] for asked in fake.calls]
+    nudge = PROMPTS["coder"]["unreadable_nudge"]
+    assert told[:4] == [[], [], [nudge], [nudge, nudge]]
+
+
+def test_a_model_whose_calls_stay_unreadable_ends_the_session_with_what_it_has(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    keep_import_hooks(monkeypatch)
+    unread = error_of(GARBLED_ANSWER)
+    for first, scored in ((_FIT_AND_WRITE, True), ("x = 1", False)):
+        kernel: Any = InProcessKernel(tmp_path / f"kernel-{scored}")
+        fake = _Garbles([_run(first), unread, unread, unread])
+        agent = CodingAgent(fake, kernel, metric="f1 of 1")
+        ask = partial(agent.run, dataset=_dataset(tmp_path), brief="b", experiment_id="e")
+        if scored:
+            assert ask().result.succeeded
+        else:
+            with pytest.raises(httpx.HTTPStatusError):
+                ask()
+        assert len(fake.calls) == 4
+
+
+def test_a_reply_that_can_be_read_starts_the_count_anew(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    keep_import_hooks(monkeypatch)
+    kernel: Any = InProcessKernel(tmp_path / "kernel")
+    unread = error_of(GARBLED_ANSWER)
+    stuck = [unread, unread]
+    fake = _Garbles(
+        [_run("x = 1"), *stuck, _run("y = 1"), *stuck, _run(_FIT_AND_WRITE), _finish(), _finish()]
+    )
+    out = CodingAgent(fake, kernel, metric="f1 of 1").run(
+        dataset=_dataset(tmp_path), brief="b", experiment_id="e"
+    )
+    assert out.result.succeeded, out.result.error
 
 
 def test_the_loop_gives_a_try_whose_model_stopped_answering_its_row(tmp_path: Path) -> None:

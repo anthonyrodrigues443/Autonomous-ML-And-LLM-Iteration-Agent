@@ -1,6 +1,6 @@
 """The end of a run, through `iterate run` itself: what the last lines say of a try that a bar
-threw out, the same at every way a run can end, and that no model was told more on the way
-than which bar was broken."""
+threw out, the same at every way a run can end, and that no model was told a thing of the
+holdout on the way but the main score and which bar was broken."""
 
 from __future__ import annotations
 
@@ -27,9 +27,10 @@ import pytest
 import typer
 
 from iterate import cli as cli_module
+from iterate.adapters.data import tabular
 from iterate.adapters.data.tabular import dataset_from_frames, load_csv
 from iterate.adapters.research.papers import Paper
-from iterate.core import codegen, evals, groups, interactive, profile, serving, weak_spots
+from iterate.core import codegen, evals, groups, interactive, operating, serving, weak_spots
 from iterate.core import memory as memory_module
 from iterate.core.orchestrator import RunResult
 from iterate.deliver import cases, leaderboard
@@ -42,6 +43,7 @@ from tests.unit.test_cli_run import _Models, _on_a_terminal, _submits, _the_real
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
 
+    from iterate.adapters.data.tabular import TabularDataset
     from iterate.schemas.experiment import Experiment, ExperimentResult
 
 pytestmark = pytest.mark.unit
@@ -1434,17 +1436,30 @@ def test_the_start_under_your_line_is_said(
 
 # ─── what the models were told ───────────────────────────────────────────────
 
-# In the place of the kept answers that are wrong, of the words on the groups, and of the study.
-_ANSWER, _WORDS, _STUDY = "7373737373", "8484848484", "9595959595"
+# In the place of the kept answers that are wrong, of the scores of the labels and of every
+# count of the holdout.
+_PLANTED = 7373737373
 
 
-class _Roles(_Models):
-    """The models of a run with research on."""
+class _Hub(_Models):
+    """The models of a run whose agents hand on what the Eval Builder found. The Supervisor
+    asks for another search and a look with every brief, and the Eval Builder tests two groups."""
 
     _SAYS: ClassVar[dict[str, dict[str, Any]]] = {
         **_Models._SAYS,
-        "suggest_techniques": {"suggestions": []},
+        "ask_researcher": {"question": "What finds the ones on a yearly plan?"},
+        "suggest_techniques": {"suggestions": [{"technique": "bands of x", "paper": 1}]},
     }
+
+    def _reply(self, tool: str, messages: list[Any]) -> tuple[str, dict[str, Any]]:
+        if tool == "look_at_column":
+            tested = sum(message.role == "assistant" for message in messages)
+            rules = ('plan == "year" and z > 0', "z > 0")
+            if tested < len(rules):
+                return "test_group", {"rule": rules[tested], "label": "yes"}
+            return "write_evals", {}
+        name, given = super()._reply(tool, messages)
+        return name, given | ({"want_inspect": True} if tool == "plan_next" else {})
 
 
 class _Papers:
@@ -1457,96 +1472,163 @@ class _Papers:
         return [Paper(title="Who says yes", identifier="10.1/yes", abstract="Some do.")]
 
 
-def _planted(result: ExperimentResult) -> ExperimentResult:
-    """The wrong answers alone, so that every try is judged as it was."""
-    truth, _ = _truth()
-    kept = zip(json.loads(result.artifacts[codegen.ANSWERS_JSON]), truth, strict=True)
-    said = json.dumps([answer if answer == true else _ANSWER for answer, true in kept])
-    return result.model_copy(update={"artifacts": {**result.artifacts, codegen.ANSWERS_JSON: said}})
+class _CodesOwn(cli_module._Builder):
+    """An Eval Builder that writes what code did. Its look while the run goes is the real one."""
+
+    def write(self, look: evals.Look, code: evals.Evals, told: Any = None) -> Any:
+        return cli_module._Shown(code, "by code", "by code")
 
 
-def _two_runs(folder: Path, *, judged: bool) -> list[_Ran]:
+def _hub_runs(folder: Path, patch: Callable[[pytest.MonkeyPatch], None], base: Any) -> list[_Ran]:
     """Two runs on one memory, the second told of the first, with a question typed after every
-    try. The first try wins and the second breaks the bar on group 2. Without a judge it is a
-    run of the day before the evals, given the main score they settle on."""
+    try. The first try wins, the other three bring nothing, and the second of them breaks the
+    bar on every "no". ``patch``: what differs from another call."""
     ids = itertools.count(1)
-    base, by_code, scored = _base(), evals.by_code, codegen.score_predictions
-
-    def written(look: evals.Look, metric: str | None = None) -> evals.Evals:
-        settled = by_code(look, metric)
-        watched = [
-            dataclasses.replace(group, words=f"{_WORDS} {number}")
-            for number, group in enumerate(settled.groups, 1)
-        ]
-        return dataclasses.replace(settled, groups=tuple(watched), why=_WORDS)
-
-    typed: list[list[str]] = [[], []]
-    flags = ["--research"]
     with pytest.MonkeyPatch.context() as patched:
         patched.setattr(memory_module, "uuid4", lambda: uuid.UUID(int=next(ids) << 96))
         patched.setattr(memory_module, "_now", lambda: datetime(2026, 1, 1, tzinfo=UTC))
         for source in ("OpenAlexClient", "ArxivClient"):
             patched.setattr(f"iterate.core.researcher.{source}", _Papers)
-        if judged:
-            typed = [[_BAR, "yes"], ["yes"]]
-            patched.setattr(evals, "by_code", written)
-            patched.setattr(profile, "lines", lambda study: [_STUDY])
-            patched.setattr(
-                codegen, "score_predictions", lambda *a, **kw: _planted(scored(*a, **kw))
-            )
-            base = _planted(base)
-        else:
-            patched.setattr(cli_module, "_settle_evals", lambda *a, **kw: None)
-            flags += ["--metric", _METRIC]
+
+        def hired(client: Any, tally: Any, **_: Any) -> _CodesOwn:
+            counted = operating.RoleClient(client, operating.EVAL_BUILDER, tally)
+            return _CodesOwn(counted, tally, None)
+
+        patched.setattr(cli_module, "_eval_builder", hired)
+        patch(patched)
+        typed = {"first": ["y = no must not get worse", "yes"], "second": ["yes"]}
         return [
             _play(
                 folder / name,
-                *("better", "low", "same"),
+                *("better", "same", "low", "same"),
                 person=_Person(*lines, asks="how did that try do?"),
-                flags=(*flags, *_on_the_same_memory(folder / "first")),
-                models=_Roles,
+                flags=("--research", *_on_the_same_memory(folder / "first")),
+                models=_Hub,
                 base=base,
             )
-            for name, lines in zip(("first", "second"), typed, strict=True)
+            for name, lines in typed.items()
         ]
 
 
-def test_no_model_reads_the_evals_before_day_4(tmp_path: Path) -> None:
-    """Every message of the two runs is the one of a run without a judge, but for the words on
-    the bar a try broke, and what is said to have helped that try, which is not handed on."""
-    runs, without = (_two_runs(tmp_path / name, judged=name == "with") for name in ("with", "out"))
-
+def _every_agent_was_told(runs: list[_Ran]) -> None:
+    """The runs did what they are there for: each agent read what is meant for it."""
     for ran in runs:
-        assert _WORDS in ran.files["evals.json"]
-        assert _STUDY in ran.output
         assert ran.last[0] == _won(1, "better")[0]
-        marks = [("base", ""), ("1", "best"), ("2", "thrown out"), ("3", "")]
-        said = _rows(ran.files["leaderboard.csv"], "iter", "mark")
-        assert [(name, mark.split(":")[0]) for name, mark in said] == marks
-    assert _ANSWER.encode() in (tmp_path / "with" / "first" / "m.db").read_bytes()
+        marks = [mark.split(":")[0] for (mark,) in _rows(ran.files["leaderboard.csv"], "mark")]
+        assert marks == ["", "best", "", "thrown out", ""]
+        told = {role: [sent for by, sent in ran.asked if by == role] for role, _ in ran.asked}
+        assert {*told} == {
+            *("plan_next", "run_cell", "summarize_experiment", "review_experiment"),
+            *("route_message", "read_notebook", "plan_queries", "suggest_techniques"),
+            *("ask_researcher", "look_at_column"),
+        }
+        for words, roles in {
+            "How the tries are judged and where the base fails": ("plan_next",),
+            "of 100 with y = yes it gets wrong": ("plan_next", "ask_researcher", "plan_queries"),
+            "The Supervisor asks you: What finds": ("plan_queries", "suggest_techniques"),
+            "Thrown out, whatever its score: a try that": ("plan_next", "run_cell"),
+            "What one column alone tells about": ("plan_next", "run_cell", "plan_queries"),
+        }.items():
+            for role in roles:
+                assert all(words in sent for sent in told[role]), (role, words)
+        for words in ("Ideas from the papers", "measured by the Eval Builder while the run went"):
+            assert words not in told["plan_next"][0]
+            assert words in told["plan_next"][-1]
+        # The question counts as the Supervisor's, and the look as the Eval Builder's.
+        supervisor = ("plan_next", "ask_researcher", "route_message", "read_notebook")
+        with sqlite3.connect(runs[0].folder.parents[1] / "m.db") as db:
+            by_role = "SELECT role, SUM(calls) FROM operating_usage WHERE run_id = ? GROUP BY role"
+            calls = dict(db.execute(by_role, (ran.folder.name,)))
+        assert calls[operating.SUPERVISOR] == sum(len(told[by]) for by in supervisor)
+        assert calls[operating.EVAL_BUILDER] == len(told["look_at_column"])
 
-    told = f"thrown out, it finds clearly fewer with y = no where {_WORDS} 2 than the base"
-    # What the second run reads of the first is said of that run alone.
-    here, there = (
-        f" [{told}: a real score, but {lost}]"
-        for lost in ("never the winner", "it could not win in that run")
+
+def _another_order(rows: int) -> np.ndarray:
+    return np.random.default_rng(5).permutation(rows)
+
+
+def _of_another_row(dataset: TabularDataset) -> TabularDataset:
+    """The holdout with the truth of each row, and what every try says of it, taken from another
+    row. Each try scores as before, on the whole and for each label. Only which kinds of rows
+    it gets wrong is another."""
+    order = _another_order(len(dataset.test_target))
+    rows, truth = dataset.test_features.copy(), dataset.test_target
+    for name in _answers():
+        rows[name] = rows[name].to_numpy()[order]
+    truth = truth.iloc[order].set_axis(truth.index)
+    return dataclasses.replace(dataset, test_features=rows, test_target=truth)
+
+
+def test_shuffled_answers_of_the_holdout_change_no_message_by_a_letter(tmp_path: Path) -> None:
+    """What the agents read of the evals comes from the training rows and from the score of a
+    try on the whole holdout, whatever kinds of rows its answers belong to."""
+    look_at, load, there = evals.look_at, tabular.load_split, []
+
+    def look(dataset: Any, average: str | None = None) -> evals.Look:
+        found = look_at(dataset, average)
+        there.append([spot.holdout for spot in found.spots])
+        return found
+
+    def as_it_is(patched: pytest.MonkeyPatch) -> None:
+        def looks(within: pytest.MonkeyPatch) -> None:
+            within.setattr(evals, "look_at", look)
+
+        # Each run looks at its own rows, for the look counts those of the holdout.
+        patched.setattr(sys.modules[__name__], "_looked_at_once", looks)
+
+    def shuffled(patched: pytest.MonkeyPatch) -> None:
+        as_it_is(patched)
+        patched.setattr(tabular, "load_split", lambda *a, **kw: _of_another_row(load(*a, **kw)))
+
+    said = np.array(json.loads(_base().artifacts[codegen.ANSWERS_JSON]))
+    said = said[_another_order(len(said))]
+    artifacts = {**_base().artifacts, codegen.ANSWERS_JSON: json.dumps(said.tolist())}
+    runs = _hub_runs(tmp_path / "as it is", as_it_is, _base())
+    others = _hub_runs(
+        tmp_path / "shuffled", shuffled, _base().model_copy(update={"artifacts": artifacts})
     )
-    assert [any(there in sent for _, sent in ran.asked) for ran in runs] == [False, True]
-    readers = set()
-    low = f"= {_f1('low'):.4f}"
-    helped = r"\n    helped: the column\n    next-idea: one more column"
-    for ran, plain in zip(runs, without, strict=True):
-        for (role, sent), day_1 in zip(ran.asked, plain.asked, strict=True):
-            if told in sent:
-                readers.add(role)
-            if here in sent and role == "plan_next":
-                # This run's tries stand before the ones of the run before it.
-                day_1 = (day_1[0], day_1[1].replace(low + helped, low, 1))
-            as_before = sent.replace(here, "").replace(there, "")
-            lost = f"settled: its holdout was {_f1('low'):.4f}, not the best."
-            assert (role, as_before.replace(f"settled: {told}.", lost)) == day_1
-    assert readers == {"plan_next", "run_cell", "read_notebook"}
-    assert {role for role, _ in runs[0].asked} == {
-        *("plan_next", "run_cell", "summarize_experiment", "review_experiment"),
-        *("route_message", "read_notebook", "plan_queries", "suggest_techniques"),
-    }
+
+    _every_agent_was_told(runs)
+    # The shuffle did reach the kinds of rows.
+    assert there[0] == there[1] != there[2]
+    for ran, other in zip(runs, others, strict=True):
+        assert ran.asked == other.asked
+
+
+def test_no_model_reads_a_kept_answer_a_labels_score_or_a_count_of_the_holdout(
+    tmp_path: Path,
+) -> None:
+    scored, measure = codegen.score_predictions, weak_spots.measure
+
+    def planted(result: ExperimentResult) -> ExperimentResult:
+        """The wrong answers alone, so that every try is judged as it was."""
+        truth, _ = _truth()
+        kept = zip(json.loads(result.artifacts[codegen.ANSWERS_JSON]), truth, strict=True)
+        said = json.dumps([x if x == true else str(_PLANTED) for x, true in kept])
+        assert result.metrics is not None
+        main = result.metrics.primary
+        values = {k: v if k == main else _PLANTED for k, v in result.metrics.values.items()}
+        metrics = result.metrics.model_copy(update={"values": values})
+        artifacts = {**result.artifacts, codegen.ANSWERS_JSON: said}
+        return result.model_copy(update={"artifacts": artifacts, "metrics": metrics})
+
+    def counted(spot: weak_spots.Spot | None) -> weak_spots.Spot | None:
+        return None if spot is None else dataclasses.replace(spot, holdout=_PLANTED)
+
+    def plant(patched: pytest.MonkeyPatch) -> None:
+        patched.setattr(codegen, "score_predictions", lambda *a, **kw: planted(scored(*a, **kw)))
+        patched.setattr(weak_spots, "measure", lambda *a: counted(measure(*a)))
+        seen = dataclasses.replace(_look(), spots=tuple(map(counted, _look().spots)))
+        patched.setattr(sys.modules[__name__], "_look", lambda: seen)
+        held = dict.fromkeys(seen.held, _PLANTED)
+        patched.setattr(evals.Look, "held", property(lambda self: held))
+
+    runs = _hub_runs(tmp_path / "as it is", lambda patched: None, _base())
+    others = _hub_runs(tmp_path / "planted", plant, planted(_base()))
+
+    _every_agent_was_told(runs)
+    kept = (tmp_path / "planted" / "first" / "m.db").read_bytes()
+    assert str(_PLANTED).encode() in kept
+    for ran, other in zip(runs, others, strict=True):
+        assert ran.asked == other.asked
+        assert not any(str(_PLANTED) in sent for _, sent in other.asked)

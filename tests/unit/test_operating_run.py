@@ -1718,7 +1718,7 @@ def test_without_a_tally_the_loop_and_the_spec_path_write_no_cost() -> None:
         ),
         (
             "--code",
-            [(1, "researcher", "h-model", 1), (1, "supervisor", "h-model", 2)],
+            [(1, "researcher", "h-model", 1), (1, "supervisor", "h-model", 4)],
             "supervisor",
         ),
     ],
@@ -1735,7 +1735,7 @@ def test_fresh_puts_the_calls_made_before_the_run_in_the_new_db_never_the_archiv
     setup Researcher then calls and waits in memory until the run has an id, and lands in the
     new db with the Proposer's calls, whose candidate never comes, in iteration 1. On the
     other path the first calls are iteration 1's own: the Researcher's, and the Supervisor's,
-    whose plan never comes."""
+    whose question for the Researcher never comes, nor its plan."""
     db = tmp_path / "m.db"
     before = SqliteMemory(db)
     before.finish_run(before.start_run("tabular-model", _result(0.4)), "max_iterations")
@@ -2284,12 +2284,13 @@ def _whole_run(
     argv: list[str],
 ) -> str:
     """`iterate run` on the real loop with gpt-4.1-mini as the harness, at the recorded
-    page's price, into ``tmp_path/m.db``: the Supervisor and every Researcher make one call
-    each, the coder one a turn, and the real Summarizer and Critic are answered by the
-    harness. Each call takes one second on the tally's clock. Returns the end line."""
+    page's price, into ``tmp_path/m.db``: the Supervisor makes one call a brief and one for
+    the question of the search, every Researcher one, the coder one a turn, and the real
+    Summarizer and Critic are answered by the harness. Each call takes one second on the
+    tally's clock. Returns the end line."""
     from iterate.core.critic import REVIEW_EXPERIMENT
     from iterate.core.summarizer import SUMMARIZE
-    from iterate.core.supervisor import Supervisor
+    from iterate.core.supervisor import ASK_RESEARCHER, Supervisor
 
     def decide(self: Supervisor, **kwargs: Any) -> SupervisorDecision:
         self._client.chat(_ASK)
@@ -2312,6 +2313,7 @@ def _whole_run(
         replies={
             SUMMARIZE.name: {"takeaway": "a tree helps"},
             REVIEW_EXPERIMENT.name: {"leak": False, "mirage": False},
+            ASK_RESEARCHER.name: {"question": "Who leaves?"},
         },
     )
     assert result.exit_code == 0, result.output
@@ -2354,8 +2356,8 @@ def test_what_a_run_writes_is_what_iterate_cost_reads_and_the_end_line_opens_tha
 
     opened: list[tuple[str, list[str]]] = []
     for line, calls, tokens in (
-        (first, 12, "1.2k tokens in and 120 out"),
-        (second, 8, "800 tokens in and 80 out"),
+        (first, 13, "1.3k tokens in and 130 out"),
+        (second, 9, "900 tokens in and 90 out"),
     ):
         head, _, command = line.partition("; by role and experiment: ")
         argv = shlex.split(command)
@@ -2383,18 +2385,18 @@ def test_what_a_run_writes_is_what_iterate_cost_reads_and_the_end_line_opens_tha
             "harness: openai gpt-4.1-mini, $0.4 in and $1.6 out per million tokens, read live "
             "from https://developers.openai.com/api/docs/pricing.md when the run started",
             "",
-            f"operating: {usd(12)}, 12 calls, 1.2k tokens in and 120 out, 12 s in calls",
+            f"operating: {usd(13)}, 13 calls, 1.3k tokens in and 130 out, 13 s in calls",
             "the harness's own calls; reported, never a limit",
             "",
             "by role calls in out cost time",
             f"coder 5 500 50 {usd(5)} 5.0 s",
-            f"supervisor 2 200 20 {usd(2)} 2.0 s",
+            f"supervisor 3 300 30 {usd(3)} 3.0 s",
             f"summarizer 2 200 20 {usd(2)} 2.0 s",
             f"critic 2 200 20 {usd(2)} 2.0 s",
             f"researcher 1 100 10 {usd(1)} 1.0 s",
             "",
             f"by experiment, f1_macro (baseline {found.baseline_score:.4f}) calls cost time",
-            f"1 0.9500 7 {usd(7)} 7.0 s researcher, supervisor, coder 3, summarizer, critic",
+            f"1 0.9500 8 {usd(8)} 8.0 s researcher, supervisor 2, coder 3, summarizer, critic",
             f"2 0.9700 5 {usd(5)} 5.0 s supervisor, coder 2, summarizer, critic",
             "",
             "tuning: none (a table run calls no model under test)",
@@ -2406,7 +2408,7 @@ def test_what_a_run_writes_is_what_iterate_cost_reads_and_the_end_line_opens_tha
     # Each experiment was written with what its pass had cost when it was saved.
     passes = {cost.iteration: cost.counts.usd for cost in found.by_iteration()}
     assert [e.cost_usd for e in found.experiments] == [
-        pytest.approx(7 * call),
+        pytest.approx(8 * call),
         pytest.approx(5 * call),
     ]
     assert [e.cost_usd for e in found.experiments] == [
@@ -2415,7 +2417,7 @@ def test_what_a_run_writes_is_what_iterate_cost_reads_and_the_end_line_opens_tha
     ]
     # The second run is the latest: what `iterate cost` with no id reads.
     assert second_lines[0].startswith(f"run {second_id} · tabular-model · ")
-    assert f"operating: {usd(8)}, 8 calls, 800 tokens in and 80 out, 8.0 s in calls" in (
+    assert f"operating: {usd(9)}, 9 calls, 900 tokens in and 90 out, 9.0 s in calls" in (
         second_lines
     )
     latest = runner.invoke(app, ["cost", "--memory", str(db)])

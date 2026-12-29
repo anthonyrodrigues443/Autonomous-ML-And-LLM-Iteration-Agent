@@ -22,3 +22,19 @@ validation scores beside a table's try are the ones the Critic reads, with four 
 (`0.58 -> 0.60` is `0.5800 -> 0.6000`), and in the image system prompt the try that opens
 only its repair is one that failed, ran out of memory or was "stopped part way by the
 budget", where it said "budget-cut". Both seeds were byte-identical again.
+
+Recorded again on 2026-12-28, when the ideas of the papers began to stay in front of the
+Supervisor of a table run: the same way, from that branch. Both seeds were byte-identical
+again, and equal to the 2026-12-21 file with only these lines changed. Table run, requests 2
+to 6: the list of ideas and what became of each, in request 2 in place of the line of that
+search; and the validation scores of the history with four decimals. Image run, all three
+requests: what a failed or stopped try opens, in the words of the system prompt. The four
+requests of the prompt run did not change.
+
+Recorded again on 2026-12-29, the same way: in the six requests of the table run the system
+prompt says what the coding agent sees now, "seeing only it, the best working code so far and
+one line on each earlier try". Both seeds were byte-identical again, and nothing else changed.
+
+Recorded again on 2026-12-29, the same way: in requests 2 to 6 of the table run the scoreboard
+credits a score to what the answers of that try rest on, read off its code, where it listed
+every technique the try had named. Both seeds were byte-identical again, and nothing else changed.

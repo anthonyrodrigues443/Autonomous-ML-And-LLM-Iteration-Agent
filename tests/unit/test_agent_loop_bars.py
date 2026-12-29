@@ -322,6 +322,53 @@ def test_a_bar_typed_during_a_session_holds_the_try_that_runs() -> None:
     assert result.best is None
 
 
+@pytest.mark.parametrize(
+    ("typed", "hears"),
+    [
+        ([_NO], "or finds clearly fewer of the rows that really have y = no than the plain first"),
+        (["drop all bars"], "Nothing throws a try out any more."),
+        ([_NO, "undo"], None),
+    ],
+    ids=["a new bar", "none left", "taken back"],
+)
+def test_the_session_at_work_hears_what_a_typed_line_does_to_the_bars(
+    typed: list[str], hears: str | None
+) -> None:
+    """Its brief holds the line on what throws a try out as it was when it began."""
+    controller = RunController(reply=lambda _: None)
+    heard: list[str] = []
+
+    class _Kernel:
+        def keepalive(self) -> None:
+            pass
+
+    class _Session:
+        def run(self, **given: Any) -> CodingResult:
+            from iterate.core.coder import CodingResult
+
+            for line in typed:
+                controller.submit_line(line)
+            controller.checkpoint(_Kernel())
+            heard.extend(controller.take_session_notes())
+            return CodingResult(result=_finds(*_LOSES_NO), cells=[], predictions_sha256=None)
+
+    _judged_loop(
+        _one_bar(),
+        _LOSES_NO,
+        supervisor=_RoutingSupervisor,
+        controller=controller,
+        make_coder=_Session,
+    )
+
+    assert len(heard) == (hears is not None)
+    if hears is not None:
+        # Its brief still holds the old line, so this one says that it takes its place.
+        assert heard[0].startswith(
+            "The bars changed. This takes the place of what your brief says throws a try out: "
+        )
+        assert hears in heard[0]
+
+
 def test_a_typed_stop_sees_the_best_of_now() -> None:
     seen: list[Any] = []
 

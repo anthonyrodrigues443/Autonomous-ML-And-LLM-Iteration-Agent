@@ -31,6 +31,7 @@ from iterate.core.scoring import (
     split_name,
     task_for_metric,
 )
+from iterate.llm.ollama_client import unreadable_tool_call
 from iterate.prompts import PROMPTS
 from iterate.schemas.experiment import ExperimentResult
 from iterate.schemas.llm import Message, ToolSpec
@@ -53,6 +54,9 @@ class CodingAgentError(RuntimeError):
 log = logging.getLogger(__name__)
 
 _PROMPTS = PROMPTS["coder"]
+# How often in a row the model is told that its tool call could not be read. The client has asked
+# for each of them three times by then.
+_TOLD_UNREADABLE = 2
 # Feed the agent the FULL cell output (EDA tables, value_counts, etc.) — modern
 # context windows are large and that output is what it reasons from. Only a very
 # high ceiling remains, to bound a pathological dump (e.g. printing the whole frame).
@@ -453,6 +457,8 @@ class CodingAgent:
         experiment_id: str,
         starting_code: str | None = None,
         starting_score: float | None = None,
+        starting_val: float | None = None,
+        earlier_tries: str = "",
         brief_markers: Sequence[str | re.Pattern[str]] | None = None,
         seen_digests: Collection[str] | None = None,
         starting_files: dict[str, bytes] | None = None,
@@ -492,6 +498,8 @@ class CodingAgent:
                 preamble_output=_observation(pre_result),
                 starting_code=starting_code,
                 starting_score=starting_score,
+                starting_val=starting_val,
+                earlier_tries=earlier_tries,
                 family=self._family,
                 starting_recipe=starting_recipe,
                 labels=codegen.session_labels(inputs[codegen.TRAIN_CSV], dataset.target),
@@ -848,6 +856,7 @@ class CodingAgent:
         error_sig_counts: dict[str, int] = {}  # how often each error signature has recurred
         consecutive_errors = 0  # errored cells since the last successful one
         truncation_rejections = 0  # consecutive truncated cells rejected unexecuted
+        unreadable = 0  # consecutive calls the server could not read
         if self._controller is not None and (rules := self._controller.rules):
             told = f"{messages[-1].content}\n\n{_PROMPTS['rules_prefix']}{'; '.join(rules)}"
             messages[-1] = messages[-1].model_copy(update={"content": told})
@@ -909,10 +918,21 @@ class CodingAgent:
                     max_tokens=self._max_tokens,
                 )
             except Exception as exc:
-                # A floor in place of answers would be credited to the brief.
+                if unreadable < _TOLD_UNREADABLE and unreadable_tool_call(exc):
+                    unreadable += 1
+                    messages.append(Message(role="user", content=_PROMPTS["unreadable_nudge"]))
+                    continue
+                # A floor in place of answers would be credited to the brief, and so would an
+                # earlier try's answers, written before the change it was asked for was in.
                 started = any(c.source == "agent" for c in cells)
                 if inspect or not started or self._empty_handed(n_test):
                     raise
+                # On a table scored on labels alone: another network or prompt can give equal
+                # answers, and where probabilities are scored the labels say nothing of them.
+                if self._family == "tabular" and not requires_proba(self._metric):
+                    left = self._kernel.read_output(codegen.PREDICTIONS_CSV) or b""
+                    if hashlib.sha256(left).hexdigest() in seen_digests:
+                        raise
                 log.warning(
                     "coder[%s]: %s gave no reply (%s); ending the session with what it has",
                     experiment_id,
@@ -921,6 +941,7 @@ class CodingAgent:
                 )
                 self._broke = True
                 return
+            unreadable = 0
             call = next(
                 (c for c in response.tool_calls if c.name in (RUN_CELL.name, FINISH.name)), None
             )
@@ -1480,6 +1501,13 @@ def name_error_hint(error: str | None, namespace: str) -> str:
     )
 
 
+def _with_earlier_tries(earlier_tries: str, starting_point: str) -> str:
+    """The best so far with the lines on the earlier tries in front of it, where there are any."""
+    if not earlier_tries:
+        return starting_point
+    return f"\n{_PROMPTS['earlier_tries']}\n{earlier_tries}\n{starting_point}"
+
+
 def _build_messages(
     *,
     data_summary: str,
@@ -1489,6 +1517,8 @@ def _build_messages(
     preamble_output: str,
     starting_code: str | None = None,
     starting_score: float | None = None,
+    starting_val: float | None = None,
+    earlier_tries: str = "",
     family: str = "tabular",
     starting_recipe: dict[str, Any] | None = None,
     labels: Sequence[Any] = (),
@@ -1508,6 +1538,7 @@ def _build_messages(
             preamble_output=preamble_output,
             starting_code=starting_code,
             starting_score=starting_score,
+            earlier_tries=earlier_tries,
             starting_recipe=starting_recipe,
         )
     better = _PROMPTS["better"]["minimize" if direction == "minimize" else "maximize"]
@@ -1537,6 +1568,11 @@ def _build_messages(
         )
     if starting_code and starting_code.strip():
         score = f" (scored {equals(metric, starting_score)})" if starting_score is not None else ""
+        if score and starting_val is not None:
+            score = (
+                f"{score[:-1]} on the sealed holdout, {starting_val:.4f} on its own validation "
+                "split: hold yours against that one)"
+            )
         # Built by concatenation, not str.format — the code may contain braces.
         starting_point = (
             f"\nBEST APPROACH SO FAR{score} — start from this and apply the brief's "
@@ -1551,7 +1587,7 @@ def _build_messages(
         metric=metric,
         predictions_csv=codegen.PREDICTIONS_CSV,
         preamble_output=preamble_output,
-        starting_point=starting_point,
+        starting_point=_with_earlier_tries(earlier_tries, starting_point),
     )
     return [Message(role="system", content=system), Message(role="user", content=user)]
 
@@ -1565,6 +1601,7 @@ def _vision_messages(
     preamble_output: str,
     starting_code: str | None,
     starting_score: float | None,
+    earlier_tries: str,
     starting_recipe: dict[str, Any] | None,
 ) -> list[Message]:
     """The image pair. The best is carried as a RECIPE, not as code to rebuild: fit()
@@ -1601,7 +1638,7 @@ def _vision_messages(
         _PROMPTS["vision_user_template"]
         .replace("{data_summary}", data_summary)
         .replace("{brief}", brief or "(no brief: choose a strong first try yourself)")
-        .replace("{starting_point}", starting_point)
+        .replace("{starting_point}", _with_earlier_tries(earlier_tries, starting_point))
         .replace("{predictions_csv}", codegen.PREDICTIONS_CSV)
         .replace("{preamble_output}", preamble_output)
     )

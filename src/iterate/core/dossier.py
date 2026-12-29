@@ -131,6 +131,9 @@ _RESULT_WORD = re.compile(r"(?<![a-z])(?:val|validation|scores?)(?![a-z])")
 _TRAIL = 8
 # An error this many times under the holdout's is in another unit, as on the log of a price.
 _ANOTHER_UNIT = 20
+# A number this many times a best's holdout score, or that many times under it, is not what its
+# model scored on the validation rows.
+_UNLIKE = 1.5
 _DATA_LINE = 1000  # a longer printed line is data, not a score
 _MAX_FACTS = 12
 _MAX_FAILURES = 6
@@ -222,6 +225,38 @@ def code_that_ran(experiment: Any) -> str | None:
     ]
     code = experiment.candidate.changes.get("code")
     return "\n\n".join(ran) or (code if isinstance(code, str) else None)
+
+
+def to_build_on(experiment: Any) -> tuple[str | None, float | None]:
+    """A best's code for the next try to start from, without the models that lost on the way to
+    it, and what its own model scored on its validation rows. The whole code where the cells do
+    not show for sure which of it counts, and None where no one score is plain."""
+    whole = code_that_ran(experiment)
+    metrics = experiment.result.metrics if experiment.result is not None else None
+    if whole is None or metrics is None:
+        return whole, None
+    ran = [c for c in cells_that_ran(experiment) if c.get("source") in ("agent", "fallback")]
+    holdout, sign = metrics.primary_value, -1 if metrics.direction == "minimize" else 1
+    printed = [_val_trail([cell], metrics.primary, holdout) for cell in ran]
+
+    def said(cell: dict[str, Any], found: list[float]) -> str:
+        lines = (cell.get("stdout") or "").splitlines()
+        each = ((x, _val_trail([{**cell, "stdout": x}], metrics.primary, holdout)) for x in lines)
+        return "\n".join(line for line, score in each if score == found)
+
+    scored = {
+        n: (max(sign * score for score in found), said(ran[n], found))
+        for n, found in enumerate(printed)
+        if found
+    }
+    cut = codegen.cut_to_the_answers([str(cell.get("code") or "") for cell in ran], scored)
+    if cut is None:
+        return whole, None
+    code, at, its_own = cut
+    score = printed[at][0]
+    # 0.51 beside a holdout score of 0.88 is a threshold.
+    alike = holdout > 0 and 1 / _UNLIKE < score / holdout < _UNLIKE
+    return code, score if its_own and alike else None
 
 
 def error_line(error: str) -> str:

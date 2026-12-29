@@ -206,7 +206,7 @@ def screen(evals: Evals, look: Look) -> str:
     )
     out = []
     told = replace(look, study=study(look), least=FEWEST)
-    for head, rows in lines(_told(evals, look), told):
+    for head, rows in lines(as_told(evals, look), told):
         for n, row in enumerate(rows):
             text = row if isinstance(row, str) else "".join(row)
             if text.startswith("Too few holdout rows"):
@@ -252,7 +252,7 @@ def study(look: Look) -> Study | None:
     return replace(look.study, labels=tuple(each), spread=spread)
 
 
-def _told(evals: Evals, look: Look) -> Evals:
+def as_told(evals: Evals, look: Look) -> Evals:
     """The evals with their rules and labels as a model may read them."""
 
     def told(words: str, rule: str) -> str:
@@ -268,7 +268,8 @@ def _told(evals: Evals, look: Look) -> Evals:
     bars = tuple(
         replace(bar, label=named(bar.label), words=told(bar.words, bar.group)) for bar in evals.bars
     )
-    return replace(evals, groups=groups, bars=bars, aside=evals.aside and _told(evals.aside, look))
+    aside = evals.aside and as_told(evals.aside, look)
+    return replace(evals, groups=groups, bars=bars, aside=aside)
 
 
 def _without_rare(said: str, rule: str, look: Look) -> str:

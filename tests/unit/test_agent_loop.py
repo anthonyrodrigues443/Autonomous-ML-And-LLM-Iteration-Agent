@@ -66,7 +66,7 @@ class _FakeSupervisor:
 
     def decide(
         self, *, data_summary: str, baseline: object, history: list,
-        carried_best: object = None,
+        carried_best: object = None, found: str = "",
     ) -> SupervisorDecision:
         self.seen_history_lens.append(len(history))
         self.seen_carried.append(carried_best)
@@ -688,7 +688,7 @@ class _GuidedSupervisor(_FakeSupervisor):
     def decide(
         self, *, data_summary: str, baseline: object, history: list,
         carried_best: object = None, user_guidance: str | None = None,
-        standing_rules: tuple = (),
+        standing_rules: tuple = (), found: str = "",
     ) -> SupervisorDecision:
         self.seen_guidance.append(user_guidance)
         self.seen_rules.append(tuple(standing_rules))
@@ -1528,6 +1528,24 @@ def test_a_round_that_names_a_new_model_re_decides_the_same_iteration() -> None:
     assert "efficientnet_b0" in str(sup.seen_extra[1]["research"])
     assert sup.seen_extra[1]["known_findings"] == sup.seen_extra[1]["research"]
     assert mem.proposer_failures("tabular-model") == []
+
+
+def test_the_ideas_of_a_budget_round_are_kept_in_memory_too(tmp_path: Path) -> None:
+    import json
+    import sqlite3
+
+    from iterate.core.memory import SqliteMemory
+
+    wall, _ = _linear_wall(20.0)
+    named = "fine-tune efficientnet_b0 with pretrained weights"
+    _walled_loop(
+        _WalledSupervisor([_OVER, _OWN], wall), [_FakeCoder(_result(0.60))], MaxIterations(1),
+        wall=wall, researcher=_RoundTripResearcher([named]),
+        memory=SqliteMemory(tmp_path / "m.db"),
+    )
+    with sqlite3.connect(tmp_path / "m.db") as db:
+        ((kept,),) = db.execute("SELECT research_json FROM run_research").fetchall()
+    assert [idea["technique"] for idea in json.loads(kept)["ideas"]] == [named]
 
 
 def test_a_scripted_run_stops_over_budget_when_the_researcher_runs_dry() -> None:

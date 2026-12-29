@@ -14,7 +14,7 @@ import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from iterate.core import dossier
+from iterate.core import codegen, dossier
 from iterate.core.scoring import direction as metric_direction
 from iterate.core.supervisor import submit_path_code
 from iterate.prompts import PROMPTS
@@ -129,11 +129,12 @@ class Critic:
         if not isinstance(code, str) or not code.strip():
             return Verdict()
         cells = experiment.candidate.changes.get("cells")
-        submitted_code = (
-            vision_submit_code(cells)
-            if self._family == "vision" and isinstance(cells, list)
-            else submit_path_code(code)
-        )
+        if self._family == "vision" and isinstance(cells, list):
+            submitted_code = vision_submit_code(cells)
+        elif self._family == "tabular":
+            submitted_code = _behind_its_answers(experiment, code)
+        else:
+            submitted_code = submit_path_code(code)
 
         record = dossier.build(experiment)
         holdout = result.metrics.primary_value
@@ -253,6 +254,14 @@ def _compare(holdout: float, val_trail: list[float], metric: str) -> str:
         f"({best_val:.4f}), a gap of {gap:.4f}. Only a holdout BETTER than "
         "validation is evidence of a mirage; a worse holdout is just a worse model."
     )
+
+
+def _behind_its_answers(experiment: Experiment, code: str) -> str:
+    """The code that the answers of a table's try rest on. By lines only where it cannot be
+    read: a closing print names their file too, and a check that reads it back."""
+    ran = dossier.code_that_ran(experiment) or ""
+    by_lines = submit_path_code(code, from_write=True) or submit_path_code(code)
+    return codegen.behind_the_answers(ran) or by_lines
 
 
 def _tail(text: str, limit: int) -> str:

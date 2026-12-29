@@ -24,13 +24,13 @@ from time import perf_counter
 from typing import TYPE_CHECKING, Any
 
 from iterate.adapters.compute.local import run_in_process
-from iterate.core import dossier, evals
+from iterate.core import dossier, eval_builder, evals
 from iterate.core import vision_levers as vl
 from iterate.core.critic import stamp as stamp_verdict
 from iterate.core.critic import was_rejected
 from iterate.core.evals import REACHED, STAMP, Evals
 from iterate.core.orchestrator import RunResult
-from iterate.core.researcher import credited
+from iterate.core.researcher import cited, credited
 from iterate.core.scoring import equals
 from iterate.core.supervisor import (
     COMPARED_ON_COMMON,
@@ -39,12 +39,19 @@ from iterate.core.supervisor import (
     earlier_runs_chosen,
     earlier_runs_index,
     earlier_runs_read,
+    every_idea,
+    ideas_so_far,
+    ideas_taken,
+    its_move,
+    last_step_question,
     lever_markers_for_brief,
     prompt_floor,
     render_live_cells,
     run_ledger,
+    stuck_question,
 )
 from iterate.core.terminator import AttemptOutcome, Composite, LoopState, MaxIterations, Patience
+from iterate.prompts import PROMPTS
 from iterate.schemas.experiment import Candidate, Experiment
 
 if TYPE_CHECKING:
@@ -90,6 +97,15 @@ _TUNING_LINE = re.compile(
     re.IGNORECASE,
 )
 _ASK_SHOWN = 5
+# The kinds of runs whose Supervisor keeps every idea of the papers in view.
+_KEEPS_IDEAS = frozenset({"tabular"})
+# So many tries in a row that brought nothing make code ask the Eval Builder to look again. One
+# more ends a run of the default patience.
+_STUCK = 2
+# Before the line on the bars, for a session whose brief holds the old one.
+_BARS_NOW = "The bars changed. This takes the place of what your brief says throws a try out: "
+# What stands before the answers of a look while the run goes.
+_LOOKED = PROMPTS["supervisor"]["looked_prefix"]
 # What becomes of the hint a brief was built on when its session breaks.
 _HINT_AGAIN = "that session broke before it was done. This goes into the next brief again: {hint}"
 _HINT_TOO_LATE = (
@@ -218,6 +234,9 @@ def run_supervised(
     judge: Judge | None = None,
     # Reads a bar or a group in free words typed while the run goes, with a model.
     read_words: Callable[[str, Evals, Look], Reading] | None = None,
+    # The Eval Builder's look at the training rows for a question the Supervisor has while the
+    # run goes, "" where it brought nothing. None: a session of the Coder looks.
+    look_again: Callable[[str, Evals, Look], str] | None = None,
     on_best_moved: Callable[..., None] | None = None,
 ) -> RunResult:
     """Run the Supervisor + Coder loop until the terminator, the user or the serving
@@ -227,7 +246,10 @@ def run_supervised(
     digest to each experiment before it is recorded. ``researcher`` runs when the
     supervisor asks via ``want_research``, always on iteration 1, and at most
     ``max_research_calls`` times. ``want_inspect`` runs an unscored session that
-    records no experiment and spends no patience, capped by ``max_inspect_calls``.
+    records no experiment and spends no patience, capped by ``max_inspect_calls``. On a table
+    run with a ``judge`` the Supervisor is told what the Eval Builder found, sends the
+    Researcher off with a question of its own, and ``look_again`` does that look, also once
+    without being asked where two tries in a row brought nothing.
     When the serving budget empties the line, the same iteration goes back to the
     Researcher for models the wall has not refused, up to ``max_budget_rounds`` times and
     apart from ``max_research_calls``; when it runs dry, an interactive run waits for a
@@ -251,6 +273,7 @@ def run_supervised(
         stopped_because = (tuning_stop() if tuning_stop else None) or "baseline_failed"
         return RunResult(baseline=baseline, history=[], best=None, stopped_because=stopped_because)
 
+    metric = baseline.metrics.primary
     run_id = memory.start_run(target.name, baseline)
     if run_record is not None:
         memory.describe_run(run_id, run_record)
@@ -273,6 +296,8 @@ def run_supervised(
     wants_inspect = False  # the same ask, for a free look at the data
     inspect_calls = 0
     last_inspection = ""  # facts persist once printed — re-reading them is free
+    last_look = ""  # and so does what the Eval Builder measured
+    misses, code_asked = 0, False  # tries in a row without a new best; the one look code asks for
     last_brief = ""  # the plan the supervisor had when it asked to look first
     put_back: set[str] = set()  # the hints that the session before this one broke with
     coder: CodingAgent | None = None
@@ -281,8 +306,8 @@ def run_supervised(
     if controller is not None and judge is not None:
 
         def _move_the_best(new: Experiment | None) -> None:
-            nonlocal best
-            best = new
+            nonlocal best, misses
+            best, misses = new, 0
             if isinstance(terminator, Composite | Patience):
                 terminator.restart()
             if on_best_moved is None:
@@ -406,6 +431,9 @@ def run_supervised(
                     # Only pass the interactive kwargs when there is something to say, so
                     # a controller-less run calls decide exactly as before.
                     extra: dict[str, Any] = {}
+                    asked_first = False
+                    if found := _found(judge, family):
+                        extra["found"] = found
                     if guidance:
                         extra["user_guidance"] = "; ".join(guidance)
                     if rules:
@@ -418,26 +446,39 @@ def run_supervised(
                         and (iteration == 1 or wants_research)
                         and (research_calls < max_research_calls)
                     ):
-                        research_calls += 1
-                        findings = researcher.research(
-                            profile=data_summary,
-                            tried=(
-                                vl.tried_components(current_run)
-                                if vision is not None
-                                else run_ledger(
-                                    _seen_history(
-                                        memory, target.name, current_run, switcher, run_id
-                                    )
-                                ).tried_components
-                            ),
+                        research_calls, asked_first = research_calls + 1, True
+                        tried = (
+                            vl.tried_components(current_run)
+                            if vision is not None
+                            else run_ledger(
+                                _seen_history(memory, target.name, current_run, switcher, run_id)
+                            ).tried_components
                         )
+                        asks: dict[str, Any] = {}
+                        # What a search is written from can go out in it.
+                        if known := _found(judge, family, typed=False):
+                            known += f"\n{_LOOKED}{last_look}" if last_look else ""
+                            tried = tried or tuple(e.candidate.description for e in current_run)
+                            if last_findings is not None:
+                                asks["searched"] = last_findings.queries
+                                asks["ideas"] = every_idea(
+                                    last_findings, current_run, metric, best, baseline
+                                )
+                            if question := supervisor.ask_researcher(
+                                profile=data_summary,
+                                found=known,
+                                tried=tried,
+                                ideas=asks.get("ideas", ""),
+                            ):
+                                log.info("the Supervisor asks the Researcher: %s", question)
+                                asks |= {"asked": question, "known": known}
+                        findings = researcher.research(profile=data_summary, tried=tried, **asks)
                         wants_research = False
+                        last_findings = (
+                            last_findings.merge(findings) if last_findings is not None else findings
+                        )
+                        _keep_research(memory, run_id, last_findings)
                         if findings:
-                            last_findings = (
-                                last_findings.merge(findings)
-                                if last_findings is not None
-                                else findings
-                            )
                             extra["research"] = findings.render()
                         if findings or findings.papers_seen:
                             log.info(
@@ -451,25 +492,64 @@ def run_supervised(
                                 "agent loop: researched 0 papers: %s, so this try goes on without",
                                 "no source gave one" if asked else "the model wrote no search",
                             )
-                    if wants_inspect and inspect_calls < max_inspect_calls:
-                        inspect_calls += 1
-                        wants_inspect = False
-                        observed = make_coder().inspect(
-                            dataset=dataset,
-                            brief=last_brief,
-                            experiment_id=f"inspect-{inspect_calls:02d}",
-                        )
-                        if observed:
-                            last_inspection = observed
-                            log.info(
-                                "agent loop: inspected the data -> %d facts (unscored)",
-                                len(observed.splitlines()),
+                    # A small model never asks, so code asks once where no try helps.
+                    looker = look_again if found else None
+                    stuck = looker is not None and misses >= _STUCK and not code_asked
+                    if (wants_inspect or stuck) and inspect_calls < max_inspect_calls:
+                        inspect_calls, asked_first = inspect_calls + 1, True
+                        by_code, wants_inspect = not wants_inspect, False
+                        if looker is not None and judge is not None:
+                            code_asked = code_asked or by_code
+                            since = best.iteration if best is not None else 0
+                            question = (
+                                stuck_question([e for e in current_run if e.iteration > since])
+                                if by_code
+                                else last_step_question(last_brief)
                             )
+                            # A second look leaves out what the first one tested, so both stand.
+                            measured = _looked_again(looker, question, judge).splitlines()
+                            last_look = "\n".join(dict.fromkeys([*last_look.splitlines(), *measured]))
+                        else:
+                            observed = make_coder().inspect(
+                                dataset=dataset,
+                                brief=last_brief,
+                                experiment_id=f"inspect-{inspect_calls:02d}",
+                            )
+                            if observed:
+                                last_inspection = observed
+                                log.info(
+                                    "agent loop: inspected the data -> %d facts (unscored)",
+                                    len(observed.splitlines()),
+                                )
+                    # What was typed while the question, the search or the look went counts for
+                    # this try, and a stop typed then ends the run here.
+                    if found and controller is not None and asked_first:
+                        controller.checkpoint(None)
+                        # One Ctrl-C lets the first try bank its floor, a typed stop does not.
+                        if controller.abort_requested and (iteration > 1 or controller.quit_now):
+                            stopped_because = "stopped-by-user"
+                            break
+                        guidance += controller.take_brief_notes()
+                        rules = controller.rules
+                        if guidance:
+                            extra["user_guidance"] = "; ".join(guidance)
+                        if rules:
+                            extra["standing_rules"] = rules
+                        extra["found"] = _found(judge, family) or found
+                    if family in _KEEPS_IDEAS and iteration > 1 and last_findings:
+                        # What a later search brought stands in the list, with what became of it.
+                        extra.pop("research", None)
+                        if ideas := ideas_so_far(
+                            last_findings, current_run, metric, best, baseline
+                        ):
+                            extra["ideas"] = ideas
                     if last_inspection:
                         extra["inspection"] = last_inspection
+                    if last_look:
+                        extra["looked"] = last_look
                     if vision is not None:
                         extra["this_run"] = list(current_run)
-                        if last_findings is not None:
+                        if last_findings:
                             extra["known_findings"] = last_findings.render()
                     elif family == "prompt":
                         extra["this_run"] = list(current_run)
@@ -501,6 +581,7 @@ def run_supervised(
                         this_run=current_run,
                         max_rounds=max_budget_rounds,
                         iteration=iteration,
+                        keep=partial(_keep_research, memory, run_id),
                     )
                     decision, budget_rounds, last_findings = within_the_wall(findings=last_findings)
                     if earlier_index and decision.read_runs:
@@ -539,9 +620,12 @@ def run_supervised(
                         controller.emit(
                             "brief", iteration=iteration, title=decision.title, brief=decision.brief
                         )
-                    start_code = (
-                        _own_code(best) if vision is not None else _winning_code(best)
-                    )  # carry the best working code forward
+                    # carry the best working code forward
+                    start_code, start_val = (
+                        (_own_code(best), None)
+                        if vision is not None
+                        else _to_start_from(best, family)
+                    )
                     start_score = (
                         best.result.metrics.primary_value
                         if best is not None
@@ -560,10 +644,12 @@ def run_supervised(
                             target.name,
                             start_code,
                             start_score,
+                            starting_val=start_val,
                             seen_digests=frozenset(seen_digests),
                             findings=last_findings,
                             vision=vision,
                             best=best,
+                            thrown_out=_bars(judge),
                         )
                     except Exception as exc:  # one bad experiment must not kill the run
                         # e.g. the LLM backend timing out after retries, or a kernel dying.
@@ -633,6 +719,7 @@ def run_supervised(
                     paired=getattr(target, "paired_scores", None),
                 )
 
+            misses = 0 if outcome == "improved" else misses + 1
             paused_total = controller.paused_seconds_total if controller is not None else 0.0
             state = LoopState(
                 iteration=iteration,
@@ -710,6 +797,59 @@ def run_supervised(
         stopped_because=stopped_because,
         run_id=run_id,
     )
+
+
+def _found(judge: Judge | None, family: str, *, typed: bool = True) -> str:
+    """What the Eval Builder found, for the agents of a table run, "" on any other run and where
+    no evals judge the tries. Written anew for each try: a typed line can change the evals.
+    ``typed``: with what the owner said in their own words."""
+    if judge is None or family != "tabular":
+        return ""
+    return _in_words(partial(eval_builder.told, judge.evals, judge.look, typed=typed))
+
+
+def _bars(judge: Judge | None) -> str:
+    """What throws a try out, "" on a run whose tries are held to no bar."""
+    if judge is None or not judge.evals.bars:
+        return ""
+    return _in_words(partial(eval_builder.bars_told, judge.evals, judge.look))
+
+
+def _in_words(made: Callable[[], str]) -> str:
+    try:
+        return made()
+    except Exception as exc:  # what an agent is told must never cost the try
+        log.warning("agent loop: the agents are not told how tries are judged (%s)", exc)
+        return ""
+
+
+def _looked_again(
+    look_again: Callable[[str, Evals, Look], str], question: str, judge: Judge
+) -> str:
+    """What the Eval Builder measured for a question of the Supervisor, "" where that is
+    nothing. A look that fails costs no try."""
+    try:
+        measured = look_again(question, judge.evals, judge.look)
+    except Exception as exc:
+        log.warning("agent loop: the Eval Builder did not look again (%s)", exc)
+        return ""
+    lines = measured.splitlines()
+    # Only the line of a weak group ends with its figures.
+    weak, many = sum(line.endswith(")") for line in lines), len(lines)
+    groups = f"{many} group{'' if many == 1 else 's'} measured"
+    log.info("agent loop: the Eval Builder looked again: %s, %s weak", groups, weak or "none")
+    return measured
+
+
+def _keep_research(memory: Memory, run_id: str, findings: Findings) -> None:
+    """Leave the run's searches and ideas in memory. Nothing in a run reads them there."""
+    keep = getattr(memory, "keep_research", None)
+    if keep is None:
+        return
+    try:
+        keep(run_id, findings.kept())
+    except Exception as exc:  # a record for later must never cost the run
+        log.warning("agent loop: the ideas are not kept in memory (%s)", exc)
 
 
 def _runs_read(earlier: Sequence[EarlierRun], asked: Sequence[str]) -> str:
@@ -1153,8 +1293,18 @@ def _make_interpreter(
         return None if bars is None else bars.read(text)
 
     def interpret(batch: list[str], live_session: bool) -> None:
-        if bars is not None:
-            bars.early = False
+        if bars is None:
+            return take_in(batch, live_session)
+        bars.early, was = False, _bars(bars.judge)
+        try:
+            take_in(batch, live_session)
+        finally:
+            # The brief of the session at work holds the old line on what throws a try out.
+            if live_session and (now := _bars(bars.judge)) != was:
+                now = now or "Nothing throws a try out any more."
+                controller.add_session_note(f"{_BARS_NOW}{now}", whole=True)
+
+    def take_in(batch: list[str], live_session: bool) -> None:
         while batch and not controller.over:
             if not (_answered(by_code, batch, 0, controller, controller.reply) or controller.over):
                 hand_on(batch, live_session)
@@ -1263,6 +1413,7 @@ def _decide_within_the_wall(
     findings: Findings | None,
     max_rounds: int,
     iteration: int,
+    keep: Callable[[Findings], None] | None = None,
 ) -> tuple[SupervisorDecision, int, Findings | None]:
     """Decide, and when the serving budget has emptied the line, go back and forth with
     the Researcher inside this one iteration. Each round hands it the networks the wall
@@ -1271,8 +1422,8 @@ def _decide_within_the_wall(
     interactive run waits, clocks suspended, for the user to move the wall or stop, and
     a run with no one to ask keeps the over-budget stop. ``extra`` and ``guidance`` take
     what the rounds and the wait added, in place. Returns the decision, the rounds since
-    the wall last moved, and the findings the run now holds. No iteration, no patience
-    and no proposer failure is spent here."""
+    the wall last moved, and the findings the run now holds, which ``keep`` was handed. No
+    iteration, no patience and no proposer failure is spent here."""
     rounds = 0
     while True:
         try:
@@ -1310,6 +1461,8 @@ def _decide_within_the_wall(
             )
             if fresh:
                 findings = findings.merge(found) if findings is not None else found
+                if keep is not None:
+                    keep(findings)
                 # The Supervisor cuts the literature block short, so it gets this round
                 # alone; the ladder reads the whole set uncut.
                 extra["research"] = found.render()
@@ -1557,6 +1710,19 @@ def _winning_code(best: Experiment | None) -> str | None:
     return dossier.code_that_ran(best) if best is not None else None
 
 
+def _to_start_from(best: Experiment | None, family: str) -> tuple[str | None, float | None]:
+    """The best's code for the next session to start from. On a table the models that lost to it
+    on the way are left out, for a session builds the first one it reads, and what its own model
+    scored on the validation rows goes with it, the only number a session can hold its own
+    against."""
+    if best is not None and family == "tabular":
+        try:
+            return dossier.to_build_on(best)
+        except Exception:  # code that cannot be read goes on whole
+            log.debug("agent loop: the best's code is handed on whole", exc_info=True)
+    return _winning_code(best), None
+
+
 def _run_experiment(
     coder: CodingAgent,
     dataset: TabularDataset,
@@ -1566,14 +1732,18 @@ def _run_experiment(
     starting_code: str | None,
     starting_score: float | None,
     *,
+    starting_val: float | None = None,
     seen_digests: frozenset[str] = frozenset(),
     findings: Findings | None = None,
     vision: dict[str, Any] | None = None,
     best: Experiment | None = None,
+    thrown_out: str = "",
 ) -> tuple[Experiment, str | None, bool]:
     """Run one briefed session; returns the experiment, the sha256 of its submitted
     predictions (for later sessions' identical-submission gate) and whether the model
-    stopped answering before it was done."""
+    stopped answering before it was done. ``thrown_out``: what throws a try out, for the
+    Coder. It stands behind the brief and not in it, because a stored brief is read back as
+    the try's move."""
     from iterate.core import codegen
     from iterate.core.coder import lever_executed
 
@@ -1602,11 +1772,15 @@ def _run_experiment(
             "lever_gate": gate,
             "lever_name": lever,
         }
+    if starting_val is not None:
+        extra["starting_val"] = starting_val
+    if decision.earlier_tries:
+        extra["earlier_tries"] = decision.earlier_tries
     if hasattr(coder, "more_scores"):
         extra["more_later"] = True
     coding = coder.run(
         dataset=dataset,
-        brief=decision.brief,
+        brief=f"{decision.brief}\n{thrown_out}" if thrown_out else decision.brief,
         experiment_id=f"iter-{iteration:02d}",
         starting_code=starting_code,
         starting_score=starting_score,
@@ -1653,7 +1827,13 @@ def _run_experiment(
         # The commissioned lever never ran successfully — the score is the carried
         # pipeline's, not the lever's, and the supervisor must not credit it.
         changes["lever_unmeasured"] = True
-    citations = credited(findings, decision.brief, networks=vision is not None)
+    if findings is not None and vision is None and not target_name.startswith("prompt"):
+        ideas = [s.technique for s in findings.suggestions]
+        if took := ideas_taken(ideas, decision.title, decision.brief):
+            changes["ideas"] = took
+        citations = cited(findings, took)
+    else:
+        citations = credited(findings, its_move(decision.brief), networks=vision is not None)
     candidate = Candidate(
         description=decision.title,
         changes=changes,
