@@ -56,6 +56,10 @@ class Settings(BaseSettings):
     # Not GOOGLE_API_KEY, which Gemini's library reads first.
     gcp_pricing_api_key: str | None = None
 
+    # ─── Optional paper search ─────────────────────────────────────
+    # A search needs none. A free one has searches of its own each day.
+    openalex_api_key: str | None = None
+
     # ─── Optional logging adapters ─────────────────────────────────
     notion_api_key: str | None = None
     notion_database_id: str | None = None

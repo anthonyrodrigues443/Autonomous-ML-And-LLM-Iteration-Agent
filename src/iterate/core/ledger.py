@@ -1,7 +1,7 @@
 """The tried/untried ledger: what this run has already spent itself on.
 
-Two deterministic dimensions: lever classes, detected by marker strings in
-submitted code, and components, the classes a session instantiated, AST-extracted.
+Two deterministic dimensions, both read from the code that ran: lever classes, detected
+by marker strings, and components, the classes a session instantiated, AST-extracted.
 An input to guards, deliberately not rendered into the supervisor's planning
 prompt.
 """
@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from iterate.core import codegen
+from iterate.core import codegen, dossier
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -49,7 +49,8 @@ def build(
     lever_order: Iterable[str],
     normalize: Callable[[str], str] | None = None,
 ) -> Ledger:
-    """Read the run's submitted code into a ledger.
+    """Read the code the run's tries rest on into a ledger. What only stood in a cell that
+    failed or was stopped was not tried.
 
     `normalize` is the caller's marker-safety pass (the supervisor neutralises
     "histgradientboosting" so it cannot satisfy a "gradientboosting" marker). Kept
@@ -61,7 +62,7 @@ def build(
     counted = 0
 
     for exp in history:
-        code = exp.candidate.changes.get("code")
+        code = dossier.code_that_ran(exp)
         if not isinstance(code, str):
             continue
         counted += 1

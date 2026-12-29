@@ -21,10 +21,17 @@ import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from iterate.core import codegen, ledger
+from iterate.core import codegen, dossier, ledger
 from iterate.core import vision_levers as vl
 from iterate.core.evals import REACHED, STAMP
-from iterate.core.scoring import direction, equals, metric_guidance, threshold_free
+from iterate.core.scoring import (
+    REGRESSION_METRICS,
+    direction,
+    equals,
+    metric_guidance,
+    split_name,
+    threshold_free,
+)
 from iterate.prompts import PROMPTS
 from iterate.schemas.llm import Message, ToolSpec
 from iterate.schemas.serving import money
@@ -50,6 +57,7 @@ log = logging.getLogger(__name__)
 
 _PROMPTS = PROMPTS["supervisor"]
 _HISTORY_LIMIT = 12  # most recent experiments shown
+_FAILURE_CHARS = 200  # the cause stands at the end of the line that says a session was lost
 # On an experiment the loop weighed on the records both it and the best so far got
 # answers for: [its score, the best's], over those records.
 COMPARED_ON_COMMON = "compared_on_common_records"
@@ -218,7 +226,8 @@ class Supervisor:
         the lever ladder reads: it can add an entry, with its words as the reason, and
         every guard then runs on that entry like any other. A standing rule is not
         passed, because "never build from scratch" is a ban and reading it as a fact
-        would open the lever it forbids.
+        would open the lever it forbids. The orders the harness gives itself on a table
+        and on a prompt keep to the rules too.
 
         ``this_run`` is the experiments of THIS run alone, as the loop holds them; a lever
         is opened and closed on numbers this run actually produced.
@@ -343,6 +352,7 @@ class Supervisor:
         lost_nudged = False
         lint_nudged = False
         vision_nudged = False
+        own_orders = canonical_moves(self._metric, labels=self._outputs, data_summary=data_summary)
         for attempt in range(self._max_retries + 1):
             last_attempt = attempt == self._max_retries
             try:
@@ -411,18 +421,23 @@ class Supervisor:
                     )
                     dead_lever_nudged = True
                 elif dead_reason:
+                    weights = {k: v for k, v in own_orders.items() if k in _THRESHOLD_LEVERS}
+                    left = _fallback_move(history, moves=weights, rules=standing_rules)
+                    kind = "" if threshold_free(self._metric) else "weigh_" if left else "other_"
                     violation = (
                         f"dead lever for this metric — {dead_reason}",
-                        _PROMPTS["dead_lever_nudge"].format(reason=dead_reason),
+                        _PROMPTS[f"{kind}dead_lever_nudge"].format(reason=dead_reason),
                         dead_lever_nudged,
                     )
                     dead_lever_nudged = True
-                elif _is_baseline_rebrief(decision.title, decision.brief):
+                elif any(_holdout_score(exp) is not None for exp in history) and (
+                    _is_baseline_rebrief(decision.title, decision.brief, prompt=prompt_run)
+                ):
                     violation = (
                         f"baseline re-brief ({decision.title!r})",
                         _PROMPTS[
-                            "prompt_baseline_rebrief_nudge"
-                            if self._family == "prompt"
+                            f"{self._family}_baseline_rebrief_nudge"
+                            if prompt_run
                             else "baseline_rebrief_nudge"
                         ],
                         rebrief_nudged,
@@ -469,10 +484,12 @@ class Supervisor:
                     if seen_or_last := (violation[2] or last_attempt):
                         if vision:
                             fallback = vl.fallback_move(ready)
-                        elif self._family == "prompt" or (prompt_run and dead_reason):
-                            fallback = _prompt_fallback_move(history)
+                        elif prompt_run:
+                            fallback = _prompt_fallback_move(history, self._family, standing_rules)
                         else:
-                            fallback = _fallback_move(history, self._metric)
+                            fallback = _fallback_move(
+                                history, moves=own_orders, rules=standing_rules
+                            )
                     else:
                         fallback = None
                     reason, nudge, _ = violation
@@ -524,7 +541,12 @@ class Supervisor:
                             "supervisor: %s persisted with no lever ready; researching", reason
                         )
                         wants_research = True
-                    # else: no untried class remains — accept the model's brief.
+                    else:
+                        log.info(
+                            "supervisor: %s persisted; nothing is left to order in its place, so "
+                            "that plan runs all the same",
+                            reason,
+                        )
                 return SupervisorDecision(
                     stop=False,
                     title=decision.title,
@@ -804,21 +826,39 @@ def _experiment_index(history: list[Experiment], baseline: ExperimentResult | No
     return "\n".join(lines)
 
 
+def _stopped(cell: Mapping[str, Any]) -> str:
+    """How a cell was stopped before its end, in the words the Summarizer reads, or ""."""
+    if cell.get("ended"):
+        return "STOPPED: Python itself ended before this cell was done"
+    if cell.get("timed_out"):
+        return "STOPPED: this cell ran past the time limit for one cell"
+    return ""
+
+
+def _qa_cell(n: int, cell: Mapping[str, Any]) -> str:
+    """One cell as a typed question reads it: its code, the error it broke with or what it
+    printed, and how it was stopped."""
+    code = str(cell.get("code") or "")[:_QA_CELL_CODE_CHARS]
+    parts = [f"--- cell {n} ({cell.get('source', 'agent')}) ---\n{code}"]
+    stdout = str(cell.get("stdout") or "").strip()
+    if error := cell.get("error"):
+        parts.append(f"ERROR: {str(error)[:_QA_CELL_OUTPUT_CHARS]}")
+    elif stdout:
+        parts.append(f"output: {stdout[-_QA_CELL_OUTPUT_CHARS:]}")
+    if stopped := _stopped(cell):
+        parts.append(stopped)
+    return "\n".join(parts)
+
+
 def render_live_cells(cells: Sequence[object]) -> str:
     """The in-flight session's cells as capped Q&A text (duck-typed: the coder's
     ``Cell`` objects, shared live by reference through the controller). Newest
     cells survive truncation — a mid-run question is about the recent work."""
-    parts: list[str] = []
-    for i, cell in enumerate(cells, start=1):
-        code = str(getattr(cell, "code", ""))[:_QA_CELL_CODE_CHARS]
-        parts.append(f"--- cell {i} ({getattr(cell, 'source', 'agent')}) ---\n{code}")
-        error = getattr(cell, "error", None)
-        stdout = str(getattr(cell, "stdout", "") or "").strip()
-        if error:
-            parts.append(f"ERROR: {str(error)[:_QA_CELL_OUTPUT_CHARS]}")
-        elif stdout:
-            parts.append(f"output: {stdout[-_QA_CELL_OUTPUT_CHARS:]}")
-    rendered = "\n".join(parts)
+    read = ("source", "code", "stdout", "error", "timed_out", "ended")
+    rendered = "\n".join(
+        _qa_cell(i, {k: getattr(cell, k) for k in read if hasattr(cell, k)})
+        for i, cell in enumerate(cells, start=1)
+    )
     if len(rendered) > _QA_RENDER_CHARS:
         rendered = "...(older cells truncated)\n" + rendered[-_QA_RENDER_CHARS:]
     return rendered
@@ -836,36 +876,30 @@ def _render_experiment(history: list[Experiment], iteration: object) -> str:
     exp = next((e for e in reversed(history) if e.iteration == n), None)
     if exp is None:
         return f"error: no experiment with iteration {n}; pick one from the index"
+    # As in the history: a try that was rejected or thrown out helped nothing.
+    lost = _rejected(exp) or _thrown_out(exp)
     parts = [
-        f"iteration {n}: {exp.candidate.description}",
+        f"iteration {n}: {exp.candidate.description}{lost}",
         f"brief: {exp.hypothesis or '(none)'}",
     ]
     if exp.digest is not None:
         d = exp.digest
         parts.append(
             "digest: helped="
-            + ("; ".join(d.what_helped) or "-")
+            + (("" if lost else "; ".join(d.what_helped)) or "-")
             + " | hurt="
             + ("; ".join(d.what_hurt) or "-")
             + " | takeaway="
-            + (d.takeaway or "-")
+            + (("" if lost else d.takeaway) or "-")
         )
-    cells = exp.candidate.changes.get("cells")
-    if isinstance(cells, list):
-        for i, cell in enumerate(cells, start=1):
-            if not isinstance(cell, dict):
-                continue
-            code = str(cell.get("code") or "")[:_QA_CELL_CODE_CHARS]
-            parts.append(f"--- cell {i} ({cell.get('source')}) ---\n{code}")
-            error = cell.get("error")
-            stdout = str(cell.get("stdout") or "").strip()
-            if error:
-                parts.append(f"ERROR: {str(error)[:_QA_CELL_OUTPUT_CHARS]}")
-            elif stdout:
-                parts.append(f"output: {stdout[-_QA_CELL_OUTPUT_CHARS:]}")
+    kept = exp.candidate.changes.get("cells")
+    cells = [c for c in kept if isinstance(c, dict)] if isinstance(kept, list) else []
+    parts += [_qa_cell(i, cell) for i, cell in enumerate(cells, start=1)]
     rendered = "\n".join(parts)
     if len(rendered) > _QA_RENDER_CHARS:
-        rendered = rendered[:_QA_RENDER_CHARS] + "\n...(truncated)"
+        # Most records are cut, and a search that was killed often stands behind the cut.
+        stops = [f"cell {i} {said}" for i, c in enumerate(cells, start=1) if (said := _stopped(c))]
+        rendered = "\n".join([rendered[:_QA_RENDER_CHARS], "...(truncated)", *stops])
     return rendered
 
 
@@ -1082,9 +1116,9 @@ def _so_far(metric: str, baseline_score: float, carried: Experiment | None) -> s
             f"so far: baseline {equals(metric, baseline_score)} is the bar to beat; "
             "no carried best yet."
         )
-    code = carried.candidate.changes.get("code")
+    code = dossier.code_that_ran(carried)
     parts: list[str] = []
-    if isinstance(code, str):
+    if code is not None:
         config = _carried_config(code)
         used = [c for c in _submit_components(code) if not config or c not in config][:3]
         if used:
@@ -1095,9 +1129,11 @@ def _so_far(metric: str, baseline_score: float, carried: Experiment | None) -> s
             # searched, a threshold already banked): 4 of 5 residual duplicates.
             parts.append("final model: " + config)
         threshold = _carried_threshold(code)
-        if threshold:
+        if threshold == _TUNED:
+            parts.append("a tuned decision threshold is already applied")
+        elif threshold:
             parts.append(f"decision threshold {threshold} already applied")
-        grid = _searched_grid(code)
+        grid = _finished_grid(carried)
         if grid:
             parts.append(f"already grid-searched: {grid}")
     note = f" ({'; '.join(parts)})" if parts else ""
@@ -1108,7 +1144,7 @@ def _so_far(metric: str, baseline_score: float, carried: Experiment | None) -> s
 
 
 _FINAL_ESTIMATOR = re.compile(r"([A-Z]\w*(?:Classifier|Regressor))\s*\(([^()]*)\)")
-_GRID_LITERAL = re.compile(r"param_grid\s*=\s*\{([^}]*)\}", re.DOTALL)
+_GRID_LITERAL = re.compile(r"param_grid\w*\s*=\s*\{([^}]*)\}", re.DOTALL)
 
 
 _PREDICT_VAR = re.compile(r"(\w+)\s*\.\s*predict(?:_proba)?\s*\(")
@@ -1144,6 +1180,37 @@ def _carried_config(code: str) -> str | None:
     return f"{name}({args})"
 
 
+_SEARCH_NAME = re.compile(r"(\w+)\s*=\s*\w*SearchCV\(")
+_READS_A_SEARCH = re.compile(r"(\w+)\.(?:fit\(|best_|predict|cv_results_)")
+# Not where a line only writes it down: "param_grid = {...}".
+_USES_A_GRID = re.compile(r"param_grid\w*\b(?!\s*=)|[(,]\s*param_grid\w*\s*=")
+
+
+def _finished_grid(exp: Experiment) -> str | None:
+    """The grid a try searched to the end, read from its whole code where it keeps no cell. A
+    search that failed or was stopped found nothing, so it can be ordered again."""
+    cells, code = (exp.candidate.changes.get(key) for key in ("cells", "code"))
+    if not isinstance(cells, list) or not cells:
+        return _searched_grid(str(code or ""))
+    ran: list[str] = []
+    on_a_grid: dict[str, bool] = {}  # by the name a search is kept under
+    searched = False
+    for stored in map(dossier.as_it_ran, cells):
+        cell = str(stored.get("code") or "")
+        done = not (stored.get("error") or stored.get("timed_out"))
+        uses = _USES_A_GRID.search(cell) is not None
+        if done:
+            ran.append(cell)
+            _, search, behind = cell.partition("SearchCV(")
+            fitted = uses and (not search or ".fit(" in behind)
+            read = any(on_a_grid.get(name) for name in _READS_A_SEARCH.findall(cell))
+            searched = searched or fitted or read
+        for name in _SEARCH_NAME.findall(cell):
+            # A cell that was cut may have left the name with the search before it.
+            on_a_grid[name] = uses and (done or name not in on_a_grid)
+    return _searched_grid("\n".join([*ran, str(code or "")])) if searched else None
+
+
 def _searched_grid(code: str) -> str | None:
     """The hyperparameter names of a grid already searched in the carried code, so
     the supervisor does not brief the same search again (observed: the exact
@@ -1169,6 +1236,7 @@ def _word_cut(text: str, limit: int) -> str:
     return cut
 
 
+_DEAD_ENDS = "Known dead ends"
 _DEAD_ENDS_LIMIT = 3
 _DEAD_END_ITEM_CHARS = 90
 # Generic ML-report words that carry no identity — kept out of the grouping key so
@@ -1220,6 +1288,25 @@ _FALSE_API_CLAIM = (
     "does not support",
     "doesn't support",
 )
+
+
+# An error by its name (never a score's, MeanSquaredError), or a wrong or missing argument, with
+# no more between the two words than Python or a quoted name puts there.
+_CODE_ERROR = re.compile(
+    r"\b(?!\w*(?:Squared|Absolute|Percentage))[A-Z]\w*Errors?\b"
+    r"|(?i:\b(?:missing|unexpected|unsupported|invalid|incorrect|wrong)\s+"
+    r"(?:(?:\d+|an?|the|required|positional|keyword(?:-only)?|['\"`][^'\"`]*['\"`])\s+)*"
+    r"(?:argument|parameter)s?\b|\barguments? error\b)"
+)
+_GIVES_A_SCORE = re.compile(r"\d\d\.\d|\.\d\d|\d\s*->\s*\d")
+_SAYS_NONE = re.compile(r"none\b(?! of)", re.IGNORECASE)
+
+
+def crashed_never_measured(note: str) -> bool:
+    """Whether a digest's note tells of a crash in the code and not of a result: it names a
+    Python error, or a wrong or missing argument, and gives no score. The bare word "failed"
+    is not enough, since it can also mean that the idea did not help."""
+    return bool(_CODE_ERROR.search(note)) and not _GIVES_A_SCORE.search(note)
 
 
 def _holdout_score(exp: Experiment) -> float | None:
@@ -1286,6 +1373,9 @@ def _dead_ends(history: list[Experiment], best: Experiment | None = None) -> str
     seen = 0
     executed_ok = _executed_ok_corpus(history)
     settled = _best_holdout(history, best)
+    # A switch that won is the best with another try's prompt: what helped that try is no loss.
+    switch = best.candidate.changes.get("switch") if best is not None else None
+    wrote_the_best = switch.get("prompt_from") if isinstance(switch, dict) else None
     for exp in history:
         # A leak is the reason before any bar: nothing about that score is real.
         leaked = exp.candidate.changes.get("critic_rejected")
@@ -1309,7 +1399,7 @@ def _dead_ends(history: list[Experiment], best: Experiment | None = None) -> str
             best_score, sense = settled
             if score > best_score if sense == "minimize" else score < best_score:
                 reason = f"its holdout was {score:.4f}, not the best"
-        if reason:
+        if reason and exp.iteration != wrote_the_best:
             # cut the CLAIM, never the settled reason — a capped cut applied to
             # the whole entry shipped "settled: its;" mid-sentence in a brief
             entries.extend(
@@ -1342,13 +1432,16 @@ def _dead_ends(history: list[Experiment], best: Experiment | None = None) -> str
                 texts[key] = []
             counts[key] = counts.get(key, 0) + 1
             last_seen[key] = seen
+            if _SAYS_NONE.match(text) or (not cut and crashed_never_measured(hurt)):
+                continue  # it counts for its idea, but it is no loss to show
             if text.lower() not in (t.lower() for t in texts[key]):
                 texts[key].append(text)
+    texts = {key: said for key, said in texts.items() if said}
     if not texts:
         return ""
     ranked = sorted(texts, key=lambda k: (-counts[k], -last_seen[k]))
     picks = [texts[k][-1] for k in ranked[:_DEAD_ENDS_LIMIT]]  # latest phrasing per idea
-    return "Known dead ends this run (do NOT retry): " + "; ".join(picks) + "."
+    return f"{_DEAD_ENDS} this run (do NOT retry): " + "; ".join(picks) + "."
 
 
 _IDENT = re.compile(r"[A-Za-z_]\w*")
@@ -1398,16 +1491,22 @@ def _submit_components(code: str) -> list[str]:
     return components if components else codegen.components_used(code)
 
 
+_LIBRARY_FUNCTION = re.compile(r"\b(?:np|pd)\.\w+")
+
+
 def _held_by_best(code: str) -> str:
     """What the best's final submission uses, lower-cased: its estimator with its
-    arguments, and the classes on the lines its predictions file is written from,
-    when that slice parses. Never the whole-code fallback, which would credit a
-    probe the submission does not use."""
-    used = codegen.components_used(submit_path_code(code, from_write=True))
+    arguments, and on the lines its predictions file is written from the numpy and
+    pandas functions, and the classes when that slice parses. Never the whole-code
+    fallback, which would credit a probe the submission does not use."""
+    path = submit_path_code(code, from_write=True)
+    used = [*codegen.components_used(path), *_LIBRARY_FUNCTION.findall(path)]
     return _neutralize_hgb(" ".join([_carried_config(code) or "", *used]).lower())
 
 
 _PROBA_ASSIGN = re.compile(r"^\s*(\w+)\s*=.*predict_proba")
+# A threshold the code found while it ran, so no line of it holds the number.
+_TUNED = "tuned"
 
 
 def _carried_threshold(code: str) -> str | None:
@@ -1419,10 +1518,16 @@ def _carried_threshold(code: str) -> str | None:
     predict_proba first (the split idiom `probs_h = model.predict_proba(..)` then
     `(probs_h > 0.4)` hid the banked threshold from the same-line-only check and
     disarmed the re-tune guard in a live run). A literal is the answer; a variable
-    is followed to its last literal assignment; anything else resolves to None."""
+    is followed to its last literal assignment, or is ``_TUNED`` when anything else
+    sets it after that, since the literal is then only where a search began; anything
+    else resolves to None. The lines the answers are written from come first. Answers from
+    ``predict()`` apply a threshold only where they name it: one that was found and
+    printed is still to be applied."""
+    handed_in = submit_path_code(code, from_write=True).lower()
+    predicts = ".predict(" in handed_in
     lines = code.splitlines()
     proba_vars = {m.group(1).lower() for line in lines if (m := _PROBA_ASSIGN.match(line))}
-    for line in reversed(lines):
+    for line in (*reversed(handed_in.splitlines()), *reversed(lines)):
         low = line.lower()
         if ">" not in low:
             continue
@@ -1431,17 +1536,30 @@ def _carried_threshold(code: str) -> str | None:
         ):
             continue
         literal = _THRESHOLD_LITERAL.search(low)
-        if literal:
-            return literal.group(1)
         variable = _THRESHOLD_VARIABLE.search(low)
-        if variable:
-            assign = re.compile(rf"^\s*{re.escape(variable.group(1))}\s*=\s*(0?\.\d+)\s*(?:#.*)?$")
+        name = variable.group(1) if variable and not literal else ""
+        if predicts and low not in handed_in and not (
+            name and re.search(rf"\b{name}\b", handed_in)
+        ):
+            continue
+        if literal:
+            return _set_by_hand(literal.group(1))
+        if name:
+            assign = re.compile(rf"^\s*{name}\s*=\s*(0?\.\d+)\s*(?:#.*)?$")
+            set_anew = re.compile(rf"(?:^|[:;])\s*(?:\w+\s*,\s*)*{name}\s*(?:,\s*\w+\s*)*=")
+            searched = False
             for earlier in reversed(lines):
                 match = assign.match(earlier.lower())
                 if match:
-                    return match.group(1)
+                    return _TUNED if searched else _set_by_hand(match.group(1))
+                searched = searched or set_anew.search(earlier.lower()) is not None
         return None  # the LAST proba comparison decides; do not scan further back
     return None
+
+
+def _set_by_hand(cutoff: str) -> str | None:
+    """The threshold as it is written, or None for 0.5, which is where predict() cuts."""
+    return None if float(cutoff) == 0.5 else cutoff
 
 
 def _coerce_bool(value: Any) -> bool:
@@ -1524,7 +1642,10 @@ def _build_messages(
         elif prompt_family:
             blocks = (_technique_table(recent, metric),)
         else:
-            blocks = (_technique_table(recent, metric), _lever_ledger(history))
+            blocks = (
+                _technique_table(recent, metric),
+                _lever_ledger(history, metric),
+            )
         extras = "".join(block + "\n\n" for block in blocks if block)
         history_section = _PROMPTS["history_header"] + "\n" + "\n".join(lines) + "\n\n" + extras
     else:
@@ -1546,44 +1667,123 @@ def _build_messages(
     return [Message(role="system", content=system), Message(role="user", content=user)]
 
 
-_FLOAT = re.compile(r"\d+\.\d+")
 
 
-def _validation_trail(exp: Experiment) -> str:
-    """The within-session validation scores an experiment printed, in order — the
+def _validation_trail(exp: Experiment, family: str) -> str:
+    """The within-session validation scores the Critic reads too, in order — the
     knowledge that otherwise dies with the session (every IMPROVE attempt that lost,
-    and how far a FAILED session actually got before it died). Scans stdout lines
-    that look like a validation/score print and takes the last float on each (the
-    metric value usually trails labels like 'Validation F1 score:')."""
-    cells = exp.candidate.changes.get("cells")
-    if not isinstance(cells, list):
+    and how far a FAILED session actually got before it died)."""
+    scores = dossier.build(exp).val_trail
+    # One value adds nothing beyond the final score, but where a prompt session's checked
+    # score stands alone.
+    if len(scores) < 2 and not family.startswith("prompt"):
         return ""
-    seen: list[str] = []
-    for cell in cells:
-        stdout = cell.get("stdout") if isinstance(cell, dict) else None
-        for line in (stdout or "").splitlines():
-            low = line.lower()
-            if line.startswith(("FIT ", "MODEL ", "SUBMITTED ")):
-                continue  # the harness's own payloads; the fit line already reads them
-            if "val" not in low and "score" not in low:
-                continue
-            floats = _FLOAT.findall(line)
-            if floats and (not seen or seen[-1] != floats[-1]):
-                seen.append(floats[-1])
-    if len(seen) < 2:  # one value adds nothing beyond the final score
-        return ""
-    return f" (val tries: {' -> '.join(seen[-6:])})"
+    trail = " -> ".join(f"{score:.4f}" for score in scores)
+    return f" (val tries: {trail})" if trail else ""
 
 
 # A move that RE-TUNES the threshold (a tuning word within reach of "threshold"),
 # as opposed to one that merely KEEPS it as context ("grid-search depth, keeping
 # the 0.28 threshold") — proximity-bounded to avoid the over-blocking failure mode.
+# "tuned" says what the best has, and "instead of tuning" is no order either.
 _THRESHOLD_TUNING_MOVE = re.compile(
-    r"(?:tun\w*|optimi\w*|refin\w*|sweep\w*|adjust\w*)\W{1,20}threshold"
-    r"|threshold\W{1,20}(?:tun\w*|optimi\w*|refin\w*|sweep\w*|adjust\w*)"
+    r"(?<!instead of )(?<!rather than )(?<!not )(?<!without )(?<![\w-])(?:re-?|fine-)?"
+    r"(?:tun|optimi|refin|sweep|adjust)\w*\b(?<!ed)\W{1,20}"
+    r"(?:(?:the|a|its|decision|classification|probability)\W{1,5}){0,3}threshold"
+    r"|threshold\W{1,20}(?:tun|optimi|refin|sweep|adjust)\w*\b(?<!ed)"
 )
-_COLUMN_ASSIGN = re.compile(r"\[['\"](\w+)['\"]\]\s*=")
+# The same order on its own lever, where nothing says to tune: "use a tuned threshold", "a cutoff
+# that maximizes f1". Another number for it is a new step.
+_THE_BEST_CUTOFF = re.compile(
+    r"\b(?:adjusted|best|optimal|optimi[sz]ed|refined|swept|tuned)"
+    r"(?: (?:classification|decision|f1|probability))* (?:threshold|cut-?off)|\btunedthreshold"
+    r"|(?:threshold|cut-?off)(?:[^.;:,]|\.(?=\d)){0,60}"
+    r"\b(?:best|highest|maximi[sz]\w*|optimal|tuned)\b"
+)
+# One threshold for each group of rows, or one on probabilities that are calibrated first.
+_ANOTHER_CUTOFF = re.compile(
+    r"calibrat|\b(?:own|separate) (?:\w+ ){0,2}(?:threshold|cut-?off)"
+    r"|(?:threshold|cut-?off)s? (?:per|for (?:each|every)) (?!fold|value|step)"
+)
+# Weighting the classes: neither "imbalanced" nor the score balanced_accuracy asks for it, nor a
+# class such as BalancedRandomForestClassifier, nor "1:4 instead of balanced".
+_SETS_WEIGHTS = re.compile(
+    r"class_weight|(?<!im)(?<!instead of )(?<!rather than )balanced(?![a-z]|[ _-]accuracy)"
+)
+_COLUMN_ASSIGN = re.compile(r"\[['\"](\w+)['\"]\]\s*=(?!=)")
 _SNAKE_PARAM = re.compile(r"\b[a-z][a-z0-9]*_[a-z0-9_]+\b")  # learning_rate, l2_regularization
+# One setting: HistGradientBoosting has max_iter where the other boosters have n_estimators.
+_ROUNDS = {"max_iter", "n_estimators"}
+# What a move says stays as it is, up to the change it orders.
+_STAYS = re.compile(
+    r"""
+    \bbest\s\w+\suses\b                                           # "the best model uses a; ..."
+      (?: (?!\s(?:but|then|so|add|use)\s) [^;:.\n] | \.(?=\w) )* (?=;)
+    | \b(?:keep|retain|preserv|maintain)\w*\b
+      (?! \s(?!(?:existing|everything|remaining)\b)[\w-]+ing\s )  # "keep tuning a" is an order
+      (?: \((?:[^()]|\([^()]*\))*\) | [^();,:.\n] | \.(?=\d) )*?  # "(one-hot, lr 0.05)" whole
+      (?= [;,:\n] | \.(?!\d) | $
+        | \sand\s(?!(?:the\s)?\d)                                 # "and 0.35 threshold" stays
+        | \s(?:but|then|so|while|with|plus|by|except)\s
+        | \s(?:add|use|adding|applying|swapping|training|tuning|using)\s
+        | \s[+\u2014\u2013-]\s (?!                                # "the a + b pipeline" stays
+            (?: (?!\b(?:an?|the|in|on|of|to|for|as)\b) [^();,.] )* \b(?:pipeline|model|setup)\b )
+      )
+    """,
+    re.VERBOSE,
+)
+# The clause that says what is so already. A second plan opens with the reason it was sent back
+# for: "class_weight is already set, so ...".
+_IN_CLAUSE = (
+    r"(?:(?!\s(?:so|but|then|and|as|since|because|that|which|where|while)\s)"
+    r"(?:\([^()]*\)|[^.;:,\n()]|\.(?=\d)))*"
+)
+_ALREADY = re.compile(rf"{_IN_CLAUSE}(?<!\bthe )(?<!\ban )(?<!\bits )\balready\b{_IN_CLAUSE}")
+# Two names a move joins into one new feature: "a * b", "a-to-b", "a per b", "the ratio of a to
+# b", "an a to b ratio", "an a and b interaction", "divide a by b". Where the words can also
+# say something else ("add a to the best pipeline"), the second one is no article.
+_NAME = r"(?!(?:the|an?|another|its|your|our|one)\b)(\w+)"
+_JOINED = tuple(
+    re.compile(pattern)
+    for pattern in (
+        r"(\w+)\s*(?:[*/\u00d7]|-(?:to|per|x)-|\b(?:x|per|times|(?:divided|multiplied) by)\b)"
+        rf"\s*(?={_NAME})",
+        r"\bratio of (\w+) (?:to|over) (?:(?:the|an?|its) )?(\w+)",
+        r"\b(?:ratio|product|interaction|difference) (?:of|between) (\w+) (?:and|with) "
+        r"(?:(?:the|an?|its) )?(\w+)",
+        rf"(\w+) (?:to|over) {_NAME} ratio\b",
+        rf"(\w+) (?:and|with|by) {_NAME} (?:ratio|product|interaction|difference)\b",
+        rf"\b(?:divid|multipl|combin)\w* (\w+) (?:by|and|with) {_NAME}",
+    )
+)
+
+
+def _without_facts(move: str) -> str:
+    """The move without what it says is so already."""
+    return _ALREADY.sub(" ", move) if "already" in move else move
+
+
+def _ordered(move: str) -> str:
+    """The move without what it says it keeps, or is so already."""
+    return _STAYS.sub(" ", _without_facts(move))
+
+
+def _rebriefed_column(column: str, move: str, code: str) -> str | None:
+    """Which column of the best a move that names this one asks for again, or None. A feature
+    the move makes from this column and another is a new one, unless the best makes a column
+    from the two already."""
+    text = re.sub(r"['\"`]", "", move.replace(column.lower(), "THIS"))
+    text = re.sub(r"_(per|x|times|to)_", r" \1 ", text)
+    text = re.sub(r"_(ratio|interaction)\b", r" \1", text)
+    pairs = [m.groups() for pattern in _JOINED for m in pattern.finditer(text)]
+    others = {a if b == "THIS" else b for a, b in pairs if "THIS" in (a, b)}
+    if not others:
+        return column
+    for made in _NEW_COLUMN.finditer(code):
+        sides = set(_COLUMN.findall(made.group(3).lower()))
+        if column.lower() in sides and sides & others:
+            return made.group(2)
+    return None
 
 
 def _recommissions_banked_work(brief: str, carried: Experiment | None) -> str | None:
@@ -1591,68 +1791,88 @@ def _recommissions_banked_work(brief: str, carried: Experiment | None) -> str | 
     None when the move is genuinely new. Three deterministic checks, each from a
     live duplicate: class_weight briefed when the final model already sets it; the
     already-searched grid re-briefed with no new dimension; an engineered feature
-    the carried pipeline already builds briefed as an addition."""
-    if carried is None:
+    the carried pipeline already builds briefed as an addition. Each judges a brief on its
+    own lever or on none. What the brief keeps is not judged, nor a column it makes a new
+    feature from."""
+    code = dossier.code_that_ran(carried) if carried is not None else None
+    if carried is None or code is None:
         return None
-    code = carried.candidate.changes.get("code")
-    if not isinstance(code, str):
-        return None
-    move = _move_text(brief)
+    said = _move_text(brief)
+    move = _ordered(said)
+    lever = lever_class_for_brief(brief)
+    weighs = lever in (None, "imbalance-or-threshold")
     config = (_carried_config(code) or "").lower()
-    if ("class_weight" in move or "balanced" in move) and "class_weight" in config:
-        return "class_weight is already set in the carried best's final model"
     threshold = _carried_threshold(code)
+    cuts = _THRESHOLD_TUNING_MOVE.search(move) or (
+        lever in _THRESHOLD_LEVERS
+        and not _WEIGHTS_MOVE.search(move)
+        and _THE_BEST_CUTOFF.search(move)
+    )
+    has_weights = weighs and "class_weight" in config
+    if has_weights and _SETS_WEIGHTS.search(move) and (threshold or not cuts):
+        return "class_weight is already set in the carried best's final model"
     if (
-        threshold
-        and _THRESHOLD_TUNING_MOVE.search(move)
+        weighs
+        and threshold
+        and cuts
+        and not _ANOTHER_CUTOFF.search(move)
         and not any(m in move for m in ("class_weight", "scale_pos_weight", "smote", "resampl"))
     ):
         # A tuned threshold is already applied in the banked best — re-tuning it
         # deterministically re-produces the incumbent (two live iterations burned
         # on exactly this before the check existed).
+        number = "" if threshold == _TUNED else f" ({threshold})"
         return (
-            f"a tuned decision threshold ({threshold}) is already applied in the "
+            f"a tuned decision threshold{number} is already applied in the "
             "carried best; re-tuning it re-produces the incumbent — name a different "
             "technique"
         )
-    grid = _searched_grid(code)
-    if grid:
-        # No lever-class-name requirement: live briefs labeled these moves with the
-        # ladder rung ("refine-best:") instead of a class, sailing past a
+    grid = _finished_grid(carried)
+    if grid and lever in (None, "hyperparameter-search"):
+        # A brief with no lever class is judged too: live briefs labeled these moves with
+        # the ladder rung ("refine-best:") instead of a class, sailing past a
         # class-gated check while literally naming the already-searched params.
         searched = set(grid.lower().split("/"))
-        named = set(_SNAKE_PARAM.findall(move))
-        re_searches_same_params = bool(named) and named <= searched
-        vague_re_search = not named and ("hyperparamet" in move or "grid" in move)
-        if re_searches_same_params or vague_re_search:
+        if searched & _ROUNDS:
+            searched |= _ROUNDS
+
+        def searches_again(text: str) -> bool:
+            named = set(_SNAKE_PARAM.findall(text))
+            return named <= searched if named else "hyperparamet" in text or "grid" in text
+
+        # The order alone can look vague where the brief is not: "keep max_bins=32 and raise
+        # the rounds" names no parameter of its own.
+        if searches_again(said) and searches_again(move):
             return (
                 f"a {grid} grid was already searched on the carried best; name a NEW "
                 "search dimension or pull a different lever"
             )
-    for column in _COLUMN_ASSIGN.findall(code):
+    built = _COLUMN_ASSIGN.findall(code) if lever in (None, "interactions-or-ratios") else ()
+    for column in built:
         if len(column) >= 6 and column.lower() in move:
-            return f"the engineered feature '{column}' already exists in the carried best"
+            again = _rebriefed_column(column, move, code)
+            if again is not None:
+                return f"the engineered feature '{again}' already exists in the carried best"
     return None
 
 
 def _move_text(brief: str) -> str:
-    """The move part of a raw brief, lowercased — mirroring _grounded_brief: text
-    after "next:", or the brief with any leading so-far claim stripped (the claim
-    is discarded before the coder ever sees it, so guards must not judge it)."""
+    """The move part of a brief, lowercased, as _grounded_brief takes it: text after
+    "next:", or the brief with any leading so-far claim stripped (the claim is discarded
+    before the coder ever sees it, so guards must not judge it). The dead ends behind it, in
+    the harness's words or the model's own, are no part of it."""
     match = _NEXT_SLOT.search(brief)
-    if match:
-        return brief[match.end() :].lower()
-    return _SO_FAR_CLAIM.sub("", brief, count=1).strip().lower()
+    move = brief[match.end() :] if match else _SO_FAR_CLAIM.sub("", brief, count=1).strip()
+    return move.lower().partition(_DEAD_ENDS.lower())[0]
 
 
 def _technique_mentions(text: str) -> str:
     """The move part of a brief where a marker mention means the TECHNIQUE itself:
-    class tags and the dead-ends tail are removed. Without this the guard
-    over-fired on every brief — 'imbalance-or-threshold' (the class name the prompt
-    REQUIRES) and the so-far's 'decision threshold ... already applied' both
-    contain the 'threshold' marker."""
-    move = _neutralize_hgb(_move_text(text))
-    move = move.split("known dead ends", 1)[0]
+    class tags are removed, what the move says is so already, and words that only end like
+    "ratio" (configuration). Without this the guard over-fired on every brief:
+    'imbalance-or-threshold' (the class name the prompt REQUIRES) and the so-far's
+    'decision threshold ... already applied' both contain the 'threshold' marker."""
+    move = _without_facts(_neutralize_hgb(_move_text(text)).replace("ration", " "))
     for lever in _LEVER_MARKERS:
         move = move.replace(lever, " ")
     return move
@@ -1666,23 +1886,35 @@ def _recommissions_a_measured_lost_technique(
     both the move and a prior experiment's HYPOTHESIS (its brief) — hypothesis, not
     code, because every session's code contains the carried pipeline's markers.
     Only strictly-losing priors count: re-refining the winning technique stays
-    legitimate, so a marker the best's own submission holds is skipped. A try that broke
-    a bar lost whatever it scored, also while nothing has beaten the baseline: what it
-    handed in is settled by that, and what its brief asked for only where that ran."""
+    legitimate, so a marker the best's own submission holds is skipped, and so is one
+    the best's code has where a brief, the move or the prior's, only keeps it. What a
+    try handed in is settled by its score, and what its brief asked for only where that
+    ran. A try that broke a bar lost whatever it scored, also while nothing has beaten
+    the baseline. A brief on one lever is not judged by a word of another, but for a
+    model that a try on that same lever lost with."""
     best = _holdout_score(carried) if carried is not None else None
     if best is None and not any(STAMP in exp.candidate.changes for exp in history):
         return None
     move = _technique_mentions(brief)
-    best_code = carried.candidate.changes.get("code") if carried is not None else None
-    held = _held_by_best(best_code) if isinstance(best_code, str) else ""
-    for markers in _LEVER_MARKERS.values():
+    best_code = dossier.code_that_ran(carried) if carried is not None else None
+    held = _held_by_best(best_code) if best_code is not None else ""
+    in_best = _neutralize_hgb(best_code.lower()) if best_code is not None else ""
+    ordered = lever_class_for_brief(brief)
+    for lever, markers in _LEVER_MARKERS.items():
         for marker in markers:
-            if marker not in move or marker in held:
+            # An estimator a brief keeps has to be the one the best hands in: held has it.
+            read = _ordered if marker in in_best and lever != "model-swap" else str
+            if marker not in read(move) or marker in held:
                 continue
             for exp in reversed(history):
                 if exp is carried or exp.result is None or exp.result.metrics is None:
                     continue
                 if not exp.result.succeeded:
+                    continue
+                if ordered not in (None, lever) and (
+                    lever not in _MODEL_LEVERS
+                    or lever_class_for_brief(exp.hypothesis or "") != ordered
+                ):
                     continue
                 # Match against the prior brief AND the prior session's SUBMITTED
                 # final estimator: a lever pulled as unbriefed in-session drift
@@ -1695,9 +1927,9 @@ def _recommissions_a_measured_lost_technique(
                     if isinstance(code, str)
                     else ""
                 )
-                if marker in _technique_mentions(exp.hypothesis or "") or marker in submitted:
-                    broke = exp.candidate.changes.get(STAMP)
-                    if broke and (marker in submitted or not _never_ran(exp)):
+                asked = "" if _never_ran(exp) else read(_technique_mentions(exp.hypothesis or ""))
+                if marker in asked or marker in submitted:
+                    if broke := exp.candidate.changes.get(STAMP):
                         return (
                             f"'{marker}' was already measured this run and thrown out: it {broke}; "
                             "pick a different technique"
@@ -1713,7 +1945,10 @@ def _recommissions_a_measured_lost_technique(
     return None
 
 
-_MOVE_FLOAT = re.compile(r"0?\.\d{2,4}")
+_MOVE_FLOAT = re.compile(r"(?:\d{1,3}(?:,\d{3})+|\d+)?\.\d{2,}")
+# "keep the best features and 0.35 threshold": that number is a cutoff, not a score.
+_CUTOFF_BEFORE = re.compile(r"(?:threshold|cutoff)(?: of| at| to)?[ =(]*$")
+_CUTOFF_AFTER = re.compile(r"\s(?:decision |probability )?(?:threshold|cutoff)")
 _SCORE_CLAIM_CONTEXT = (
     "best",
     "previous",
@@ -1725,24 +1960,45 @@ _SCORE_CLAIM_CONTEXT = (
 )
 
 
+def _quotes(number: str, percent: bool, score: float, least: float = 0.0) -> bool:
+    """Whether a number in a brief is this score, rounded to the decimals written or within
+    ``least``: "83.24%" is 83.24 or 0.8324. The pattern reads no minus sign, and an r2 can be
+    below 0."""
+    said, digits = float(number.replace(",", "")), len(number.split(".")[1])
+    read = [(said, digits)] + [(said / 100, digits + 2)] * percent
+    return any(abs(n - abs(score)) <= max(least, 0.5 * 10**-d) + 1e-9 for n, d in read)
+
+
+# What says that a number was measured inside a session, a prompt run's SAMPLE among it.
+_ON_VALIDATION = re.compile(r"\b(?:val(?:idation)?|sample)(?![a-z])")
+
+
 def _move_lint(brief: str, *, baseline_score: float, carried: Experiment | None) -> str | None:
     """The reason a move is ill-formed, or None. Two deterministic checks from a
     live brief that steered a wasted iteration: (a) two lever classes fused into
     one move; (b) a score claimed as best/previous that is neither the banked best
-    nor the baseline (a hallucinated or validation-split number)."""
+    nor the baseline, rounded to as many decimals as were written (a hallucinated or
+    validation-split number). A number the move calls a validation score passes where it
+    is one of the best's own."""
     move = _move_text(brief)
-    classes = [lever for lever in _LEVER_MARKERS if lever in move]
+    classes = _levers_ordered(move)
     if len(classes) >= 2:
         return f"the move names two lever classes ({' and '.join(classes[:2])}); brief exactly ONE"
     known = {round(baseline_score, 4)}
     if carried is not None and carried.result is not None and carried.result.metrics is not None:
         known.add(round(carried.result.metrics.primary_value, 4))
+    trail = dossier.build(carried).val_trail if carried is not None else []
     for match in _MOVE_FLOAT.finditer(move):
         context = move[max(0, match.start() - 30) : match.start()]
         if not any(word in context for word in _SCORE_CLAIM_CONTEXT):
             continue
-        value = round(float(match.group()), 4)
-        if all(abs(value - k) > 0.0005 for k in known):
+        if _CUTOFF_BEFORE.search(context) or _CUTOFF_AFTER.match(move, match.end()):
+            continue
+        said = match.group(), move.startswith("%", match.end())
+        measured = _ON_VALIDATION.search(context + move[match.end() : match.end() + 16])
+        if measured and any(_quotes(*said, score) for score in trail):
+            continue
+        if not any(_quotes(*said, score, 0.0005) for score in known):
             return (
                 f"the move claims a best/previous score ({match.group()}) that is neither "
                 "the banked best nor the baseline"
@@ -1755,12 +2011,22 @@ def _move_lint(brief: str, *, baseline_score: float, carried: Experiment | None)
 _CANONICAL_MOVES: dict[str, str] = {
     "categorical-encoding": "frequency-encode the highest-cardinality categorical column instead of one-hot",
     "imbalance-or-threshold": "train with class_weight='balanced' on the current best pipeline",
-    "feature-selection": "drop the lowest-importance features via SelectFromModel and re-measure",
+    "feature-selection": (
+        "drop the features whose permutation_importance on at most 1,000 rows of the validation "
+        "split is not above zero, and re-measure"
+    ),
     "interactions-or-ratios": "add one ratio feature between the two strongest numeric columns",
     "hyperparameter-search": "grid-search learning_rate and max_depth on the current best model",
     "model-swap": "swap the estimator for XGBClassifier with defaults, same preprocessing",
     "ensembling": "soft-vote the current best model with a LogisticRegression on the same features",
     "numeric-transform": "quantile-transform the most skewed numeric column",
+}
+# The two of them that only labels can take, in words for a number.
+_NUMBER_MOVES: dict[str, str] = {
+    "model-swap": "swap the estimator for XGBRegressor with defaults, same preprocessing",
+    "ensembling": (
+        "average the current best model with a Ridge in a VotingRegressor on the same features"
+    ),
 }
 
 
@@ -1769,39 +2035,112 @@ _CANONICAL_MOVES: dict[str, str] = {
 _THRESHOLD_LEVERS = frozenset({"imbalance-or-threshold"})
 
 
+def _dead_levers(metric: str) -> frozenset[str]:
+    """The lever classes that cannot help this score: class weights and a cutoff on a number
+    and on a score read from probabilities."""
+    if metric in REGRESSION_METRICS or threshold_free(metric):
+        return _THRESHOLD_LEVERS
+    return frozenset()
+
+
+def _weights_cost(metric: str) -> bool:
+    """Whether class weights work against this score. Accuracy counts every row alike, as micro
+    and weighted averages about do. Precision counts the false alarms that weights add on a rare
+    label. A threshold gains next to nothing there, or precision for nearly all of the finds."""
+    name = split_name(metric)[0]
+    alike = name == "accuracy" or name.endswith(("_micro", "_weighted"))
+    return alike or name.startswith("precision")
+
+
+_BALANCE = re.compile(r"^Class balance: (.+)\.$", re.MULTILINE)
+_SHARE = re.compile(r": (\d+)%(?=, |$)")
+
+
+def _even_labels(data_summary: str, labels: int | None) -> bool:
+    """Whether the labels are about equally common, each within a tenth of an even share, so
+    that weights change next to nothing. The data summary names the six most common of them;
+    ``labels`` is how many there are."""
+    line = _BALANCE.search(data_summary)
+    shares = [float(share) for share in _SHARE.findall(line.group(1))] if line else []
+    if not shares:
+        return False
+    if (unseen := (labels or 0) - len(shares)) > 0:
+        shares.append((100 - sum(shares)) / unseen)
+    even = 100 / max(labels or 0, len(shares))
+    return all(0.9 * even <= share <= 1.1 * even for share in shares)
+
+
+# The two halves of that lever, in the words of a move.
+_CUTOFF_MOVE = re.compile(r"threshold|cut-?off")
+_WEIGHTS_MOVE = re.compile(r"weigh|(?<!im)balanced|smote|(?:over|under|re)-?sampl")
+# Weights end a clause too: "class_weight='balanced' at the usual threshold" asks for them.
+_CLAUSE_ENDS = re.compile(
+    rf"[;:,\n]|\.(?!\d)|\s(?:so|and|then|but|with)\s|{_WEIGHTS_MOVE.pattern}"
+)
+_ASKS_FOR = re.compile(
+    r"(?<!validation )(?<!training )"
+    r"\b(?:tun|optimi|refin|sweep|adjust|search|set|pick|choos|lower|rais|appl|us[ei])\w*\b(?<!ed)"
+)
+_RULES_OUT = re.compile(r"\b(?:no|not|never|cannot|without|instead of|rather than)\b|n't\b")
+
+
+def _orders_a_cutoff(move: str) -> bool:
+    """Whether a move orders a decision threshold: it asks for one, or names one and weighs
+    nothing. One it rules out ("instead of tuning a threshold") is no order."""
+    weighs = _WEIGHTS_MOVE.search(move) is not None
+    for cutoff in _CUTOFF_MOVE.finditer(move):
+        clause = _CLAUSE_ENDS.split(move[: cutoff.start()])[-1]
+        if not _RULES_OUT.search(clause) and (not weighs or _ASKS_FOR.search(clause)):
+            return True
+    return False
+
+
 def dead_lever_reason(brief: str, metric: str, *, multiclass: bool = False) -> str | None:
     """Why this brief commissions a lever that CANNOT move this metric, or None.
 
     A guard, not only a prompt note: the note alone did not stop the model.
     """
-    move = _move_text(brief)
-    if multiclass:
-        # An argmax over classes has no single threshold, so the lever cannot move
-        # the number by construction, whatever the metric.
-        for lever in _THRESHOLD_LEVERS:
-            if lever in move:
-                return (
-                    f"{lever} cannot move a MULTICLASS target: the prediction is an "
-                    "argmax over classes, so there is no single decision threshold "
-                    "to tune. Measured at exactly +0.0000 across the whole range"
-                )
-    if not threshold_free(metric):
+    lever = lever_class_for_brief(brief)
+    if lever not in _THRESHOLD_LEVERS:
         return None
-    for lever in _THRESHOLD_LEVERS:
-        if lever in move:
-            return (
-                f"{lever} cannot move {metric}: it is scored from ranked "
-                "probabilities, so changing a decision threshold is measurably a "
-                "no-op and class weighting is close to one"
-            )
+    if metric in REGRESSION_METRICS:
+        return (
+            f"{lever} cannot move {metric}: the answer is a number, so there are no labels "
+            "to weigh and no decision threshold to tune"
+        )
+    if threshold_free(metric):
+        return (
+            f"{lever} cannot move {metric}: it is scored from ranked "
+            "probabilities, so changing a decision threshold is measurably a "
+            "no-op and class weighting is close to one"
+        )
+    if multiclass and _orders_a_cutoff(_ordered(_move_text(brief).replace(lever, ""))):
+        return (
+            "with three labels or more the answer is the likeliest label, so there is no "
+            "single decision threshold to tune"
+        )
     return None
 
 
-def canonical_moves(metric: str) -> dict[str, str]:
-    """The fallback lever menu for this metric, with provable no-ops removed."""
-    if not threshold_free(metric):
-        return _CANONICAL_MOVES
-    return {k: v for k, v in _CANONICAL_MOVES.items() if k not in _THRESHOLD_LEVERS}
+_COLUMNS = re.compile(r"^Features \(\d+\): (\d+) numeric, (\d+) categorical\.", re.MULTILINE)
+
+
+def canonical_moves(
+    metric: str, *, labels: int | None = None, data_summary: str = ""
+) -> dict[str, str]:
+    """The fallback lever menu for this score and this data. The levers that cannot help are
+    left out, and so are the ones the data holds no column for. A number gets its own words
+    where a move is one for labels."""
+    moves = _CANONICAL_MOVES | (_NUMBER_MOVES if metric in REGRESSION_METRICS else {})
+    dead = set(_dead_levers(metric))
+    if _weights_cost(metric) or _even_labels(data_summary, labels):
+        dead |= _THRESHOLD_LEVERS
+    if columns := _COLUMNS.search(data_summary):
+        numeric, categorical = map(int, columns.groups())
+        dead |= {"categorical-encoding"} if not categorical else set()
+        dead |= {"numeric-transform"} if not numeric else set()
+        dead |= {"interactions-or-ratios"} if numeric < 2 else set()
+    return {k: v for k, v in moves.items() if k not in dead}
 
 
 def run_ledger(history: list[Experiment]) -> ledger.Ledger:
@@ -1811,7 +2150,7 @@ def run_ledger(history: list[Experiment]) -> ledger.Ledger:
         history,
         lever_markers=_LEVER_MARKERS,
         lever_order=_CANONICAL_MOVES,
-        normalize=_neutralize_hgb,
+        normalize=_as_matched,
     )
 
 
@@ -1832,13 +2171,89 @@ _PROMPT_MOVES: dict[str, str] = {
     ),
     "role-framing": ("give the model a role that matches the judgement it is being asked to make"),
 }
+# The menu where the answer is a number: the rungs of the scoring ladder by their names, in
+# its order. Which way the errors lean has to be read first, so that rung is not here.
+_SCORING_MOVES: dict[str, str] = {
+    "describe-the-scale": (
+        "say in the system message what the lowest, the middle and the highest score mean in "
+        "words, so the model does not invent a scale of its own"
+    ),
+    "anchor-with-examples": (
+        "add 3 to 6 worked examples drawn from EXAMPLES, the training rows never measured, chosen "
+        "to span the range rather than cluster in the middle"
+    ),
+    "fix-the-compression": (
+        "ask the model to use the whole range and commit to extremes when they are warranted"
+    ),
+}
 
 
-def _prompt_fallback_move(history: list[Experiment]) -> tuple[str, str] | None:
-    """A prompt move never briefed this run, or None when they are all spent."""
+# How a typed rule names the library or the step of an order the harness gives itself, by the
+# order's lever.
+_IN_A_RULE: dict[str, re.Pattern[str]] = {
+    lever: re.compile(words)
+    for lever, words in {
+        "categorical-encoding": r"(?<!hot[ -])(?<!target[ -])encod|frequenc|categor",
+        "imbalance-or-threshold": r"weigh|balanc",
+        "feature-selection": (
+            r"drop|remov|select|prun|permut|\bkeep\b.*\b(?:all|every)\b.*(?:feature|column)"
+        ),
+        "interactions-or-ratios": (
+            r"\bratio|interact|engineer|divid|multipl"
+            r"|(?:new|add|creat|more|extra)\w*\W.*(?:feature|column)"
+        ),
+        "hyperparameter-search": (
+            r"grid|search|sweep|tun(?:e|ing)\b(?!.*threshold)|hyper-?param|learning.rate"
+            r"|depth|deeper"
+        ),
+        "model-swap": (
+            r"xgb|swap|(?<!cat)boost"
+            r"|(?:new|other|different|chang|switch)\w*\W.*(?:model|estimator|librar)"
+        ),
+        "ensembling": r"ensembl|\bvot(?:e|ing)|averag|blend|stack|combin|logistic|ridge|linear",
+        "numeric-transform": r"transform|quantil|\bscal(?:e|ing)",
+        "define-the-hard-case": r"hard.case",
+        "few-shot": r"few.?shot|example",
+        "output-discipline": r"output|format",
+        "decision-rule": r"\brules?\b",
+        "role-framing": r"\brole|persona|expert",
+        "describe-the-scale": r"\bscale",
+        "anchor-with-examples": r"anchor|example",
+        "fix-the-compression": r"\brange|extreme",
+    }.items()
+}
+# "keep the encoding" forbids a new one, "keep trying encodings" does not.
+_BANS = re.compile(
+    r"\b(?:never|no|not|cannot|cant|dont|without|avoid|skip|stop|exclude|ban|forbidden|leave"
+    r"|keep(?!\s+\w+ing\b))\b|n['\u2019]t\b"
+)
+# "use only linear models", "stick to lightgbm": the swap the harness orders is to XGBoost.
+_HOLDS = re.compile(r"\b(?:only|always|stick|stay|keep|nothing but)\b")
+_ANOTHER_MODEL = re.compile(
+    r"linear|logistic|forest|light ?gbm|lgbm|catboost|sklearn|scikit|ridge|lasso|hist ?gradient|hgb"
+    r"|decision ?tree|\bsv[mcr]\b|\bknn\b|neural|\bmlp"
+)
+
+
+def _banned(lever: str, rules: Sequence[str]) -> bool:
+    """Whether a rule the person typed forbids the step the harness would order for this lever:
+    it names the step, and says never, no, not or without, or to keep it as it is. A rule that
+    holds the run to another model forbids the swap."""
+    names, lines = _IN_A_RULE[lever], [rule.lower() for rule in rules]
+    holds = lever == "model-swap" and any(
+        _HOLDS.search(line) and _ANOTHER_MODEL.search(line) for line in lines
+    )
+    return holds or any(_BANS.search(line) and names.search(line) for line in lines)
+
+
+def _prompt_fallback_move(
+    history: list[Experiment], family: str = "prompt", rules: Sequence[str] = ()
+) -> tuple[str, str] | None:
+    """A prompt move never briefed this run and that no typed rule forbids, or None when they
+    are all spent."""
     briefed = " ".join(f"{e.candidate.description} {e.hypothesis}".casefold() for e in history)
-    for lever, move in _PROMPT_MOVES.items():
-        if lever not in briefed:
+    for lever, move in (_SCORING_MOVES if family == "prompt_scoring" else _PROMPT_MOVES).items():
+        if lever not in briefed and not _banned(lever, rules):
             return f"untried move: {lever}", f"next: {lever}: {move}."
     return None
 
@@ -1907,16 +2322,26 @@ def _prompt_dead_lever_reason(
 _UNTRIED = "untried lever: "
 
 
-def _fallback_move(history: list[Experiment], metric: str = "") -> tuple[str, str] | None:
+def _fallback_move(
+    history: list[Experiment],
+    metric: str = "",
+    *,
+    moves: Mapping[str, str] | None = None,
+    rules: Sequence[str] = (),
+) -> tuple[str, str] | None:
     """A harness-composed (title, move) from the first lever class never tried this
     run, or None when every class is tried. The last resort after a guard fires
     twice: guaranteed novel by construction — and, since v0.4, guaranteed to be a
-    lever that can actually move THIS metric."""
-    moves = canonical_moves(metric)
-    ledger_now = run_ledger(history)
-    for lever in moves:
-        if lever not in ledger_now.tried_levers:
-            return f"{_UNTRIED}{lever}", f"next: {lever}: {moves[lever]}."
+    lever that can actually move THIS metric. ``moves`` is the menu for the run's data
+    where it is known. Each order is given once a run, also where its try left no marker
+    in the code, and none that a typed rule forbids."""
+    menu = canonical_moves(metric) if moves is None else moves
+    tried = run_ledger(history).tried_levers
+    given = {exp.candidate.description for exp in history}
+    for lever, move in menu.items():
+        title = f"{_UNTRIED}{lever}"
+        if lever not in tried and title not in given and not _banned(lever, rules):
+            return title, f"next: {lever}: {move}."
     return None
 
 
@@ -1936,12 +2361,25 @@ def _rebriefs_a_just_duplicated_class(brief: str, history: list[Experiment]) -> 
     return prev_class is not None and prev_class == new_class
 
 
-def _is_baseline_rebrief(title: str, brief: str) -> bool:
+_RUNG_CHARS = 40  # more before the first colon is a sentence, not the name of a rung
+
+
+def _is_baseline_rebrief(title: str, brief: str, *, prompt: bool = False) -> bool:
     """True when a brief reads as a plain baseline rebuild: baseline-flavored wording
-    with NO lever class named. A lever brief that merely references the baseline
-    score names its class, so it does not trip this."""
-    text = f"{title} {brief}".lower()
-    return "baseline" in text and not lever_markers_for_brief(brief)
+    with NO lever class named. A brief that merely references the baseline names its
+    class, or under a title of its own a step ("repair: the baseline failed on ..."), so it
+    does not trip this. On a prompt run the classes are the rungs of its ladder, with hyphens or
+    without, and only the first one, read-the-mistakes or read-the-errors, starts over."""
+    if "baseline" not in f"{title} {brief}".lower():
+        return False
+    if not prompt and lever_class_for_brief(brief) is not None:
+        return False
+    rung, colon, _ = _move_text(brief).partition(":")
+    named = bool(colon) and len(rung) <= _RUNG_CHARS
+    if not prompt and "baseline" in title.lower():
+        return True
+    first = prompt and rung.lstrip().startswith(("read-", "read "))
+    return not named or "baseline" in rung or first
 
 
 def _was_floor_banked(exp: Experiment) -> bool:
@@ -1990,6 +2428,24 @@ def _switch_line(switch: dict[str, Any], metric: str) -> str:
     return line + f" -> stayed ({switch.get('why') or 'it did not beat the best'})"
 
 
+def _not_its_own(exp: Experiment) -> str:
+    """The mark on a score that says nothing of the lever its try was briefed on, or ""."""
+    if _was_floor_banked(exp):
+        # The score came from the harness's fallback submit, not the lever —
+        # the supervisor must not credit the lever for it.
+        return " [floor: harness fallback submission, the lever itself did not score]"
+    if exp.candidate.changes.get("duplicate_submission"):
+        # Byte-identical to an earlier submission: a re-run, not a result.
+        # Without this marker the scoreboard re-credits the lever and the
+        # supervisor keeps orbiting it (observed: 4 wasted iterations/run).
+        return " [duplicate submission of an earlier experiment — no new information]"
+    if exp.candidate.changes.get("lever_unmeasured"):
+        # The commissioned lever never executed successfully — the score
+        # belongs to the carried pipeline, not the briefed idea.
+        return " [commissioned lever never executed — the score is the carried pipeline's]"
+    return ""
+
+
 def _format_history(
     history: list[Experiment], metric: str, family: str = "tabular", *, earlier: bool = False
 ) -> list[str]:
@@ -2017,48 +2473,36 @@ def _format_history(
                 # omitting it would leave the scoreboard actively lying. Same
                 # reasoning as the floor and duplicate markers below.
                 outcome += leaked
-            elif flagged := exp.candidate.changes.get("critic_flagged"):
-                outcome += f" [{flagged}]"
-            elif over := _too_dear(exp):
-                # The loop never banked it, and the supervisor must not build on it as the best.
-                outcome += over
-            elif _was_floor_banked(exp):
-                # The score came from the harness's fallback submit, not the lever —
-                # the supervisor must not credit the lever for it.
-                outcome += " [floor: harness fallback submission, the lever itself did not score]"
-            elif exp.candidate.changes.get("duplicate_submission"):
-                # Byte-identical to an earlier submission: a re-run, not a result.
-                # Without this marker the scoreboard re-credits the lever and the
-                # supervisor keeps orbiting it (observed: 4 wasted iterations/run).
-                outcome += " [duplicate submission of an earlier experiment — no new information]"
-            elif exp.candidate.changes.get("lever_unmeasured"):
-                # The commissioned lever never executed successfully — the score
-                # belongs to the carried pipeline, not the briefed idea.
-                outcome += (
-                    " [commissioned lever never executed — the score is the carried pipeline's]"
-                )
+            else:
+                if flagged := exp.candidate.changes.get("critic_flagged"):
+                    outcome += f" [{flagged}]"
+                # The loop never banked one over the budget, and the supervisor must not build
+                # on it as the best.
+                outcome += _too_dear(exp) + _not_its_own(exp)
             outcome += _thrown_out(exp, earlier=earlier)
             if reached := exp.candidate.changes.get(REACHED):
                 outcome += f" [it {reached}]"
         elif result is not None and result.error:
-            outcome = f"FAILED ({result.error.splitlines()[0][:60]})"
+            outcome = f"FAILED ({result.error.splitlines()[0][:_FAILURE_CHARS]})"
         else:
             outcome = "not run"
-        lines.append(f"- {desc}{used} -> {outcome}{_validation_trail(exp)}")
+        lines.append(f"- {desc}{used} -> {outcome}{_validation_trail(exp, family)}")
         cells = exp.candidate.changes.get("cells")
         if family == "vision" and isinstance(cells, list) and (fit := vl.evidence(cells, metric)):
             lines.append(f"    fit: {fit}")
         # The Summarizer's digest is the cross-notebook knowledge: what the data
-        # showed and what helped or hurt, so the supervisor can compound winners.
+        # showed and what helped or hurt, so the supervisor can compound winners. A try
+        # that was rejected or thrown out left none.
         if exp.digest is not None:
+            lost = _rejected(exp) or (not earlier and _thrown_out(exp))
             for label, items in (
                 ("data", exp.digest.data_insights),
-                ("helped", exp.digest.what_helped),
+                ("helped", [] if lost else exp.digest.what_helped),
                 ("hurt", exp.digest.what_hurt),
             ):
                 if items:
                     lines.append(f"    {label}: " + "; ".join(items[:4]))
-            if exp.digest.takeaway:
+            if exp.digest.takeaway and not lost:
                 lines.append(f"    next-idea: {exp.digest.takeaway}")
     return lines
 
@@ -2073,14 +2517,26 @@ _LEVER_MARKERS: dict[str, tuple[str, ...]] = {
     "numeric-transform": ("powertransformer", "quantiletransformer", "log1p", "np.log"),
     "imbalance-or-threshold": ("class_weight", "scale_pos_weight", "smote", "threshold"),
     "interactions-or-ratios": ("polynomialfeatures", "interaction", "ratio", "_per_"),
-    "feature-selection": ("selectkbest", "selectfrommodel", "rfe(", "feature_importances"),
+    "feature-selection": (
+        "selectkbest",
+        "selectfrommodel",
+        "rfe(",
+        "feature_importances",
+        "permutation_importance",
+    ),
     "ensembling": (
         "votingclassifier",
         "stackingclassifier",
         "votingregressor",
         "stackingregressor",
     ),
-    "hyperparameter-search": ("gridsearchcv", "randomizedsearchcv", "halvinggridsearchcv"),
+    "hyperparameter-search": (
+        "gridsearchcv",
+        "randomizedsearchcv",
+        "halvinggridsearchcv",
+        "parametergrid",
+        "parametersampler",
+    ),
     # Estimator identity: without this class every guard was blind to model swaps —
     # a run orbited GB/RF swaps re-stamping settled scores three times. The default
     # HGB family is deliberately absent (it is the baseline, not a swap); matching
@@ -2099,6 +2555,55 @@ _LEVER_MARKERS: dict[str, tuple[str, ...]] = {
     ),
 }
 
+# The levers whose markers are models, which a brief on any other lever can be about too: a vote
+# with a LogisticRegression, a search of a RandomForest's settings.
+_MODEL_LEVERS = ("model-swap", "ensembling")
+
+
+# The same levers as an agent writes them by hand, where no name of a library gives them away.
+# Only for whether a briefed change ran, and generous there: a change that ran and is called
+# missing costs the agent its turn and tells the supervisor something untrue.
+_BY_HAND: dict[str, re.Pattern[str]] = {
+    lever: re.compile(pattern, re.MULTILINE)
+    for lever, pattern in {
+        "categorical-encoding": r"\.map\(|factorize\(|\.cat\.codes|countencoder|catboostencoder",
+        "numeric-transform": (
+            r"np\.(?:sqrt|cbrt|clip|arcsinh|digitize)\b|kbins|splinetransformer|pd\.q?cut\("
+        ),
+        "imbalance-or-threshold": (
+            r"sample_weight|resample\(|cut-?off|prob\w*(?:\[:, ?1\])? ?>=? ?[\w.]"
+        ),
+        # A name or a column on both sides of the sign, so no weight and no percentage.
+        "interactions-or-ratios": (
+            r"^(?!print).*(?:\b\w*[a-z_]\w*|[\])]) ?[*/] ?\(?[a-z_]|astype\(str\) ?\+|\] ?- ?\w+\["
+        ),
+        "feature-selection": (
+            r"\.drop\(|^del \w+\[|\bif \w+ (?:not in|!=) ?[^\n]*\]|importances|mutual_info"
+            r"|variancethreshold|selectpercentile|rfecv"
+            # "xa[selected_cols]", "xa_cat[keep]" and "x.loc[:, mask]", by the names of the choice
+            r"|\[(?::, ?)?(?:sel|top|\w*(?:chosen|filtered|important|keep|kept|pruned|reduced"
+            r"|select))\w*\]|\[:, ?mask\w*\]"
+        ),
+        "ensembling": (
+            r"bagging|blend|(?<!sklearn\.)ensembl|np\.(?:mean|average)\([^\n]*axis|\.mean\(axis"
+            r"|\d ?\* ?\w+[^\n]*\+ ?(?:0?\.\d|\(1 ?-)|\([^\n]*\+[^\n]*\) ?/ ?\d"
+            # "w * p + (1 - w) * q", "a.predict(x) + b.predict(x)", "p += m.predict(x) / 5", a stack
+            r"|\w ?\* ?\w+[^\n]*\+ ?\(1(?:\.0?)? ?- ?\w+\) ?\*"
+            r"|(?:\.predict\w*\([^\n]*\+|\+=)[^\n]*\.predict\w*\(|\boof\w*,[^\n]*\boof|^meta\w* ?="
+        ),
+        # A loop one of whose variables is a setting of what is fitted in it, but not the seed.
+        "hyperparameter-search": (
+            r"optuna|^for (?:(?! in )[^\n])*?\b(\w+)\b[^\n]* in [^\n]*:(?:[^\n]*\n){0,12}?[^\n]*"
+            r"(?:(?:^|[(,] ?)\w+(?<!random_state)(?<!columns)(?<!index)=|\*\*"
+            r"|\w\[['\"]\w+['\"]\] ?= ?(?=\w+$))\1\b"
+        ),
+        "model-swap": (
+            r"\bsv[rc]\(|mlp(?:classifier|regressor)|\b(?:ridge|lasso|elasticnet)\w*\(|gaussiannb"
+            r"|decisiontree|adaboost|sgd(?:classifier|regressor)|lineardiscriminant"
+        ),
+    }.items()
+}
+
 
 def _neutralize_hgb(text: str) -> str:
     """Rewrite the default estimator's name so model-swap markers cannot match
@@ -2106,29 +2611,84 @@ def _neutralize_hgb(text: str) -> str:
     return text.replace("histgradientboosting", "hgb")
 
 
+_NEW_COLUMN = re.compile(r"\[(['\"])([^'\"\]]+)\1\]\s*=(?!=)(.*)")
+_COLUMN = re.compile(r"\[['\"]([^'\"\]]+)['\"]\]")
+
+
+def _joins_columns(line: str) -> bool:
+    """Whether a line of code makes a new column by multiplying or dividing two others."""
+    made = _NEW_COLUMN.search(line)
+    value = made.group(3) if made is not None else ""
+    for sign in re.finditer(r"[*/]", value):
+        left = set(_COLUMN.findall(value, 0, sign.start()))
+        right = set(_COLUMN.findall(value, sign.end()))
+        if left and right and len(left | right) > 1:
+            return True
+    return False
+
+
+def _as_matched(code: str) -> str:
+    """A try's lowercased code as the lever markers read it: no comment line, no word that
+    only ends like "ratio" (iteration, configuration), and "interaction" beside a column
+    made by hand from two others, which holds no marker."""
+    lines = [ln for raw in code.splitlines() if (ln := raw.strip()) and not ln.startswith("#")]
+    text = _neutralize_hgb("\n".join(lines)).replace("ration", " ")
+    return text + (" interaction" if any(map(_joins_columns, lines)) else "")
+
+
+# What a move says of a lever, as its reason: "imbalance-or-threshold cannot move mae, so ...".
+# "model-swap is untried, so ..." orders it.
+_SAID_OF = (
+    r" (?:already|brought|can(?:no|')t|did|does|gave|had|leaves|lost|was"
+    r"|(?:is|has) (?:already|been|dead|done|lost|no|not(?! (?:been )?(?:pulled|touched|tried))|out"
+    r"|ruled|settled|spent))\b(?![^,;:.]*\b(?:left|never|next|ready|untried|worth|yet)\b)"
+)
+
+
+def _levers_ordered(move: str) -> list[str]:
+    """The lever classes a move names, the first one first, but none it only says something of."""
+    named = {lever: re.search(f"{lever}(?!{_SAID_OF})", move) for lever in _LEVER_MARKERS}
+    at = {lever: found.start() for lever, found in named.items() if found is not None}
+    return sorted(at, key=at.__getitem__)
+
+
 def lever_class_for_brief(brief: str) -> str | None:
-    """The lever-class name a brief mentions, or None when it names no known class."""
-    low = brief.lower()
-    for lever in _LEVER_MARKERS:
-        if lever in low:
-            return lever
-    return None
+    """The lever class that a brief's move names, the first of several, or None where it names
+    no known one. What the brief says of the best so far, its title too, is no move."""
+    return next(iter(_levers_ordered(_move_text(brief))), None)
 
 
-def lever_markers_for_brief(brief: str) -> tuple[str, ...]:
-    """The deterministic code markers for the lever class a brief names, so the
-    harness can verify the briefed change actually appears in the coder's executed
-    code (live runs briefed class_weight three times; the string never reached a
-    single cell). Empty when the brief names no known class — the gate stays off."""
+# What gives a setting its value: "max_depth=4", "'max_depth': [3, 4]".
+_A_VALUE = r"['\"]? ?[=:] ?[\[(]?\d[\w.]*"
+
+
+def lever_markers_for_brief(
+    brief: str, best_code: str | None = None
+) -> tuple[str | re.Pattern[str], ...]:
+    """The deterministic code markers for the lever class a brief names, its names and how
+    it looks written by hand, so the harness can verify the briefed change actually appears
+    in the coder's executed code (live runs briefed class_weight three times; the string
+    never reached a single cell). A setting that the brief of a search names counts too,
+    where a cell gives it a value it does not have in ``best_code``, which the session
+    starts from. Empty when the brief names no known class — the gate stays off."""
     lever = lever_class_for_brief(brief)
-    return _LEVER_MARKERS[lever] if lever else ()
+    if lever is None:
+        return ()
+    marks: tuple[str | re.Pattern[str], ...] = (*_LEVER_MARKERS[lever], _BY_HAND[lever])
+    named = {*_SNAKE_PARAM.findall(_ordered(_move_text(brief)))} - {"random_state", "n_jobs"}
+    if lever != "hyperparameter-search" or not named:
+        return marks
+    settings = rf"\b(?:{'|'.join(sorted(named))}){_A_VALUE}"
+    had = {re.escape(m.group()) for m in re.finditer(settings, (best_code or "").lower())}
+    kept = rf"(?!(?:{'|'.join(sorted(had))})(?![\w.]))" if had else ""
+    return (*marks, re.compile(kept + settings))
 
 
-def _lever_ledger(history: list[Experiment]) -> str:
+def _lever_ledger(history: list[Experiment], metric: str = "") -> str:
     """One explicit done/not-done line across the technique lever classes, scanned
     from every experiment's code (full history, not just the display window). The
     supervisor should pull from the NOT-yet-tried side instead of re-orbiting the
-    tried side."""
+    tried side, so that side never names a lever that cannot help this score."""
     if not history:
         return ""
     # Shares the run ledger's computation, but keeps its OWN ordering: this line is
@@ -2136,8 +2696,9 @@ def _lever_ledger(history: list[Experiment]) -> str:
     # fallback-priority order (`_CANONICAL_MOVES`). Same keys, different orders, on
     # purpose — so the shared piece is the tried SET, never the sequence.
     tried = run_ledger(history).tried_levers
+    closed = tried | _dead_levers(metric)
     tried_s = ", ".join(lv for lv in _LEVER_MARKERS if lv in tried) or "none"
-    untried_s = ", ".join(lv for lv in _LEVER_MARKERS if lv not in tried) or "none"
+    untried_s = ", ".join(lv for lv in _LEVER_MARKERS if lv not in closed) or "none"
     return f"Levers tried: {tried_s} | Levers NOT yet tried: {untried_s}"
 
 

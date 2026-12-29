@@ -10,12 +10,15 @@ from __future__ import annotations
 import ast
 import contextlib
 import csv
+import dis
 import io
+import itertools
 import json
 import math
 import re
 import sys
 from dataclasses import dataclass
+from types import CodeType
 from typing import TYPE_CHECKING, Any
 
 from iterate.core.scoring import (
@@ -29,7 +32,7 @@ from iterate.core.scoring import (
 from iterate.schemas.experiment import ExperimentResult, Metrics
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 
     import pandas as pd
 
@@ -45,6 +48,11 @@ PREDICTIONS_CSV = "predictions.csv"
 # index=False), a guard that already caught the single worst failure in 100+ live
 # iterations. Widening it to sometimes mean probabilities would blunt it.
 PROBABILITIES_CSV = "probabilities.csv"
+# What the harness has the model of a finished session write, for the scores that read
+# probabilities. Dotted and harness-only: the agent's own file is the one above.
+ASKED_PROBABILITIES_CSV = ".iterate-probabilities.csv"
+# How long a finished session may be asked for them.
+PROBABILITY_SECONDS = 5.0
 # The prompt path's deliverable, written by `submit()` at the same moment as the
 # predictions it produced. A run's real output is the prompt you can put into
 # production, and a notebook cannot tell you which of its cells held the winner.
@@ -1502,6 +1510,316 @@ def parse_probabilities(
             "write predict_proba whole, one value per label on every line"
         )
     return rows
+
+
+# Prints how many lines the cell before it has behind the one at which it failed or was stopped,
+# -1 where nobody can tell.
+STOOD_AT = (
+    "print(next((len(__import__('linecache').getlines(frame.f_code.co_filename)) - line "
+    "for frame, line in __import__('traceback').walk_tb(getattr(__import__('sys'), "
+    "'last_traceback', None)) if frame.f_globals is globals()), -1))\n"
+    "__import__('sys').last_traceback = None"
+)
+_SUBMITS = frozenset({"submit", "submit_probabilities", "submit_numbers"})
+_WRITERS = frozenset({"to_csv", "savetxt", "write_text", "tofile"})
+_MOVERS = frozenset({"rename", "replace", "move", "copy", "copyfile"})
+_ASKS = frozenset({"predict", "predict_proba"})
+_TRAINS = re.compile(r"(?:^|_)(?:fit|train)")
+# Methods that change the object they are called on.
+_CHANGERS = frozenset(
+    {"append", "extend", "fit", "fit_transform", "insert", "partial_fit", "pop", "remove"}
+    | {"set_params", "sort", "update"}
+)
+# The names RESET_INPUTS sets in front of every cell.
+_FRAMES = frozenset({"X_train", "y_train", "X_holdout"})
+
+
+def _calls_in(tree: ast.AST, *, surely: bool = False) -> Iterator[ast.Call]:
+    """The calls in a piece of code. ``surely``: none under an ``if``, which may not be made."""
+    left = [tree]
+    while left:
+        node = left.pop()
+        if isinstance(node, ast.Call):
+            yield node
+        if not (surely and isinstance(node, ast.If)):
+            left += ast.iter_child_nodes(node)
+
+
+def names_the_answers(code: str) -> bool:
+    """Whether a cell names their file, or submits as a photo and a prompt session do."""
+    return PREDICTIONS_CSV in code or any(f"{name}(" in code for name in _SUBMITS)
+
+
+def writes_the_answers(code: str) -> bool:
+    """Whether a cell that ran to its end wrote them for sure, so not under an ``if``."""
+    return any(_writes(part, surely=True) for part in _statements(code))
+
+
+def _writes(part: ast.stmt, *, surely: bool = False) -> bool:
+    """Whether a statement writes the answers. One that prints the file's name or reads the
+    file does not, nor one that only defines a function."""
+    if isinstance(part, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+        return False
+    for call in _calls_in(part, surely=surely):
+        name = _called_name(call.func)
+        # The submit of a thread pool is a method.
+        if name in _SUBMITS and isinstance(call.func, ast.Name):
+            return True
+        if name in _MOVERS and call.args and PREDICTIONS_CSV in ast.unparse(call.args[-1]):
+            return True
+        said = (_const_str(each) for each in (*call.args, *(k.value for k in call.keywords)))
+        opened = name == "open" and any(how in ("w", "wt", "w+", "a", "x") for how in said)
+        if (opened or name in _WRITERS) and PREDICTIONS_CSV in ast.unparse(call):
+            return True
+    return False
+
+
+def _placed(code: str) -> list[tuple[ast.stmt, int, int]]:
+    """A cell's statements, each with its first and its last line."""
+    # IPython takes empty lines off the top of a cell before it counts.
+    blank = next((n for n, line in enumerate(code.splitlines()) if line.strip()), 0)
+    return [
+        (part, blank + part.lineno, blank + (part.end_lineno or part.lineno))
+        for part in _statements(code)
+    ]
+
+
+def lines_that_ran(code: str, stood: int) -> tuple[int, int]:
+    """How many lines of a cell there are up to the last statement that ran to its end, and up to
+    the end of the next one, which did not. ``stood``: the line at which the cell failed or was
+    stopped, 0 where nobody can tell, and then both are 0."""
+    ends = [last for _, _, last in _placed(code)]
+    ran = max((last for last in ends if last < stood), default=0)
+    return ran, min((last for last in ends if last >= stood > 0), default=0)
+
+
+def half_done(code: str, *, training: bool) -> set[str]:
+    """The names that a statement can have changed although it did not run to its end: a block
+    sets them as it goes. ``training``: it was stopped on a photo run, where what a call was
+    handed is a network, trained as far as it had come."""
+    parts = _statements(code)
+    if training:
+        called = {_called_name(call.func) for part in parts for call in _calls_in(part)}
+        return _changed_by(parts) | _read_by(parts) - called
+    plain = ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef
+    return _changed_by(p for p in parts if hasattr(p, "body") and not isinstance(p, plain))
+
+
+def has_a_loop(code: str) -> bool:
+    """Whether a piece of code loops, as a training written by hand does."""
+    tree = _parsed(code)
+    return tree is not None and any(isinstance(n, ast.For | ast.While) for n in ast.walk(tree))
+
+
+def lines_to_the_write(code: str, stood: int) -> int:
+    """How many lines of a cell there are up to the statement that wrote the answers, its own
+    among them. ``stood``: the line at which the cell failed or was stopped, 0 where nobody can
+    tell, and then the first statement that writes them is taken. All its lines where none is
+    seen to write them."""
+    writes = [(first, last) for part, first, last in _placed(code) if _writes(part)]
+    begun = [each for each in writes if each[0] <= stood] or writes[:1]
+    return begun[-1][1] if begun else len(code.splitlines())
+
+
+def _statements(code: str) -> list[ast.stmt]:
+    tree = _parsed(code)
+    return tree.body if tree is not None else []
+
+
+def _steps(parts: Sequence[ast.stmt]) -> list[dis.Instruction]:
+    """What statements do, in the order they do it. None where they do not compile."""
+    try:
+        return [*dis.get_instructions(compile(ast.Module([*parts], []), "<cell>", "exec"))]
+    except (SyntaxError, ValueError):
+        return []
+
+
+def _base(node: ast.expr) -> set[str]:
+    """The name in front of ``df.loc[rows, "a"]`` or ``steps["model"].coef_``, if there is one."""
+    while isinstance(node, ast.Attribute | ast.Subscript):
+        node = node.value
+    return {node.id} if isinstance(node, ast.Name) else set()
+
+
+def _set_by(part: ast.stmt) -> set[str]:
+    """The names a statement sets, or a part of what they stand for."""
+    made = {str(step.argval) for step in _steps([part]) if step.opname == "STORE_NAME"}
+    for node in ast.walk(part):
+        if isinstance(node, ast.Attribute | ast.Subscript) and isinstance(node.ctx, ast.Store):
+            made |= _base(node)
+    return made
+
+
+def _changed_by(parts: Iterable[ast.stmt]) -> set[str]:
+    """The names that stand for something else behind these statements. On a prompt run rank()
+    changes what best() gives."""
+    made: set[str] = set()
+    for part in parts:
+        made |= _set_by(part)
+        for call in _calls_in(part):
+            name = _called_name(call.func)
+            if name == "rank":
+                made.add("best")
+            elif name in _CHANGERS or any(each.arg == "inplace" for each in call.keywords):
+                made |= _base(call.func) - {name}
+    return made
+
+
+def changes(code: str) -> set[str]:
+    """The names that stand for something else once a cell has run. What it does to the
+    session's own frames ends with it."""
+    return _changed_by(_statements(code)) - _FRAMES
+
+
+def _read_inside(code: CodeType) -> set[str]:
+    """The names of the session that a function or a class body reads."""
+    read: set[str] = set()
+    for step in dis.get_instructions(code):
+        if step.opname in ("LOAD_GLOBAL", "LOAD_NAME"):
+            read.add(str(step.argval))
+        elif isinstance(step.argval, CodeType):
+            read |= _read_inside(step.argval)
+    return read
+
+
+def _read_by(parts: Sequence[ast.stmt]) -> set[str]:
+    """The names statements read before they set them themselves."""
+    read: set[str] = set()
+    made: set[str] = set()
+    for step in _steps(parts):
+        if step.opname == "STORE_NAME":
+            made.add(str(step.argval))
+        elif step.opname == "LOAD_NAME":
+            read |= {str(step.argval)} - made
+        elif isinstance(step.argval, CodeType):
+            read |= _read_inside(step.argval) - made
+    return read
+
+
+def reads(code: str) -> set[str]:
+    """The names a cell reads before it sets them itself."""
+    return _read_by(_statements(code))
+
+
+def _led_to_the_write(parts: Sequence[ast.stmt]) -> list[ast.stmt]:
+    """Of statements that end with the write, those that set what it reads, the last one first."""
+    led: list[ast.stmt] = []
+    read: set[str] = set()
+    for part in reversed(parts):
+        if not led or _set_by(part) & read:
+            led.append(part)
+            read |= _read_by([part])
+    return led
+
+
+def _trains(asked: ast.Call, makers: Collection[str]) -> bool:
+    """Whether a call like ``GridSearchCV(...).fit(X, y).predict(X_holdout)``, or one inside it,
+    trains the model it asks. ``makers``: the session's own functions that train one."""
+    for call in _calls_in(asked):
+        if isinstance(call.func, ast.Attribute) and call.func.attr in _ASKS:
+            names = [_called_name(made.func) or "" for made in _calls_in(call.func.value)]
+            if any(name in makers or _TRAINS.search(name) for name in names):
+                return True
+    return False
+
+
+def asks_for_probabilities(
+    cells: Sequence[str], wrote: int | None = None
+) -> list[tuple[str, bool]]:
+    """A cell for each call that can have made the answers of a finished session, the likeliest
+    first: the same model asked for the probabilities of the same rows. ``cells``: what the
+    session ran, read up to the last statement that writes the answers. ``wrote``: which of them
+    wrote them last, where that is known, not one that only could have. Those marked True led
+    to that write, and a call comes before one inside it. The rest comes behind them, for the
+    way can lead through a cell that failed, which is not among these. No model is trained
+    again: where one on the way would be, or could be where no write is seen, the list ends. A
+    call that reads a name which stands for something else since the write is not asked."""
+    writes = [i for i, code in enumerate(cells) if any(map(_writes, _statements(code)))]
+    if wrote is not None:
+        writes = [wrote] if wrote in writes else []
+    names = [i for i, code in enumerate(cells) if PREDICTIONS_CSV in code]
+    last = max(writes or names, default=-1) if wrote is None else wrote
+    ran = [_statements(code) for code in cells[: last + 1]]
+    behind = set().union(*map(changes, cells[last + 1 :]))
+    if writes:
+        end = max(n for n, part in enumerate(ran[-1], 1) if _writes(part))
+        behind |= _changed_by(ran[-1][end:])
+        del ran[-1][end:]
+    parts = [part for body in ran for part in body]
+    makers = {
+        part.name
+        for part in parts
+        if isinstance(part, ast.FunctionDef)
+        and any(_TRAINS.search(_called_name(call.func) or "") for call in _calls_in(part))
+    }
+
+    def asked_in(some: Iterable[ast.stmt]) -> Iterator[str]:
+        for part in some:
+            calls = []
+            for node in _calls_in(part):
+                if not isinstance(node.func, ast.Attribute) or node.func.attr not in _ASKS:
+                    continue
+                model = ast.NamedExpr(ast.Name("_asked_of", ast.Store()), node.func.value)
+                asked = ast.Attribute(model, "predict_proba", ast.Load())
+                call = ast.unparse(ast.Call(asked, node.args, node.keywords))
+                ends = (node.end_lineno or 0, node.end_col_offset or 0)
+                trains = _trains(node, makers)
+                asks_of = _read_by([ast.copy_location(ast.Expr(node), node)])
+                if trains or not behind & asks_of:
+                    calls.append((*ends, "" if trains else call))
+            yield from (call for *_, call in sorted(calls, reverse=True))
+
+    asks = dict.fromkeys(asked_in(_led_to_the_write(parts) if writes else ()), True)
+    rest = asked_in(reversed(parts))
+    if "" in asks:
+        asks = dict.fromkeys(itertools.takewhile(bool, asks), True)
+    else:
+        for ask in filter(None, rest) if writes else itertools.takewhile(bool, rest):
+            asks.setdefault(ask, False)
+    # Of a model that learned numbers in place of the labels, the answers tell which column is
+    # whose, but not where they leave two labels out: those two can stand the other way round.
+    # Rows of a float32 model are too far off 1 for scikit-learn, which then warns on the host.
+    asking = [
+        f"_asked = __import__('pandas').DataFrame({ask}, dtype=float)\n"
+        "if (_asked.idxmax(axis=1).nunique() > _asked.shape[1] - 2\n"
+        "        or list(_asked_of.classes_) == sorted(_pristine_inputs['y_train'].unique())):\n"
+        "    _asked.div(_asked.sum(axis=1), axis=0)"
+        f".to_csv({ASKED_PROBABILITIES_CSV!r}, index=False, header=False)"
+        for ask in asks
+    ]
+    return list(zip(asking, asks.values(), strict=True))
+
+
+def give_the_answers(
+    probabilities_csv: bytes | None,
+    predictions_csv: bytes,
+    dataset: TabularDataset,
+    *,
+    own: bool = False,
+) -> bool:
+    """Whether these probabilities, a column for each label in the labels' own order, say
+    exactly the answers handed in: by the likeliest label or, of two, by one cut-off. ``own``:
+    the coder wrote them, and of two labels it can write the last one's column alone."""
+    import numpy as np
+
+    lines = prediction_rows(predictions_csv.decode(errors="replace"), expected=dataset.n_test)
+    labels = np.unique(np.asarray(dataset.train_target)).tolist()
+    try:
+        answers = read_predictions(lines, dataset.train_target, task="classification")
+        rows = np.asarray(parse_probabilities(probabilities_csv, expected=len(answers)))
+    except ValueError:
+        return False
+    if own and rows.shape[1] == 1 and len(labels) == 2:
+        rows = np.column_stack([1 - rows, rows])
+    if rows.shape[1] != len(labels) or not ((rows >= 0) & (rows <= 1)).all():
+        return False
+    said = np.array([labels.index(answer) for answer in answers])
+    if (rows.argmax(axis=1) == said).all():
+        return True
+    if len(labels) != 2:
+        return False
+    called, others = rows[said == 1, 1], rows[said == 0, 1]
+    return bool(len(called) and len(others) and called.min() > others.max())
 
 
 def prediction_rows(text: str, *, expected: int | None = None) -> list[str]:

@@ -193,14 +193,14 @@ def test_the_same_bar_typed_twice_changes_nothing() -> None:
     assert run.said[1:] == ["That changes nothing."]
 
 
-def _on_churn(*, kept: bool = True, **given: Any) -> _TypedBars:
+def _on_churn(*, kept: bool = True, metric: str = "f1 of 1", **given: Any) -> _TypedBars:
     """Typed into a run on a table with four groups, before its first try."""
     look = fx.leavers()
-    start = fx.base(look.dataset, "f1 of 1")
+    start = fx.base(look.dataset, metric)
     if not kept:
         start = start.model_copy(update={"artifacts": {}})
     return _TypedBars(
-        fx.judged(evals.by_code(look), look, start),
+        fx.judged(evals.by_code(look, metric), look, start),
         [],
         start,
         memory=InMemoryMemory(),
@@ -254,6 +254,19 @@ def test_undo_names_the_bar_of_code_that_is_on_again() -> None:
     assert bars.read("drop the bar on Churn = 1") is not None
     assert bars.judge.evals.bars == ()
     assert (bars.read("undo") or "").startswith("Done: Churn = 1 must not get worse. ")
+
+
+@pytest.mark.parametrize("line", ["Churn = 1 must not get worse", "drop the bar on Churn = 1"])
+def test_undo_says_what_the_bar_of_code_that_is_on_again_lets_through(line: str) -> None:
+    bars = _on_churn(metric="precision of 1")
+    before = bars.judge.evals
+
+    assert (bars.read(line) or "").startswith(f"Done: {line}. ")
+    assert (bars.read("undo") or "").startswith(
+        "Done: code's own bar on Churn = 1 is back, and a try may find fewer there if it saves at "
+        "least as many false alarms. No try"
+    )
+    assert bars.judge.evals == before
 
 
 def test_a_group_to_watch_decides_nothing() -> None:

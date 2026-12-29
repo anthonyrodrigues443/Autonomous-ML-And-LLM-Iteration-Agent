@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import pytest
 
-from iterate.core import codegen, vision_session
+from iterate.core import codegen, dossier, vision_session
 from iterate.core.vision_session import Fit, Session, merge
 from iterate.targets import dl
 from iterate.targets.dl import BASELINE, Network, Recipe, RecipeError
@@ -304,6 +304,19 @@ def test_the_fit_line_carries_the_epochs_planned_and_run_and_a_plain_score(
     assert 0.0 <= line["val_accuracy"] <= 1.0
     assert line["val"] == pytest.approx(line["val_accuracy"], abs=1e-4)  # accuracy here
     assert set(dl.printed(session.best)) <= set(line)
+
+
+def test_the_record_of_a_session_reads_the_score_a_fit_and_an_own_model_print(
+    tmp_path: Path, capsys: Any
+) -> None:
+    """The dossier finds a score by the words fit() and evaluate() print it with."""
+    session = _session(tmp_path, per_class=10)
+    fitted = session.fit(backbone="resnet18", epochs=2).line["val"]
+    own = session.evaluate(np.full((len(session.val_idx), 3), 1 / 3), model="vit")
+    cell = {"source": "agent", "stdout": capsys.readouterr().out}
+
+    assert fitted != own
+    assert dossier._val_trail([cell]) == [round(fitted, 4), round(own, 4)]
 
 
 def test_a_fit_that_sets_no_layer_field_prints_the_keys_it_always_printed(

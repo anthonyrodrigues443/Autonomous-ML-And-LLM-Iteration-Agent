@@ -84,6 +84,25 @@ def test_namespace_summary_lists_defined_variables(kernel: LocalKernel) -> None:
     assert "k = 7" in ns
 
 
+def test_the_list_holds_no_module_and_nothing_ipython_keeps_for_itself(
+    kernel: LocalKernel,
+) -> None:
+    kernel.run_cell(
+        "import json, os, numpy as np, pandas as pd\n"
+        "from sklearn.linear_model import Ridge as _Ridge\n"
+        "df = pd.DataFrame({'a': [1, 2, 3]})\n"
+        "k = 7\n"
+        "model = _Ridge().fit(df, [1, 2, 3])\n"
+        "k",
+        timeout=60,
+    )
+    assert kernel.namespace_summary().splitlines() == [
+        "df DataFrame (3, 1)",
+        "k = 7",
+        "model Ridge (fitted model)",
+    ]
+
+
 def test_local_kernel_catches_timeout(kernel: LocalKernel) -> None:
     result = kernel.run_cell("import time; time.sleep(10)", timeout=1.0)
     assert result.timed_out
@@ -136,6 +155,16 @@ def test_a_python_that_ends_is_seen_at_once_and_started_again(kernel: LocalKerne
     assert not result.ok
     after = kernel.run_cell("print('first' in dir())", timeout=30)
     assert after.stdout.strip() == "False"
+
+
+def test_a_list_of_variables_that_finds_python_ended_says_so(kernel: LocalKernel) -> None:
+    kernel.run_cell("first = 1", timeout=30)
+    assert "first" in (kernel.namespace_summary() or "")
+    works_on = "exit()\nimport time\ntime.sleep(0.5)\nprint('worked on')"
+    assert kernel.run_cell(works_on, timeout=30).stdout.strip() == "worked on"
+    assert kernel.namespace_summary() is None
+    assert kernel.run_cell("print('first' in dir())", timeout=30).stdout.strip() == "False"
+    assert kernel.namespace_summary() == ""
 
 
 def test_a_silent_cell_is_left_to_run(kernel: LocalKernel, monkeypatch: pytest.MonkeyPatch) -> None:

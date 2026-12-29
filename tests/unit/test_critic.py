@@ -75,13 +75,17 @@ class _RaisingLLM(_FakeLLM):
 
 
 def _experiment(
-    code: str = _CLEAN_CODE, *, score: float | None = 0.68, cells: list[dict[str, Any]] | None = None
+    code: str = _CLEAN_CODE,
+    *,
+    score: float | None = 0.68,
+    cells: list[dict[str, Any]] | None = None,
+    metric: str = "f1",
 ) -> Experiment:
     result = (
         ExperimentResult(
             experiment_id="e",
             metrics=Metrics(
-                values={"f1": score}, primary="f1", direction="maximize", n_samples=100
+                values={metric: score}, primary=metric, direction=direction(metric), n_samples=100
             ),
         )
         if score is not None
@@ -224,6 +228,85 @@ def test_the_review_sees_the_validation_trail_and_the_bar() -> None:
     assert "0.6800" in prompt
 
 
+def test_the_critic_is_told_worse_where_the_session_printed_a_better_validation_score() -> None:
+    """The line names the score and says neither val nor score."""
+    printed = "val f1 0.5568\nBest threshold 0.3 gives f1 0.6363636363636364"
+    cells = [{"code": "x", "stdout": printed, "stderr": "", "error": None, "source": "agent"}]
+    llm = _FakeLLM([{"leak": False, "mirage": False, "reason": ""}])
+
+    _critic(llm).review(_experiment(score=0.6251, cells=cells))
+
+    assert "in order: 0.5568 -> 0.6364\n" in llm.seen[0]
+    assert (
+        "the holdout score (0.6251) is worse than or equal to the best validation score "
+        "(0.6364), a gap of 0.0113."
+    ) in llm.seen[0]
+
+
+@pytest.mark.parametrize(
+    ("printed", "holdout", "told"),
+    [
+        (
+            "train_f1 0.9850\nval_f1 0.4601",
+            0.5023,
+            "BETTER than the best validation score (0.4601), a gap of 0.0422.",
+        ),
+        (
+            "val f1 at 0.5: 0.5771, at best threshold: 0.5954",
+            0.5926,
+            "worse than or equal to the best validation score (0.5954), a gap of 0.0028.",
+        ),
+        (
+            "F1 (C=0.05): 0.5301\nF1 (C=1.5): 0.5500",
+            0.5243,
+            "worse than or equal to the best validation score (0.5500), a gap of 0.0257.",
+        ),
+    ],
+    ids=["a training score beside it", "the tuned score behind the plain one", "a setting"],
+)
+def test_the_critic_compares_the_holdout_with_the_sessions_own_best_score(
+    printed: str, holdout: float, told: str
+) -> None:
+    cells = [{"code": "x", "stdout": printed, "stderr": "", "error": None, "source": "agent"}]
+    llm = _FakeLLM([{"leak": False, "mirage": False, "reason": ""}])
+
+    _critic(llm).review(_experiment(score=holdout, cells=cells))
+
+    assert f"the holdout score ({holdout:.4f}) is {told}" in llm.seen[0]
+
+
+def test_a_score_the_harness_handed_in_is_not_compared_with_the_sessions_validation() -> None:
+    """The session validated another model, so a holdout score above it is no lucky split."""
+    own = {"code": "x", "stdout": "val f1: 0.3512", "error": None, "source": "agent"}
+    floor = {"code": "x", "stdout": "banked", "error": None, "source": "fallback"}
+    llm = _FakeLLM([{"leak": False, "mirage": False, "reason": ""}] * 2)
+
+    _critic(llm).review(_experiment(score=0.614, cells=[own, floor]))
+    _critic(llm).review(_experiment(score=0.614, cells=[own]))
+
+    told, compared = llm.seen
+    assert (
+        "own reading of the numbers): the score is not this session's own, so no comparison "
+        "with its validation scores is possible\n"
+    ) in told
+    assert "BETTER than" not in told
+    assert "the holdout score (0.6140) is BETTER than" in compared
+
+
+def test_the_critic_is_told_when_the_harness_handed_the_score_in() -> None:
+    floor = {"code": "x", "stdout": "banked", "error": None, "source": "fallback"}
+    llm = _FakeLLM([{"leak": False, "mirage": False, "reason": ""}] * 2)
+
+    _critic(llm).review(_experiment(cells=[floor]))
+    _critic(llm).review(_experiment(cells=[{**floor, "source": "agent"}]))
+
+    told, own = llm.seen
+    assert told.startswith(
+        "Holdout f1: 0.6800 (the harness's fallback, not this session's own)\nBest before"
+    )
+    assert own.startswith("Holdout f1: 0.6800\nBest before")
+
+
 def test_generated_code_containing_braces_does_not_break_the_prompt() -> None:
     """The submitted code is inserted into a template; a dict literal in it would
     blow up str.format, which is why the template is filled by replacement."""
@@ -351,7 +434,7 @@ def test_the_comparison_reaches_the_prompt() -> None:
     cells = [{"code": "x", "stdout": "val rmse 55.7301", "stderr": "", "error": None, "source": "agent"}]
     llm = _FakeLLM([{"leak": False, "mirage": False, "reason": ""}])
     Critic(llm, metric="rmse", direction="minimize").review(
-        _experiment(score=53.6875, cells=cells), previous_best=57.5
+        _experiment(score=53.6875, cells=cells, metric="rmse"), previous_best=57.5
     )
     prompt = llm.seen[0]
     assert "Host comparison" in prompt

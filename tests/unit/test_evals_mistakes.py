@@ -16,7 +16,17 @@ import pytest
 
 from iterate.adapters.data.tabular import dataset_from_frames
 from iterate.core import evals, weak_spots
-from tests.unit.evals_fixtures import beside, churn, frame, leavers, look, sides
+from tests.unit.evals_fixtures import (
+    beside,
+    churn,
+    frame,
+    judged,
+    leavers,
+    look,
+    moved,
+    sides,
+    tried,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -303,18 +313,193 @@ def test_precision_brings_a_bar_on_finding_its_label(
 
 
 def test_the_bar_says_what_it_is_for() -> None:
-    assert _screen(_code(leavers(), "main is precision of 0"), leavers())["important"] == [
-        f"Code put a bar on Churn = {label}, because {why}. A try that finds clearly fewer than the"
-        " base is thrown out."
-        for label, why in (
-            ("1", "a better precision can hide a loss there"),
-            ("0", "a try could win by saying 0 on a few sure rows only"),
-        )
+    """Only the one on the label whose precision is the main score weighs the false alarms."""
+    now = _code(leavers(), "main is precision of 0")
+    assert _screen(now, leavers())["important"] == [
+        "Code put a bar on Churn = 1, because a better precision can hide a loss there. A try that"
+        " finds clearly fewer than the base is thrown out.",
+        "Code put a bar on Churn = 0, because a try could win by saying 0 on a few sure rows only."
+        " A try that finds clearly fewer than the base is thrown out, unless it saves at least as"
+        " many false alarms.",
     ]
+    typed = _after(now, leavers(), "Churn = 0 must not get worse")
+    assert _screen(typed, leavers())["important"][1] == (
+        "Churn = 0 has a bar, as you asked. A try that finds clearly fewer than the base is thrown"
+        " out."
+    )
 
 
 def test_a_label_with_few_holdout_rows_gets_no_bar_beside_its_precision() -> None:
     assert _code(_few(), "main is precision of yes").bars == ()
+
+
+_PRECISE = "main is precision of yes"
+_FEWER = "finds clearly fewer with y = yes than the base"
+
+
+def _said(found: int, alarms: int) -> np.ndarray:
+    """Answers for the holdout of ``_based``: so many of its 100 "yes" found, and so many of its
+    100 "no" called "yes" too."""
+    truth = _based(60, 40, 20).dataset.test_target
+    return moved(moved(truth, truth, "yes", lost=100 - found), truth, "no", lost=alarms)
+
+
+def _held(
+    typed: str,
+    found: int,
+    alarms: int,
+    *,
+    start: tuple[int, int] = (60, 30),
+    seen: evals.Look | None = None,
+    **judge: Any,
+) -> tuple[str | None, list[str]]:
+    """What a try is told and what the user reads of it, in a run whose base has the answers
+    of ``start``."""
+    seen = seen or _based(60, 40, 20)
+    now, dataset = _code(seen, typed), seen.dataset
+    first, one = (tried(dataset, _said(*each), "accuracy") for each in (start, (found, alarms)))
+    assert first.result is not None
+    by = evals.Judge(now, seen, **judge)
+    by.start(first.result)
+    told = by.stamp(one)
+    assert one.candidate.changes.get(evals.STAMP) == told
+    return told, [verdict.why for verdict in by.broken.get(one.id, ())]
+
+
+@pytest.mark.parametrize(
+    ("found", "alarms", "saves"),
+    [
+        (50, 20, None),
+        (50, 21, "saves only 9 false alarms"),
+        (50, 29, "saves only 1 false alarm"),
+        (50, 30, "saves no false alarm"),
+        (50, 45, "saves no false alarm"),
+        (57, 45, None),
+        (30, 0, None),
+        (29, 0, "saves only 30 false alarms"),
+    ],
+)
+def test_beside_its_precision_a_try_may_find_fewer_where_it_saves_as_many_false_alarms(
+    found: int, alarms: int, saves: str | None
+) -> None:
+    """The base finds 60 with 30 false alarms. Three fewer are not clearly fewer."""
+    told, why = _held(_PRECISE, found, alarms)
+    if saves is None:
+        assert (told, why) == (None, [])
+        return
+    assert told == f"{_FEWER} without saving as many false alarms"
+    assert why == [f"finds {found} of the 100 with y = yes, the base 60, and {saves}"]
+
+
+@pytest.mark.parametrize(
+    ("typed", "told"),
+    [
+        (_PRECISE, None),
+        (f"{_PRECISE}, then y = yes must not get worse", _FEWER),
+        (
+            f"{_PRECISE}, then find at least 55 in 100 of y = yes",
+            "finds under 55 of 100 with y = yes",
+        ),
+        ("main is f1 of yes", _FEWER),
+        ("main is precision of no", _FEWER),
+        ("main is precision_macro", _FEWER),
+        ("both are as bad", _FEWER),
+        ("to say yes where y = no is worse", None),
+        ("to say no where y = yes is worse", _FEWER),
+    ],
+)
+def test_no_other_bar_weighs_the_false_alarms(typed: str, told: str | None) -> None:
+    """The try finds 10 fewer and makes none of the base's 30 false alarms."""
+    now = _code(_based(60, 40, 20), typed)
+    assert ("", "yes") in {bar.on for bar in now.bars}
+    assert _held(typed, 50, 0)[0] == told
+
+
+@pytest.mark.parametrize(
+    ("typed", "unless", "told"),
+    [
+        (
+            "to say yes where y = no is worse",
+            ", unless it saves at least as many false alarms",
+            None,
+        ),
+        ("to say no where y = yes is worse", "", _FEWER),
+    ],
+    ids=["a false alarm is worse", "a miss is worse"],
+)
+def test_the_bar_weighs_them_too_where_precision_is_won_too_easily(
+    typed: str, unless: str, told: str | None
+) -> None:
+    """Both labels count in the main score then, and a false alarm stays the worse mistake."""
+    seen = _based(60, 18, 42)
+    now = _code(seen, typed)
+    assert now.main == "f1_macro"
+    assert _screen(now, seen)["important"] == [
+        "Code put a bar on y = yes, because a better f1_macro can hide a loss there. A try that"
+        f" finds clearly fewer than the base is thrown out{unless}."
+    ]
+    assert _held(typed, 20, 5, start=(30, 30), seen=seen)[0] == told
+    strict = f"{typed}, then y = yes must not get worse"
+    assert _held(strict, 20, 5, start=(30, 30), seen=seen)[0] == _FEWER
+
+
+def test_the_file_marks_the_bar_that_weighs_the_false_alarms() -> None:
+    now = _code(leavers(), "main is precision of 0")
+    kept = json.loads(json.dumps(now.kept()))
+    marks = [(bar["label"], bar["lenient"]) for bar in kept["bars"]]
+    assert marks == [("1", False), ("0", True)]
+    typed = _after(now, leavers(), "Churn = 0 must not get worse")
+    assert [bar["lenient"] for bar in typed.kept()["bars"]] == [False, False]
+
+    # An earlier run kept its evals without the mark.
+    older = {**kept, "bars": [{k: v for k, v in b.items() if k != "lenient"} for b in kept["bars"]]}
+    assert evals.Evals.read(older) == evals.Evals.read(kept) == now
+
+
+def test_a_bar_on_a_group_does_not_weigh_them_either() -> None:
+    seen, dataset = leavers(), leavers().dataset
+    now = _code(seen, "main is precision of 1, then group 1 must not get worse")
+    truth, inside = dataset.test_target, seen.rule(now.groups[0].rule).mask(dataset.test_features)
+    start = moved(moved(truth, truth, "1", lost=80), truth, "0", lost=200)
+    said = moved(moved(truth, truth, "1", lost=80), truth, "0", lost=100)
+    first = tried(dataset, start, "accuracy").result
+    assert first is not None
+    judge = judged(now, seen, first)
+    one = tried(dataset, moved(said, truth, "1", lost=40, where=inside), "accuracy")
+    assert judge.stamp(one) == f"finds clearly fewer with {now.groups[0].who('Churn')} than the base"
+
+
+@pytest.mark.parametrize(("alarms", "out"), [(10, False), (11, True)])
+def test_its_false_alarms_are_held_against_the_model_its_finds_are(alarms: int, out: bool) -> None:
+    """The start finds 80 with 60 false alarms, the first model 60 with 20."""
+    told, why = _held(
+        _PRECISE, 50, alarms, start=(80, 60), other_start=True, _plain=_said(60, 20)
+    )
+    assert (told is not None) == out
+    assert why == [
+        "finds 50 of the 100 with y = yes, the first model 60, and saves only 9 false alarms"
+    ] * out
+
+
+@pytest.mark.parametrize(
+    ("false", "typed", "sure", "wins"),
+    [
+        (20, _PRECISE, 3, False),
+        (35, _PRECISE, 4, False),
+        (36, _PRECISE, 4, True),
+        (38, _PRECISE, 3, True),
+        (40, _PRECISE, 3, True),
+        (40, f"{_PRECISE}, then y = yes must not get worse", 3, False),
+    ],
+)
+def test_a_base_with_about_as_many_false_alarms_as_finds_lets_a_few_sure_rows_win(
+    false: int, typed: str, sure: int, wins: bool
+) -> None:
+    """The base finds 40. The try says "yes" of a few sure rows, each time rightly."""
+    seen = _based(60, 40, false)
+    main = _screen(_code(seen, typed), seen)["main"]
+    assert [x for x in main if "sure rows" in x] == [_FEW_ROWS.format("yes")] * wins
+    assert (_held(typed, sure, 0, start=(40, false))[0] is None) == wins
 
 
 # ─── what a label stands for ─────────────────────────────────────────────────

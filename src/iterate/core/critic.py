@@ -139,10 +139,14 @@ class Critic:
         holdout = result.metrics.primary_value
         try:
             args = self._call(
-                score=f"{result.metrics.primary_value:.4f}",
+                score=f"{holdout:.4f}" + (_PROMPTS["fallback_score"] if record.fallback else ""),
                 previous_best=("none" if previous_best is None else f"{previous_best:.4f}"),
                 val_trail=(" -> ".join(f"{v:.4f}" for v in record.val_trail) or "none printed"),
-                comparison=_compare(holdout, record.val_trail, self._metric),
+                comparison=(
+                    _PROMPTS["fallback_comparison"]
+                    if record.fallback
+                    else _compare(holdout, record.val_trail, self._metric)
+                ),
                 code=_tail(submitted_code, _CODE_CAP),
             )
         except Exception as exc:

@@ -63,6 +63,7 @@ KERNEL_SECRETS = frozenset(
         "OPENAI_API_KEY",
         "ANTHROPIC_API_KEY",
         "GCP_PRICING_API_KEY",
+        "OPENALEX_API_KEY",
         "NOTION_API_KEY",
         "SLACK_WEBHOOK_URL",
         "LANGFUSE_PUBLIC_KEY",
@@ -155,12 +156,14 @@ def _joined(outputs: list[dict[str, Any]], key: re.Pattern[str]) -> list[dict[st
 
 
 # Introspects the live namespace so the agent can see what it has defined (and not
-# re-import / re-derive / mis-name). Defensive per-variable; skips modules/functions.
+# re-import / re-derive / mis-name). Defensive per-variable; skips functions, modules, whose
+# text holds a path of this machine, and In and Out, which IPython keeps for itself.
 _NS_SNIPPET = (
     "for _k in sorted(k for k in list(globals()) if not k.startswith('_')):\n"
     "    try:\n"
     "        import pandas as _pd\n"
     "        _v = globals()[_k]\n"
+    "        if _k in ('In', 'Out') or isinstance(_v, type(_pd)): continue\n"
     "        if isinstance(_v, _pd.DataFrame): print(_k, 'DataFrame', tuple(_v.shape))\n"
     "        elif isinstance(_v, _pd.Series): print(_k, 'Series len', len(_v))\n"
     "        elif hasattr(_v, 'shape'): print(_k, type(_v).__name__, tuple(getattr(_v, 'shape')))\n"
@@ -253,10 +256,11 @@ class StatefulKernel(Protocol):
         """What a confined cell was refused outside its folder, or None."""
         ...
 
-    def namespace_summary(self) -> str:
+    def namespace_summary(self) -> str | None:
         """A compact listing of the user-defined variables currently live (names +
         shapes/types), so the agent builds on what exists instead of re-deriving or
-        mis-naming it. Empty string if unavailable."""
+        mis-naming it. Empty string if unavailable. None where Python had ended by the time
+        it was asked, and was started again with none of them."""
         ...
 
     def read_output(self, name: str) -> bytes | None:
@@ -611,10 +615,12 @@ class LocalKernel:
                 return Blocked(named, program=False)
         return None
 
-    def namespace_summary(self) -> str:
+    def namespace_summary(self) -> str | None:
         if self._kc is None:
             return ""
         result = self.run_cell(_NS_SNIPPET, timeout=15.0)
+        if result.restarted:
+            return None
         return "" if result.error else result.stdout.strip()
 
     def read_output(self, name: str) -> bytes | None:

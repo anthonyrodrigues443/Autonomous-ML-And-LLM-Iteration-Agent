@@ -24,7 +24,7 @@ from time import perf_counter
 from typing import TYPE_CHECKING, Any
 
 from iterate.adapters.compute.local import run_in_process
-from iterate.core import evals
+from iterate.core import dossier, evals
 from iterate.core import vision_levers as vl
 from iterate.core.critic import stamp as stamp_verdict
 from iterate.core.critic import was_rejected
@@ -90,6 +90,15 @@ _TUNING_LINE = re.compile(
     re.IGNORECASE,
 )
 _ASK_SHOWN = 5
+# What becomes of the hint a brief was built on when its session breaks.
+_HINT_AGAIN = "that session broke before it was done. This goes into the next brief again: {hint}"
+_HINT_TOO_LATE = (
+    "that session broke before it was done, and the run is over. This may not have been tried: "
+    "{hint}"
+)
+_HINT_DROPPED = (
+    "that session broke too, so this is dropped. Type it again if you still want it: {hint}"
+)
 
 
 @dataclass
@@ -228,9 +237,10 @@ def run_supervised(
     baseline=, run_id=`` where a bar typed while the run goes makes another finished try the
     best, or none. ``controller`` is the interactive
     seam: checkpoints at every iteration boundary, deadline suspended while paused,
-    drained guidance and rules folded into ``decide``. ``switcher`` runs a switch
-    iteration with no Supervisor, Coder, Critic or Summarizer: it counts as an experiment,
-    and one that wins is the best, its outcome "improved".
+    drained guidance and rules folded into ``decide``, and guidance whose session broke
+    comes back once. ``switcher`` runs a switch iteration with no Supervisor, Coder, Critic
+    or Summarizer: it counts as an experiment, and one that wins is the best, its outcome
+    "improved".
 
     Everything the loop weighs is this run's own. When memory holds earlier runs of the
     same kind, ``decide`` is also handed their index until the Supervisor names the ones
@@ -264,6 +274,8 @@ def run_supervised(
     inspect_calls = 0
     last_inspection = ""  # facts persist once printed — re-reading them is free
     last_brief = ""  # the plan the supervisor had when it asked to look first
+    put_back: set[str] = set()  # the hints that the session before this one broke with
+    coder: CodingAgent | None = None
     done = 0
     bars: _TypedBars | None = None
     if controller is not None and judge is not None:
@@ -366,6 +378,7 @@ def run_supervised(
                 guidance = controller.take_brief_notes()
                 rules = controller.rules
             outcome: AttemptOutcome
+            broke = False
             before = best
             last_experiment: Experiment | None = None
             planned = switcher.next(best, iteration) if switcher is not None else None
@@ -420,12 +433,23 @@ def run_supervised(
                         )
                         wants_research = False
                         if findings:
-                            last_findings = findings
+                            last_findings = (
+                                last_findings.merge(findings)
+                                if last_findings is not None
+                                else findings
+                            )
                             extra["research"] = findings.render()
+                        if findings or findings.papers_seen:
                             log.info(
                                 "agent loop: researched %d papers -> %d suggestions",
                                 findings.papers_seen,
                                 len(findings.suggestions),
+                            )
+                        else:
+                            asked = findings.queries
+                            log.info(
+                                "agent loop: researched 0 papers: %s, so this try goes on without",
+                                "no source gave one" if asked else "the model wrote no search",
                             )
                     if wants_inspect and inspect_calls < max_inspect_calls:
                         inspect_calls += 1
@@ -527,8 +551,9 @@ def run_supervised(
                     )
                     filed_as = (switcher.at.memory_name or None) if switcher is not None else None
                     try:
-                        experiment, preds_digest = _run_experiment(
-                            make_coder(),
+                        coder = make_coder()
+                        experiment, preds_digest, broke = _run_experiment(
+                            coder,
                             dataset,
                             decision,
                             iteration,
@@ -546,6 +571,8 @@ def run_supervised(
                         log.warning("agent loop: iteration %d coder failed: %s", iteration, exc)
                         memory.record_proposer_failure(run_id, iteration, "coder", str(exc))
                         outcome = "proposer_error"
+                        broke = True
+                        _close_kernel(coder)
                     else:
                         if preds_digest and preds_digest in seen_digests:
                             # Byte-identical to an earlier submission: stamp it so the
@@ -569,19 +596,12 @@ def run_supervised(
                             switcher.mark_session(experiment)
                         _hold_against_the_wall(experiment, wall, iteration, briefed_budget)
                         evals.hold(judge, experiment)
-                        if summarizer is not None:
-                            experiment = _digest(summarizer, experiment, iteration)
-                        experiment = _sanitize_unmeasured_digest(experiment, decision.brief)
+                        # Before the others read it: a typed stop ends the run from this list.
                         current_run.append(experiment)
-                        if critic is not None:
-                            bar = (
-                                best.result.metrics.primary_value
-                                if best is not None
-                                and best.result is not None
-                                and best.result.metrics is not None
-                                else None
-                            )
-                            stamp_verdict(experiment, critic.review(experiment, previous_best=bar))
+                        experiment, stopped = _read_by_the_others(
+                            experiment, decision.brief, best, iteration, summarizer, critic
+                        )
+                        current_run[-1] = experiment
                         last_experiment = experiment
                         before = best
                         best, outcome = _settle(
@@ -601,6 +621,9 @@ def run_supervised(
                         )
                         if best is experiment:
                             evals.say_who_paid(judge, before, experiment)
+                        if stopped:
+                            raise KeyboardInterrupt
+                        _add_more_scores(coder, experiment, memory, run_id)
             if switcher is not None and planned is None:
                 switcher.after_session(
                     last_experiment,
@@ -647,7 +670,19 @@ def run_supervised(
                     controller.last_words.clear()
             if reason is not None:
                 stopped_because = reason
+                if broke and guidance and controller is not None:
+                    hint = "; ".join(map(vl.as_typed, guidance))
+                    controller.say_last(_HINT_TOO_LATE.format(hint=hint))
                 break
+            again = [note for note in guidance if broke and note not in put_back]
+            gone = [note for note in guidance if broke and note in put_back]
+            put_back = {*again}
+            if controller is not None:
+                for note in again:
+                    controller.requeue_brief_note(note)
+                for line, notes in ((_HINT_AGAIN, again), (_HINT_DROPPED, gone)):
+                    if notes:
+                        controller.reply(line.format(hint="; ".join(map(vl.as_typed, notes))))
             if bars is not None and controller is not None and controller.input_open:
                 if last_experiment is not None and best is last_experiment:
                     evals.say_how_to_refuse(judge, before, best)
@@ -662,6 +697,8 @@ def run_supervised(
             "agent loop: interrupted; finalizing with %d kept experiment(s)", len(current_run)
         )
         stopped_because = "interrupted"
+    finally:
+        _close_kernel(coder)
 
     if controller is not None:
         _read_no_more(controller, bars)
@@ -772,6 +809,29 @@ def _settle(
         except Exception:  # a deliverable hook must never kill the run
             log.warning("agent loop: on_experiment hook failed", exc_info=True)
     return best, outcome
+
+
+def _close_kernel(coder: CodingAgent | None) -> None:
+    """Close the kernel that a session keeps for its last question, where that never came."""
+    with contextlib.suppress(Exception):
+        getattr(coder, "close", lambda: None)()
+
+
+def _add_more_scores(
+    coder: CodingAgent, experiment: Experiment, memory: Memory, run_id: str
+) -> None:
+    """The scores that read probabilities. They decide nothing and are asked for last, once the
+    try is on every record: a stop that comes meanwhile costs these scores alone."""
+    ask = getattr(coder, "more_scores", None)
+    if ask is None or experiment.result is None:
+        return
+    try:
+        result = ask(experiment.result)
+        if result is not experiment.result:
+            experiment.result = result
+            memory.rewrite(run_id, experiment)
+    except Exception:
+        log.debug("agent loop: no more scores", exc_info=True)
 
 
 def _beats(
@@ -1140,7 +1200,12 @@ def _make_interpreter(
             tell(reply)
         elif kind == "rule":
             controller.add_rule(text)
-            tell("standing rule added — every future brief will carry it")
+            if live_session:
+                controller.add_session_note(text)
+            tell(
+                "standing rule added. Every brief and every coding session from here on "
+                "carries it."
+            )
         elif kind == "steer_later":
             controller.add_brief_note(text)
             tell("noted for the NEXT experiment's brief")
@@ -1390,7 +1455,7 @@ def _sanitize_unmeasured_digest(experiment: Experiment, brief: str) -> Experimen
     if changes.get("duplicate_submission"):
         kept: list[str] = []
     elif changes.get("lever_unmeasured"):
-        markers = lever_markers_for_brief(brief)
+        markers = [m for m in lever_markers_for_brief(brief) if isinstance(m, str)]
         if not markers:
             return experiment
         kept = [
@@ -1406,6 +1471,37 @@ def _sanitize_unmeasured_digest(experiment: Experiment, brief: str) -> Experimen
     return experiment.model_copy(
         update={"digest": experiment.digest.model_copy(update={"what_helped": kept})}
     )
+
+
+def _read_by_the_others(
+    experiment: Experiment,
+    brief: str,
+    best: Experiment | None,
+    iteration: int,
+    summarizer: Summarizer | None,
+    critic: Critic | None,
+) -> tuple[Experiment, bool]:
+    """A finished try with the Summarizer's digest and the Critic's verdict, and whether the
+    user stopped the run meanwhile. The try is scored by then, so such a stop costs what was
+    not read yet and never the try."""
+    stopped = False
+    try:
+        if summarizer is not None:
+            experiment = _digest(summarizer, experiment, iteration)
+        experiment = _sanitize_unmeasured_digest(experiment, brief)
+        if critic is not None:
+            kept = best.result.metrics if best is not None and best.result is not None else None
+            bar = kept.primary_value if kept is not None else None
+            stamp_verdict(experiment, critic.review(experiment, previous_best=bar))
+    except KeyboardInterrupt:
+        stopped = True
+        if critic is not None:
+            log.warning(
+                "agent loop: iteration %d is done and kept, though the Critic had not read it "
+                "when the run was stopped",
+                iteration,
+            )
+    return experiment, stopped
 
 
 def _digest(summarizer: Summarizer, experiment: Experiment, iteration: int) -> Experiment:
@@ -1435,13 +1531,16 @@ def _vision_refs(baseline: ExperimentResult, target: Any) -> dict[str, Any]:
 def _own_code(best: Experiment | None) -> str | None:
     """The best's cells up to its submission when that submission was the agent's own
     model, the only way back to it. A fit() best travels as its recipe instead, so no
-    session spends a fit rebuilding what the harness already holds."""
+    session spends a fit rebuilding what the harness already holds. A cell that failed or was
+    stopped is left out, but for the lines that count."""
     if best is None or "model" not in vl.recipe_of(best):
         return None
     from iterate.core.critic import vision_submit_code
 
     cells = best.candidate.changes.get("cells")
-    return vision_submit_code(cells) if isinstance(cells, list) else None
+    if not isinstance(cells, list):
+        return None
+    return vision_submit_code(dossier.cells_that_ran(best))
 
 
 def _winning_code(best: Experiment | None) -> str | None:
@@ -1449,26 +1548,13 @@ def _winning_code(best: Experiment | None) -> str | None:
     of the best session so far, concatenated in order. Sessions now build in stages
     (PREPARE -> MODEL -> SUBMIT), so no single cell is self-contained — the pipeline
     lives across cells, and re-running the successful ones in order reproduces it.
-    Errored cells are dropped so a fixed-after-failure step doesn't carry the broken
-    attempt forward. A "fallback" cell (the harness's floor submit) is kept: when a
-    session's submission came from the fallback, that cell IS the pipeline that
-    produced the recorded score — it is self-contained and runs last, so appending
-    it keeps the carried code reproducing what was actually scored."""
-    if best is None:
-        return None
-    cells = best.candidate.changes.get("cells")
-    if isinstance(cells, list):
-        good = [
-            str(cell["code"])
-            for cell in cells
-            if cell.get("source") in ("agent", "fallback")
-            and not cell.get("error")
-            and cell.get("code")
-        ]
-        if good:
-            return "\n\n".join(good)
-    code = best.candidate.changes.get("code")
-    return str(code) if isinstance(code, str) else None
+    Cells that failed, were stopped at the time limit or ended Python are dropped, so a
+    fixed-after-failure step doesn't carry the broken attempt forward. The lines of one that
+    the answers rest on are part of the pipeline. A "fallback" cell (the
+    harness's floor submit) is kept: when a session's submission came from the fallback,
+    that cell IS the pipeline that produced the recorded score — it is self-contained and
+    runs last, so appending it keeps the carried code reproducing what was actually scored."""
+    return dossier.code_that_ran(best) if best is not None else None
 
 
 def _run_experiment(
@@ -1484,13 +1570,16 @@ def _run_experiment(
     findings: Findings | None = None,
     vision: dict[str, Any] | None = None,
     best: Experiment | None = None,
-) -> tuple[Experiment, str | None]:
-    """Run one briefed session; returns the experiment and the sha256 of its
-    submitted predictions (for later sessions' identical-submission gate)."""
+) -> tuple[Experiment, str | None, bool]:
+    """Run one briefed session; returns the experiment, the sha256 of its submitted
+    predictions (for later sessions' identical-submission gate) and whether the model
+    stopped answering before it was done."""
     from iterate.core import codegen
     from iterate.core.coder import lever_executed
 
-    markers = () if vision is not None else lever_markers_for_brief(decision.brief)
+    markers = (
+        () if vision is not None else lever_markers_for_brief(decision.brief, starting_code)
+    )
     extra: dict[str, Any] = {}
     gate: Callable[[list[Any]], bool] | None = None
     started_from: dict[str, Any] | None = None
@@ -1505,9 +1594,7 @@ def _run_experiment(
         lever = vl.lever_class(decision.brief) or ""
 
         def gate(cells: list[Any]) -> bool:
-            if lever:
-                return vl.moved(lever, cells, carried)
-            return bool(vl.moved_levers(cells, carried))
+            return vl.change_ran(decision.brief, cells, carried)
 
         extra = {
             "starting_files": {codegen.INCUMBENT_JSON: json.dumps(incumbent).encode()},
@@ -1515,6 +1602,8 @@ def _run_experiment(
             "lever_gate": gate,
             "lever_name": lever,
         }
+    if hasattr(coder, "more_scores"):
+        extra["more_later"] = True
     coding = coder.run(
         dataset=dataset,
         brief=decision.brief,
@@ -1533,6 +1622,10 @@ def _run_experiment(
             "source": c.source,
             "outputs": c.outputs,
             "thinking": c.thinking,
+            "timed_out": c.timed_out,
+            "ended": c.ended,
+            "counts": c.counts,
+            "half_done": c.counts == c.stood > 0,
         }
         for c in coding.cells
     ]
@@ -1584,7 +1677,8 @@ def _run_experiment(
     )
     # link the result back to this experiment's id
     linked = coding.result.model_copy(update={"experiment_id": experiment.id})
-    return experiment.model_copy(update={"result": linked}), coding.predictions_sha256
+    experiment = experiment.model_copy(update={"result": linked})
+    return experiment, coding.predictions_sha256, coding.broke
 
 
 __all__ = ["run_supervised"]

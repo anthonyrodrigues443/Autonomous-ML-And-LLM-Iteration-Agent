@@ -355,6 +355,24 @@ def measured(board: Board) -> tuple[list[str], list[str]]:
     return sorted(names, key=place), sorted(set(base) - names - {board.metric}, key=place)
 
 
+# True of a model that gives none and of one a stopped run did not come to ask.
+_UNREAD = "there are no probabilities for"
+
+
+def _without_probabilities(board: Board) -> str:
+    """Why some tries have an empty cell where others have a score, "" where none has."""
+    read = [name for name in measured(board)[0] if requires_proba(name)]
+    tries = [row for row in board.rows[1:] if row.values]
+    empty = [row.iter for row in tries if not any(name in row.values for name in read)]
+    if not read or not empty:
+        return ""
+    *some, last = empty
+    if not some:
+        return f"try {last} has no {', '.join(read)}: {_UNREAD} its answers"
+    who = f"tries {', '.join(some)} and {last} have"
+    return f"{who} no {', '.join(read)}: {_UNREAD} their answers"
+
+
 def _columns(board: Board, width: int, *, large: bool = False) -> list[list[_Column]]:
     """The score columns in the units they move in: precision and recall of one label are
     read together, so they stay together where there is room. ``large``: the main score and
@@ -541,8 +559,12 @@ def render(board: Board, width: int) -> list[Any]:
     out += [Text(f"{name} thrown out: {why}", "dim") for name, why in board.thrown.items()]
     missing = measured(board)[1]
     if missing:
-        why = ": no try wrote probabilities" if all(map(requires_proba, missing)) else ""
+        why = ""
+        if all(map(requires_proba, missing)):
+            why = f": {_UNREAD} any try's answers"
         out.append(Text(f"only the baseline has {', '.join(missing)}{why}", "dim"))
+    if without := _without_probabilities(board):
+        out.append(Text(without, "dim"))
     if board.no_labels:
         out.append(Text(board.no_labels, "dim"))
     for row in board.rows:

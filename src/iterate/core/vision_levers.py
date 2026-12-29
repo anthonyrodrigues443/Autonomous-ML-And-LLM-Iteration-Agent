@@ -114,7 +114,20 @@ _NAMES = sorted({*LEVERS, *_ALIASES}, key=lambda name: (-len(name), name))
 _NEXT = re.compile(r"\bnext\s*:", re.IGNORECASE)
 _TAG_CHARS = 40
 _BECAUSE = re.compile(r"\(\s*because\b", re.IGNORECASE)
-_SO = re.compile(r",?\s+so\s+", re.IGNORECASE)
+# The same reason without its bracket, behind a change or in front of it.
+_BARE_BECAUSE = re.compile(r"(?:(?<=[\w)])[\s,;.]*\s|^\s*)because\b", re.IGNORECASE)
+_SO = re.compile(r",?\s+so\s+(?!far\b)", re.IGNORECASE)
+# A change that is ordered, where an order can stand: "the last try", "try 1", "the training
+# set" and "train time" order nothing, and "keep" says what stays.
+_ORDER = re.compile(
+    r"(?:^|[,;.]|\b(?:and|then|now|only|just))\s*\b(?:add|change|drop|fine-tune|increase|lower"
+    r"|raise|reduce|replace|retry|set|swap|switch|train(?!\s+(?:time|loss|acc\w*)\b)"
+    r"|try(?!\s+\d+\b(?!\s*(?:px|pixels?|epochs?)\b))"
+    r"|unfreeze|use(?!\s+of\b)|write)\b",
+    re.IGNORECASE,
+)
+_GOES_ON = re.compile(r"\b(?:and|but|then)$", re.IGNORECASE)
+_NEXT_PART = re.compile(r"(?<=[,;.])\s+")
 _CALLS = {
     "FIT": re.compile(r"\bfit\s*\("),
     "MODEL": re.compile(r"\bevaluate\s*\("),
@@ -200,13 +213,27 @@ def lever_class(brief: str) -> str | None:
 
 def change_clause(brief: str) -> str:
     """The change a move proposes, with its reason cut away: after the class tag, before
-    "(because", after the last "so". A value quoted as the reason ("resnet18 took 12s an
-    epoch, so swap to convnext_tiny") is not a value the brief proposes."""
+    "(because" or ", because", after the last "so" where no order stands before the reason. A
+    value quoted as the reason ("resnet18 took 12s an epoch, so swap to convnext_tiny") is not
+    a value the brief proposes. Of "keep the recipe and, because it still rose, train 6 epochs"
+    only the reason goes."""
     match = _NEXT.search(brief)
     rest = brief[match.end() :] if match else brief
     tag, colon, after = rest.partition(":")
     rest = after if colon and len(tag) <= _TAG_CHARS else rest
-    return _SO.split(_BECAUSE.split(rest, maxsplit=1)[0])[-1].strip()
+    rest = _BECAUSE.split(rest, maxsplit=1)[0]
+    first, *reason = _BARE_BECAUSE.split(rest, maxsplit=1)
+    whole = _ORDER.search(first.strip()) and not _GOES_ON.search(first)
+    if reason and whole and not _SO.search(first):
+        return first.strip()
+    rest = _SO.split(rest)[-1]
+    first, *reason = _BARE_BECAUSE.split(rest, maxsplit=1)
+    parts = _NEXT_PART.split(reason[0]) if reason else []
+    behind = next((n for n, part in enumerate(parts) if n and _ORDER.search(part)), None)
+    if behind is None:
+        return first.strip() or rest.strip()
+    joined = " " if _GOES_ON.search(first) else ", "
+    return (first + joined + " ".join(parts[behind:])).strip(" ,")
 
 
 def models_named(text: str) -> list[str]:
@@ -319,11 +346,16 @@ class Try:
         shrank the plan before the first epoch or stopped it part way through."""
         if self.kind != "fit":
             return False
-        if self.stopped:
-            return True
-        if self.planned is not None and (self.ran or 0) < self.planned:
+        if self.stopped_part_way:
             return True
         return self.asked is not None and self.planned is not None and self.planned < self.asked
+
+    @property
+    def stopped_part_way(self) -> bool:
+        """The budget ended the fit before the epochs it had planned. A fit whose plan was
+        shrunk first ran its whole learning rate schedule, so the epochs that fit are the
+        same training again."""
+        return self.stopped or (self.planned is not None and (self.ran or 0) < self.planned)
 
     @property
     def rising(self) -> bool:
@@ -533,6 +565,31 @@ def moved_levers(cells: Sequence[Any], carried: dict[str, Any]) -> list[str]:
     return [lever for lever in LEVERS if moved(lever, cells, carried)]
 
 
+def change_ran(brief: str, cells: Sequence[Any], carried: dict[str, Any]) -> bool:
+    """Whether the change a brief asks for ran, so that no session is told that it is missing
+    and no try is marked as one that never ran its change. Wider than ``moved``, which decides
+    what a lost try closes: the own model a brief names can be a network fit() trains, and in
+    the agent's own code a setting is new where the best names none, or where the code sets it
+    and the printed line leaves it out."""
+    lever = lever_class(brief) or ""
+    if not lever:
+        return bool(moved_levers(cells, carried))
+    if moved(lever, cells, carried):
+        return True
+    clause, ran = change_clause(brief).lower(), tries(cells)
+    if lever == "own-model":
+        others = {t.name for t in ran if t.kind == "fit" and t.name != model_name(carried)}
+        return any(name and name in clause for name in others)
+    own = [t.recipe for t in ran if t.kind == "model"]
+    if not own:
+        return False
+    code = "\n".join(text for text, _, error in map(_parts, cells) if not error)
+    return any(
+        (k not in carried and any(k in recipe for recipe in own)) or (k in clause and k in code)
+        for k in MODEL_FIELDS.get(lever, ())
+    )
+
+
 def describe(recipe: dict[str, Any] | None) -> str:
     if not recipe:
         return ""
@@ -615,7 +672,7 @@ def evidence(cells: Sequence[Any], metric: str) -> str:
             parts.append(f"ran {chosen.ran} of {chosen.planned} epochs{at}")
             if chosen.asked and chosen.planned < chosen.asked:
                 parts.append(f"planned {chosen.planned} of the {chosen.asked} asked")
-            if chosen.cut:
+            if chosen.stopped_part_way:
                 parts.append("STOPPED BY THE FIT BUDGET")
         if chosen.train:
             trend = " (still rising)" if chosen.rising else ""
@@ -726,6 +783,45 @@ def _score(exp: Experiment) -> float | None:
     )
 
 
+def _lost(
+    key: str, value: Any, history: Sequence[Experiment], carried: Experiment | None, direction: str
+) -> bool:
+    """Whether this run tried a value the best does not have, and it did not pay: a try handed
+    in with it did not beat the best or broke a bar, a session trained its network with it and
+    handed it in without, or its try failed. Only on the best's own network: one value can win on
+    one and lose on another. A try that beat the best and was over the serving budget did not
+    lose, and a fit the budget shortened tried nothing."""
+    best = _score(carried) if carried is not None else None
+    for exp in history:
+        handed_in, score = recipe_of(exp), _score(exp)
+        if score is None:
+            lever, attempt = attempted(exp) or ("", None)
+            if attempt == value and key in FIT_FIELDS.get(lever, ()):
+                return True
+        elif model_name(handed_in) != model_name(recipe_of(carried)):
+            continue
+        elif handed_in.get(key) != value:
+            fits = [t for t in tries(_cells(exp)) if t.name == model_name(handed_in) and not t.cut]
+            if any(t.recipe.get(key) == value for t in fits):
+                return True
+        elif best is not None:
+            beat = score < best if direction == "minimize" else score > best
+            if not beat or exp.candidate.changes.get("failed_eval"):
+                return True
+    return False
+
+
+def _every_layer_tried(history: Sequence[Experiment], name: str, size: int) -> bool:
+    """Whether a try of this run trained all layers of this network at this size, or broke on
+    the order to."""
+    whole = {"backbone": name, "image_size": size, "unfreeze": "all"}
+    return any(
+        (_score(exp) is None and lever_class(exp.hypothesis or "") == "fine-tune-depth")
+        or any(whole.items() <= t.recipe.items() for t in tries(_cells(exp)))
+        for exp in history
+    )
+
+
 def _classes_spent(exp: Experiment) -> set[str]:
     spent = {str(lv) for lv in (exp.candidate.changes.get("levers_moved") or [])}
     pair = attempted(exp)
@@ -780,7 +876,7 @@ def ready(
 ) -> list[Ready]:
     """The lever classes this run's evidence opens, each with the fact that opened it.
     A failure closes everything but its repair and whatever the human asked for on this
-    turn, which is a recorded fact of its own.
+    turn, which is a recorded fact of its own. A value that was tried and lost opens nothing.
 
     ``asks`` is what the human typed into THIS iteration, a recorded fact like any other:
     it adds an entry, and every guard the supervisor runs still runs on the brief.
@@ -809,7 +905,7 @@ def ready(
         return [repair, *led, *trailing, *named]
     if last is not None:
         cut = submitted_try(_cells(last))
-        if cut is not None and cut.kind == "fit" and cut.cut:
+        if cut is not None and cut.kind == "fit" and cut.stopped_part_way:
             ran = max(1, cut.ran or 1)
             return [
                 Ready(
@@ -830,13 +926,17 @@ def ready(
     name = model_name(recipe)
     own_code = bool(recipe.get("model"))
     if not recipe or name in FROM_ZERO:
-        out.append(
-            Ready(
-                "backbone",
-                "no pretrained model has scored this run",
-                "fine-tune resnet18 through fit(), all layers, 3 epochs, at the session image size",
+        # A network that lost at this size would come out the same again.
+        spent = _spent_at(history, default_size or 64)
+        if left := [b for b in STRENGTH if b not in FROM_ZERO | spent]:
+            out.append(
+                Ready(
+                    "backbone",
+                    _why_no_pretrained_best(history),
+                    f"fine-tune {left[0]} through fit(), all layers, 3 epochs, at the session "
+                    "image size",
+                )
             )
-        )
     else:
         if not own_code:
             stronger = [
@@ -878,7 +978,12 @@ def ready(
                     )
                 )
         more = min(MAX_EPOCHS, epochs * 2)
-        room = spe is not None and spe * more <= BUDGET * 0.9 and epochs < MAX_EPOCHS
+        room = (
+            spe is not None
+            and spe * more <= BUDGET * 0.9
+            and epochs < MAX_EPOCHS
+            and not _lost("epochs", more, history, carried, direction)
+        )
         if best is not None and room and not own_code and best.rising and not best.cut:
             out.append(
                 Ready(
@@ -900,7 +1005,9 @@ def ready(
             )
         gap = best.gap if best is not None else None
         if gap is not None and best is not None and gap > GAP.get(best.train_key, 0.03):
-            if recipe.get("augment") != "flip_crop":
+            if recipe.get("augment") != "flip_crop" and not _lost(
+                "augment", "flip_crop", history, carried, direction
+            ):
                 out.append(
                     Ready(
                         "augmentation",
@@ -908,7 +1015,11 @@ def ready(
                         "keep the best and set augment to flip_crop",
                     )
                 )
-            if task == "classification" and not recipe.get("label_smoothing"):
+            if (
+                task == "classification"
+                and not recipe.get("label_smoothing")
+                and not _lost("label_smoothing", 0.1, history, carried, direction)
+            ):
                 out.append(
                     Ready(
                         "regularisation",
@@ -921,7 +1032,7 @@ def ready(
             "head": "the head only",
             "last_block": "the last stage and the head",
         }.get(str(recipe.get("unfreeze")))
-        if not own_code and depth is not None:
+        if not own_code and depth is not None and not _every_layer_tried(history, name, size):
             out.append(
                 Ready(
                     "fine-tune-depth",
@@ -956,6 +1067,37 @@ def ready(
         )
     opened = {r.lever for r in asked}
     return [*led, *(r for r in out if r.lever not in closed and r.lever not in opened), *trailing]
+
+
+def _spent_at(history: Sequence[Experiment], size: int) -> set[str]:
+    """The networks a run with no pretrained best has handed in at this image size, or whose
+    try broke. One over the serving budget or rejected by the Critic did not lose on its
+    score, so it is none of them."""
+    out: set[str] = set()
+    for exp in history:
+        recipe, marks = recipe_of(exp), exp.candidate.changes.keys()
+        if _score(exp) is None:
+            lever, network = attempted(exp) or ("", None)
+            if lever == "backbone":
+                out.add(str(network))
+        elif recipe.get("image_size") == size and not marks & {"over_budget", "critic_rejected"}:
+            out.add(model_name(recipe))
+    return out
+
+
+def _why_no_pretrained_best(history: Sequence[Experiment]) -> str:
+    """What the last pretrained network of the run lacked to be its best, or that none has
+    scored. A score the Critic rejected is no result, so it counts as none."""
+    for exp in reversed(history):
+        recipe, changes = recipe_of(exp), exp.candidate.changes
+        name = model_name(recipe)
+        if not name or name in FROM_ZERO or _score(exp) is None or changes.get("critic_rejected"):
+            continue
+        at = f" at {recipe['image_size']} px" if recipe.get("image_size") else ""
+        if changes.get("over_budget"):
+            return f"{name}{at} was over the serving budget"
+        return f"{name}{at} did not beat the best so far"
+    return "no pretrained model has scored this run"
 
 
 # How a catalog pass cites what it names (researcher.CATALOG_CITATION, rendered in <>).
@@ -1258,6 +1400,11 @@ def ask_note(
     if _asked(mark, history, recipe or {}):
         return mark, f"{said}; it opens the next experiment"
     return mark, f"{said}, but {_shut(mark, history)}"
+
+
+def as_typed(note: str) -> str:
+    """A stored note without the mark in front of it."""
+    return _MARK.sub("", note).strip()
 
 
 def _shut(mark: str, history: Sequence[Experiment]) -> str:
@@ -1583,6 +1730,9 @@ def proposed_value(lever: str, clause: str) -> Any:
         return values.pop() if len(values) == 1 else None
     if lever == "augmentation":
         return "flip_crop" if ("flip_crop" in move or "crop" in move) else None
+    if lever == "regularisation":
+        smoothing = re.search(r"label[_ ]smoothing\D{1,6}(0?\.\d+)", move)
+        return float(smoothing.group(1)) if smoothing else None
     return None
 
 
@@ -1611,6 +1761,8 @@ def measured_lost(
     for exp in reversed(history):
         score = _score(exp)
         if exp is carried or score is None or _value_of(recipe_of(exp), key) != value:
+            continue
+        if key != "backbone" and model_name(recipe_of(exp)) != model_name(recipe_of(carried)):
             continue
         if (score > best) if direction == "minimize" else (score < best):
             return f"{key}={value} was already submitted this run (holdout {score:.4f}, did not beat {best:.4f})"

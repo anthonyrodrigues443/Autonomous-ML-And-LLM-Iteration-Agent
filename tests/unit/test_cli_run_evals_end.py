@@ -559,13 +559,14 @@ def _ends_on(
     held_back: Sequence[str] = (),
     notebook: Path | None = None,
     columns: int = 1000,
+    stopped: str = "max_iterations",
 ) -> list[str]:
     """The last lines of a run that ended with these tries. ``held_back``: what the budget kept
     from being tried."""
     monkeypatch.setenv("COLUMNS", str(columns))
     base = base or _base()
     assert base.metrics is not None
-    result = RunResult(base, history=[*tries], best=best, stopped_because="max_iterations")
+    result = RunResult(base, history=[*tries], best=best, stopped_because=stopped)
     wall = None
     if budget is not None:
         wall = serving.Wall(requests_per_hour=1000, prices=serving.load_prices(), budget=budget)
@@ -606,8 +607,29 @@ def test_a_number_that_no_try_reaches_is_said(monkeypatch: pytest.MonkeyPatch) -
     ]
 
 
+def test_a_stop_before_the_last_try_was_checked_is_said_first(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Nobody weighed it, so nothing else is blamed for it: no budget, and no number of yours."""
+    said = "the run was stopped before try {} was checked, so it was not kept. It {}."
+    against = f"got {_f1('better'):.4f} against the baseline's {_f1('same'):.4f}"
+    ends = functools.partial(_ends_on, monkeypatch, stopped="stopped-by-user")
+
+    judge = _judge(_FIND)
+    assert _f1("reach") < _f1("same")
+    reached = said.format(1, "finds at least 70 of 100 with y = yes")
+    assert ends(judge, _tried(judge, "reach")) == [reached]
+    assert ends(judge, _tried(judge, "better")) == [said.format(1, against)]
+
+    judge = _judge(_BAR)
+    first, last = ends(judge, _tried(judge, "bold"), _tried(judge, "better", 2))
+    assert first == said.format(2, against)
+    assert last.startswith("no try was kept. Try 1 beat the base on f1 of yes")
+
+
 def test_a_run_with_no_finished_try_blames_no_number(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert _ends_on(monkeypatch, _judge(_FIND)) == ["no candidate beat the baseline."]
+    said = ["no try was finished, so the baseline stays."]
+    assert _ends_on(monkeypatch, _judge(_FIND)) == said
 
 
 _BESIDE = pytest.mark.parametrize("winner", [False, True], ids=["no try kept", "another winner"])
@@ -1491,7 +1513,7 @@ def _two_runs(folder: Path, *, judged: bool) -> list[_Ran]:
 
 def test_no_model_reads_the_evals_before_day_4(tmp_path: Path) -> None:
     """Every message of the two runs is the one of a run without a judge, but for the words on
-    the bar a try broke."""
+    the bar a try broke, and what is said to have helped that try, which is not handed on."""
     runs, without = (_two_runs(tmp_path / name, judged=name == "with") for name in ("with", "out"))
 
     for ran in runs:
@@ -1511,10 +1533,15 @@ def test_no_model_reads_the_evals_before_day_4(tmp_path: Path) -> None:
     )
     assert [any(there in sent for _, sent in ran.asked) for ran in runs] == [False, True]
     readers = set()
+    low = f"= {_f1('low'):.4f}"
+    helped = r"\n    helped: the column\n    next-idea: one more column"
     for ran, plain in zip(runs, without, strict=True):
         for (role, sent), day_1 in zip(ran.asked, plain.asked, strict=True):
             if told in sent:
                 readers.add(role)
+            if here in sent and role == "plan_next":
+                # This run's tries stand before the ones of the run before it.
+                day_1 = (day_1[0], day_1[1].replace(low + helped, low, 1))
             as_before = sent.replace(here, "").replace(there, "")
             lost = f"settled: its holdout was {_f1('low'):.4f}, not the best."
             assert (role, as_before.replace(f"settled: {told}.", lost)) == day_1

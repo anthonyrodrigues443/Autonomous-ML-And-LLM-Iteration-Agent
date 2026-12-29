@@ -184,7 +184,7 @@ def _judged(evals: Evals) -> tuple[object, ...]:
     """What the evals hold a try to, what they watch and what they take each label for."""
     return (
         evals.main,
-        {(bar.on, bar.floor) for bar in evals.bars},
+        {(bar.on, bar.floor, evals.weighs_alarms(bar)) for bar in evals.bars},
         {group.on for group in evals.groups},
         None if evals.notes is None else {(m.label, m.words) for m in evals.notes.means},
         None if evals.aside is None else _judged(evals.aside),

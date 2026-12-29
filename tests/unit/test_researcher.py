@@ -304,6 +304,13 @@ def test_a_prompt_run_is_asked_for_changes_to_the_prompt() -> None:
     assert '"suggest_techniques"' in tool
 
 
+def test_no_researcher_prompt_speaks_of_mistakes_it_is_not_shown() -> None:
+    assert "mistakes" not in json.dumps(PROMPTS["researcher"])
+    messages, tool = _suggestion_call("prompt")
+    assert "Judge applicability against the task below, not against how" in messages
+    assert "THIS task \\u2014 the labels or the kind of text being read." in tool
+
+
 # Digests of what main 6485be3 sends. Only a deliberate rewording of the table or
 # image pair may change them. The image digest was recomputed once, for the v0.6 hold's
 # PR E, which teaches the image pair to suggest a layer stack; the table digest is

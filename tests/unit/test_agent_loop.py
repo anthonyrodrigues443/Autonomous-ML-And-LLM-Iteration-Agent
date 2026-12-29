@@ -5,7 +5,9 @@ from __future__ import annotations
 import contextlib
 import functools
 import io
+import json
 import logging
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
@@ -15,8 +17,8 @@ import yaml
 from rich.console import Console
 
 from iterate import cli
-from iterate.core import codegen
-from iterate.core.agent_loop import _winning_code, run_supervised
+from iterate.core import codegen, dossier
+from iterate.core.agent_loop import _own_code, _winning_code, run_supervised
 from iterate.core.coder import Cell, CodingResult
 from iterate.core.critic import Verdict
 from iterate.core.evals import Bar, Evals, Judge, Look
@@ -93,7 +95,8 @@ class _FakeCoder:
 
 
 def _loop(supervisor: object, coders: list[_FakeCoder], terminator: object,
-          on_experiment=None, summarizer=None, memory=None, controller=None, wall=None):
+          on_experiment=None, summarizer=None, memory=None, controller=None, wall=None,
+          critic=None):
     it = iter(coders)
     return run_supervised(
         target=_FakeTarget(),  # type: ignore[arg-type]
@@ -104,6 +107,7 @@ def _loop(supervisor: object, coders: list[_FakeCoder], terminator: object,
         memory=memory if memory is not None else InMemoryMemory(),
         data_summary="d",
         summarizer=summarizer,
+        critic=critic,
         on_experiment=on_experiment,
         controller=controller,
         wall=wall,
@@ -162,6 +166,58 @@ class _InterruptingSupervisor:
         if self._calls == 1:
             return self._first
         raise KeyboardInterrupt
+
+
+@pytest.mark.parametrize("reader", ["summarizer", "critic"])
+def test_a_ctrl_c_while_a_finished_try_is_read_keeps_the_try(
+    reader: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    class _Pressed:
+        def summarize(self, experiment: Experiment) -> None:
+            raise KeyboardInterrupt
+
+        def review(self, experiment: Experiment, *, previous_best: float | None) -> None:
+            raise KeyboardInterrupt
+
+    mem = InMemoryMemory()
+    sup = _FakeSupervisor([SupervisorDecision(False, "a", "try a")] * 3)
+    coders = [_FakeCoder(_result(0.60)), _FakeCoder(_result(0.61))]
+    result = _loop(sup, coders, MaxIterations(3), memory=mem, **{reader: _Pressed()})
+
+    assert result.stopped_because == "interrupted"
+    assert [e.result.metrics.primary_value for e in result.history] == [0.60]
+    assert result.best is result.history[0]
+    assert [e.id for e in mem.history("tabular-model")] == [result.best.id]
+    unread = "iteration 1 is done and kept, though the Critic had not read it"
+    assert (unread in caplog.text) is (reader == "critic")
+
+
+@pytest.mark.parametrize("reader", ["summarizer", "critic"])
+def test_a_typed_stop_while_a_finished_try_is_read_finds_its_score(reader: str) -> None:
+    """It ends the run at once from what stands there, which is no best yet."""
+    from iterate.core.critic import Verdict
+    from iterate.core.interactive import RunController
+
+    ctrl, found = RunController(), []
+
+    class _Typed:
+        def summarize(self, experiment: Experiment) -> None:
+            assert ctrl.snapshot is not None
+            found.append(ctrl.snapshot())
+
+        def review(self, experiment: Experiment, *, previous_best: float | None) -> Verdict:
+            self.summarize(experiment)
+            return Verdict()
+
+    sup = _FakeSupervisor([SupervisorDecision(False, "a", "try a")])
+    coders = [_FakeCoder(_result(0.60))]
+    result = _loop(sup, coders, MaxIterations(1), controller=ctrl, **{reader: _Typed()})
+
+    at_the_stop: Any = found[0]
+    assert [e.result.metrics.primary_value for e in at_the_stop.history] == [0.60]
+    assert at_the_stop.best is None
+    assert result.best is result.history[0]
+    assert len(result.history) == 1
 
 
 def test_ctrl_c_finalizes_the_run_and_keeps_what_it_earned() -> None:
@@ -348,6 +404,74 @@ def test_winning_code_concatenates_successful_staged_cells() -> None:
     assert code.index("X_tr = prepare") < code.index("write_predictions")
 
 
+def test_winning_code_leaves_out_a_cell_that_was_stopped_or_ended_python() -> None:
+    best = _exp_with_cells(
+        [
+            Cell("X_tr = prepare(X_train)", "shape (100, 8)", "", None, "agent"),
+            Cell("search.fit(X_tr, y_tr)", "", "", None, "agent", timed_out=True),
+            Cell("svm.fit(X_tr, y_tr)", "", "", None, "agent", timed_out=True, ended=True),
+            Cell("write_predictions()", "wrote 100", "", None, "agent"),
+        ]
+    )
+    best.candidate.changes["cells"] = [
+        {**cell, "timed_out": cell["code"].endswith("fit(X_tr, y_tr)")}
+        for cell in best.candidate.changes["cells"]
+    ]
+    assert _winning_code(best) == "X_tr = prepare(X_train)\n\nwrite_predictions()"
+
+
+@pytest.mark.parametrize("how", [{"timed_out": True}, {"error": "NameError: pred_final"}])
+def test_winning_code_keeps_what_made_the_answers_of_a_cell_that_did_not_end_well(
+    how: dict[str, Any],
+) -> None:
+    """Up to the write: not the search behind it, nor the line that failed."""
+    pipeline = "forest.fit(X_tr, y_tr)\nforest.write()\nsearch.fit(X_tr, y_tr)"
+    best = _exp_with_cells(
+        [
+            Cell("X_tr = prepare(X_train)\n", "shape (100, 8)", "", None, "agent"),
+            Cell("boost.fit(X_tr, y_tr)", "", "", None, "agent", timed_out=True),
+            replace(Cell(pipeline, "", "", None, "agent", counts=2), **how),
+        ]
+    )
+    assert _winning_code(best) == (
+        "X_tr = prepare(X_train)\n\n\nforest.fit(X_tr, y_tr)\nforest.write()"
+    )
+
+
+def test_an_own_network_goes_on_with_what_counts_of_its_cells() -> None:
+    fails = "NAME = 'efficientnet_b0'\nprint(nope)"
+    best = _exp_with_cells(
+        [
+            Cell("print(nope)", "", "", "NameError: nope", "agent"),
+            Cell(fails, "", "", "NameError: nope", "agent", counts=1),
+            Cell("train(epochs=30)", "", "", None, "agent", timed_out=True),
+            Cell("net = train(epochs=3)", "val 0.95", "", None, "agent"),
+        ]
+    )
+    best.candidate.changes["recipe"] = {"model": "efficientnet_b0", "image_size": 64}
+    cells: Any = best.candidate.changes["cells"]
+    ran = "NAME = 'efficientnet_b0'\n\nnet = train(epochs=3)"
+    submit = Cell("submit_probabilities(probs(net), model=NAME)", "", "", None, "agent")
+    best.candidate.changes["cells"] = [*cells, submit.__dict__]
+    assert _own_code(best) == f"{ran}\n\n{submit.code}"
+
+    then_more = replace(submit, code=f"{submit.code}\ntrain(epochs=9)", timed_out=True, counts=1)
+    best.candidate.changes["cells"] = [*cells, then_more.__dict__]
+    assert _own_code(best) == f"{ran}\n\n{submit.code}"
+
+
+def test_a_statement_that_did_not_run_to_its_end_is_handed_on_with_a_word_on_it() -> None:
+    loop = "net = Net()\nfor epoch in range(30):\n    train(net)\nprint('done')"
+    cut = Cell(loop, "", "", None, "agent", timed_out=True, counts=3).__dict__ | {"half_done": True}
+    best = _exp_with_cells([Cell("submit(net)", "", "", None, "agent")])
+    cells: Any = best.candidate.changes["cells"]
+    best.candidate.changes["cells"] = [cut, *cells]
+    assert _winning_code(best) == (
+        "net = Net()\nfor epoch in range(30):\n    train(net)\n"
+        "# That did not run to its end. What it had made by then is used below.\n\nsubmit(net)"
+    )
+
+
 def test_winning_code_is_none_without_a_best() -> None:
     assert _winning_code(None) is None
 
@@ -509,6 +633,28 @@ def test_a_floor_banked_experiment_records_the_fallback_code_in_its_fingerprint(
     code = result.best.candidate.changes["code"]
     assert "hgb_floor_submit()" in code  # the pipeline that actually scored
     assert "GridSearchCV" in code  # what the agent tried stays visible too
+
+
+def test_a_cell_that_timed_out_or_ended_python_is_stored_with_its_mark_and_counted() -> None:
+    class _SlowCoder:
+        def run(self, **_: object) -> CodingResult:
+            cells = [
+                Cell("# preamble", "loaded", "", None, "preamble"),
+                Cell("GridSearchCV(...).fit(X_tr, y_tr)", "", "", None, "agent", timed_out=True),
+                Cell("svm.fit(X_tr)", "", "", None, "agent", timed_out=True, ended=True),
+                Cell("model.fit(broken)", "", "", "NameError: broken", "agent"),
+                Cell("to_csv('predictions.csv')", "wrote", "", None, "agent"),
+            ]
+            return CodingResult(result=_result(0.58), cells=cells)
+
+    sup = _FakeSupervisor([SupervisorDecision(False, "tuning", "try tuning")])
+    exp = _loop(sup, [_SlowCoder()], MaxIterations(1)).history[0]  # type: ignore[list-item]
+
+    marks = [(c["timed_out"], c["ended"]) for c in exp.candidate.changes["cells"]]
+    assert marks == [(False, False), (True, False), (True, True), (False, False), (False, False)]
+    assert dossier.build(exp).render().endswith(
+        "session: 4 cells, 1 errored, 1 timed out, 1 ended Python"
+    )
 
 
 def test_winning_code_keeps_a_fallback_floor_submit() -> None:
@@ -714,6 +860,282 @@ def test_snapshot_reflects_finished_work_for_the_hard_quit() -> None:
     assert len(snap.history) == 1
     assert snap.best is not None
     assert snap.best.result.metrics.primary_value == 0.60
+
+
+_ONE = SupervisorDecision(False, "a", "try a")
+_COMES_BACK = "that session broke before it was done. This goes into the next brief again: {}"
+_IS_DROPPED = "that session broke too, so this is dropped. Type it again if you still want it: {}"
+
+
+def _hinted(
+    *coders: object, hint: str = "prefer smaller models", **typed_in: str
+) -> tuple[_GuidedSupervisor, list[str]]:
+    """A run with one hint typed before its first try. ``typed_in``: what is typed while a try
+    runs, as ``in_2="..."``. Returns its Supervisor and what the run said of the hints after a
+    session."""
+    from iterate.core.interactive import RunController
+
+    said: list[str] = []
+    ctrl = RunController(reply=said.append)
+    ctrl.submit_line(hint)
+    sup = _GuidedSupervisor([_ONE] * len(coders))
+
+    class _Typed:
+        def __init__(self, number: int, coder: Any) -> None:
+            self._line, self._coder = typed_in.get(f"in_{number}"), coder
+
+        def run(self, **kwargs: Any) -> Any:
+            if self._line:
+                ctrl.submit_line(self._line)
+            return self._coder.run(**kwargs)
+
+    tries = MaxIterations(len(coders))
+    played = [_Typed(number, coder) for number, coder in enumerate(coders, 1)]
+    _loop(sup, played, tries, controller=ctrl)  # type: ignore[arg-type]
+    return sup, [line for line in said if "that session broke" in line]
+
+
+def test_a_coder_that_cannot_be_built_costs_its_try_and_not_the_run() -> None:
+    built = iter([None, _FakeCoder(_result(0.60))])
+
+    def make_coder() -> object:
+        if (coder := next(built)) is None:
+            raise ValueError("no kernel here")
+        return coder
+
+    result = run_supervised(
+        target=_FakeTarget(),  # type: ignore[arg-type]
+        dataset=object(),  # type: ignore[arg-type]
+        supervisor=_FakeSupervisor([_ONE, _ONE]),  # type: ignore[arg-type]
+        make_coder=make_coder,  # type: ignore[arg-type]
+        terminator=MaxIterations(2),
+        memory=InMemoryMemory(),
+        data_summary="d",
+    )
+    assert [one.iteration for one in result.history] == [2]
+
+
+def test_a_hint_comes_back_once_when_its_session_breaks_and_the_user_is_told() -> None:
+    sup, said = _hinted(_ExplodingCoder(), _FakeCoder(_result(0.60)), _FakeCoder(_result(0.61)))
+
+    assert sup.seen_guidance == ["prefer smaller models", "prefer smaller models", None]
+    assert said == [_COMES_BACK.format("prefer smaller models")]
+
+
+def test_a_hint_that_breaks_two_sessions_does_not_come_back_a_second_time() -> None:
+    sup, said = _hinted(_ExplodingCoder(), _ExplodingCoder(), _FakeCoder(_result(0.60)))
+
+    assert sup.seen_guidance == ["prefer smaller models", "prefer smaller models", None]
+    assert said == [line.format("prefer smaller models") for line in (_COMES_BACK, _IS_DROPPED)]
+
+
+def test_of_two_hints_the_run_says_which_comes_back_and_which_is_dropped() -> None:
+    broken = _ExplodingCoder()
+    sup, said = _hinted(broken, broken, _FakeCoder(_result(0.60)), in_1="drop the town column")
+
+    assert sup.seen_guidance == [
+        "prefer smaller models",
+        "prefer smaller models; drop the town column",
+        "drop the town column",
+    ]
+    assert said == [
+        _COMES_BACK.format("prefer smaller models"),
+        _COMES_BACK.format("drop the town column"),
+        _IS_DROPPED.format("prefer smaller models"),
+    ]
+
+
+@pytest.mark.parametrize("second", [_ExplodingCoder(), _FakeCoder(_result(0.60))])
+def test_a_hint_typed_again_later_gets_its_second_go_again(second: object) -> None:
+    """Whether its last session broke, and so dropped it, or was done with it."""
+    hint = "prefer smaller models"
+    coders = [_ExplodingCoder(), second, _ExplodingCoder(), _FakeCoder(_result(0.61))]
+    sup, said = _hinted(*coders, in_2=hint)
+
+    assert sup.seen_guidance[2:] == [hint, hint]
+    assert said[-1] == _COMES_BACK.format(hint)
+
+
+def test_a_hint_is_shown_without_the_mark_that_was_put_in_front_of_it() -> None:
+    from iterate.core import vision_levers as vl
+
+    mark, _ = vl.ask_note("unfreeze the last block")
+    assert mark.startswith("[ask: ")
+    assert vl.as_typed(f"{mark} unfreeze the last block") == "unfreeze the last block"
+    assert vl.as_typed("use columns [a, b] only") == "use columns [a, b] only"
+
+
+def test_no_next_brief_is_promised_when_the_last_try_breaks() -> None:
+    _, said = _hinted(_ExplodingCoder())
+
+    assert said == [
+        "that session broke before it was done, and the run is over. This may not have been tried: "
+        "prefer smaller models"
+    ]
+
+
+def test_a_session_that_breaks_with_no_hint_behind_it_says_nothing_of_one() -> None:
+    from iterate.core.interactive import RunController
+
+    said: list[str] = []
+    sup = _GuidedSupervisor([_ONE, _ONE])
+    coders = [_ExplodingCoder(), _FakeCoder(_result(0.60))]
+    ctrl = RunController(reply=said.append)
+    _loop(sup, coders, MaxIterations(2), controller=ctrl)  # type: ignore[arg-type]
+
+    assert sup.seen_guidance == [None, None]
+    assert said == []
+
+
+def test_a_rule_typed_between_two_tries_is_for_every_brief_from_there_on() -> None:
+    from iterate.core.interactive import RunController
+
+    class _Rules(_GuidedSupervisor):
+        def route_message(self, text: str, *, live_session: bool) -> str:
+            return "rule"
+
+    said: list[str] = []
+    ctrl = RunController(reply=said.append)
+    ctrl.submit_line("never use lightgbm")
+    sup = _Rules([_ONE, _ONE])
+    coders = [_FakeCoder(_result(0.60)), _FakeCoder(_result(0.61))]
+    _loop(sup, coders, MaxIterations(2), controller=ctrl)
+
+    assert sup.seen_rules == [("never use lightgbm",)] * 2
+    assert said[-1] == (
+        "standing rule added. Every brief and every coding session from here on carries it."
+    )
+    # No session ran, so none is told of it as a hint too.
+    assert ctrl.take_session_notes() == []
+
+
+# ─── the paper search and what it brought ────────────────────────────────────
+
+
+class _Searches:
+    """A Researcher whose passes return these findings in turn."""
+
+    def __init__(self, *passes: object) -> None:
+        self._passes = list(passes)
+
+    def research(self, **kwargs: object) -> object:
+        return self._passes.pop(0)
+
+
+@pytest.mark.parametrize(
+    ("queries", "papers", "ideas", "line"),
+    [
+        (
+            [],
+            0,
+            0,
+            "agent loop: researched 0 papers: the model wrote no search, so this try goes on"
+            " without",
+        ),
+        (
+            ["a", "b", "c"],
+            0,
+            0,
+            "agent loop: researched 0 papers: no source gave one, so this try goes on without",
+        ),
+        (["a", "b", "c"], 4, 0, "agent loop: researched 4 papers -> 0 suggestions"),
+        (["a", "b", "c"], 4, 1, "agent loop: researched 4 papers -> 1 suggestions"),
+    ],
+)
+def test_a_try_says_what_its_paper_search_brought(
+    queries: list[str], papers: int, ideas: int, line: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    from iterate.core.researcher import Findings, Suggestion
+
+    found = Findings(
+        suggestions=[Suggestion("target encoding", "16 categoricals", "doi:10.1/x")] * ideas,
+        queries=queries,
+        papers_seen=papers,
+    )
+    sup = _InspectingSupervisor([_ONE, _ONE])
+    with caplog.at_level("INFO", logger="iterate.core.agent_loop"):
+        run_supervised(
+            target=_FakeTarget(),  # type: ignore[arg-type]
+            dataset=object(),  # type: ignore[arg-type]
+            supervisor=sup,  # type: ignore[arg-type]
+            make_coder=lambda: _FakeCoder(_result(0.60)),  # type: ignore[arg-type,return-value]
+            terminator=MaxIterations(2),
+            memory=InMemoryMemory(),
+            data_summary="d",
+            researcher=_Searches(found),  # type: ignore[arg-type]
+        )
+
+    said = [r.getMessage() for r in caplog.records if "research" in r.getMessage()]
+    assert said == [line]
+
+
+def test_a_second_photo_search_keeps_the_ideas_of_the_first() -> None:
+    """Both networks stand on the line the real Supervisor briefs from, and its literature block
+    holds the new search alone."""
+    from iterate.core.researcher import Findings, Suggestion
+    from iterate.core.supervisor import Supervisor
+    from iterate.schemas.llm import ChatResponse, ToolCall
+
+    recipe = {"backbone": "simple_cnn", "image_size": 64, "unfreeze": "all", "epochs": 20}
+
+    class _Photos(_FakeTarget):
+        name = "vision-model"
+
+        def baseline(self) -> ExperimentResult:
+            return _result(0.50).model_copy(
+                update={"artifacts": {"recipe.json": json.dumps(recipe)}}
+            )
+
+        def meta_json(self) -> bytes:
+            return b'{"image_size": 64}'
+
+    class _Model:
+        model = "fake"
+
+        def __init__(self) -> None:
+            self.read: list[str] = []
+
+        def chat(self, messages: list[Any], **kwargs: object) -> ChatResponse:
+            self.read.append("\n".join(m.content or "" for m in messages))
+            plan = {
+                "stop": False,
+                "title": "t",
+                "brief": "next: backbone: fine-tune resnet18 through fit(), all layers, 3 epochs",
+                "want_research": True,
+            }
+            return ChatResponse(
+                model="fake", tool_calls=[ToolCall(id="1", name="plan_next", arguments=plan)]
+            )
+
+    class _Session(_FakeCoder):
+        def run(self, **kwargs: object) -> CodingResult:  # type: ignore[override]
+            cells = [Cell("r = fit(backbone='resnet18')", "", "", None, "agent")]
+            return CodingResult(result=self._result, cells=cells)
+
+    def names(network: str, doi: str) -> Findings:
+        idea = Suggestion(f"fine-tune timm {network} on all layers", "small and strong", doi)
+        return Findings(suggestions=[idea], papers_seen=4)
+
+    model = _Model()
+    run_supervised(
+        target=_Photos(),  # type: ignore[arg-type]
+        dataset=object(),  # type: ignore[arg-type]
+        supervisor=Supervisor(model, metric="f1", family="vision", image_size=64),  # type: ignore[arg-type]
+        make_coder=lambda: _Session(_result(0.60)),  # type: ignore[arg-type,return-value]
+        terminator=MaxIterations(2),
+        memory=InMemoryMemory(),
+        data_summary="d",
+        researcher=_Searches(  # type: ignore[arg-type]
+            names("efficientnet_b0", "doi:10.1/one"), names("mobilenetv3_large_100", "doi:10.1/two")
+        ),
+        family="vision",
+    )
+
+    first, second = model.read
+    assert "because a literature finding names efficientnet_b0)" in first
+    assert "because a literature finding names efficientnet_b0 and mobilenetv3_large_100)" in second
+    assert "doi:10.1/two" in second
+    assert "doi:10.1/one" not in second
 
 
 # ─── the free inspect step (carry-in 5) ───────────────────────────────────────

@@ -287,6 +287,51 @@ def test_the_clause_survives_the_other_shape_a_move_arrives_in() -> None:
 
 
 @pytest.mark.parametrize(
+    ("move", "change"),
+    [
+        (
+            "backbone: resnet18, because convnext_tiny at 160 px was over the serving budget.",
+            "resnet18",
+        ),
+        ("backbone: use resnet50 because resnet18 did not beat the best so far.", "use resnet50"),
+        (
+            "image-size: 128, because the images are 256 px wide and the best trains at 64.",
+            "128",
+        ),
+        (
+            "augmentation: set augment to flip_crop, because only flip was used so far.",
+            "set augment to flip_crop",
+        ),
+        ("epochs: 3 epochs were few because it still rose, so train 6 epochs", "train 6 epochs"),
+        ("epochs: because it still rose, train 6 epochs", "train 6 epochs"),
+        ("epochs: because it still rose, 6 epochs", "because it still rose, 6 epochs"),
+        (
+            "image-size: 224 px, because the photos are wide, and try 1 at 160 px still rose",
+            "224 px",
+        ),
+        ("epochs: 6, because the loss still fell, and train time is short", "6"),
+        ("image-size: 128, because of the size, and use of 64 px was too small", "128"),
+        ("image-size: because 160 px loses the petals, try 224 px", "try 224 px"),
+        ("epochs: because it still rose after 3 epochs, try 6 epochs", "try 6 epochs"),
+        (
+            "backbone: because resnet18 took 37s an epoch, swap the backbone to convnext_tiny",
+            "swap the backbone to convnext_tiny",
+        ),
+    ],
+    ids=[
+        *("another network", "so far", "another size", "a so far alone", "so", "the reason first"),
+        *("the reason first and no order", "try 1", "train time", "use of"),
+        *("try a size", "try more epochs"),
+        "the reason first with a network",
+    ],
+)
+def test_the_clause_drops_a_reason_that_has_no_bracket(move: str, change: str) -> None:
+    """17 of the 28 recorded briefs that gave the ladder's first reason left the bracket out."""
+    assert vl.change_clause(f"next: {move}") == change
+    assert vl.missing_value(f"next: {move}") is None
+
+
+@pytest.mark.parametrize(
     "word",
     ["evaluate", "evaluation", "clipping", "train/val", "flip/rotation", "swing", "training"],
 )
@@ -509,6 +554,113 @@ def test_own_code_measures_own_model_through_a_named_model_line() -> None:
     assert not vl.moved("own-model", [model_cell({"val": 0.97})], RECIPE)
 
 
+_VIT = {"model": "vit_base_patch16_224", "image_size": 224, "epochs": 2}
+_SMOOTH = "next: regularisation: keep the recipe and add only label_smoothing=0.1."
+_DROP = "next: regularisation: keep the recipe and change only drop_path_rate from 0 to 0.1."
+
+
+def _fits(**changed: Any) -> dict[str, Any]:
+    return fit_cell({**RECIPE, **changed}, [0.9], 0.97, start=RECIPE)[0]
+
+
+def _owns(code: str = "evaluate(m)", **named: Any) -> dict[str, Any]:
+    return {**model_cell({**_VIT, "val": 0.97, **named}), "code": code}
+
+
+@pytest.mark.parametrize(
+    ("brief", "cell", "carried", "ran"),
+    [
+        ("next: own-model: convnext_tiny.", _fits(backbone="convnext_tiny"), RECIPE, True),
+        ("next: own-model: vit_small.", _fits(backbone="resnet50"), RECIPE, False),
+        ("next: own-model: resnet18.", _fits(), RECIPE, False),
+        (_SMOOTH, _owns(label_smoothing=0.1), _VIT, True),
+        (_SMOOTH, _owns(), _VIT, False),
+        (_SMOOTH, _owns(label_smoothing=0.1), {**_VIT, "label_smoothing": 0.1}, False),
+        (_DROP, _owns("m = make(NAME, drop_path_rate=0.1)\nevaluate(m)"), _VIT, True),
+        (_DROP, _owns(), _VIT, False),
+        ("next: epochs: train 6 epochs.", _fits(augment="flip_crop"), RECIPE, False),
+        ("next: look at it again.", _fits(augment="flip_crop"), RECIPE, True),
+    ],
+    ids=[
+        *("its own model, trained by fit()", "another network than the one named", "the same one"),
+        *("a setting the best does not name", "the setting never set", "the setting it has"),
+        *("a setting only the code names", "nothing of it", "another lever", "a brief without one"),
+    ],
+)
+def test_a_change_counts_as_run_however_the_session_ran_it(
+    brief: str, cell: dict[str, Any], carried: dict[str, Any], ran: bool
+) -> None:
+    assert vl.change_ran(brief, [cell], carried) is ran
+
+
+@pytest.mark.parametrize(
+    ("move", "change"),
+    [
+        (
+            "keep the recipe and change only drop_path_rate to 0.1, because its train loss fell to "
+            "0.009, so the training set is nearly fit.",
+            "keep the recipe and change only drop_path_rate to 0.1",
+        ),
+        (
+            "the last fit was cut because 224 px is slow, so lower image_size to 128.",
+            "lower image_size to 128.",
+        ),
+        ("train_acc still rose, so train 6 epochs, because it can.", "train 6 epochs"),
+        (
+            "resnet18 is small and train loss is high, so use convnext_tiny, because it is larger.",
+            "use convnext_tiny",
+        ),
+    ],
+)
+def test_an_order_before_its_reason_is_the_change_whatever_follows(move: str, change: str) -> None:
+    assert vl.change_clause(f"next: regularisation: {move}") == change
+
+
+@pytest.mark.parametrize(
+    ("move", "change"),
+    [
+        (
+            "epochs: keep the recipe and, because training was still rising (0.90 -> 0.98), train "
+            "6 epochs.",
+            "keep the recipe and train 6 epochs.",
+        ),
+        (
+            "backbone: the last try did well; because resnet18 took 37s an epoch, keep the recipe "
+            "and swap the backbone to convnext_tiny.",
+            "the last try did well, keep the recipe and swap the backbone to convnext_tiny.",
+        ),
+        (
+            "image-size: use the best recipe and, because the images are 480 px wide, the best "
+            "trains at 160 px and 224 px fits, train at 224 px.",
+            "use the best recipe and train at 224 px.",
+        ),
+        (
+            "epochs: the last fit was short because it still rose. Train 6 epochs.",
+            "the last fit was short, Train 6 epochs.",
+        ),
+        (
+            "image-size: keep the best and, because the photos are large and use 300 px, train at "
+            "224 px.",
+            "keep the best and train at 224 px.",
+        ),
+        ("image-size: 128, because the images are 256 px wide, the best trains at 64 px.", "128"),
+        ("epochs: train 6 epochs, because it still rose, and keep the crop.", "train 6 epochs"),
+    ],
+    ids=[
+        *("and, because", "a remark first", "a list of reasons", "a sentence each"),
+        *("an order in the reason", "no change behind it", "a change before it"),
+    ],
+)
+def test_a_reason_in_the_middle_goes_and_the_change_behind_it_stays(move: str, change: str) -> None:
+    assert vl.change_clause(f"next: {move}") == change
+    assert vl.missing_value(f"next: {move}") is None
+
+
+def test_what_the_session_never_got_through_did_not_run() -> None:
+    broken = {**_owns("m = make(NAME, drop_path_rate=0.1)"), "stdout": "", "error": "TypeError: no"}
+    assert not vl.change_ran(_DROP, [broken, _owns()], _VIT)
+
+
 def test_the_fit_line_names_the_budget_cut_the_trail_and_the_gap() -> None:
     cut = [
         fit_cell(
@@ -527,17 +679,18 @@ def test_the_fit_line_names_the_budget_cut_the_trail_and_the_gap() -> None:
     assert "train above val by 0.044" in line
 
 
-def test_a_plan_the_budget_shrank_before_the_first_epoch_is_still_a_cut() -> None:
+def test_a_fit_that_ran_the_whole_plan_the_budget_shrank_was_not_stopped_by_it() -> None:
     """dl.plan_epochs lowers the epochs before epoch 1, so a fit that ran every epoch it
-    planned can still have run fewer than the brief asked for."""
+    planned can still have run fewer than the brief asked for. The Supervisor is told that a
+    try the budget stopped opens its retry, and this one's is the same training again."""
     shrunk = [
         fit_cell(
             {**RECIPE, "epochs": 12}, [0.90, 0.95, 0.97], 0.97, planned=3, secs=150, start=RECIPE
         )[0]
     ]
     line = vl.evidence(shrunk, "accuracy")
-    assert "planned 3 of the 12 asked" in line
-    assert "STOPPED BY THE FIT BUDGET" in line
+    assert "ran 3 of 3 epochs at 150s each; planned 3 of the 12 asked; train_acc" in line
+    assert "STOPPED" not in line
 
 
 def test_a_still_rising_trail_needs_a_gain_worth_doubling_for() -> None:
@@ -572,6 +725,131 @@ def test_a_budget_cut_opens_only_the_epochs_that_ran_on_the_recipe_that_was_cut(
     assert "convnext_tiny" in repair.move
     assert "image_size=128" in repair.move
     assert vl.proposed_value("epochs", vl.change_clause(f"next: epochs: {repair.move}")) == 2
+
+
+def _convnext_try(*, asked: int, planned: int, ran: int = 2) -> Experiment:
+    """A fit of two epochs at 230 s each, as the budget left it."""
+    recipe = {**RECIPE, "backbone": "convnext_tiny", "image_size": 128, "epochs": asked}
+    cell, payload = fit_cell(recipe, [0.9, 0.95][:ran], 0.97, planned=planned, secs=230)
+    return experiment(
+        [cell, submit_cell(payload)],
+        "next: backbone: swap the backbone to convnext_tiny",
+        0.975,
+        carried=RECIPE,
+    )
+
+
+def test_a_fit_whose_epochs_were_cut_before_it_began_is_not_ordered_again() -> None:
+    """It ran all it had planned, its learning rate over those epochs too, so the epochs that
+    fit are the training the run already has. A fit stopped part way is still ordered."""
+    best = first_try()
+    found = {"findings": FINDINGS}
+
+    shrunk = _convnext_try(asked=6, planned=2)
+    whole = _convnext_try(asked=2, planned=2)
+    assert ready_for([best, shrunk], best, **found) == ready_for([best, whole], best, **found)
+    assert [r.lever for r in ready_for([best, shrunk], best, **found)] == ["own-model"]
+
+    for asked, planned in ((3, 3), (6, 3)):
+        (retry,) = ready_for([best, _convnext_try(asked=asked, planned=planned)], best, **found)
+        assert vl.entry_text(retry) == (
+            "epochs: retry that try as fit(backbone='convnext_tiny', image_size=128, epochs=2), "
+            f"the epochs that fit (because the last fit ran 2 of the {asked} epochs it asked for "
+            "before the budget cut it)"
+        )
+
+
+@pytest.mark.parametrize(
+    ("marks", "network", "why"),
+    [
+        ({"over_budget": 24.53}, "resnet18", "resnet18 at 64 px was over the serving budget"),
+        ({}, "resnet50", "resnet18 at 64 px did not beat the best so far"),
+        (
+            {"critic_rejected": "leak: it reads y"},
+            "resnet18",
+            "no pretrained model has scored this run",
+        ),
+    ],
+    ids=["over the budget", "it lost", "its score is no result"],
+)
+@pytest.mark.parametrize("from_zero", [False, True], ids=["no best", "a network from zero"])
+def test_a_pretrained_network_that_scored_is_named_with_what_it_lacked(
+    from_zero: bool, marks: dict[str, Any], network: str, why: str
+) -> None:
+    lost = first_try()
+    lost.candidate.changes.update(marks)
+    best = stack_try(score=0.98) if from_zero else None
+
+    line = vl.ready_line(ready_for([lost, best] if best else [lost], best))
+
+    assert line == (
+        f"Levers ready now: backbone: fine-tune {network} through fit(), all layers, 3 epochs, at "
+        f"the session image size (because {why})."
+    )
+
+
+def test_each_pretrained_network_is_the_first_one_once_at_the_sessions_size() -> None:
+    """One whose try broke has had its repair, so the ladder goes on to the next as well."""
+
+    def lost(network: str, size: int = 64) -> Experiment:
+        recipe = {**RECIPE, "backbone": network, "image_size": size}
+        cell, payload = fit_cell(recipe, [0.9, 0.95, 0.97], 0.93)
+        return experiment(
+            [cell, submit_cell(payload)], f"next: backbone: {network}", 0.93, carried=BASELINE
+        )
+
+    def ordered(tried: list[Experiment]) -> list[str]:
+        moves = [r.move for r in ready_for(tried, None, default_size=64)]
+        return [str(vl.proposed_value("backbone", move)) for move in moves]
+
+    broke = experiment([], "next: backbone: resnet18", None, carried={}, error="it broke")
+    elsewhere = lost("resnet18", 128)
+    assert ordered([elsewhere]) == ["resnet18"]
+    assert ordered([broke, elsewhere]) == ["resnet50"]
+    assert ordered([lost("resnet18")]) == ["resnet50"]
+    assert ordered([lost("resnet50"), lost("resnet18")]) == ["convnext_tiny"]
+    assert ordered([lost(b) for b in ("resnet18", "resnet50", "convnext_tiny")]) == []
+
+
+def test_the_last_pretrained_network_is_the_one_named() -> None:
+    """An own network may be handed in with no size, and a try with no score names nothing."""
+    first, own = first_try(), own_try()
+    del own.candidate.changes["recipe"]["image_size"]
+    for dear in (first, own):
+        dear.candidate.changes["over_budget"] = 24.53
+    died = experiment([], "next: backbone: resnet50", None, carried={}, error="the session died")
+    died.candidate.changes["recipe"] = {**RECIPE, "backbone": "resnet50"}
+
+    reasons = [r.reason for r in ready_for([first, own, died, died], None)]
+
+    assert reasons == ["efficientnet_b0 was over the serving budget"]
+
+
+@pytest.mark.parametrize(
+    "marks", [{"over_budget": 24.53}, {}], ids=["over the budget", "it did not win"]
+)
+@pytest.mark.parametrize("network", ["resnet18", "convnext_tiny"])
+def test_the_ladders_entry_reads_the_same_without_its_bracket(
+    network: str, marks: dict[str, Any]
+) -> None:
+    """The network and the size in the reason are not the ones the move trains."""
+    recipe = {**RECIPE, "backbone": network, "image_size": 128}
+    cell, payload = fit_cell(recipe, [0.9, 0.95, 0.97], 0.93)
+    lost = experiment(
+        [cell, submit_cell(payload)], f"next: backbone: {network}", 0.93, carried=BASELINE
+    )
+    lost.candidate.changes.update(marks)
+
+    (entry,) = ready_for([lost], None)
+
+    for brief in (
+        f"next: {vl.entry_text(entry)}.",
+        f"next: backbone: {entry.move}, because {entry.reason}.",
+        f"next: backbone: resnet18, because {entry.reason}.",
+    ):
+        assert vl.missing_value(brief) is None
+        assert vl.brief_recipe(brief, {}, 64) == {"backbone": "resnet18", "image_size": 64}
+        assert vl.entry_recipe(entry, {}, 64) == {"backbone": "resnet18", "image_size": 64}
 
 
 def test_an_out_of_memory_fit_opens_its_own_retry_with_a_smaller_batch() -> None:
@@ -717,6 +995,133 @@ def test_measured_lost_and_banked_read_the_clause_and_the_direction() -> None:
     assert vl.measured_lost(brief, [lost, best], best, "minimize")
     assert vl.measured_lost(brief, [lost, best], best, "maximize") is None
     assert vl.banked("next: epochs: keep the recipe and train 3 epochs", best)
+
+
+def _session(
+    lever: str, *fits: dict[str, Any], score: float = 0.9700, secs: int = 12, **marks: Any
+) -> Experiment:
+    """A try on RECIPE briefed for this class. Its session ran these fits, each RECIPE with one
+    change, and handed the last one in; with no fit it broke. Training sits above validation
+    and still rises at the last epoch, so the ladder has every class to offer."""
+    cells = []
+    for change in fits:
+        recipe = {**RECIPE, **change}
+        rise = [0.80, *[0.85] * (recipe["epochs"] - 2), 0.95]
+        cell, payload = fit_cell(recipe, rise, 0.90, secs=secs, start=RECIPE)
+        cells.append(cell)
+    cells += [submit_cell(payload)] if fits else []
+    move = {
+        "epochs": "train 6 epochs",
+        "augmentation": "set augment to flip_crop",
+        "regularisation": "set label_smoothing to 0.1",
+    }.get(lever, "")
+    exp = experiment(
+        cells,
+        f"next: {lever}: {move}",
+        score if fits else None,
+        carried=RECIPE,
+        error=None if fits else "the session broke",
+    )
+    exp.candidate.changes.update(marks)
+    return exp
+
+
+def _offered(history: list[Experiment], best: Experiment) -> list[str]:
+    return [entry.lever for entry in ready_for(history, best)]
+
+
+_VALUES = [
+    ("epochs", {"epochs": 6}),
+    ("augmentation", {"augment": "flip_crop"}),
+    ("regularisation", {"label_smoothing": 0.1}),
+]
+
+
+@pytest.mark.parametrize(("lever", "change"), _VALUES)
+def test_a_value_that_was_tried_and_lost_is_not_ordered_again(
+    lever: str, change: dict[str, Any]
+) -> None:
+    """The guard refuses the first two in a model's own brief, and the harness then ordered
+    them itself. A try of another class in between reopens nothing."""
+    best, other = _session("backbone", {}, score=0.9785), _session("fine-tune-depth", {"lr": 1e-4})
+    assert lever in _offered([best], best)
+
+    lost, same = _session(lever, change), _session(lever, change, score=0.9785)
+    thrown_out = _session(lever, change, score=0.9900, failed_eval="finds 3 of 40")
+    for tried in (lost, same, thrown_out):
+        assert lever not in _offered([best, tried], best)
+        assert lever not in _offered([best, tried, other], best)
+
+
+@pytest.mark.parametrize(("lever", "change"), _VALUES)
+def test_a_value_a_session_trained_with_and_left_out_is_not_ordered(
+    lever: str, change: dict[str, Any]
+) -> None:
+    best = _session("backbone", change, {}, score=0.9785)
+    assert lever not in _offered([best], best)
+
+    elsewhere = _session("backbone", {**change, "backbone": "resnet50"}, {}, score=0.9785)
+    assert lever in _offered([elsewhere], elsewhere)
+
+
+@pytest.mark.parametrize(("lever", "change"), _VALUES)
+@pytest.mark.parametrize("score", [0.9400, 0.9750], ids=["it lost", "it won there"])
+def test_what_a_value_did_on_another_network_is_not_held_against_the_new_best(
+    lever: str, change: dict[str, Any], score: float
+) -> None:
+    first, best = _session("backbone", {}), _session("backbone", {"backbone": "x3d"}, score=0.98)
+    tried = _session(lever, change, score=score)
+    assert lever in _offered([first, tried, best], best)
+    if lever != "regularisation":  # a smoothing of its own the model may order again
+        again = str(tried.hypothesis)
+        assert vl.measured_lost(again, [first, tried, best], best, "maximize") is None
+        held = vl.measured_lost(again, [first, tried], first, "maximize")
+        assert (held is not None) is (score < 0.97)
+
+
+@pytest.mark.parametrize("lever", ["epochs", "augmentation", "regularisation"])
+def test_a_value_whose_try_broke_is_not_ordered_again(lever: str) -> None:
+    best, other = _session("backbone", {}, score=0.9785), _session("fine-tune-depth", {"lr": 1e-4})
+    assert lever not in _offered([best, _session(lever), other], best)
+    another = _session("image-size")
+    assert lever in _offered([best, another, other], best)
+
+
+@pytest.mark.parametrize(("lever", "change"), _VALUES)
+def test_a_value_that_won_but_was_over_the_serving_budget_stays_on_offer(
+    lever: str, change: dict[str, Any]
+) -> None:
+    """Recorded: six epochs beat the best at 128 px, over the budget. Ordered again they won
+    the run at 64 px."""
+    best = _session("backbone", {}, score=0.9785)
+    dear = _session(lever, {**change, "image_size": 128}, score=0.9900, over_budget=36.79)
+    assert lever in _offered([best, dear, _session("fine-tune-depth", {"lr": 1e-4})], best)
+
+
+def test_on_an_error_a_value_lost_where_it_scored_higher() -> None:
+    best, more = _session("backbone", {}, score=8.9), _session("epochs", {"epochs": 6}, score=9.8)
+    less = _session("epochs", {"epochs": 6}, score=8.1, over_budget=36.79)
+    kinds = {"task": "regression", "direction": "minimize"}
+    assert "epochs" not in [r.lever for r in ready_for([best, more], best, **kinds)]
+    assert "epochs" in [r.lever for r in ready_for([best, less], best, **kinds)]
+
+
+def test_epochs_a_fit_never_got_to_are_still_on_offer() -> None:
+    short = fit_cell({**RECIPE, "epochs": 6}, [0.8, 0.95], 0.90, planned=2, start=RECIPE)[0]
+    best = _session("backbone", {}, score=0.9785)
+    best.candidate.changes["cells"].insert(0, short)
+    assert "epochs" in _offered([best], best)
+
+
+def test_every_layer_is_ordered_once_on_the_network_and_size_the_best_trains_in_part() -> None:
+    best = _session("fine-tune-depth", {"unfreeze": "head"}, score=0.9785)
+    assert "fine-tune-depth" in _offered([best], best)
+
+    larger = _session("image-size", {"image_size": 128})
+    stronger = _session("backbone", {"backbone": "resnet50"})
+    assert "fine-tune-depth" in _offered([best, larger, stronger], best)
+    for spent in (_session("backbone", {}), _session("fine-tune-depth")):
+        assert "fine-tune-depth" not in _offered([best, spent, larger], best)
 
 
 # ─── the two layer classes, and the user ask that opens them ─────────────────
@@ -1162,6 +1567,42 @@ def test_a_brief_mentioning_the_baseline_is_not_replaced_by_a_tabular_lever() ->
     assert len(client.seen) == 1
 
 
+def test_a_brief_that_gives_its_reason_before_its_change_runs_as_written() -> None:
+    best = first_try()
+    move = (
+        "next: own-model: keep the best recipe, and because a literature finding names "
+        "efficientnet_b0, write torch code for efficientnet_b0 with pretrained weights"
+    )
+    client = Scripted(move)
+    decision = vision_supervisor(client).decide(
+        data_summary="Images: 10",
+        baseline=baseline_result(),
+        history=[best],
+        carried_best=best,
+        this_run=[best],
+        known_findings=FINDINGS,
+    )
+    assert len(client.seen) == 1
+    assert decision.brief.endswith(move)
+
+
+def test_a_lever_that_lost_is_refused_and_not_ordered_in_its_place() -> None:
+    """At 100 s an epoch no larger network, size or number of epochs is on the line."""
+    best = _session("backbone", {}, score=0.9785, secs=100)
+    lost = _session("augmentation", {"augment": "flip_crop"}, secs=100)
+    again = "next: augmentation: keep the best and set augment to flip_crop"
+    client = Scripted(again, again)
+    decision = vision_supervisor(client).decide(
+        data_summary="Images: 10",
+        baseline=baseline_result(),
+        history=[best, lost],
+        carried_best=best,
+        this_run=[best, lost],
+    )
+    assert len(client.seen) == 2
+    assert decision.brief.split("next: ", 1)[1].startswith("regularisation: keep the best and set")
+
+
 def test_a_lever_that_is_not_ready_is_nudged_once_then_replaced_by_the_first_ready_move() -> None:
     best = first_try()
     client = Scripted(
@@ -1263,6 +1704,26 @@ def test_with_nothing_ready_the_guards_stay_on_and_the_supervisor_asks_for_paper
     assert len(client.seen) == 2  # nudged once, then asked for research rather than accepted
 
 
+def test_after_a_fit_planned_short_the_supervisor_briefs_a_step_of_its_own() -> None:
+    """The only entry used to be the same training again, and any other brief was refused."""
+    best = _convnext_try(asked=10, planned=2)
+    client = Scripted("next: augmentation: keep the best and set augment to flip_crop")
+
+    decision = vision_supervisor(client).decide(
+        data_summary="Images: 10",
+        baseline=baseline_result(),
+        history=[best],
+        carried_best=best,
+        this_run=[best],
+    )
+
+    assert "Levers ready now: none;" in client.seen[0][0][1].content
+    assert len(client.seen) == 1
+    assert decision.brief.endswith(
+        "next: augmentation: keep the best and set augment to flip_crop"
+    )
+
+
 def test_the_image_supervisor_reads_this_run_and_not_the_one_before_it() -> None:
     """Every image run is named vision-model, so memory hands decide() the earlier run's
     rows; a lever opens on numbers this run produced."""
@@ -1360,7 +1821,7 @@ def test_the_image_coder_gets_the_recipe_not_code_and_the_image_nudges() -> None
     agent = coder_mod.CodingAgent(object(), object(), metric="accuracy", family="vision")  # type: ignore[arg-type]
     assert "fit() stops" in agent._nudge("timeout_nudge")
     table = coder_mod.CodingAgent(object(), object(), metric="f1")  # type: ignore[arg-type]
-    assert "LogisticRegression" in table._nudge("timeout_nudge")
+    assert "a linear model instead of a boosted tree" in table._nudge("timeout_nudge")
 
 
 def test_an_own_code_best_travels_as_its_code_because_no_recipe_rebuilds_it() -> None:
@@ -1726,7 +2187,9 @@ def test_two_iterations_through_the_real_supervisor_read_each_other() -> None:
 # Recomputed again when the stop rule left the image system prompt: the text main 3669ba7
 # sent, digest 331072ef9abd5ec6d09780cc8a3aab7c42a9e7b526476b8ec81e9e0585fd3726, differs
 # from this one only in its last paragraph, cut to "Call plan_next.".
-_IMAGE_CALL_ON_MAIN = "aac558116cdf9118e6434d3d82a04d507432435f0476adb577c06367ff8bf417"
+# And once more for one clause: the try that opens only its repair is one the budget stopped
+# part way, no longer any it cut.
+_IMAGE_CALL_ON_MAIN = "462d9db450aa793942863e7ec85ec2d115dd1addafa0c0cc6a4f3bd83218808b"
 _SWAP_BRIEF = (
     "next: backbone: keep the recipe and swap the backbone to convnext_tiny (because resnet18 "
     "took 12s an epoch, so convnext_tiny fits the budget at about 126s)"
@@ -2596,6 +3059,39 @@ def test_the_history_row_says_when_a_score_was_over_the_budget() -> None:
         "accuracy=0.9785 [over the serving budget at $37 a month: a real score, but never "
         "the winner]"
     ) in row
+
+
+def test_a_flagged_score_over_the_budget_says_both() -> None:
+    best = first_try()
+    best.candidate.changes["critic_flagged"] = "suspicious gain: over every validation score"
+    flagged = "- try -> accuracy=0.9785 [suspicious gain: over every validation score]"
+    assert sup._format_history([best], "accuracy", "vision")[0] == flagged
+    best.candidate.changes["over_budget"] = 24.53
+    assert sup._format_history([best], "accuracy", "vision")[0] == (
+        f"{flagged} [over the serving budget at $25 a month: a real score, but never the winner]"
+    )
+
+
+def test_a_brief_is_not_refused_for_the_size_its_reason_names() -> None:
+    """At 128 px resnet18 is over this budget and at 64 px it is not. The ladder says so, and
+    a model that copies it without the bracket still asks for the network that fits."""
+    cell, payload = fit_cell({**RECIPE, "image_size": 128}, [0.9, 0.95, 0.97], 0.97)
+    dear = experiment(
+        [cell, submit_cell(payload)], "next: backbone: resnet18", 0.98, carried=BASELINE
+    )
+    dear.candidate.changes["over_budget"] = 14.6
+    wall = _wall(10.0, rate=100_000)
+    why = "because resnet18 at 128 px was over the serving budget"
+    client = Scripted(f"next: backbone: resnet18, {why}.")
+
+    decision = vision_supervisor(client, wall=wall).decide(
+        data_summary="Images: 10", baseline=baseline_result(), history=[dear]
+    )
+
+    assert f"at the session image size ({why})." in client.seen[0][0][1].content
+    assert len(client.seen) == 1
+    assert decision.brief.endswith(f"next: backbone: resnet18, {why}.")
+    assert wall.refused == []
 
 
 # ─── the Researcher and the Pricer go back and forth (v0.7 Day 4) ─────────────

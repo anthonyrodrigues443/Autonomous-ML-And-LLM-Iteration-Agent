@@ -105,8 +105,10 @@ def summarize_dataset(dataset: TabularDataset) -> str:
         + (", ".join(f"{c}={int(n)}" for c, n in missing.head(10).items()) or "none")
         + "."
     )
-    if numeric:
-        skews = feats[numeric].skew(numeric_only=True).abs().sort_values(ascending=False)
+    # A transform only renames a column's two values, so a 0/1 flag is never called skewed.
+    varied = [c for c in numeric if feats[c].nunique() > 2]
+    if varied:
+        skews = feats[varied].skew(numeric_only=True).abs().sort_values(ascending=False)
         skewed = skews[skews > 1.0]
         if not skewed.empty:
             lines.append(f"Skewed numeric (|skew|>1): {', '.join(skewed.head(8).index)}.")

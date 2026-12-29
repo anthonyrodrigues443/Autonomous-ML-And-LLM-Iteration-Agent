@@ -7,6 +7,7 @@ import dataclasses
 import functools
 import itertools
 import json
+import logging
 import math
 import re
 import signal
@@ -16,6 +17,7 @@ import threading
 import time
 from typing import TYPE_CHECKING, Any, ClassVar
 
+import httpx
 import numpy as np
 import pandas as pd
 import pytest
@@ -25,6 +27,7 @@ from rich.cells import cell_len
 from iterate import cli as cli_module
 from iterate import userconfig
 from iterate.adapters.data.tabular import dataset_from_frames, load_csv
+from iterate.adapters.research import papers
 from iterate.adapters.research.papers import Paper
 from iterate.core import evals, profile, weak_spots
 from tests.unit import evals_fixtures as made
@@ -1727,6 +1730,64 @@ def test_the_researcher_is_asked_for_no_metric(
     assert at == [[]]
     assert "suggest_techniques" in models.tools
     assert "choose_setup" not in models.tools
+
+
+@pytest.mark.parametrize("key", [None, "oa-FAKEKEY-9c1f77"])
+def test_a_run_whose_paper_search_is_refused_says_so_and_goes_on_without_a_paper(
+    key: str | None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """With the run's own clients, and no answer from either source. A key of the user's stands
+    in nothing the run says, writes or sends to a model."""
+    _terminal(monkeypatch)
+    if key is not None:
+        monkeypatch.setenv("OPENALEX_API_KEY", key)
+    asked: list[httpx.Request] = []
+
+    def refuses(request: httpx.Request) -> httpx.Response:
+        asked.append(request)
+        if request.url.host == "export.arxiv.org":
+            raise httpx.ReadTimeout("The read operation timed out", request=request)
+        return httpx.Response(
+            429, headers={"retry-after": "14584"}, json={"reason": "daily_budget"}
+        )
+
+    monkeypatch.setattr("iterate.core.researcher.OpenAlexClient", papers.OpenAlexClient)
+    monkeypatch.setattr("iterate.core.researcher.ArxivClient", papers.ArxivClient)
+    monkeypatch.setattr(
+        papers, "_client", lambda timeout: httpx.Client(transport=httpx.MockTransport(refuses))
+    )
+    caplog.set_level("DEBUG")
+    models = _Roles([_submits("said")])
+
+    result = _run(tmp_path, monkeypatch, models, *_yes_and_no(tmp_path), "--yes")
+
+    assert result.exit_code == 0, result.output
+    assert [request.headers.get("authorization") for request in asked] == [
+        key and f"Bearer {key}",
+        None,
+    ]
+    said = [r.getMessage() for r in caplog.records if r.levelno >= logging.INFO]
+    openalex, arxiv, goes_on = [
+        line for line in said if line.startswith("paper search") or "researched" in line
+    ]
+    whose = "its free" if key is None else "your key's"
+    assert re.fullmatch(
+        f"paper search: OpenAlex refused, {whose} searches for today are used up, again from "
+        r"(tomorrow )?\d\d:\d\d",
+        openalex,
+    )
+    assert arxiv == "paper search: arXiv did not answer a search within 20 seconds"
+    assert goes_on == (
+        "agent loop: researched 0 papers: no source gave one, so this try goes on without"
+    )
+    assert any(line.startswith("agent loop: iteration 1 ") for line in said)
+    if key is not None:
+        written = b"".join(filter(None, _everything(tmp_path).values()))
+        for text in (result.output, caplog.text, str(models.asked), written.decode("latin-1")):
+            assert key not in text
 
 
 def test_a_spec_run_asks_for_a_starting_model_after_the_yes(

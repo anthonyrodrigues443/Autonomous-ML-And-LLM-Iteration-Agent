@@ -1463,7 +1463,8 @@ def run(
         True,
         "--research/--no-research",
         help="Ground briefs in retrievable literature (OpenAlex + arXiv, no API key). "
-        "Cached on disk; --no-research skips it entirely for offline or fast runs.",
+        "Cached on disk. The searches are written from the names of your columns and labels (on "
+        "photos, of your classes) and the words of --task; --no-research sends none.",
     ),
     critique: bool = typer.Option(
         True,
@@ -1643,6 +1644,7 @@ def run(
     from iterate.core.memory import SqliteMemory, cannot_keep
     from iterate.core.orchestrator import Orchestrator
     from iterate.core.prompt_runtime import TUNING_RUN_ENV
+    from iterate.core.prompting import with_task
     from iterate.core.proposer import Proposer, summarize_dataset
     from iterate.core.reconstructor import Reconstructor
     from iterate.core.researcher import Researcher
@@ -2185,6 +2187,7 @@ def run(
     # A prompt run's Researcher picks it before anything is paid or written, so every
     # refusal the metric can earn comes before the archive and the folder.
     data_summary = prepared.profile.render() if prepared is not None else summarize_dataset(dataset)
+    data_summary = with_task(task, data_summary)
     if sample is not None:
         # The Supervisor briefs few-shot from EXAMPLES, so it is told when there are none.
         pool = dataset.n_train - sample.check
@@ -2679,9 +2682,12 @@ def run(
             if research
             else None
         )
-        # Local models live in a small context window (num_ctx); cap the coder's
-        # prompt well under it so the system prompt is never what truncates.
-        context_budget = 48_000 if backend == "ollama" else 400_000
+        # Ollama's window holds the coder's prompt and its reply: 1,500 tokens of it, or all the
+        # coder may ask for where it thinks. The prompt counts as 2.9 characters a token.
+        context_budget = 400_000
+        if backend == "ollama":
+            reply = 4_096 if think else 1_500
+            context_budget = int((settings.ollama_num_ctx - reply) * 2.9)
 
         # Interactive input: the TUI on a terminal, a stdin thread under --plain or
         # piped stdout, nothing when not a tty. Control words act immediately;
@@ -11459,6 +11465,16 @@ def _trained(exp: Experiment) -> str:
     return f" (trained: {name} at {size} px)" if size else f" (trained: {name})"
 
 
+def _by_the_harness(exp: Experiment) -> str:
+    """Beside the title of a try whose session handed in nothing, since the title names what was
+    ordered; "" for any other. A prompt's fallback has a mark of its own."""
+    from iterate.core import dossier
+    from iterate.core.supervisor import prompt_floor
+
+    fallback = dossier.build(exp).fallback and not prompt_floor(exp)
+    return ", answered by the harness's own fallback" if fallback else ""
+
+
 # How long the look at the data may take before a line says what the run is doing.
 _SLOW_LOOK = 3.0
 _NO_RUN = "no run started"
@@ -12248,7 +12264,7 @@ def _save_best_model(
         "params": params,
         **recipe,
         "code": spec.get("code"),
-        "description": best.candidate.description,
+        "description": best.candidate.description + _by_the_harness(best),
         "rationale": best.candidate.rationale,
         "metric": metric,
         "score": score,
@@ -12624,7 +12640,7 @@ def _tried(exp: Experiment, best: Experiment | None) -> tuple[str, str]:
     from iterate.core.supervisor import prompt_floor
     from iterate.deliver import leaderboard
 
-    title = _candidate_model(exp.candidate) + _trained(exp)
+    title = _candidate_model(exp.candidate) + _trained(exp) + _by_the_harness(exp)
     if best is not None and exp.id == best.id:
         return title, leaderboard.BEST
     marks = []
@@ -12855,14 +12871,18 @@ def _render_summary(
         if result.best is None:
             what = "no try was kept, and why"
         passed = [f"{what} could not be worked out: {exc}"]
+    if unchecked := _unchecked(result, judge):
+        passed = [unchecked, *passed]
     if result.best is not None and result.best.result and result.best.result.metrics:
         improvement = (
             result.best.result.metrics.primary_value - baseline_score
             if baseline_score is not None
             else 0.0
         )
+        title = result.best.candidate.description
+        title += _trained(result.best) + _by_the_harness(result.best)
         console.print(
-            f"[bold]best:[/bold] {escape(result.best.candidate.description + _trained(result.best))} "
+            f"[bold]best:[/bold] {escape(title)} "
             f"({escape(equals(metric, result.best.result.metrics.primary_value))}, "
             f"{improvement:+.4f} vs baseline)"
         )
@@ -12902,7 +12922,8 @@ def _render_summary(
                     "baseline.[/dim]"
                 )
             else:
-                console.print("[dim]no candidate beat the baseline.[/dim]")
+                for line in _no_winner(result):
+                    console.print(line, style="dim", markup=False, highlight=False, soft_wrap=True)
     for line in int8.lines if int8 is not None else ():
         console.print(line, style="dim", markup=False, highlight=False)
     if int8 is not None and int8.path is not None:
@@ -13109,6 +13130,8 @@ def _why_not_the_highest(
     if judge is None or not result.history or not (asked := judge.missed_by_the_base()):
         return lines
     finds = judge.asked_for(asked)
+    if not _kept_out(result.history[-1]) and _reached(judge, result.history[-1]):
+        return lines  # a stop came before anybody checked it, which _unchecked says
     if found := [e for e in result.history if e not in above and _reached(judge, e)]:
         # One that is only too dear is a real result, and a leak is none.
         top = max(found, key=lambda e: (not leaks(e), _scored(e.result) or 0.0))
@@ -13120,6 +13143,85 @@ def _why_not_the_highest(
     elif not above:
         lines.append(f"no try was kept: none finds {finds}, and neither does {judge.base}.")
     return lines
+
+
+def _kept_out(exp: Experiment) -> bool:
+    """Whether a leak, a bar or the serving budget keeps a try from winning whatever it scored."""
+    from iterate.core.critic import REJECTED
+    from iterate.core.evals import STAMP
+
+    return any(map(exp.candidate.changes.get, (REJECTED, STAMP, "over_budget")))
+
+
+def _unchecked(result: RunResult, judge: Judge | None = None) -> str | None:
+    """The line for a last try that would have won, and that nobody checked before the run was
+    stopped: it scored higher than what the run ends with, or is the first to reach a number
+    the user typed. None for any other end."""
+    from iterate.core.supervisor import COMPARED_ON_COMMON, prompt_floor
+
+    if result.stopped_because not in ("interrupted", "stopped-by-user") or not result.history:
+        return None
+    last, kept = result.history[-1], result.best.result if result.best else result.baseline
+    # What a try is given where it is weighed against the best.
+    weighed = {"switch", COMPARED_ON_COMMON} & {*last.candidate.changes}
+    if _kept_out(last) or prompt_floor(last) or weighed:
+        return None
+    got = last.result.metrics if last.result is not None else None
+    of = kept.metrics if kept is not None else None
+    if got is None or of is None:
+        return None
+    here, there = got.primary_value, of.primary_value
+    said = f"the run was stopped before try {last.iteration} was checked, so it was not kept. "
+    if here < there if of.direction == "minimize" else here > there:
+        whose = "the best's" if result.best else "the baseline's"
+        return f"{said}It got {here:.4f} against {whose} {there:.4f}."
+    if judge is not None and result.best is None and _reached(judge, last):
+        return f"{said}It finds {judge.asked_for(judge.missed_by_the_base())}."
+    return None
+
+
+def _no_winner(result: RunResult) -> list[str]:
+    """How a run ends that kept its baseline: whether anything was tried, and how close the
+    best of the tries came that nothing else kept from winning. A prompt run's fallback is the
+    baseline's own answers, so it is no try that came close."""
+    from iterate.core import dossier
+    from iterate.core.supervisor import COMPARED_ON_COMMON, prompt_floor
+
+    of = result.baseline.metrics
+    if of is None:
+        return ["the baseline has no score, so nothing was tried."]
+    if not result.history:
+        return ["no try was finished, so the baseline stays."]
+    lines, many = ["no candidate beat the baseline."], len(result.history)
+    scored = [(e, m) for e in result.history if e.result and (m := e.result.metrics) is not None]
+    if not scored:
+        none = f"None of the {many} tries has a" if many > 1 else "The only try has no"
+        return [*lines, f"{none} score."]
+    fair = {}
+    for exp, metrics in scored:
+        if _kept_out(exp) or prompt_floor(exp):
+            continue
+        # The two scores the loop held against each other, where a provider left records out.
+        pair = exp.candidate.changes.get(COMPARED_ON_COMMON)
+        here, base = pair or (metrics.primary_value, of.primary_value)
+        gap = base - here if of.direction == "minimize" else here - base
+        if gap > 0 and isinstance(exp.candidate.changes.get("switch"), dict):
+            continue  # its second pass kept it from winning
+        whose = ", answered by the harness's own fallback," if dossier.build(exp).fallback else ""
+        fair[exp.iteration] = (gap, f"{here:.4f}", f"{base:.4f}", pair, whose)
+    if not fair:
+        return lines
+    top = max(fair, key=lambda number: fair[number][0])
+    _, got, against, pair, whose = fair[top]
+    which = f"Try {top}"
+    if many > 1:
+        which = f"The closest of {many} tries, try {top},"
+    if len(fair) < len(scored):
+        those = "The only try" if len(fair) == 1 else f"The closest of the {len(fair)} tries"
+        which = f"{those} that nothing else kept from winning, try {top},"
+    which = which.removesuffix(",") + whose if whose else which
+    said = "the same score" if got == against else f"{got} against {against}"
+    return [*lines, f"{which} got {said}{' on the records both got' if pair else ''}."]
 
 
 def _over_budget_beat(result: RunResult) -> bool:

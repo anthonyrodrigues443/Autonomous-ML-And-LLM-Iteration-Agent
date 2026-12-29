@@ -503,6 +503,36 @@ def test_where_a_bar_on_the_group_would_not_stop_the_win_the_whole_label_is_offe
     assert judge.offer(None, one) == "y = no must not get worse"
 
 
+@pytest.mark.parametrize(
+    ("in_group", "line"),
+    [(False, "y = no must not get worse"), (True, "group 2 must not get worse")],
+)
+def test_a_win_by_the_false_alarms_it_saves_can_be_taken_back(
+    in_group: bool, line: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Code's bar beside a precision lets it through. One that is typed, on the label or on the
+    group that lost most of it, does not."""
+    main, dataset, truth = "precision of no", look().dataset, look().dataset.test_target
+    year = (dataset.test_features["plan"] == "year").to_numpy()
+    before = moved(_base_said(), truth, "yes", lost=40)
+    start = tried(dataset, before, main).result
+    assert start is not None
+    judge = judged(evals.by_code(look(), main), look(), start)
+    said = moved(before, truth, "yes", won=40)
+    said = moved(said, truth, "no", lost=20, where=year if in_group else ~year)
+    tries = [tried(dataset, said, main)]
+    evals.hold(judge, tries[0])
+    assert (_marks(tries), best_of_run(tries, start)) == ([""], tries[0])
+
+    caplog.set_level(logging.INFO)
+    evals.say_how_to_refuse(judge, None, tries[0])
+    assert _said(caplog) == [f"evals: Not fine with you? Type: {line}"]
+    assert _type(judge, tries, line) == [1]
+    assert (_marks(tries), best_of_run(tries, start)) == (["out"], None)
+    evals.say_how_to_refuse(judge, None, tries[0])
+    assert _said(caplog) == []
+
+
 def _wins_by(
     judge: evals.Judge, tries: list[Experiment], start: ExperimentResult
 ) -> Callable[[str], Experiment | None]:

@@ -460,7 +460,38 @@ def test_the_other_scores_are_said_to_decide_nothing(
     seen: Callable[[], evals.Look], metric: str | None, line: str
 ) -> None:
     measured = _screen(evals.by_code(seen(), metric), seen())["measured"]
-    assert measured == [f"{line}. They decide nothing."]
+    assert measured[0] == f"{line}. They decide nothing."
+
+
+_THREE = {"a": 640, "b": 300, "c": 60}
+_NUMBERS = [float(n) for n in range(90)]
+
+
+@pytest.mark.parametrize(
+    ("seen", "metric", "line"),
+    [
+        (
+            look,
+            None,
+            "roc_auc, average_precision, log_loss and brier too, where a try's model gives them.",
+        ),
+        (look, "roc_auc", "average_precision, log_loss and brier too."),
+        (
+            lambda: _counted(_THREE, {"a": 128, "b": 60, "c": 12}),
+            None,
+            "roc_auc, average_precision and log_loss too, where a try's model gives them.",
+        ),
+        (lambda: _counted(_THREE, {"a": 128, "b": 60}), None, None),
+        (lambda: evals.Look(sides(_NUMBERS, _NUMBERS)), None, None),
+        (_texts, None, None),
+    ],
+    ids=["two labels", "one of them is main", "three", "one is not held", "a number", "texts"],
+)
+def test_the_scores_from_probabilities_are_named_where_a_try_can_have_them(
+    seen: Callable[[], evals.Look], metric: str | None, line: str | None
+) -> None:
+    measured = _screen(evals.by_code(seen(), metric), seen())["measured"]
+    assert measured[1:] == ([] if line is None else [line])
 
 
 # ─── the bar code puts on, and the groups it watches ─────────────────────────
@@ -678,7 +709,11 @@ def test_the_screen_of_churn() -> None:
         ),
         (
             "measured",
-            ["accuracy, and f1, precision and recall of every label. They decide nothing."],
+            [
+                "accuracy, and f1, precision and recall of every label. They decide nothing.",
+                "roc_auc, average_precision, log_loss and brier too, where a try's model gives"
+                " them.",
+            ],
         ),
         (
             "groups",

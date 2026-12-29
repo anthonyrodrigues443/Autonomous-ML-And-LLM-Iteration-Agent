@@ -18,7 +18,7 @@ import pytest
 from typer.testing import CliRunner
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator
+    from collections.abc import Callable, Collection, Generator
     from pathlib import Path
 
     from iterate.schemas.llm import Message, ToolSpec
@@ -509,6 +509,14 @@ def test_the_help_says_source_and_baseline_need_spec() -> None:
     text = _plain(runner.invoke(app, ["run", "--help"]).output)
     assert "Your reported baseline score (sanity check). Needs --spec and --source." in text
     assert "Needs --spec: a normal run does not read it." in text
+
+
+def test_the_help_says_what_a_paper_search_holds_and_how_to_send_none() -> None:
+    text = _plain(runner.invoke(app, ["run", "--help"]).output)
+    assert (
+        "The searches are written from the names of your columns and labels (on photos, of your "
+        "classes) and the words of --task; --no-research sends none."
+    ) in text
 
 
 def test_run_rejects_unknown_metric(tmp_path: Path) -> None:
@@ -1586,6 +1594,46 @@ def test_a_prompt_kernel_gets_the_answer_cache_and_the_key_from_the_project_env(
     assert kernel._target_key == "gsk-only-in-the-project"
     assert kernel._confinement.files == ((tmp_path / ".iterate" / "prompt-answers.db").resolve(),)
     assert "they open their own folder, the answer cache, and model weights" in output
+
+
+@pytest.mark.parametrize(
+    ("flags", "window", "cap"),
+    [
+        ([], None, 43_163),
+        (["--think"], None, 35_635),
+        ([], "32768", 90_677),
+        (
+            ["--backend", "openai-compatible", "--base-url", "http://127.0.0.1:9/v1"],
+            "32768",
+            400_000,
+        ),
+    ],
+    ids=["as installed", "thinking", "a bigger window", "another backend"],
+)
+def test_on_ollama_the_coders_prompt_leaves_its_reply_room_in_the_window(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    flags: list[str],
+    window: str | None,
+    cap: int,
+) -> None:
+    _write_tiny_csv(tmp_path / "d.csv")
+    monkeypatch.setenv("ITERATE_BACKEND_API_KEY", "k")
+    monkeypatch.delenv("OLLAMA_NUM_CTX", raising=False)
+    if window is not None:
+        monkeypatch.setenv("OLLAMA_NUM_CTX", window)
+    captured, _ = _captured_local_run(
+        tmp_path,
+        monkeypatch,
+        sandbox=False,
+        extra=[
+            *["--data", "d.csv", "--target", "churn", "--metric", "f1", "--model", "m"],
+            *["--memory", str(tmp_path / "m.db"), *flags],
+        ],
+    )
+    assert captured["coder"]._context_budget_chars == cap
+    if "--think" in flags:
+        assert cap == int((16_384 - captured["coder"]._max_tokens) * 2.9)
 
 
 def test_a_table_run_and_a_prompt_run_hand_the_coder_no_network_slot(
@@ -3804,7 +3852,7 @@ def test_a_run_the_wall_never_touched_closes_as_before() -> None:
         cli_module._render_summary(_over_budget_result("patience"), "f1", wall=wall)
     text = _plain(captured.get())
 
-    assert "no candidate beat the baseline." in text
+    assert "no try was finished, so the baseline stays." in text
     assert "serving budget" not in text
 
 
@@ -4980,11 +5028,209 @@ def test_the_summary_names_the_budget_the_run_ended_with() -> None:
     assert cli_module._tuning_block(spend)["budget_usd"] == 0.05
 
 
-def test_a_baseline_that_failed_for_another_reason_closes_as_before() -> None:
+def test_a_baseline_that_failed_for_another_reason_blames_no_money_and_no_try() -> None:
     said = _spend_said(_spend_result("baseline_failed", scored=False), None)
 
     assert "cannot pay" not in said
-    assert "no candidate beat the baseline." in said
+    assert "the baseline has no score, so nothing was tried." in said
+    assert "no candidate beat" not in said
+
+
+def _no_winner_of(
+    *scores: float | None,
+    direction: Any = "maximize",
+    thrown_out: Collection[int] = (),
+    by_try: dict[int, dict[str, Any]] | None = None,
+    prompts: bool = False,
+    stopped: str = "",
+    best: int | None = None,
+    **changes: Any,
+) -> str:
+    """The last lines of a run whose tries scored these against a baseline of 0.7000. Where it
+    was ``stopped``, the line on a last try that nobody checked."""
+    from dataclasses import replace
+
+    from iterate.core import codegen
+    from iterate.core.orchestrator import RunResult
+
+    name = "f1" if direction == "maximize" else "mae"
+    kept = {codegen.PROMPT_JSON: "{}"} if prompts else {}
+
+    def result(score: float | None) -> ExperimentResult:
+        if score is None:
+            return ExperimentResult(experiment_id="e", error="not scored: x")
+        values = Metrics(values={name: score}, primary=name, direction=direction, n_samples=100)
+        return ExperimentResult(experiment_id="e", metrics=values, artifacts=kept)
+
+    tries = [
+        Experiment(
+            candidate=Candidate(
+                description="a try",
+                changes={"code": "x = 1"}
+                | changes
+                | ({"failed_eval": "x"} if number in thrown_out else {})
+                | (by_try or {}).get(number, {}),
+                rationale="r",
+            ),
+            target="t",
+            hypothesis="h",
+            iteration=number,
+            result=result(score),
+        )
+        for number, score in enumerate(scores, 1)
+    ]
+    run = RunResult(result(0.7), history=tries, best=None, stopped_because="max_iterations")
+    if stopped:
+        kept = tries[best - 1] if best is not None else None
+        return str(cli_module._unchecked(replace(run, best=kept, stopped_because=stopped)))
+    return " | ".join(cli_module._no_winner(run))
+
+
+@pytest.mark.parametrize(
+    ("direction", "scores", "said"),
+    [
+        ("maximize", (0.61, 0.6993, 0.65), "The closest of 3 tries, try 2, got 0.6993 against"),
+        ("minimize", (0.81, 0.7206, 0.9), "The closest of 3 tries, try 2, got 0.7206 against"),
+        ("maximize", (0.61,), "Try 1 got 0.6100 against"),
+    ],
+    ids=["higher is better", "lower is better", "one try"],
+)
+def test_a_run_with_no_winner_says_how_close_the_best_try_came(
+    direction: str, scores: tuple[float, ...], said: str
+) -> None:
+    assert _no_winner_of(*scores, direction=direction) == (
+        f"no candidate beat the baseline. | {said} 0.7000."
+    )
+
+
+def test_a_try_as_good_as_the_baseline_is_not_told_with_two_equal_numbers() -> None:
+    assert _no_winner_of(0.7, 0.6) == (
+        "no candidate beat the baseline. | The closest of 2 tries, try 1, got the same score."
+    )
+    assert _no_winner_of(0.69998).endswith("| Try 1 got the same score.")
+
+
+def test_tries_without_a_score_are_told_as_that() -> None:
+    assert _no_winner_of(None, None) == (
+        "no candidate beat the baseline. | None of the 2 tries has a score."
+    )
+    assert _no_winner_of(None) == "no candidate beat the baseline. | The only try has no score."
+
+
+@pytest.mark.parametrize("mark", ["critic_rejected", "failed_eval", "over_budget"])
+def test_a_try_kept_from_winning_is_never_called_the_closest(mark: str) -> None:
+    assert _no_winner_of(0.65, **{mark: "x"}) == "no candidate beat the baseline."
+
+
+@pytest.mark.parametrize(
+    ("scores", "out", "said"),
+    [
+        (
+            (0.69, 0.48, 0.61),
+            {1, 3},
+            "The only try that nothing else kept from winning, try 2, got 0.4800 against 0.7000.",
+        ),
+        (
+            (0.69, 0.48, 0.61, None),
+            {1},
+            "The closest of the 2 tries that nothing else kept from winning, try 3, got 0.6100"
+            " against 0.7000.",
+        ),
+    ],
+    ids=["one is left", "two are left"],
+)
+def test_where_a_closer_try_was_kept_from_winning_the_line_says_which_tries_it_means(
+    scores: tuple[float | None, ...], out: set[int], said: str
+) -> None:
+    assert _no_winner_of(*scores, thrown_out=out) == f"no candidate beat the baseline. | {said}"
+
+
+@pytest.mark.parametrize("direction", ["maximize", "minimize"])
+def test_the_closest_try_is_told_with_the_two_scores_the_loop_held_against_each_other(
+    direction: str,
+) -> None:
+    """Where the provider left records out, both scores are of the records both prompts got."""
+    left_out = {"compared_on_common_records": [0.6667, 0.7121]}
+    if direction == "minimize":
+        left_out = {"compared_on_common_records": [0.7121, 0.6667]}
+    alone = _no_winner_of(0.7667, direction=direction, by_try={1: left_out})
+    got, against = left_out["compared_on_common_records"]
+    assert alone == (
+        "no candidate beat the baseline. | "
+        f"Try 1 got {got:.4f} against {against:.4f} on the records both got."
+    )
+    # By how much each try missed, not by its score alone.
+    for whole, closest in ((0.692, "try 2, got"), (0.64, "try 1, got")):
+        two = [0.7667, whole if direction == "maximize" else 1.4 - whole]
+        assert closest in _no_winner_of(*two, direction=direction, by_try={1: left_out})
+    low = {"compared_on_common_records": [0.6, 0.61] if direction == "maximize" else [0.8, 0.79]}
+    high = 0.65 if direction == "maximize" else 0.75
+    assert "try 1, got" in _no_winner_of(0.7, high, direction=direction, by_try={1: low})
+
+
+def test_the_closest_try_is_told_as_the_harness_own_where_it_answered_for_it() -> None:
+    floor = {"cells": [{"code": "x = 1", "source": "agent"}, {"code": "y", "source": "fallback"}]}
+    own = "answered by the harness's own fallback, got 0.6900 against 0.7000."
+    assert _no_winner_of(0.69, by_try={1: floor}) == (
+        f"no candidate beat the baseline. | Try 1, {own}"
+    )
+    assert _no_winner_of(0.69, 0.61, by_try={1: floor}).endswith(
+        f"The closest of 2 tries, try 1, {own}"
+    )
+    # A prompt run's is the baseline's own answers.
+    assert _no_winner_of(0.7, 0.61, by_try={1: floor}, prompts=True).endswith(
+        "The only try that nothing else kept from winning, try 2, got 0.6100 against 0.7000."
+    )
+
+
+@pytest.mark.parametrize("stopped", ["interrupted", "stopped-by-user"])
+def test_a_try_a_stop_left_unchecked_is_told_as_that_and_not_as_beaten(stopped: str) -> None:
+    """A typed stop can come between its score and its verdict."""
+    said = "the run was stopped before try {} was checked, so it was not kept. It got {} against {}."
+    assert _no_winner_of(0.65, 0.75, stopped=stopped) == said.format(
+        2, "0.7500", "the baseline's 0.7000"
+    )
+    assert _no_winner_of(0.65, direction="minimize", stopped=stopped) == said.format(
+        1, "0.6500", "the baseline's 0.7000"
+    )
+    assert _no_winner_of(0.72, 0.75, best=1, stopped=stopped) == said.format(
+        2, "0.7500", "the best's 0.7200"
+    )
+
+
+@pytest.mark.parametrize(
+    ("scores", "how"),
+    [
+        ((0.72, 0.75), {"best": 1, "stopped": "max_iterations"}),
+        ((0.72, 0.75), {"best": 2}),
+        ((0.75, 0.72), {"best": 1}),
+        ((0.72, 0.75), {"best": 1, "thrown_out": {2}}),
+        ((0.72, 0.75), {"best": 1, "by_try": {2: {"switch": {}}}}),
+        ((0.72,), {"by_try": {1: {"compared_on_common_records": [0.6667, 0.7121]}}}),
+        ((0.72,), {"by_try": {1: {"cells": [{"code": "y", "source": "fallback"}]}}, "prompts": True}),
+        ((0.72, None), {"best": 1}),
+    ],
+    ids=[
+        *("no stop", "it is the best", "not better", "thrown out", "a switch"),
+        *("it lost on the records both got", "a prompt run's fallback", "no score"),
+    ],
+)
+def test_no_other_try_is_told_as_unchecked(
+    scores: tuple[float | None, ...], how: dict[str, Any]
+) -> None:
+    assert _no_winner_of(*scores, **{"stopped": "interrupted"} | how) == "None"
+
+
+def test_a_switch_that_lost_its_second_pass_is_not_told_as_stopped() -> None:
+    lost = {"switch": {"won": False}}
+    assert _no_winner_of(0.65, 0.75, by_try={2: lost}) == (
+        "no candidate beat the baseline. | The only try that nothing else kept from winning, "
+        "try 1, got 0.6500 against 0.7000."
+    )
+
+
+def test_a_run_stopped_before_its_first_try_was_done_says_so() -> None:
+    assert _no_winner_of() == "no try was finished, so the baseline stays."
 
 
 def test_the_loop_reads_the_stored_stop_at_its_baseline_and_weighs_an_experiment_after_it(
@@ -5324,6 +5570,66 @@ def test_the_supervisor_is_told_whether_examples_hold_any_rows(
     waits = "the Few-shot pool line in the data summary counts some EXAMPLES rows"
     for ladder in ("prompt_system", "prompt_scoring_system"):
         assert waits in PROMPTS["supervisor"][ladder]
+
+
+class _Reads:
+    """A model that answers every call with one tool call and keeps what it read."""
+
+    model = "fake"
+
+    def __init__(self, **arguments: Any) -> None:
+        self._arguments = arguments
+        self.read: list[str] = []
+
+    def chat(self, messages: list[Any], *, tools: Any = None, **kwargs: Any) -> Any:
+        from iterate.schemas.llm import ChatResponse, ToolCall
+
+        self.read.append(messages[1].content)
+        call = ToolCall(id="1", name=tools[0].name, arguments=self._arguments)
+        return ChatResponse(model="fake", tool_calls=[call])
+
+
+def test_the_typed_task_leads_what_the_supervisor_and_the_researcher_read_on_a_prompt_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from iterate.core.proposer import summarize_dataset
+    from iterate.core.researcher import Researcher
+    from iterate.core.supervisor import Supervisor
+
+    result, built = _prompt_run(tmp_path, monkeypatch, _QWEN, env=_GROQ_KEY)
+    assert result.exit_code == 0, result.output
+    summary = built["loop"]["data_summary"]
+    task, rest = summary.split("\n", 1)
+    assert task == "The task, in the user's words: say whether the comment is toxic"
+    assert rest.startswith(summarize_dataset(built["loop"]["dataset"]) + "\nFew-shot pool: ")
+
+    plans = _Reads(stop=False, title="t", brief="next: read-the-mistakes")
+    Supervisor(plans, metric="f1", family="prompt").decide(
+        data_summary=summary,
+        baseline=ExperimentResult(
+            experiment_id="b",
+            metrics=Metrics(values={"f1": 0.7}, primary="f1", direction="maximize", n_samples=9),
+        ),
+        history=[],
+    )
+    searches = _Reads(queries=["toxic comments"])
+    Researcher(
+        searches, metric="f1", direction="maximize", family="prompt", sources=[]
+    ).research(profile=summary)
+    assert plans.read[0].startswith(f"Eval set:\n{task}\nRows: ")
+    assert searches.read[0].startswith(
+        f"Dataset profile (established facts, computed by the host — trust these):\n{task}\nRows: "
+    )
+
+
+def test_a_table_run_reads_the_profile_of_its_rows_and_no_task(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from iterate.core.proposer import summarize_dataset
+
+    result, built = _prompt_run(tmp_path, monkeypatch, [], task=None)
+    assert result.exit_code == 0, result.output
+    assert built["loop"]["data_summary"] == summarize_dataset(built["loop"]["dataset"])
 
 
 def test_the_probe_measures_a_call_that_sizes_the_estimate_and_the_runs_spend(

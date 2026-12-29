@@ -636,6 +636,23 @@ def test_the_monitor_report_lands_in_the_run_folder_at_the_first_experiment_and_
     assert (runs / "r9" / "monitor.json").is_file()
 
 
+def test_a_photo_run_reads_the_profile_of_its_photos_and_no_task(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calls: list[dict[str, Any]]
+) -> None:
+    from iterate.adapters.data.images import ImageProfile
+
+    rendered: list[str] = []
+    render = ImageProfile.render
+    monkeypatch.setattr(
+        ImageProfile, "render", lambda self: rendered.append(render(self)) or rendered[-1]
+    )
+    folder = class_tree(tmp_path / "pets", per_class=8)
+    result = runner.invoke(app, ["run", "--data", str(folder), "--metric", "accuracy", "--plain"])
+    assert result.exit_code == 0, result.output
+    assert rendered
+    assert calls[0]["data_summary"] == rendered[-1]
+
+
 @pytest.mark.skipif(
     not hasattr(codegen, "vision_session_preamble"),
     reason="the kernel-session lane's image session has not landed yet",
@@ -829,6 +846,20 @@ def test_the_summary_names_the_network_an_image_try_trained_beside_its_title(
     table = _summary_of("a wide forest", {"model": "sklearn.ensemble.RandomForestClassifier"})
     assert "2 sklearn.ensemble.RandomForestClassifier ← best 0.9576" in table
     assert "best: a wide forest (accuracy=0.9576, +0.4576 vs baseline)" in table
+
+
+def test_the_summary_says_where_the_harness_answered_in_the_place_of_a_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The title alone names what was ordered, and nothing of that was handed in."""
+    monkeypatch.setenv("COLUMNS", "1000")
+    cells = [{"code": "1 / 0", "source": "agent", "error": "ZeroDivisionError: x"}]
+    ran = {"code": "x", "cells": [*cells, {"code": "floor()", "source": "fallback"}]}
+    said = _summary_of("Balance the classes", ran)
+    named = "Balance the classes, answered by the harness's own fallback"
+    assert f"2 {named} ← best 0.9576" in said
+    assert f"best: {named} (accuracy=0.9576, +0.4576 vs baseline)" in said
+    assert "fallback" not in _summary_of("Balance the classes", {"code": "x", "cells": cells})
 
 
 @pytest.mark.parametrize("name", ["resnet18[pretrained]", "cnn[/]"])

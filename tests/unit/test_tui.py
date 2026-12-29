@@ -307,6 +307,7 @@ def test_the_specialists_are_visible_in_the_transcript() -> None:
     assert _specialist_style("agent loop: researched 10 papers -> 3 suggestions")
     assert _specialist_style("critic: rejected iteration 2 for a proven leak")
     assert _specialist_style("agent loop: dropped what-helped claims contradicted by the verdict")
+    assert _specialist_style("paper search: arXiv did not answer a search within 20 seconds")
 
 
 def test_ordinary_chatter_stays_dim() -> None:

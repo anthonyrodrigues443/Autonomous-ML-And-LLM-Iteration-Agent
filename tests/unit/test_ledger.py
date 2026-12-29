@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
+
 from iterate.core import ledger
 from iterate.core.supervisor import _fallback_move, run_ledger
 from iterate.schemas.experiment import Candidate, Experiment, ExperimentResult, Metrics
@@ -56,6 +58,20 @@ def test_levers_are_marked_tried_from_submitted_code() -> None:
     assert led.tried_levers == {"encoding", "class-weight"}
     assert led.untried_levers == ("model-swap",)
     assert led.first_untried() == "model-swap"
+
+
+def test_what_only_stood_in_a_cell_that_failed_or_was_stopped_was_not_tried() -> None:
+    exp = _exp("enc = OneHotEncoder()\n\nm = X(class_weight='balanced')\n\nGradientBoosting()")
+    ends = ({}, {"error": "ValueError: x"}, {"timed_out": True})
+    codes = str(exp.candidate.changes["code"]).split("\n\n")
+    exp.candidate.changes["cells"] = [
+        {"source": "agent", "code": code, **end} for code, end in zip(codes, ends, strict=True)
+    ]
+
+    led = _build([exp])
+
+    assert led.tried_levers == {"encoding"}
+    assert led.tried_components == ("OneHotEncoder",)
 
 
 def test_untried_order_follows_the_canonical_order_not_discovery() -> None:
@@ -137,6 +153,39 @@ def test_lever_ledger_line_keeps_display_order_not_fallback_order() -> None:
     untried = line.split("NOT yet tried: ")[1].split(", ")
     expected = [lv for lv in _LEVER_MARKERS if lv != "categorical-encoding"]
     assert untried == expected
+
+
+def test_a_comment_or_a_word_that_ends_like_ratio_tries_no_lever() -> None:
+    from iterate.core.supervisor import _lever_ledger
+
+    code = (
+        "# try an interaction or a price ratio, then a GridSearchCV, in the next iteration\n"
+        "configuration = {'max_iter': 300}\n"
+        "for iteration in range(3):\n"
+        "    # class_weight comes later\n"
+        "    m = HistGradientBoostingRegressor(**configuration).fit(X, y)\n"
+    )
+    assert _lever_ledger([_exp(code)]).startswith("Levers tried: none | Levers NOT yet tried: ")
+
+
+@pytest.mark.parametrize(
+    ("line", "tried"),
+    [
+        ("X['pixels'] = X['width'] * X['height']", True),
+        ('out["gb"] = frame["Ram"] / (frame["Kg"] + 1)', True),
+        ("X['ppi'] = np.sqrt(X['w']**2 + X['h']**2) / X['inches']", True),
+        ("X['tenure'] = X['tenure'] / X['tenure'].max()", False),
+        ("X['yearly'] = X['monthly'] * 12", False),
+        ("X['total'] = X['a'] + X['b']", False),
+        ("same = X['a'] == X['b'] / X['c']", False),
+        ("# X['pixels'] = X['width'] * X['height']", False),
+    ],
+)
+def test_a_column_made_by_hand_from_two_others_tries_the_interactions(
+    line: str, tried: bool
+) -> None:
+    led = run_ledger([_exp(f"{line}\nm = HistGradientBoostingRegressor().fit(X, y)")])
+    assert led.tried_levers == (frozenset({"interactions-or-ratios"}) if tried else frozenset())
 
 
 def test_the_fallback_menu_drops_levers_that_cannot_move_the_metric() -> None:

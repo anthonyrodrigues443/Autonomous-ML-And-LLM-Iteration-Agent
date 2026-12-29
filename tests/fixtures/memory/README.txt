@@ -16,3 +16,9 @@ file with only those bytes changed in each of its 13 requests: the STOP paragrap
 "Call plan_next.", the stop property and its place in required gone, the tool described
 as "Brief the coding agent for the next experiment.", and "Required unless stopping." off
 the end of the brief field.
+
+Recorded again on 2026-12-28, the same way. Two things changed, in 8 of the 13 requests: the
+validation scores beside a table's try are the ones the Critic reads, with four decimals
+(`0.58 -> 0.60` is `0.5800 -> 0.6000`), and in the image system prompt the try that opens
+only its repair is one that failed, ran out of memory or was "stopped part way by the
+budget", where it said "budget-cut". Both seeds were byte-identical again.
