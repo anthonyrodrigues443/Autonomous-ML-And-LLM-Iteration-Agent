@@ -762,3 +762,22 @@ def test_the_recorded_preamble_loads_when_it_is_run_from_the_run_folder(
     exec(codegen.session_preamble(), namespace)  # the cell a user runs
     assert list(namespace["X_train"].columns) == ["f1"]
     assert "churn" not in namespace["X_holdout"].columns
+
+
+def test_a_try_whose_change_was_not_seen_is_not_said_to_have_the_bests_score() -> None:
+    """The check goes by names. Its two marks in a live run stood on the two best tries, with
+    scores of their own."""
+    from iterate import cli as cli_module
+
+    exp = _experiment(code="x = 1")
+    cell = {"code": "x = 1", "source": "agent", "stdout": "", "error": None, "outputs": []}
+    exp.candidate.changes.update(cells=[cell], lever_unmeasured=True)
+
+    said = _sources(
+        cli_module._render_experiment(
+            exp, is_best=False, baseline_score=0.7, metric="f1", data_path="d.csv", target="y"
+        )
+    )
+
+    assert "the briefed change was not seen in the cells that ran" in said
+    assert "carried pipeline" not in said

@@ -1746,10 +1746,10 @@ def behind_the_answers(code: str) -> str:
     that writes them, by a function of the session's own too, and each before it that sets or
     changes what those behind it read. "" where the code cannot be read, or is not seen to
     write any."""
-    lines, parts = code.splitlines(), _placed(code)
+    parts = _as_written(code)
     own = {
         part.name
-        for part, _, _ in parts
+        for part, _ in parts
         if isinstance(part, ast.FunctionDef) and any(map(_writes, part.body))
     }
 
@@ -1760,12 +1760,12 @@ def behind_the_answers(code: str) -> str:
         called = (call.func for call in _calls_in(part))
         return _writes(part) or any(isinstance(f, ast.Name) and f.id in own for f in called)
 
-    end = max((n for n, (part, _, _) in enumerate(parts, 1) if writes(part)), default=0)
+    end = max((n for n, (part, _) in enumerate(parts, 1) if writes(part)), default=0)
     kept: list[str] = []
     read: set[str] = set()
-    for part, first, last in reversed(parts[:end]):
+    for part, text in reversed(parts[:end]):
         if not kept or _changed_by([part]) & read:
-            kept.append("\n".join(lines[first - 1 : last]))
+            kept.append(text)
             read |= _read_by([part])
     return "\n".join(reversed(kept))
 

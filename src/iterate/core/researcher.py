@@ -779,14 +779,30 @@ _SAYS_NOTHING = re.compile(
 
 def _spaced(text: str) -> str:
     """The text in small letters, a space between the words of a name. The default estimator
-    goes by three letters, or it reads as the older gradient boosting."""
+    goes by three letters, or it reads as the older gradient boosting, and "a quantile (median)
+    target encoder" is a quantile encoder, or it reads as one of target means."""
     words = re.sub(r"[_\-\s]+", " ", text.lower())
+    words = re.sub(r"quantile (?:based )?(?:\([^()]*\) )?target encod", "quantile encod", words)
     return re.sub(r"hist ?gradient ?boosting", "hgb", words)
 
 
 def _steps(text: str) -> set[str]:
     """The steps a text names, but none it says it goes without: "no class weighting"."""
     return {step for step, spelled in _STEPS.items() if re.search(f"{_WITH}(?:{spelled})", text)}
+
+
+# "Replace mean target encoding of Cpu with a quantile encoder", up to what is new in it.
+_IN_PLACE_OF = re.compile(
+    r"^(?:(?:replace|exchange)\b(?:[^()]|\([^()]*\))*?\b(?:with|by)"
+    r"|swap\b(?! in\b)(?:[^()]|\([^()]*\))*?\bfor)\b "
+)
+
+
+def _idea_of(technique: str) -> str:
+    """A suggestion for a table in small letters, without the step that it does away with."""
+    idea = _spaced(technique).strip(" .")
+    old = _IN_PLACE_OF.match(idea)
+    return idea[old.end() :] if old is not None and _steps(old[0]) else idea
 
 
 def _telling(text: str) -> set[str]:
@@ -806,7 +822,7 @@ def _first_part(idea: str, steps: set[str]) -> tuple[str, str]:
 
 def _what_it_is(technique: str) -> str:
     """The part of a suggestion for a table that says what it is."""
-    idea = _spaced(technique).strip(" .")
+    idea = _idea_of(technique)
     return _first_part(idea, _steps(idea))[1]
 
 
@@ -838,7 +854,8 @@ def takes_up(
     that names none of its models; on an image run (``networks``) that holds for the networks a
     library loads, because "fine-tune ... with pretrained weights on all layers" shares its
     words with every such move."""
-    idea, tried = _spaced(technique).strip(" ."), _spaced(move)
+    idea = _spaced(technique).strip(" .") if networks else _idea_of(technique)
+    tried = _spaced(move)
     # A name in code is written as one word.
     if idea.replace(" ", "") in tried.replace(" ", ""):
         return bool(idea)
@@ -868,11 +885,14 @@ def taken_up(
     took = [t for t in ideas if takes_up(t, move, networks=networks, lever=lever)]
     if networks:
         return took
+    steps = {t: _named(t) - _KINDS - _MODELS for t in took}
+    if any("quantile encoding" in named for named in steps.values()):
+        # Such a move can name the target means too, as what the quantiles take the place of.
+        took = [t for t in took if steps[t] != {"target encoding"}]
     said, near = _telling(_spaced(move)), {}
     for idea in took:
-        parts = (_first_part(text := _spaced(idea), _steps(text))[0], text)
+        parts = (_first_part(text := _idea_of(idea), _steps(text))[0], text)
         near[idea] = [len(_telling(p) & said) / max(1, len(_telling(p))) for p in parts]
-    steps = {t: _named(t) - _KINDS - _MODELS for t in took}
     return [t for t in took if all(near[t] >= near[o] for o in took if steps[t] & steps[o])]
 
 

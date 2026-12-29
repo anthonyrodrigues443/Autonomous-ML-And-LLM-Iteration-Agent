@@ -560,6 +560,51 @@ def test_a_move_on_another_lever_only_speaks_of_a_step() -> None:
     assert taken_up([weights, forest], move, lever="ensembling") == [forest]
 
 
+def test_an_idea_to_replace_a_step_is_no_try_of_the_step_it_does_away_with() -> None:
+    """A live run was told that its try of target means had tried this one, and that nobody had
+    tried target means."""
+    quantiles = (
+        "Replace mean target encoding of the high-cardinality columns (Cpu, Gpu) with a "
+        "quantile-based target encoder"
+    )
+    move = "smoothed out-of-fold target encoding of cpu and gpu"
+    assert not takes_up(quantiles, move)
+    assert takes_up(quantiles, "a quantile target encoder for cpu and gpu")
+    assert taken_up([quantiles, _MEANS], move) == [_MEANS]
+    assert takes_up("Swap the target encoding for a frequency encoding", "frequency-encode cpu")
+    assert not takes_up("Replace the target encoding with a min-hash encoder", move)
+    # What it does away with is no step here, so the whole of it says what it is.
+    assert not takes_up("Replace missing charges with tenure", "drop tenure")
+    sizes = "Replace the raw Memory text with its size in GB"
+    assert not takes_up(sizes, "parse Ram to its size in GB")
+    assert takes_up(sizes, "parse the Memory text into its size in GB")
+    # "Swap in" names the new one first.
+    assert takes_up("Swap in CatBoost for the random forest", "a CatBoostClassifier")
+    assert not takes_up("Swap in CatBoost for the random forest", "a RandomForestClassifier")
+
+
+@pytest.mark.parametrize(
+    "quantiles",
+    [
+        "Replace the mean target encoder with a quantile encoder (median-oriented, with additive "
+        "smoothing toward the global quantile) on the high-cardinality categoricals",
+        "Replace mean target encoding of Cpu, Gpu, Product and Weight with a quantile "
+        "(median-leaning) target encoder using additive smoothing toward the global median",
+        "quantile encoding with additive smoothing for high-cardinality features",
+    ],
+)
+def test_a_quantile_encoder_is_no_try_of_target_means(quantiles: str) -> None:
+    """The ideas of three live runs. The list told the means as tried, and no try had them."""
+    ideas = [quantiles, "Regularized target encoding for high-cardinality features"]
+    for move in (
+        "a quantile target encoder for Cpu and Gpu",
+        "quantile-encode Cpu and Gpu by the median price",
+        "replace the smoothed target encoding of Cpu and Gpu with a quantile-based target encoder",
+    ):
+        assert taken_up(ideas, move) == ideas[:1]
+    assert taken_up(ideas, "smoothed target encoding of Cpu and Gpu") == ideas[1:]
+
+
 def test_an_idea_is_not_cut_inside_a_bracket() -> None:
     idea = "Regularized (smoothed, cross-fitted) target encoding of the product"
     assert takes_up(idea, "target-encode product, cpu and gpu")

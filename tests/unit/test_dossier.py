@@ -688,6 +688,48 @@ def test_an_error_in_another_unit_than_the_runs_is_not_on_the_trail(
     assert d.val_trail == trail
 
 
+@pytest.mark.parametrize(
+    ("metric", "before", "line", "trail"),
+    [
+        ("f1", "0.6275", "val @0.34 ratio 0.6355 baseline 0.6275", [0.6275, 0.6355]),
+        ("mae", "185.9897", "val absolute_error loss 188.452 vs tuned 185.9897", [185.9897, 188.452]),
+        ("mae", "208.4555", "val without Ram 217.8649  with: 208.4555", [208.4555, 217.8649]),
+        # The run's own score names the older number, or a setting stands in front of it.
+        ("f1", "0.6446", "val recall 0.7123 f1 0.6446", [0.6446]),
+        ("f1", "0.6446", "threshold 0.3512 val f1 0.6446", [0.6446]),
+        ("f1", "0.6446", "val @0.3412 0.6446", [0.6446]),
+        # The older number alone is called a score, or the one in front is another.
+        ("f1", "0.6446", "best_t: 0.3512 val: 0.6446", [0.6446]),
+        ("mae", "208.4555", "fit took 121.4512 s, val 208.4555", [208.4555]),
+        ("f1", "0.6446", "scores: train 0.9812, val 0.6446", [0.6446]),
+        ("f1", "0.6446", "val recall 0.7123 score 0.6446", [0.6446]),
+        ("mae", "178.51", "val SelectFromModel 179.2602 (best val 178.51)", [178.51, 179.2602]),
+        ("f1", "0.6446", "val ratio 0.6512 train 0.9812 baseline 0.6446", [0.6446, 0.6512]),
+        ("f1", "0.6446", "val ratio 0.6512 (recall 0.7123) baseline 0.6446", [0.6446, 0.6512]),
+        # Too short to tell a number from another by, or none in front that can be such a score.
+        ("f1", "0.64", "val 0.6612 with 0.64", [0.64]),
+        ("mae", "208.4555", "lr 0.05123 val 208.4555", [208.4555]),
+        ("mae", "208.4555", "val lr 0.05123 208.4555", [208.4555]),
+        ("f1", "0.6446", "C 0.6512 f1 0.6446", [0.6446]),
+        ("mae", "208.4555", "val 208.4555 (best so far)", [208.4555]),
+    ],
+)
+def test_a_number_the_session_had_before_is_the_older_one_of_a_line(
+    metric: str, before: str, line: str, trail: list[float]
+) -> None:
+    """In five of 24 live tries the trail took the best's number again and lost the new one."""
+    assert _trail(f"val {before}\n{line}", metric) == trail
+
+
+def test_a_number_written_into_a_cell_is_the_older_one_of_its_line() -> None:
+    printed = _cell("val, no laptop_ID 183.88300012 (reference with laptop_ID: 179.08)")
+    typed = {**printed, "code": "print('val, no laptop_ID', s, '(reference with laptop_ID: 179.08)')"}
+
+    trails = [dossier.build(_experiment([c], metric="mae")).val_trail for c in (printed, typed)]
+
+    assert trails == [[179.08], [183.88300012]]
+
+
 def test_a_boosters_line_for_each_round_is_not_the_best_score_of_the_session() -> None:
     """XGBoost prints one by default. Where it names the run's own score it is one."""
     rounds = [f"[{n}]\tvalidation_0-logloss:{0.69 - n / 1000:.5f}" for n in range(40)]

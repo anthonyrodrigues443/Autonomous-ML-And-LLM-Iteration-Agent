@@ -12431,8 +12431,8 @@ def _render_experiment(
             )
         elif exp.candidate.changes.get("lever_unmeasured"):
             note = (
-                "the briefed change never executed successfully — "
-                "the score belongs to the carried pipeline, not the briefed idea"
+                "the briefed change was not seen in the cells that ran, "
+                "so the score may say nothing of the briefed idea"
             )
         else:
             note = None
@@ -12690,6 +12690,8 @@ def _tried(exp: Experiment, best: Experiment | None) -> tuple[str, str]:
         marks.append("thrown out")
     if prompt_floor(exp):
         marks.append("fallback: no prompt was submitted")
+    elif exp.candidate.changes.get("duplicate_submission"):
+        marks.append("an earlier try's answers again")
     return title, ", ".join(marks)
 
 

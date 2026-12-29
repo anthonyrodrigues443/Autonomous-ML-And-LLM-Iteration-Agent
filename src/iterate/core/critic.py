@@ -158,6 +158,10 @@ class Critic:
 
         leak = _coerce_bool(args.get("leak"))
         mirage = _coerce_bool(args.get("mirage"))
+        if self._family == "tabular" and previous_best is not None:
+            # A file handed in again gained nothing, and neither did a try that lost.
+            lower = self._direction == "minimize"
+            mirage = mirage and (holdout < previous_best if lower else holdout > previous_best)
         reason = str(args.get("reason") or "").strip()[:_REASON_CAP]
         if leak or mirage:
             log.info(

@@ -376,14 +376,20 @@ def _named_score(part: str, own: re.Pattern[str]) -> str | None:
     return None
 
 
+def _without_others(part: str, own: re.Pattern[str] | None) -> str:
+    """A part of a line without its training scores and those named as another score, where a
+    number is left."""
+    rest = _TRAINED.sub("", part)
+    part = rest if _FLOAT.search(rest) else part
+    rest = _named_scores(own).sub(lambda m: "" if m["other"] else m.group(), part) if own else part
+    return rest if _FLOAT.search(rest) else part
+
+
 def _score_in(part: str, own: re.Pattern[str] | None) -> str | None:
     """The score a part of a line gives: its last number where it says "val" or "score", else
     the one behind the name of the run's own. An older number behind it is passed over, and a
     training score where there is another, and so is one that is named as another score."""
-    rest = _TRAINED.sub("", part)
-    part = rest if _FLOAT.search(rest) else part
-    rest = _named_scores(own).sub(lambda m: "" if m["other"] else m.group(), part) if own else part
-    part = rest if _FLOAT.search(rest) else part
+    part = _without_others(part, own)
     part = re.sub(_WAS.replace("NAME", own.pattern if own else "(?!)"), r"\1", part)
     if not _SAYS.search(part):
         return _named_score(part, own) if own else None
@@ -503,6 +509,37 @@ def _unnamed(part: str, own: re.Pattern[str] | None) -> str:
     return own.sub("", part) if own else part
 
 
+# In front of a number that is a setting and no score: "@ 0.3412", "threshold 0.3512".
+_SETS = re.compile(r"(?:[@=]|\b(?:at|t|th|thr(?:esh(?:old)?)?|cut-?off))\W*$")
+_FIGURES = 4  # a number with fewer can come up twice by chance
+
+
+def _figures(number: str) -> int:
+    return len(re.sub(r"\D", "", number).lstrip("0"))
+
+
+def _the_new_one(score: str, line: str, own: re.Pattern[str] | None, had: set[str]) -> str:
+    """For a score read off a line that the session ``had`` before, the new one in front of it:
+    "with ratio 190.05 baseline 186.44". The same one again where it is the run's own score that
+    names it, or it alone is called a validation score, as in "alpha 0.4512 val 0.6275", or where
+    no number in front of it can be such a score."""
+    if _figures(score) < _FIGURES:
+        return score
+    line = _without_others(line.lower(), own)
+    at = max(line.rfind(score), 0)
+    for number in reversed([*_FLOAT.finditer(line[:at])]):
+        said = number.group()
+        front, between = line[: number.start()], line[number.end() : at]
+        named = own and own.search(between)
+        if named or (_SAYS.search(between) and not _SAYS.search(front)):
+            break
+        fits = abs(float(score)) / 2 <= abs(float(said)) <= abs(float(score)) * 2
+        new = said not in had and _figures(said) >= _FIGURES
+        if new and fits and not _SETS.search(front):
+            return said
+    return score
+
+
 def _best_of(metric: str) -> Callable[[list[float]], float] | None:
     """max or min, whichever finds the best score, or None where the metric is not known."""
     spec = REGISTRY.get(split_name(metric)[0])
@@ -544,6 +581,9 @@ def _val_trail(
     score on those rows is the trail: the sample scores before it are a screen of many
     prompts, and their best is the one most flattered by luck.
 
+    A number that the session printed before, or that stands written in the cell itself, is an
+    older one beside the new: "val with ratio 190.05 baseline 186.44" gives the one in front.
+
     Of more than eight the last are kept, and the best where it is known which way is better:
     the Critic holds the holdout score against it. ``holdout``: that score, where there is one.
     """
@@ -556,8 +596,10 @@ def _val_trail(
     called = _BY_THE_LIBRARY.get(split_name(metric)[0], "\n")  # which stands in no line
     trail: list[float] = []
     checked: list[float] = []
+    printed: set[str] = set()
     for cell in cells:
         own = None if named is None or _a_column_too(metric, [cell]) else named
+        written = set(_FLOAT.findall(str(cell.get("code") or "")))
         for raw in (cell.get("stdout") or "").splitlines():
             if raw.startswith(("FIT ", "MODEL ", "SUBMITTED ")):
                 continue  # an image session's own payloads; the val line beside them scores
@@ -578,7 +620,11 @@ def _val_trail(
             if raw.startswith("sample score"):
                 score = next(iter(_FLOAT.findall(raw)), None)
             else:
-                score = _score_on(_as_scored(raw, metric), own, best)
+                line = _as_scored(raw, metric)
+                score = _score_on(line, own, best)
+                if score is not None and (score in printed or score in written):
+                    score = _the_new_one(score, line, own, printed | written)
+                printed.update(_FLOAT.findall(line))
             if score is None or float(score) < least:
                 continue
             value = float(score)

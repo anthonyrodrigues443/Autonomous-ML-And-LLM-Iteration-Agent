@@ -465,6 +465,13 @@ class EvalBuilder:
                     told, made[key] = self._answer(call, table, listed, seen, tools), False
                 except _No as no:
                     told, made[key] = str(no), True
+            if others := reply.tool_calls[1:]:
+                # The talk keeps the first call alone, so the reply no longer shows them.
+                left = "; ".join(
+                    f"{other.name} with {json.dumps(other.arguments, default=str)}"
+                    for other in others
+                )
+                told = f"{_WORDS['first_only'].format(left=_short(left, LINE))}\n{told}"
             talk += [
                 Message(role="assistant", content=reply.content or None, tool_calls=[call]),
                 Message(role="tool", content=_cut(told), name=call.name, tool_call_id=call.id),

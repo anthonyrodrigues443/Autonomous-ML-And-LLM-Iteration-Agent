@@ -937,14 +937,16 @@ def _what_became(
     ordered: bool = True,
 ) -> str:
     """How the try ended that took an idea up: of several one that ran it to a score, the best
-    try before the others and a later one before an earlier. ``led``: the ids of the tries that
-    were the best when they finished, for the best of now can be built on one. ``ordered``:
-    whether the try was sent for the idea, or only has it in its code."""
+    try before the others, one with answers of its own before one that handed in earlier ones,
+    and a later one before an earlier. ``led``: the ids of the tries that were the best when they
+    finished, for the best of now can be built on one. ``ordered``: whether the try was sent for
+    the idea, or only has it in its code."""
     if not took:
         return _NOT_TRIED
 
-    def tells(e: Experiment) -> tuple[bool, bool, bool, int]:
-        return not _never_ran(e), _holdout_score(e) is not None, e is best, e.iteration
+    def tells(e: Experiment) -> tuple[bool, bool, bool, bool, int]:
+        own = not e.candidate.changes.get("duplicate_submission")
+        return not _never_ran(e), _holdout_score(e) is not None, e is best, own, e.iteration
 
     exp = max(took, key=tells)
     if ordered and _never_ran(exp):
@@ -955,6 +957,8 @@ def _what_became(
         return f"{tried}, it failed"
     if changes.get("critic_rejected"):
         return f"{tried}, the Critic rejected its score"
+    if ordered and changes.get("duplicate_submission"):
+        return f"{tried}, which handed in an earlier try's answers again"
     end = "the best then, beaten since" if exp.id in led else "not the best"
     end = "the best so far" if exp is best else end
     if changes.get("over_budget"):
@@ -1767,6 +1771,25 @@ _PROBA_ASSIGN = re.compile(r"^\s*(\w+)\s*=.*predict_proba")
 _TUNED = "tuned"
 
 
+def _own_cut(code: str) -> tuple[str, set[str]]:
+    """The last line behind the answers that cuts a probability, "" without one, and the names
+    that hold one there, the average of two models' among them."""
+    lines = (codegen.behind_the_answers(code) or "").lower().splitlines()
+    write = next((line for line in reversed(lines) if "to_csv" in line), "")
+    held: set[str] = set()
+    cut = ""
+    for line in lines:
+        if "proba" not in line and held.isdisjoint(_IDENT.findall(line)):
+            continue
+        made = _ASSIGN_TARGET.match(line)
+        if re.search(r">=?\s*[\w.]", line):
+            if line == write or (made and made.group(1) in _IDENT.findall(write)):
+                cut = line
+        elif made:
+            held.add(made.group(1))
+    return cut, held
+
+
 def _carried_threshold(code: str) -> str | None:
     """The decision threshold the winning code APPLIES, or None when it cannot be
     resolved with certainty — a wrong fact is worse than no fact (a live run's
@@ -1785,6 +1808,8 @@ def _carried_threshold(code: str) -> str | None:
     predicts = ".predict(" in handed_in
     lines = code.splitlines()
     proba_vars = {m.group(1).lower() for line in lines if (m := _PROBA_ASSIGN.match(line))}
+    own, held = ("", set[str]()) if predicts else _own_cut(code)
+    proba_vars |= held
     for line in (*reversed(handed_in.splitlines()), *reversed(lines)):
         low = line.lower()
         if ">" not in low:
@@ -1811,6 +1836,7 @@ def _carried_threshold(code: str) -> str | None:
                 if match:
                     return _TUNED if searched else _set_by_hand(match.group(1))
                 searched = searched or set_anew.search(earlier.lower()) is not None
+            return _TUNED if searched and line == own else None
         return None  # the LAST proba comparison decides; do not scan further back
     return None
 
@@ -1831,12 +1857,21 @@ def _coerce_bool(value: Any) -> bool:
     return bool(value)
 
 
+def _name_of(brief: str) -> str:
+    """A name for a plan that came without one: its first words, or the lever it pulls where
+    they are cut short before the step it orders. They mostly say what it keeps, or why."""
+    move = _NEXT_SLOT.split(brief, maxsplit=1)[-1].strip()
+    cut, lever = _word_cut(move, 60), lever_class_for_brief(brief)
+    ordered = re.match(rf"[^:]+:\s*(?!keep\b)(?:{_ORDERS})\b", move, re.IGNORECASE)
+    return cut if cut == move or ordered or lever is None else lever
+
+
 def _to_decision(args: dict[str, Any], *, read_runs: bool = False) -> SupervisorDecision:
     # A "stop" the model still sends (habit, or a reply recorded before the field went) is
     # never read: only the harness ends a run, so a reply without a brief is malformed.
     brief = str(args.get("brief") or "").strip()
     title = str(args.get("title") or "").strip()
-    title = title or _word_cut(_NEXT_SLOT.split(brief, maxsplit=1)[-1].strip(), 60) or "experiment"
+    title = title or _name_of(brief) or "experiment"
     asked = _run_ids(args.get("read_runs")) if read_runs else ()
     if not brief and not asked:
         raise SupervisorError("plan_next returned no brief")
@@ -2058,6 +2093,8 @@ _ANOTHER_CUTOFF = re.compile(
     r"|(?:(?:threshold|cut-?off)s?(?: \w+){0,3} (?:per|for (?:each|every))|(?:^|[:;,]) ?for (?:each"
     rf"|every)) {_GROUP}(?!value(?! of))"
 )
+# Picked on all the training rows, and not on the one validation split.
+_OUT_OF_FOLD = re.compile(r"out[-_ ]of[-_ ]fold|\boof|cross_val_predict")
 # Weighting the classes: neither "imbalanced" nor the score balanced_accuracy asks for it, nor a
 # class such as BalancedRandomForestClassifier, nor "1:4 instead of balanced".
 _SETS_WEIGHTS = re.compile(
@@ -2158,6 +2195,10 @@ def _recommissions_banked_work(brief: str, carried: Experiment | None) -> str | 
     weighs = lever in (None, "imbalance-or-threshold")
     config = (_carried_config(code) or "").lower()
     threshold = _carried_threshold(code)
+    if _OUT_OF_FOLD.search(move) and not _OUT_OF_FOLD.search(code.lower()):
+        # Other rows give another number. All of the session is read, for it can have found its
+        # own out of fold and typed it.
+        threshold = None
     cuts = _THRESHOLD_TUNING_MOVE.search(move) or (
         lever in _THRESHOLD_LEVERS
         and not _WEIGHTS_MOVE.search(move)
@@ -2353,6 +2394,7 @@ _RULED_OUT = re.compile(
 # stays in view, one that is wrongly read as ordered is gone.
 _FIRST_ORDER = re.compile(rf"\b(?:baseline|{_ORDERS})\b")
 _LISTED = rf"(?:(?!\s(?:so|but|then|and (?:{_ORDERS}))\b)[^.;:,])*"
+_NONE_OF = re.compile(rf"\b(?:no|without)\b{_LISTED}")
 _GOES_WITHOUT = re.compile(
     rf"\b(?:no|without)\b{_LISTED}"
     rf"(?:,(?!\s(?:and\s)?(?:so|but|then|just|only|{_ORDERS})\b){_LISTED})*"
@@ -2401,6 +2443,15 @@ def _technique_mentions(text: str) -> str:
     return move
 
 
+def _asked_for(brief: str) -> str:
+    """The techniques a brief asks for, not those it goes without, "no threshold change". In
+    front of its first order a comma ends them: "no missing values, a RandomForest next"."""
+    move = _technique_mentions(brief)
+    bare = _NONE_OF.sub(lambda said: " " * len(said.group()), move)
+    at = first.end() if (first := _FIRST_ORDER.search(bare)) else len(move)
+    return bare[:at] + _GOES_WITHOUT.sub(" ", move[at:])
+
+
 def _recommissions_a_measured_lost_technique(
     brief: str, history: list[Experiment], carried: Experiment | None
 ) -> str | None:
@@ -2418,7 +2469,7 @@ def _recommissions_a_measured_lost_technique(
     best = _holdout_score(carried) if carried is not None else None
     if best is None and not any(STAMP in exp.candidate.changes for exp in history):
         return None
-    move = _technique_mentions(brief)
+    move = _asked_for(brief)
     best_code = dossier.code_that_ran(carried) if carried is not None else None
     held = _held_by_best(best_code) if best_code is not None else ""
     in_best = _neutralize_hgb(best_code.lower()) if best_code is not None else ""
@@ -2450,7 +2501,7 @@ def _recommissions_a_measured_lost_technique(
                 # a model, and of two that it can have been nobody knows which was.
                 alone = "" if " or " in config else re.split(r" of |, then ", config)[0]
                 submitted = _neutralize_hgb(alone.lower())
-                asked = "" if _never_ran(exp) else read(_technique_mentions(exp.hypothesis or ""))
+                asked = "" if _never_ran(exp) else read(_asked_for(exp.hypothesis or ""))
                 if marker in asked or marker in submitted:
                     if broke := exp.candidate.changes.get(STAMP):
                         return (
@@ -2494,6 +2545,7 @@ def _quotes(number: str, percent: bool, score: float, least: float = 0.0) -> boo
 
 # What says that a number was measured inside a session, a prompt run's SAMPLE among it.
 _ON_VALIDATION = re.compile(r"\b(?:val(?:idation)?|sample)(?![a-z])")
+_SENTENCE_ENDS = re.compile(r"(?<=[.;:?!])\s")
 
 
 def _move_lint(
@@ -2522,7 +2574,10 @@ def _move_lint(
         if _CUTOFF_BEFORE.search(context) or _CUTOFF_AFTER.match(move, match.end()):
             continue
         said = match.group(), move.startswith("%", match.end())
-        measured = _ON_VALIDATION.search(context + move[match.end() : match.end() + 16])
+        # "validation MAE drops below the current best of 177.66"
+        sentence = _SENTENCE_ENDS.split(move[: match.start()])[-1]
+        before = max(context, sentence, key=len)
+        measured = _ON_VALIDATION.search(before + move[match.end() : match.end() + 16])
         if measured and any(_quotes(*said, score) for score in trail):
             continue
         if not any(_quotes(*said, score, 0.0005) for score in known):
@@ -3002,9 +3057,11 @@ def _not_its_own(exp: Experiment) -> str:
         # supervisor keeps orbiting it (observed: 4 wasted iterations/run).
         return " [duplicate submission of an earlier experiment — no new information]"
     if exp.candidate.changes.get("lever_unmeasured"):
-        # The commissioned lever never executed successfully — the score
-        # belongs to the carried pipeline, not the briefed idea.
-        return " [commissioned lever never executed — the score is the carried pipeline's]"
+        if "levers_moved" in exp.candidate.changes:
+            # An image run holds the recipe of each fit, so it knows.
+            return " [commissioned lever never executed — the score is the carried pipeline's]"
+        # A table's check goes by names, and these answers are no earlier try's.
+        return " [no cell was seen to make the change asked for: the score may say nothing of it]"
     return ""
 
 
@@ -3243,6 +3300,9 @@ _WEIGHS = re.compile(
 )
 # What gives a setting its value: "max_depth=4", "'max_depth': [3, 4]".
 _A_VALUE = r"['\"]? ?[=:] ?[\[(]?\d[\w.]*"
+# An order to make numbers of a text, "parse Ram to its GB value", and code that does.
+_PARSES = re.compile(r"\b(?:convert|extract|pars)\w*|\bsplit\b[^.;:,]* into\b")
+_PARSED = re.compile(r"\.str\.(?!(?:len|lower|strip|upper)\()\w+\(|\bre\.\w+\(|to_numeric\(")
 
 
 def lever_markers_for_brief(
@@ -3253,7 +3313,8 @@ def lever_markers_for_brief(
     in the coder's executed code (live runs briefed class_weight three times; the string
     never reached a single cell). A setting that the brief of a search names counts too,
     where a cell gives it a value it does not have in ``best_code``, which the session
-    starts from. Empty when the brief names no known class — the gate stays off."""
+    starts from, and so does a value it names where a cell gives it in quotes,
+    loss='absolute_error'. Empty when the brief names no known class — the gate stays off."""
     lever = lever_class_for_brief(brief)
     if lever is None:
         return ()
@@ -3262,10 +3323,16 @@ def lever_markers_for_brief(
     if lever in _THRESHOLD_LEVERS and _SETS_WEIGHTS.search(move) and not _orders_a_cutoff(move):
         # The other half of that lever is another change: a cutoff weighs nothing.
         return ("class_weight", _WEIGHS)
+    if lever == "numeric-transform" and _PARSES.search(its_move(brief)):
+        return (*marks, _PARSED)
     named = {*_SNAKE_PARAM.findall(move)} - {"random_state", "n_jobs"}
     if lever != "hyperparameter-search" or not named:
         return marks
-    settings = rf"\b(?:{'|'.join(sorted(named))}){_A_VALUE}"
+    words = "|".join(sorted(named))
+    settings = (
+        rf"(?:\b(?:{words}){_A_VALUE}"
+        rf"|(?:criterion|loss|objective)['\"]? ?[=:] ?(?:\[[^\]\n]*)?['\"](?:{words})['\"])"
+    )
     had = {re.escape(m.group()) for m in re.finditer(settings, (best_code or "").lower())}
     kept = rf"(?!(?:{'|'.join(sorted(had))})(?![\w.]))" if had else ""
     return (*marks, re.compile(kept + settings))

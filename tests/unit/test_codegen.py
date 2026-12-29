@@ -3605,3 +3605,15 @@ def test_a_method_with_the_name_of_the_function_that_writes_wrote_nothing() -> N
     code = f"{writes}\nmodel = Boost().fit(X_train, y_train)\npredict(model)"
     check = "print(f1_score(yb, model.predict(Xb)))"
     assert codegen.behind_the_answers(f"{code}\n{check}") == code
+
+
+def test_a_line_that_holds_several_statements_stands_once_behind_the_answers() -> None:
+    """In 32 of 72 live reviews the Critic read such a line two or three times over."""
+    code = (
+        "Xa = prep(a); Xb = prep(b); Xh = prep(h)\n"
+        "m = Boost().fit(Xa, ya)\n"
+        "pd.Series(m.predict(Xh)).to_csv('predictions.csv', index=False)"
+    )
+    first, *rest = code.splitlines()
+    alone = [part for part in first.split("; ") if not part.startswith("Xb")]
+    assert codegen.behind_the_answers(code).splitlines() == [*alone, *rest]

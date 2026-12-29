@@ -223,6 +223,11 @@ def test_the_ideas_are_still_there_after_the_coder_died() -> None:
         (0.61, {STAMP: "finds fewer"}, "tried in try 2, f1 = 0.6100, thrown out by a bar"),
         (0.61, {"over_budget": 90}, "tried in try 2, f1 = 0.6100, over the serving budget"),
         (0.61, {"critic_rejected": "leak"}, "tried in try 2, the Critic rejected its score"),
+        (
+            0.61,
+            {"duplicate_submission": True},
+            "tried in try 2, which handed in an earlier try's answers again",
+        ),
         (None, {}, "tried in try 2, it failed"),
         (0.61, {"lever_unmeasured": True}, "asked for in try 2, but it never ran"),
     ],
@@ -247,6 +252,15 @@ def test_a_bar_typed_later_changes_the_line_of_a_tried_idea() -> None:
     tried.candidate.changes[STAMP] = "finds clearly fewer"
 
     assert "f1 = 0.6000, thrown out by a bar" in ideas_so_far(found, [tried], "f1", None)
+
+
+def test_the_try_that_measured_an_idea_is_named_before_one_with_its_answers_again() -> None:
+    move = "next: numeric-transform: add restricted cubic splines of x."
+    ran, again = _try(2, move, 0.62), _try(4, move, 0.62, duplicate_submission=True)
+
+    said = ideas_so_far(_found(_SPLINES, _BANDS), [ran, again], "f1", None, _scored(0.70))
+
+    assert f"- {_SPLINES}: tried in try 2, f1 = 0.6200, not the best" in said.splitlines()
 
 
 def test_of_two_tries_of_an_idea_the_one_that_tells_the_most_is_named() -> None:

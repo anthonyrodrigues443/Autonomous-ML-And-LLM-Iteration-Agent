@@ -148,6 +148,35 @@ def test_a_leak_stamp_marks_the_candidate_rejected() -> None:
     assert REJECTED in exp.candidate.changes
 
 
+@pytest.mark.parametrize(
+    ("family", "best", "flagged"),
+    [
+        ("tabular", 0.66, True),
+        ("tabular", None, True),
+        ("tabular", 0.68, False),
+        ("tabular", 0.70, False),
+        ("prompt", 0.70, True),
+    ],
+    ids=["a gain", "the first try", "the same answers", "a try that lost", "a prompt run"],
+)
+def test_a_table_try_that_gained_nothing_has_no_suspicious_gain(
+    family: str, best: float | None, flagged: bool
+) -> None:
+    """Of ten flags in 16 live runs five stood on a file that was handed in again."""
+    llm = _FakeLLM([{"leak": False, "mirage": True, "reason": "0.68 against 0.55"}])
+    critic = Critic(llm, metric="f1", direction="maximize", family=family)
+
+    assert critic.review(_experiment(score=0.68), previous_best=best).mirage is flagged
+
+
+def test_a_lower_error_than_the_best_is_a_gain() -> None:
+    for best, flagged in ((180.0, True), (160.0, False)):
+        llm = _FakeLLM([{"leak": False, "mirage": True, "reason": "far below validation"}])
+        critic = Critic(llm, metric="mae", direction="minimize")
+        exp = _experiment(score=170.0, metric="mae")
+        assert critic.review(exp, previous_best=best).mirage is flagged
+
+
 def test_a_mirage_stamp_annotates_without_rejecting() -> None:
     exp = _experiment()
     stamp(exp, Verdict(mirage=True, reason="val far below holdout"))

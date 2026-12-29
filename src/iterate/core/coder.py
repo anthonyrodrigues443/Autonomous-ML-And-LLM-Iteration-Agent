@@ -1082,9 +1082,10 @@ class CodingAgent:
             if normalized in recent_cells:
                 messages.append(_tool_msg(call, _PROMPTS["repeat_rejected"]))
                 continue
-            recent_cells[normalized] = codegen.reads(code)
-            recent_cells = dict([*recent_cells.items()][-_REPEAT_WINDOW:])
             named = codegen.names_the_answers(code)
+            answers = {codegen.PREDICTIONS_CSV} if named else set()
+            recent_cells[normalized] = codegen.reads(code) | answers
+            recent_cells = dict([*recent_cells.items()][-_REPEAT_WINDOW:])
             before = self._kernel.read_output(codegen.PREDICTIONS_CSV) if named else None
             board = self._board()
             cell_result, note, spent, restarted = self._run_with_installs(
@@ -1092,6 +1093,9 @@ class CodingAgent:
             )
             # A cell that reads what this one changed can give another output.
             changed = codegen.changes(code) | ({"best"} if self._board() != board else set())
+            # One that writes the answers puts its own back where this one wrote others.
+            if named and self._kernel.read_output(codegen.PREDICTIONS_CSV) != before:
+                changed |= answers
             if self._family == "vision":
                 # A call trains the network it is handed, and leaves no other sign of it.
                 made_here |= codegen.changes(code)

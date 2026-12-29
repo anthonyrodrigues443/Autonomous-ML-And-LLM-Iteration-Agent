@@ -540,6 +540,69 @@ def test_a_threshold_that_the_answers_do_not_use_is_not_applied(
         assert (_recommissions_banked_work(_RETUNE, prior) is None) is (applied is None)
 
 
+_WRITES = "pd.Series({}).to_csv('predictions.csv', index=False, header=False)\n"
+
+
+@pytest.mark.parametrize(
+    ("code", "applied"),
+    [
+        (
+            "cv = {t: f1_score(ya, oof >= t) for t in ths}\nbest_t = max(cv, key=cv.get)\n"
+            "ph = m.predict_proba(Xh)[:, 1]\n" + _WRITES.format("(ph >= best_t).astype(int)"),
+            "tuned",
+        ),
+        (
+            "ph = m.predict_proba(Xh)[:, 1]\nout = (ph >= 0.4).astype(int)\n"
+            + _WRITES.format("out")
+            + "pl = lr.predict_proba(Xh)[:, 1]\nboth = (ph + pl) / 2\n"
+            "out = (both >= 0.5).astype(int)\n" + _WRITES.format("out"),
+            None,
+        ),
+        (
+            "ph = m.predict_proba(Xh)[:, 1]\npl = lr.predict_proba(Xh)[:, 1]\n"
+            "both = (ph + pl) / 2\n" + _WRITES.format("(both >= 0.45).astype(int)"),
+            "0.45",
+        ),
+    ],
+    ids=["code picked it", "the usual one, behind another", "of two models"],
+)
+def test_the_cutoff_told_is_the_one_the_answers_were_cut_at(code: str, applied: str | None) -> None:
+    """A live run's best was told with 0.4, which belonged to a file it had written before, and
+    another's was not told at all, for no line of the code holds the number."""
+    from iterate.core.supervisor import _carried_threshold
+
+    assert _carried_threshold(code) == applied
+
+
+_WEIGHTED_FIT = "m = HGB(class_weight='balanced').fit(Xa, ya)\nph = m.predict_proba(Xh)[:, 1]\n"
+_ON_ONE_SPLIT = "best_t = max(ths, key=lambda t: f1_score(yb, pb >= t))\n"
+_ON_FOLDS = "best_t = max(ths, key=lambda t: f1_score(y, oof >= t))\n"
+_BY_CODE = _WRITES.format("(ph >= best_t).astype(int)")
+_TYPED = _WRITES.format("(ph >= 0.34).astype(int)")
+
+
+@pytest.mark.parametrize(
+    ("code", "order", "again"),
+    [
+        (_ON_ONE_SPLIT + _BY_CODE, "the threshold on out-of-fold probabilities", False),
+        (_ON_ONE_SPLIT + _BY_CODE, "the threshold of the balanced model on OOF scores", False),
+        (_ON_ONE_SPLIT + _BY_CODE, "the threshold on the validation rows", True),
+        (_ON_ONE_SPLIT + _TYPED, "the threshold on out-of-fold probabilities", False),
+        (_ON_FOLDS + _TYPED, "the threshold on out-of-fold probabilities", True),
+        (_ON_FOLDS + _BY_CODE, "the threshold on out-of-fold probabilities", True),
+    ],
+)
+def test_a_cutoff_picked_out_of_fold_is_a_new_step_unless_the_best_has_one(
+    code: str, order: str, again: bool
+) -> None:
+    """Other rows give another number. Three live sessions found theirs so and typed it."""
+    from iterate.core.supervisor import _recommissions_banked_work
+
+    best = _scored_experiment("Balanced trees", 0.62, _WEIGHTED_FIT + code)
+    said = _recommissions_banked_work(f"next: imbalance-or-threshold: tune {order}.", best)
+    assert (said is not None) is again
+
+
 @pytest.mark.parametrize("name", ["t", "pred", "thr"])
 def test_a_threshold_with_a_short_name_is_looked_up_as_a_word(name: str) -> None:
     """Its name stands inside "predict" or "threshold" too."""
@@ -2990,6 +3053,66 @@ def test_a_move_citing_the_real_best_or_baseline_passes_the_lint() -> None:
     assert len(fake.calls) == 1
 
 
+@pytest.mark.parametrize(
+    ("first", "refused"),
+    [
+        ("fit the default model. Nothing else: no class weights, no threshold change.", False),
+        ("fit the default model without any threshold tuning.", False),
+        ("fit the default model and tune its threshold.", True),
+        ("no gain is left in the weights, so tune the threshold.", True),
+    ],
+)
+def test_what_a_lost_brief_goes_without_was_not_measured(first: str, refused: bool) -> None:
+    """A live run: the order to tune the threshold was sent back for the words "no threshold
+    change" in the first brief."""
+    from iterate.core.supervisor import _recommissions_a_measured_lost_technique
+
+    lost = _scored_experiment("Plain baseline", 0.6201, "m = HGB().fit(Xa, ya)")
+    lost = lost.model_copy(update={"hypothesis": f"next: baseline: {first}"})
+    best = _scored_experiment("Smaller trees", 0.6237, "m = HGB(max_depth=2).fit(Xa, ya)")
+    order = "next: imbalance-or-threshold: choose the threshold on out-of-fold probabilities."
+
+    said = _recommissions_a_measured_lost_technique(order, [lost, best], best)
+
+    assert (said is not None) is refused
+
+
+def test_an_order_that_goes_without_a_lost_step_does_not_ask_for_it() -> None:
+    from iterate.core.supervisor import _recommissions_a_measured_lost_technique
+
+    tuned = "next: imbalance-or-threshold: tune the decision threshold."
+    lost = _scored_experiment("Tuned threshold", 0.6201, "m = HGB().fit(Xa, ya)")
+    lost = lost.model_copy(update={"hypothesis": tuned})
+    best = _scored_experiment("Smaller trees", 0.6237, "m = HGB(max_depth=2).fit(Xa, ya)")
+    order = "next: imbalance-or-threshold: train with class_weight='balanced', no threshold change."
+
+    assert _recommissions_a_measured_lost_technique(order, [lost, best], best) is None
+    assert _recommissions_a_measured_lost_technique(tuned, [lost, best], best) is not None
+
+
+@pytest.mark.parametrize(
+    ("order", "refused"),
+    [
+        ("no new features, class_weight='balanced' on the final model.", True),
+        ("as no weighting has run, class_weight='balanced' goes on the final model.", True),
+        ("without class_weight, tune the decision threshold on validation.", False),
+        ("with no need to tune class_weight, move the decision threshold.", False),
+        ("no resampling, no class_weight: tune the decision threshold.", False),
+    ],
+)
+def test_in_front_of_an_order_a_comma_ends_what_it_goes_without(order: str, refused: bool) -> None:
+    from iterate.core.supervisor import _recommissions_a_measured_lost_technique
+
+    weights = "next: imbalance-or-threshold: train with class_weight='balanced'."
+    lost = _scored_experiment("Weights", 0.6201, "m = HGB(class_weight='balanced').fit(Xa, ya)")
+    lost = lost.model_copy(update={"hypothesis": weights})
+    best = _scored_experiment("Smaller trees", 0.6237, "m = HGB(max_depth=2).fit(Xa, ya)")
+
+    order = f"next: imbalance-or-threshold: {order}"
+    said = _recommissions_a_measured_lost_technique(order, [lost, best], best)
+    assert (said is not None) is refused
+
+
 _QUOTES = "next: ensembling: keep the best pipeline (previous best {}) and average it with a Ridge."
 
 
@@ -3042,6 +3165,9 @@ def test_a_made_up_score_is_refused_whatever_its_size(best: float, said: str) ->
         ("keep the best pipeline (validation 197.5) and tune it.", True),
         ("the best try reached 197.496 on validation, so tune it.", True),
         ("the best pipeline scored 201.13 val mae before that.", True),
+        ("tune it, so that the validation MAE drops below the current best of 197.50.", True),
+        ("tune it on the validation rows. The best of the run is 197.50.", False),
+        ("tune it, so that the validation MAE drops below the current best of 150.00.", False),
         ("keep the best pipeline (best val MAE 197.51) and tune it.", False),
         ("keep the best pipeline (best val MAE 150.00) and tune it.", False),
         ("keep the best pipeline (previous best 197.50) and tune it.", False),
@@ -3753,15 +3879,32 @@ def test_class_weights_on_a_number_are_refused_in_words_for_a_number(
     )
 
 
-def test_a_plan_without_a_title_is_called_by_its_step() -> None:
-    """Whole words of it, and not the word that marks where the step begins."""
+@pytest.mark.parametrize(
+    ("plan", "title"),
+    [
+        ("feature-selection: drop laptop_ID.", "feature-selection: drop laptop_ID."),
+        (
+            "ensembling: average the best with a logistic regression, at equal weights.",
+            "ensembling: average the best with a logistic regression, at",
+        ),
+        (
+            "hyperparameter-search: keep the best target-encoded pipeline and tune it.",
+            "hyperparameter-search",
+        ),
+        (
+            "numeric-transform: Memory (cardinality 36) is still one-hot encoded, so parse it.",
+            "numeric-transform",
+        ),
+    ],
+    ids=["it fits", "its step comes first", "it keeps something first", "its reason comes first"],
+)
+def test_a_plan_without_a_title_is_called_by_its_step(plan: str, title: str) -> None:
+    """Whole words of it, and not the word that marks where the step begins. Cut short before
+    the step it named a run's best "categorical-encoding: keep the Weight and Ram numeric"."""
     from iterate.core.supervisor import _to_decision
 
-    brief = "next: hyperparameter-search: keep the best target-encoded pipeline and tune it."
-    assert _to_decision({"brief": brief}).title == (
-        "hyperparameter-search: keep the best target-encoded"
-    )
-    assert _to_decision({"brief": brief, "title": "Tune it"}).title == "Tune it"
+    assert _to_decision({"brief": f"next: {plan}"}).title == title
+    assert _to_decision({"brief": f"next: {plan}", "title": "Tune it"}).title == "Tune it"
 
 
 def test_the_title_of_the_best_so_far_is_not_the_move_of_a_brief() -> None:
@@ -3927,6 +4070,10 @@ _ASKS_FOR_LEAVES = (
 )
 
 
+_LOSS = "next: hyperparameter-search: keep the best and change only the loss to absolute_error."
+_BY_ITS_SCORE = "next: hyperparameter-search: tune max_depth by average_precision, drop n_addons."
+
+
 @pytest.mark.parametrize(
     ("brief", "cell", "ran"),
     [
@@ -3939,10 +4086,18 @@ _ASKS_FOR_LEAVES = (
         (_ASKS_FOR_LEAVES, "m = Boost(max_depth=3).fit(Xa, ya)", False),
         ("next: hyperparameter-search: sweep depth.", "m = Boost(min_samples_leaf=40)", False),
         ("next: model-swap: a forest with min_samples_leaf 9.", "Boost(min_samples_leaf=9)", False),
+        (_LOSS, "m = Boost(loss='absolute_error').fit(Xa, ya)", True),
+        (_LOSS, "grid = {'loss': ['squared_error', 'absolute_error']}", True),
+        (_LOSS, "print('val', mean_absolute_error(yb, p), 'absolute_error loss')", False),
+        (_LOSS, "pipe.set_params(model__loss='absolute_error').fit(Xa, ya)", True),
+        (_BY_ITS_SCORE, "cross_val_score(m, Xa, ya, scoring='average_precision')", False),
+        (_BY_ITS_SCORE, "Xa = Xa.drop(columns=['n_addons'])", False),
     ],
     ids=[
         *("typed in", "one of a few", "a grid", "as the best has it", "not as the best has it"),
         *("a setting the brief keeps", "another setting", "none is named", "another lever"),
+        *("a value in quotes", "a value among others", "a value only printed"),
+        *("a value of a step", "the score it is tuned by", "a column"),
     ],
 )
 def test_a_setting_the_brief_names_counts_where_a_cell_gives_it_another_value(
@@ -3979,6 +4134,28 @@ def test_an_order_to_weigh_the_classes_is_not_done_by_a_threshold(
     assert lever_executed([Cell(cell, "", "", None, "agent")], markers, None) is ran
     # The Coder is told the names of what is missing.
     assert isinstance(markers[0], str)
+
+
+@pytest.mark.parametrize(
+    ("order", "cell", "ran"),
+    [
+        ("parse Ram to its GB value.", "gb = df['Ram'].str.extract(r'(\\d+)')[0]", True),
+        ("extract the size from Memory.", "m = re.search(r'(\\d+)GB', part)", True),
+        ("convert Weight to a number.", "kg = pd.to_numeric(df['Weight'].str[:-2])", True),
+        ("parse Ram to its GB value.", "names = df['Ram'].str.lower()", False),
+        ("take the log1p of Weight.", "gb = df['Ram'].str.extract(r'(\\d+)')[0]", False),
+        ("split Memory (36 values) into size and type.", "m = re.search(r'(\\d+)GB', part)", True),
+        ("take the log1p of Weight; the skew hurts the splits.", "kg = pd.to_numeric(df['Weight'])", False),
+    ],
+)
+def test_an_order_to_parse_a_text_is_done_by_code_that_does(
+    order: str, cell: str, ran: bool
+) -> None:
+    """A live run was told twice that its change never ran, and those were its two best tries."""
+    from iterate.core.coder import Cell, lever_executed
+
+    markers = lever_markers_for_brief(f"next: numeric-transform: keep the best and {order}")
+    assert lever_executed([Cell(cell, "", "", None, "agent")], markers, None) is ran
 
 
 def test_a_search_written_as_a_loop_over_a_grid_counts_as_one() -> None:
@@ -5296,10 +5473,17 @@ def test_a_suspicious_gain_that_broke_a_bar_still_reads_as_thrown_out() -> None:
         (_AGAIN, "[duplicate submission of an earlier experiment — no new information]"),
         (
             _NEVER_RAN,
+            "[no cell was seen to make the change asked for: the score may say nothing of it]",
+        ),
+        (
+            {**_NEVER_RAN, "levers_moved": []},
             "[commissioned lever never executed — the score is the carried pipeline's]",
         ),
     ],
-    ids=["over the budget", "the fallback scored", "the same answers", "it never ran"],
+    ids=[
+        *("over the budget", "the fallback scored", "the same answers", "it was not seen to run"),
+        "a photo run knows",
+    ],
 )
 def test_a_broken_bar_is_said_beside_the_other_marks(marks: dict[str, Any], beside: str) -> None:
     from iterate.core.supervisor import _format_history

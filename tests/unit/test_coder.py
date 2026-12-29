@@ -1007,7 +1007,7 @@ def test_briefed_lever_missing_from_code_gets_one_corrective_nudge(tmp_path: Pat
     )
     assert out.result.succeeded, out.result.error
     final_conversation = "\n".join(m.content or "" for m in fake.calls[-1])
-    assert final_conversation.count("does not appear in any cell") == 1
+    assert final_conversation.count("Not seen yet: the briefed change") == 1
 
 
 def test_lever_gate_ignores_markers_inherited_from_the_carried_code(tmp_path: Path) -> None:
@@ -1032,7 +1032,7 @@ def test_lever_gate_ignores_markers_inherited_from_the_carried_code(tmp_path: Pa
     )
     assert out.result.succeeded, out.result.error
     final_conversation = "\n".join(m.content or "" for m in fake.calls[-1])
-    assert final_conversation.count("does not appear in any cell") == 1  # gate FIRED
+    assert final_conversation.count("Not seen yet: the briefed change") == 1  # gate FIRED
 
 
 def test_lever_gate_accepts_a_new_line_bearing_the_marker(tmp_path: Path) -> None:
@@ -1052,7 +1052,7 @@ def test_lever_gate_accepts_a_new_line_bearing_the_marker(tmp_path: Path) -> Non
     )
     assert out.result.succeeded, out.result.error
     final_conversation = "\n".join(m.content or "" for m in fake.calls[-1])
-    assert "does not appear in any cell" not in final_conversation
+    assert "Not seen yet" not in final_conversation
 
 
 @pytest.mark.parametrize(
@@ -1075,8 +1075,9 @@ def test_the_gate_takes_a_change_written_by_hand(tmp_path: Path, cell: str, nudg
         brief_markers=lever_markers_for_brief("next: ensembling: average the best over 15 bags."),
     )
     said = "\n".join(m.content or "" for m in fake.calls[-1])
-    names = "(markers like votingclassifier, stackingclassifier, votingregressor)"
-    assert said.count(f"the briefed change {names} does not appear in any cell") == nudges
+    names = "votingclassifier, stackingclassifier, votingregressor"
+    looked = f"it looked for markers like {names} on the lines you added, and found none"
+    assert said.count(looked) == said.count("in another way and measured it, that counts") == nudges
 
 
 def test_gates_stay_quiet_when_the_lever_landed_and_predictions_differ(tmp_path: Path) -> None:
@@ -1095,7 +1096,7 @@ def test_gates_stay_quiet_when_the_lever_landed_and_predictions_differ(tmp_path:
     assert out.result.succeeded, out.result.error
     sent = "\n".join(m.content or "" for call in fake.calls for m in call)
     assert "byte-identical" not in sent
-    assert "does not appear in any cell" not in sent
+    assert "Not seen yet" not in sent
 
 
 def test_truncated_cell_is_rejected_unexecuted_and_the_retry_runs(tmp_path: Path) -> None:
@@ -4962,3 +4963,29 @@ def test_the_rules_name_what_takes_no_random_state_and_what_needs_y(tmp_path: Pa
     assert "OrdinalEncoder, TargetEncoder (needs y), StandardScaler" in system
     with pytest.raises(TypeError, match="'y'"):
         preprocessing.TargetEncoder().fit_transform(pd.DataFrame({"cat": ["a", "b"] * 20}))
+
+
+class _WritingKernel(_CountingKernel):
+    """The answers' file holds what the last cell that writes it wrote."""
+
+    def run_cell(self, code: str, *, timeout: float) -> CellResult:
+        if "predictions.csv" in code and "to_csv" in code:
+            self._predictions = code.encode()
+        return super().run_cell(code, timeout=timeout)
+
+    def read_output(self, name: str) -> bytes | None:
+        return getattr(self, "_predictions", None) if name == "predictions.csv" else None
+
+
+def test_a_cell_that_writes_the_answers_runs_again_once_another_wrote_them(tmp_path: Path) -> None:
+    """A live session put its better answers back so, and was told that nothing would change."""
+    ds = _dataset(tmp_path)
+    first = "pd.Series(ph3).to_csv('predictions.csv')"
+    other = "pd.Series(pht).to_csv('predictions.csv')"
+    kernel = _WritingKernel([CellResult("loaded", "")], predictions=b"0\n" * ds.n_test)
+    fake = _FakeLLM([_run(first), _run(first), _run(other), _run(first), *[_finish()] * 6])
+    CodingAgent(fake, kernel, metric="f1", max_cells=8).run(  # type: ignore[arg-type]
+        dataset=ds, brief="b", experiment_id="e"
+    )
+    refused = ["already ran an identical cell" in reply for reply in _tool_replies(fake)]
+    assert refused[:4] == [False, True, False, False]

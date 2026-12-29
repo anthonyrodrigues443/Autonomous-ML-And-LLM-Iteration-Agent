@@ -419,13 +419,15 @@ coder:
     again now and it will be accepted.
 
   # Sent ONCE when finish arrives with valid predictions but none of the brief's
-  # lever-class markers appear in any executed cell. Placeholders: {lever}, {predictions_csv}
+  # lever-class markers appear in any executed cell. The markers are names, and a change can
+  # be made without them, so it says what was looked for. Placeholders: {lever}, {predictions_csv}
   lever_missing_nudge: >-
-    Not done: the briefed change (markers like {lever}) does not appear in any cell you
-    have run — a submission without the brief's ONE change is not this experiment.
-    Implement the briefed change now, measure it like-for-like on your validation split
-    (the SAME decision threshold on both sides), keep the better version in
-    '{predictions_csv}', then call finish again.
+    Not seen yet: the briefed change. The check goes by names: it looked for markers like
+    {lever} on the lines you added, and found none. If you did make the change in another
+    way and measured it, that counts: call finish again. If not, a submission without the
+    brief's ONE change is not this experiment. Implement the briefed change now, measure it
+    like-for-like on your validation split (the SAME decision threshold on both sides), keep
+    the better version in '{predictions_csv}', then call finish again.
 
   # Sent ONCE when finish arrives with predictions byte-identical to an EARLIER
   # experiment's submission (any prior iteration, not just the best).
@@ -2010,6 +2012,8 @@ eval_builder:
       unclear: ", too small a gap to call it weak"
       unsure: ", on too few rows to be sure of it"
   no_call: "Call one tool."
+  # In front of an answer where a reply held more than one call.
+  first_only: "One tool call at a time: only the first of that reply was run. Not run: {left}"
   done_already: "You did this already, the answer is above. Try another idea or call write_evals."
   # Where a refused call comes again. Placeholders: {tool}, {fields}
   refused_already: "The same call was refused already. A call that works looks like this: {tool} with {fields}"

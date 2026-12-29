@@ -1515,7 +1515,7 @@ def _every_agent_was_told(runs: list[_Ran]) -> None:
     for ran in runs:
         assert ran.last[0] == _won(1, "better")[0]
         marks = [mark.split(":")[0] for (mark,) in _rows(ran.files["leaderboard.csv"], "mark")]
-        assert marks == ["", "best", "", "thrown out", ""]
+        assert marks == ["", "best", "", "thrown out", "an earlier try's answers again"]
         told = {role: [sent for by, sent in ran.asked if by == role] for role, _ in ran.asked}
         assert {*told} == {
             *("plan_next", "run_cell", "summarize_experiment", "review_experiment"),

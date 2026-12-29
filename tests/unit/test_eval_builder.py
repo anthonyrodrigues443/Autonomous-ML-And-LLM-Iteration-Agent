@@ -1199,6 +1199,28 @@ def test_a_call_of_no_tool_is_told_the_tools_there_are() -> None:
     assert told == ("There is no tool search_the_web. Use: look_at_column, test_group, write_evals")
 
 
+def test_a_reply_with_more_than_one_call_is_told_that_the_first_alone_was_run() -> None:
+    """A live look asked for four groups at once and for three. Two were measured, and nothing
+    said that the others were not. The talk keeps the first call alone, so it names the rest."""
+    calls = [
+        ToolCall(id=column, name="look_at_column", arguments={"column": column})
+        for column in ("x", "plan", "tenure")
+    ]
+    several = ChatResponse(tool_calls=calls, model="gemma4:12b")
+    model = Model(look=[several, ("look_at_column", {"column": "plan"}), ("write_evals", {})])
+    written(model, table())
+    first, alone = (m.content for m in model.asked("look")[-1].messages if m.role == "tool")
+    assert first is not None
+    assert alone is not None
+    said = (
+        "One tool call at a time: only the first of that reply was run. Not run: "
+        'look_at_column with {"column": "plan"}; look_at_column with {"column": "tenure"}\n'
+    )
+    assert first.startswith(said)
+    assert len(first) > len(said)
+    assert "One tool call" not in alone
+
+
 def test_a_call_made_twice_is_told_so_and_a_refused_one_gets_the_right_shape() -> None:
     bad, good = ("test_group", {"rule": "tenure"}), ("look_at_column", {"column": "x"})
     model = Model(look=[good, bad, bad, good, good])
