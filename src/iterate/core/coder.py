@@ -61,6 +61,7 @@ _TOLD_UNREADABLE = 2
 # context windows are large and that output is what it reasons from. Only a very
 # high ceiling remains, to bound a pathological dump (e.g. printing the whole frame).
 _OBSERVATION_TAIL = 20000
+_BEST_PRINTED = 2000  # letters of what the best's scoring cell printed
 # Begins the list of variables, which is the last thing under a cell's output.
 _VARIABLES = "\n\nVariables defined now (build on these; don't re-import or re-load):\n"
 _MISSING_MODULE = re.compile(r"No module named ['\"]([\w.]+)['\"]")
@@ -457,7 +458,7 @@ class CodingAgent:
         experiment_id: str,
         starting_code: str | None = None,
         starting_score: float | None = None,
-        starting_val: float | None = None,
+        starting_output: str | None = None,
         earlier_tries: str = "",
         brief_markers: Sequence[str | re.Pattern[str]] | None = None,
         seen_digests: Collection[str] | None = None,
@@ -498,7 +499,7 @@ class CodingAgent:
                 preamble_output=_observation(pre_result),
                 starting_code=starting_code,
                 starting_score=starting_score,
-                starting_val=starting_val,
+                starting_output=starting_output,
                 earlier_tries=earlier_tries,
                 family=self._family,
                 starting_recipe=starting_recipe,
@@ -1517,7 +1518,7 @@ def _build_messages(
     preamble_output: str,
     starting_code: str | None = None,
     starting_score: float | None = None,
-    starting_val: float | None = None,
+    starting_output: str | None = None,
     earlier_tries: str = "",
     family: str = "tabular",
     starting_recipe: dict[str, Any] | None = None,
@@ -1568,16 +1569,14 @@ def _build_messages(
         )
     if starting_code and starting_code.strip():
         score = f" (scored {equals(metric, starting_score)})" if starting_score is not None else ""
-        if score and starting_val is not None:
-            score = (
-                f"{score[:-1]} on the sealed holdout, {starting_val:.4f} on its own validation "
-                "split: hold yours against that one)"
-            )
         # Built by concatenation, not str.format — the code may contain braces.
         starting_point = (
             f"\nBEST APPROACH SO FAR{score} — start from this and apply the brief's "
             "change; do NOT rebuild from scratch:\n```python\n" + starting_code.strip() + "\n```\n"
         )
+        if starting_output:
+            printed = _tail(starting_output, _BEST_PRINTED)
+            starting_point += _PROMPTS["best_printed"].format(printed=printed) + "\n"
     else:
         starting_point = ""
     template = _PROMPTS["prompt_user_template" if family == "prompt" else "user_template"]

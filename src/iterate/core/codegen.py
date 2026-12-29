@@ -1528,22 +1528,26 @@ STOOD_AT = (
 _SUBMITS = frozenset({"submit", "submit_probabilities", "submit_numbers"})
 _WRITERS = frozenset({"to_csv", "savetxt", "write_text", "tofile"})
 _MOVERS = frozenset({"rename", "replace", "move", "copy", "copyfile"})
+# os.system("cp forest.csv predictions.csv") and those of subprocess.
+_SHELLS = frozenset({"Popen", "call", "check_call", "check_output", "run", "system"})
 _ASKS = frozenset({"predict", "predict_proba"})
 _TRAINS = re.compile(r"(?:^|_)(?:fit|train)")
 # Methods that change the object they are called on.
 _CHANGERS = frozenset(
     {"append", "extend", "fit", "fit_transform", "insert", "partial_fit", "pop", "remove"}
-    | {"set_params", "sort", "update"}
+    | {"set_params", "setdefault", "sort", "update"}
 )
 _FITS = frozenset({"fit", "fit_predict", "fit_transform"})
+# Methods that give back what they are called on.
+_GIVE_IT_BACK = frozenset({"fit", "partial_fit", "set_output", "set_params"})
 # Calls that change how all the code behind them runs.
 _FOR_ALL = frozenset(
     {"manual_seed", "seed", "seed_everything", "set_config", "set_option", "set_seed"}
 )
 # Functions that change what they are handed: np.random.shuffle(rows), np.add.at(sums, i, x).
 _CHANGE_IT = frozenset(
-    {"at", "copyto", "fill_diagonal", "heapify", "heappop", "heappush", "insort", "place", "put"}
-    | {"putmask", "setattr", "shuffle"}
+    {"at", "copyto", "fill_diagonal", "heapify", "heappop", "heappush", "insort", "nan_to_num"}
+    | {"place", "put", "putmask", "setattr", "shuffle"}
 )
 # What each draw changes.
 _STREAMS = frozenset({"Random", "RandomState", "default_rng"})
@@ -1554,13 +1558,14 @@ _FRAMES = frozenset({"X_train", "y_train", "X_holdout"})
 
 
 def _calls_in(tree: ast.AST, *, surely: bool = False) -> Iterator[ast.Call]:
-    """The calls in a piece of code. ``surely``: none under an ``if``, which may not be made."""
+    """The calls in a piece of code. ``surely``: none under an ``if`` or in a ``try``, which may
+    not be made."""
     left = [tree]
     while left:
         node = left.pop()
         if isinstance(node, ast.Call):
             yield node
-        if not (surely and isinstance(node, ast.If)):
+        if not (surely and isinstance(node, ast.If | ast.Try)):
             left += ast.iter_child_nodes(node)
 
 
@@ -1570,7 +1575,8 @@ def names_the_answers(code: str) -> bool:
 
 
 def writes_the_answers(code: str) -> bool:
-    """Whether a cell that ran to its end wrote them for sure, so not under an ``if``."""
+    """Whether a cell that ran to its end wrote them for sure, so not under an ``if`` or in a
+    ``try``."""
     return any(_writes(part, surely=True) for part in _statements(code))
 
 
@@ -1765,13 +1771,13 @@ def behind_the_answers(code: str) -> str:
 
 
 def cut_to_the_answers(
-    cells: Sequence[str], scored: Mapping[int, tuple[float, str]]
+    cells: Sequence[str], printed: Mapping[int, str]
 ) -> tuple[str, int, bool] | None:
     """A session's code without what it tried on the way: the statements that its answers rest on
-    and one print of what the model behind them scored on the validation rows, which cell that is,
-    and whether the print surely shows the answers' own score. ``scored``: the cells that printed
-    such a score, each with how good it is, more is better, and the lines that say it, none where
-    a cell printed several. None where the code does not show for sure what counts."""
+    and the prints of one cell on the model behind them, which cell that is, and whether a new
+    score can be held against what it printed. ``printed``: the cells that printed a score on the
+    validation rows, each with all it printed. None where the code does not show for sure what
+    counts."""
     parts: list[tuple[int, ast.stmt, str]] = []
     for n, cell in enumerate(cells):
         # What a magic runs is a text to the parser.
@@ -1786,7 +1792,7 @@ def cut_to_the_answers(
     for at in reversed(range(len(code))):
         if (surely := _hands_in(code[at], own)) is not None:
             ends.add(at)
-            if surely:  # behind one under an ``if``, the answers can still be those of before
+            if surely:  # behind one that may not be made, the answers can be those of before
                 break
     files = [_files(part, own) for part in code]
     probabilities = [at for at, (_, written) in enumerate(files) if PROBABILITIES_CSV in written]
@@ -1799,24 +1805,33 @@ def cut_to_the_answers(
     if not made or None in made:
         return None
     trained = rests_on({at for at in made if at is not None})
-    prints: list[tuple[bool, bool, int, int, float, int]] = []
+    prints: dict[int, tuple[int, ...]] = {}
+    writes = {at for at, (_, written) in enumerate(files) if PREDICTIONS_CSV in written}
     for at, (n, part, _) in enumerate(parts):
-        if n in scored and (isinstance(part, ast.Expr) or _calls(part, {"print"})):
+        if n in printed and (isinstance(part, ast.Expr) or _calls(part, {"print"})):
             shown = rests_on({at})
-            if made <= shown:
-                good, said = scored[n]
-                others = sum(_calls(code[it], _FITS) for it in shown - behind)
-                its_own = (
-                    _is_in_the_words_of(part, own, said, abs(good))
-                    and not _on_rows_it_knows(code, shown - trained, trained, made)
-                    and _at_the_same_cut_off(code, changed, behind, shown, trained, rests_on, said)
-                )
+            others = sum(_calls(code[it], _FITS) for it in shown - behind)
+            if made <= shown and (
+                not others or _of_them_alone(code, changed, behind, shown, rests_on)
+            ):
                 tells = _calls(part, {"print"}) or not _calls(part, _FITS | _WRITERS)
-                prints.append((its_own, tells, len(shown & behind), -others, good, at))
+                comparable = not _on_rows_it_knows(
+                    code, shown - trained, trained, made
+                ) and _at_the_same_cut_off(
+                    code, changed, behind, shown, trained, rests_on, printed[n]
+                )
+                read_back = not writes.isdisjoint(shown)  # the answers, and no score
+                scores = _shows_a_score([code[it] for it in {at, *(shown - trained)}])
+                plain = (tells, not others, not read_back, scores, comparable)
+                prints[at] = (*plain, -others, len(shown & behind), -at)
     if not prints:
         return None
-    sure, *_, best = max(prints)
-    kept = sorted(rests_on(ends | {best}))
+    best = max(prints, key=prints.__getitem__)
+    scored_in, sure = parts[best][0], bool(prints[best][4])
+    # What else that cell printed of the winner alone, as its other scores.
+    alone = {at for at, x in prints.items() if all(x[:3]) and x[4] == sure}
+    beside = {at for at in alone if parts[at][0] == scored_in}
+    kept = sorted(rests_on(ends | {best} | beside))
     if _never_made([code[at] for at in kept]) - _given_to_a_session():
         return None
     there = {TRAIN_CSV, HOLDOUT_CSV, META_JSON}.union(*(files[at][1] for at in kept))
@@ -1824,7 +1839,7 @@ def cut_to_the_answers(
         return None
     each = itertools.groupby(kept, key=lambda at: parts[at][0])
     text = "\n\n".join("\n".join(parts[at][2] for at in ats) for _, ats in each)
-    return None if _parsed(text) is None else (text, parts[best][0], sure)
+    return None if _parsed(text) is None else (text, scored_in, sure)
 
 
 def _as_written(cell: str) -> list[tuple[ast.stmt, str]]:
@@ -1867,7 +1882,7 @@ def _hands_in(part: ast.stmt, own: _Own) -> bool | None:
             named = _is_handed_the_name(called, call)
             if any(_writes(each) or (named and _calls(each, _WRITERS)) for each in called.body):
                 surely = any(_writes(each, surely=True) for each in called.body)
-                return (surely or named) and not isinstance(part, ast.If)
+                return (surely or named) and not isinstance(part, ast.If | ast.Try)
     return None
 
 
@@ -1880,12 +1895,16 @@ def _is_handed_the_name(called: ast.FunctionDef, call: ast.Call) -> bool:
 
 
 def _hides_a_write(part: ast.stmt, own: _Own) -> bool:
-    """Whether a statement gives the name of the answers' file to a variable, or to a function
-    that is not seen to write it: a write can then be one that nobody sees."""
+    """Whether a statement gives the name of the answers' file to a variable, to a shell, or to a
+    function that is not seen to write it: a write can then be one that nobody sees."""
     if isinstance(part, ast.Assign) and PREDICTIONS_CSV not in set().union(*_files(part, own)):
         nodes = [node for node in ast.walk(part.value) if isinstance(node, ast.expr)]
         if any(_const_str(node) == PREDICTIONS_CSV for node in nodes):
             return True
+    methods = [call for call in _calls_in(part) if isinstance(call.func, ast.Attribute)]
+    shells = [ast.unparse(call) for call in methods if _called_name(call.func) in _SHELLS]
+    if any(PREDICTIONS_CSV in told for told in shells):
+        return True
     called = [(one, call) for call in _calls_in(part) for one in _own_called(call, own)]
     return _hands_in(part, own) is None and any(_is_handed_the_name(*each) for each in called)
 
@@ -1898,6 +1917,7 @@ def _files(part: ast.stmt, own: _Own) -> tuple[set[str], set[str]]:
     if isinstance(part, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
         return read, written
     calls = [*_calls_in(part)]
+    opened = _calls(part, {"open"})  # json.load(f), which has its name there
     inside = [each for call in calls for one in _own_called(call, own) for each in one.body]
     for call in (*calls, *(call for each in inside for call in _calls_in(each))):
         name = _called_name(call.func) or ""
@@ -1906,14 +1926,22 @@ def _files(part: ast.stmt, own: _Own) -> tuple[set[str], set[str]]:
         files = {text for text in texts if re.search(r"\w\.\w+$", text)}
         opens, adds = name == "open", bool(texts & {"a", "ab"})
         writes = re.search(r"^to_|save|dump|write", name) or (opens and texts & _TO_WRITE)
+        to = ast.unparse(call.args[-1]) if name in _MOVERS and call.args else ""
+        if moved := {file for file in (PREDICTIONS_CSV, PROBABILITIES_CSV) if file in to}:
+            written |= moved
+            read |= files - moved or {_UNNAMED}
         if writes:
             written |= files
         if adds or (opens and not writes) or re.search(r"read|load|^genfromtxt$", name):
-            read |= files
+            unnamed = opens or name.startswith("read_") or (name == "load" and not opened)
+            read |= files or ({_UNNAMED} if unnamed else files)
     return read, written
 
 
 _TO_WRITE = frozenset({"a", "ab", "w", "w+", "wb", "wt", "x"})
+# A file that is read, or moved to the answers' name, and whose own name is not typed out. Nothing
+# is seen to write it.
+_UNNAMED = "?"
 
 
 def _calls(part: ast.stmt, names: Collection[str]) -> bool:
@@ -1983,8 +2011,8 @@ def _changed_at(parts: Sequence[ast.stmt], own: _Own) -> list[set[str]]:
     return [
         _set_by(part)
         | _with_the_others(_changed_in(part, own) - modules, others)
-        | (_read_by([part]) & streams)
-        for part in parts
+        | (read & streams)
+        for part, read in zip(parts, _read_at(parts), strict=True)
     ]
 
 
@@ -2072,11 +2100,22 @@ def _others(parts: Iterable[ast.stmt], own: _Own) -> dict[str, set[str]]:
                 held = _base(value) & others.keys()
             elif isinstance(value, ast.Call):
                 held = _changed_by_a_call(value, own) if _own_called(value, own) else set()
+                held = _base(_given_back(value)) or held
                 if _called_name(value.func) in ("Pipeline", "dict", "make_pipeline"):
                     held = {name for each in _handed(value) for name in _is_or_holds(each)}
             for name in _base(target) if held - {""} else ():
                 others.setdefault(name, set()).update(held - {"", name})
     return others
+
+
+def _given_back(value: ast.expr) -> ast.expr:
+    """What such a call is made on: model for ``model.set_params(max_depth=3).fit(Xa, ya)``, which
+    is the model itself."""
+    while isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute):
+        if value.func.attr not in _GIVE_IT_BACK:
+            break
+        value = value.func.value
+    return value
 
 
 def _pairs(target: ast.expr, value: ast.expr) -> list[tuple[ast.expr, ast.expr]]:
@@ -2126,25 +2165,36 @@ def _made_at(
     return next((at for at in before if name in changed[at]), None)
 
 
-def _is_in_the_words_of(part: ast.stmt, own: _Own, said: str, score: float) -> bool:
-    """Whether these lines are in the words of this print and the score in them is no number that
-    was typed into it."""
-    typed = re.findall(r"\d+\.\d+", ast.unparse(part))
-    if any(float(number) == score for number in typed):
-        return False
-    called = [each for c in _calls_in(part) for one in _own_called(c, own) for each in one.body]
-    said_by: list[ast.AST] = [
-        call
-        for each in (part, *called)
-        for call in _calls_in(each)
-        if _called_name(call.func) == "print"
-    ]
-    if not said_by and not _calls(part, _WRITERS):  # the last line of a cell, shown by itself
-        said_by = [part]
-    nodes = [node for each in said_by for node in ast.walk(each) if isinstance(node, ast.expr)]
-    texts = [text for node in nodes if (text := _const_str(node))]
-    bits = [bit for text in texts for bit in re.split(r"\{[^{}]*\}|%[-+.\d]*\w|\s{2,}", text)]
-    return any(bit.strip() in said for bit in bits if re.search(r"[^\W\d_]", bit))
+def _shows_a_score(parts: Iterable[ast.stmt]) -> bool:
+    """Whether these statements score anything: a print of a model's settings, of its trees or of
+    its importances does not."""
+    for node in (node for part in parts for node in ast.walk(part)):
+        if isinstance(node, ast.Call) and node.args:
+            if _SCORES.search(_called_name(node.func) or ""):
+                return True
+        elif isinstance(node, ast.Attribute) and node.attr == "best_score_":
+            return True
+    return False
+
+
+def _of_them_alone(
+    parts: Sequence[ast.stmt],
+    changed: Sequence[set[str]],
+    behind: Collection[int],
+    shown: Collection[int],
+    rests_on: Callable[[Collection[int]], set[int]],
+) -> bool:
+    """Whether a print that names a loser too shows a score of the answers' models alone, and not
+    only that of a blend."""
+    calls = [(at, call) for at in shown for call in _calls_in(parts[at])]
+    for at, call in calls:
+        if call.args and _SCORES.search(_called_name(call.func) or ""):
+            names = _read_by([ast.copy_location(ast.Expr(call), call)])
+            made = (_made_at(changed, shown, at, name) for name in names)
+            makers = {one for one in made if one is not None}
+            if not any(_calls(parts[it], _FITS) for it in rests_on(makers) - {*behind}):
+                return True
+    return False
 
 
 _SCORES = re.compile(
@@ -2173,7 +2223,7 @@ def _on_rows_it_knows(
             if _called_name(call.func) in _FITS:
                 labels = _given(call, "y") or next(iter(call.args[1:2]), None)
                 rows = _rows(labels, parts[:at]) if labels is not None else set()
-                if at in made and "y_train" in rows - {n for p in parts for n in _set_by(p)}:
+                if at in made and "y_train" in rows:  # which every cell gets anew
                     return True  # all the rows there are
                 known |= rows
     on_them = []

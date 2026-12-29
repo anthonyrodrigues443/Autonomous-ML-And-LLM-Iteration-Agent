@@ -8,6 +8,7 @@ rendered into the supervisor's planning prompt.
 
 from __future__ import annotations
 
+import functools
 import re
 from dataclasses import dataclass, field
 from itertools import groupby
@@ -29,7 +30,7 @@ _FITTED = re.compile(r'^(?:FIT|MODEL) \{".*\nval .+? = (-?\d+\.\d+)', re.MULTILI
 _THOUSANDS = re.compile(r"(?<![\d.,])\d{1,3}(?:,\d{3})+(?=\.\d)")
 _PERCENT = re.compile(r"(-?\d+\.\d+)\s?%")
 # The patterns below read a printed line in lower case.
-_SAYS = re.compile(r"val|score")
+_SAYS = re.compile(r"val(?!ues?(?![a-z]))|score|best[ _](?:\w+ )?value\W{1,3}(?=-?\d)")
 # A score and right behind it the threshold it was reached at: "f1 0.65 (threshold = 0.58)".
 # One whose threshold stands in front has it already, and what follows is a second score:
 # "at 0.5: 0.56, at best threshold: 0.64".
@@ -227,36 +228,34 @@ def code_that_ran(experiment: Any) -> str | None:
     return "\n\n".join(ran) or (code if isinstance(code, str) else None)
 
 
-def to_build_on(experiment: Any) -> tuple[str | None, float | None]:
+def to_build_on(experiment: Any) -> tuple[str | None, str | None]:
     """A best's code for the next try to start from, without the models that lost on the way to
-    it, and what its own model scored on its validation rows. The whole code where the cells do
-    not show for sure which of it counts, and None where no one score is plain."""
+    it, and all that the cell which scored it on the validation rows printed. The whole code where
+    the cells do not show for sure which of it counts, and None where a new score could not be
+    held against what was printed."""
     whole = code_that_ran(experiment)
     metrics = experiment.result.metrics if experiment.result is not None else None
     if whole is None or metrics is None:
         return whole, None
     ran = [c for c in cells_that_ran(experiment) if c.get("source") in ("agent", "fallback")]
-    holdout, sign = metrics.primary_value, -1 if metrics.direction == "minimize" else 1
-    printed = [_val_trail([cell], metrics.primary, holdout) for cell in ran]
-
-    def said(cell: dict[str, Any], found: list[float]) -> str:
-        lines = (cell.get("stdout") or "").splitlines()
-        each = ((x, _val_trail([{**cell, "stdout": x}], metrics.primary, holdout)) for x in lines)
-        return "\n".join(line for line, score in each if score == found)
-
-    scored = {
-        n: (max(sign * score for score in found), said(ran[n], found))
-        for n, found in enumerate(printed)
-        if found
-    }
-    cut = codegen.cut_to_the_answers([str(cell.get("code") or "") for cell in ran], scored)
+    holdout = metrics.primary_value
+    trails = [_val_trail([cell], metrics.primary, holdout) for cell in ran]
+    printed = {n: str(ran[n]["stdout"]) for n, scores in enumerate(trails) if scores}
+    own, codes = _naming(metrics.primary), [str(cell.get("code") or "") for cell in ran]
+    read = {n: _as_scored(said, metrics.primary).lower() for n, said in printed.items()}
+    # The cells that name the run's own score go first: "val accuracy" can stand before "val f1".
+    by_name = {n: said for n, said in printed.items() if own.search(read[n])}
+    cuts = [codegen.cut_to_the_answers(codes, each) for each in (by_name, printed)]
+    cut = next((each for each in cuts if each and each[2]), cuts[0] or cuts[1])
     if cut is None:
         return whole, None
-    code, at, its_own = cut
-    score = printed[at][0]
+    code, at, comparable = cut
+    another = None if at in by_name else _ANOTHER_SCORE.search(read[at])
+    if another and not _FLOAT.search(read[at][: another.start()]):
+        comparable = False  # "val f1: 0.71" where a run is judged by its average precision
     # 0.51 beside a holdout score of 0.88 is a threshold.
-    alike = holdout > 0 and 1 / _UNLIKE < score / holdout < _UNLIKE
-    return code, score if its_own and alike else None
+    alike = any(holdout > 0 and 1 / _UNLIKE < x / holdout < _UNLIKE for x in trails[at])
+    return code, printed[at].strip() if comparable and alike else None
 
 
 def error_line(error: str) -> str:
@@ -314,6 +313,31 @@ def _a_column_too(metric: str, cells: list[dict[str, Any]]) -> bool:
     return any(others.search((cell.get("stdout") or "").lower()) for cell in cells)
 
 
+# Not the area under precision and recall: "PR-AUC", "AUC (PR)".
+_ROC = r"(?<!pr[ _-])(?<!recall[ _-])auc(?![ _-]?\(?pr(?![a-z]))|auroc"
+# What a session calls a score for short, where its name here is another. Not by one letter alone:
+# "p-value 0.31", "r = 0.45".
+_FOR_SHORT = {
+    "accuracy": "acc",
+    "average_precision": r"ap|auprc|(?:pr|precision[ -]recall)[ _-]?auc|auc[ _-]?\(?pr",
+    "balanced_accuracy": "bal(?:anced)?[ _-]acc",
+    "matthews_corrcoef": "mcc",
+    "mean_absolute_error": "mae",
+    "mean_absolute_percentage_error": "mape",
+    "mean_squared_error": "mse",
+    "precision": "prec",
+    "recall": "rec",
+    "roc_auc": _ROC,
+    "roc_auc_ovo": _ROC,
+    "roc_auc_ovr": _ROC,
+    "root_mean_squared_error": "rmse",
+}
+
+
+# Columns are called so too: acc_x, ap_hi, prec_mm, rec_count.
+_OPENS_A_COLUMN = frozenset({"acc", "ap", "mcc", "prec", "rec"})
+
+
 def _naming(metric: str) -> re.Pattern[str]:
     """The run's own score as a session writes it, in lower case: f1 for f1_macro and for
     "f1 of 1", and "average precision" for average_precision. Not where the word is part of
@@ -330,9 +354,10 @@ def _naming(metric: str) -> re.Pattern[str]:
 
     # "F1 (weighted)" beside "F1 (macro)", but on two labels the f1 of a model with weights.
     opens = r"[ _-]?[(\[]?" if name != short else "[ _-]"
+    also = _FOR_SHORT.get(short.removeprefix("neg_"), "(?!)")
     return re.compile(
         "".join(f"(?<!{spelled(word)})" for word in sorted(ahead))
-        + rf"(?<![a-z0-9]){spelled(short, '[ _-]?')}(?![a-z0-9])"
+        + rf"(?<![a-z0-9])(?:{spelled(short, '[ _-]?')}|{also})(?![a-z0-9])"
         + "".join(f"(?!{spelled(word, opens)})" for word in sorted(behind))
     )
 
@@ -341,6 +366,8 @@ def _named_score(part: str, own: re.Pattern[str]) -> str | None:
     """The first number behind the name of the run's own score that is the score, not a setting
     or a threshold in between. A line that names it twice gives the last."""
     for name in reversed(list(own.finditer(part))):
+        if name.group() in _OPENS_A_COLUMN and part[name.end() :].startswith("_"):
+            continue
         ahead = re.split(r"[,;]|\d\.\d", part[: name.start()])[-1]
         behind = _NOT_YET.sub(lambda m: re.sub(r"\d", "n", m.group()), part[name.end() :])
         number = _FLOAT.search(behind)
@@ -352,8 +379,10 @@ def _named_score(part: str, own: re.Pattern[str]) -> str | None:
 def _score_in(part: str, own: re.Pattern[str] | None) -> str | None:
     """The score a part of a line gives: its last number where it says "val" or "score", else
     the one behind the name of the run's own. An older number behind it is passed over, and a
-    training score where there is another."""
+    training score where there is another, and so is one that is named as another score."""
     rest = _TRAINED.sub("", part)
+    part = rest if _FLOAT.search(rest) else part
+    rest = _named_scores(own).sub(lambda m: "" if m["other"] else m.group(), part) if own else part
     part = rest if _FLOAT.search(rest) else part
     part = re.sub(_WAS.replace("NAME", own.pattern if own else "(?!)"), r"\1", part)
     if not _SAYS.search(part):
@@ -373,8 +402,50 @@ def _alike(first: str, second: str) -> bool:
     return decimals and abs(float(first)) / 2 <= abs(float(second)) <= abs(float(first)) * 2
 
 
-_ANOTHER = r"\w*auc|auroc|acc\w*|precision|recall|rmse|mae|r2|f1"
+# Not by its first letters: "accommodates", "account_age".
+_ANOTHER = r"\w*auc|auroc|acc(?:uracy)?(?![a-z])\w*|precision|recall|rmse|mae|r2|f1"
 _ANOTHER_SCORE = re.compile(rf"(?<![a-z])(?:{_ANOTHER})(?![a-z])")
+_FOR_SHORT_TOO = rf"{_ANOTHER}|ap|auprc|log[ _-]?loss|mape|mcc|mse|prec|rec"
+_BY_ITS_LETTER = {"p": "precision", "r": "recall, pearson"}
+
+
+@functools.lru_cache(maxsize=64)
+def _named_scores(own: re.Pattern[str]) -> re.Pattern[str]:
+    """The name of the run's own score up to the number behind it, whatever stands between, as in
+    "f1 / roc auc: 0.62 / 0.84". Or ``other``: the number right behind another one's, as in
+    "recall 0.76", "R2: 0.87" and "precision (class 1) = 0.56"."""
+    letters = [x for x, names in _BY_ITS_LETTER.items() if not own.search(names)]
+    return re.compile(
+        rf"(?:{own.pattern})(?:(?!\d+\.\d).)*(?:\d+\.\d+)?"
+        rf"|(?<![a-z0-9])(?:{'|'.join([_FOR_SHORT_TOO, *letters])})"
+        r"(?:[ _](?:macro|micro|score|weighted))?(?: ?\([^().]*\))?"
+        r"\W{1,3}(?P<other>-?\d+\.\d+)"
+    )
+
+
+@functools.lru_cache(maxsize=64)
+def _listed(own: re.Pattern[str]) -> tuple[re.Pattern[str], re.Pattern[str]]:
+    """A score's name, and several in a row with numbers in a row behind them."""
+    # (?>: with two ways to read each name, a line of thirty takes minutes.
+    name = rf"(?>{own.pattern}|(?<![a-z0-9])(?:{_FOR_SHORT_TOO}|p|r)(?![a-z0-9]))"
+    next_one, number = r"(?:\s*[/,|&+]\s*|\s+and\s+|\s+)", r"-?\d+\.\d+"
+    names, numbers = (rf"({one}(?:{next_one}{one})+)" for one in (name, number))
+    return re.compile(name), re.compile(rf"{names}[^\w.-]*{numbers}")
+
+
+def _each_with_its_number(line: str, own: re.Pattern[str]) -> str:
+    """"f1/recall: 0.62 0.68" as "f1 0.62 recall 0.68"."""
+    name, rows = _listed(own)
+
+    def pairs(m: re.Match[str]) -> str:
+        names, numbers = name.findall(m[1]), _FLOAT.findall(m[2])
+        if len(names) != len(numbers):
+            return m.group()
+        return " ".join(f"{one} {number}" for one, number in zip(names, numbers, strict=True))
+
+    return rows.sub(pairs, line)
+
+
 # "boosting 0.6327": a model of the try and its score. No setting and no other score.
 _A_MODEL = re.compile(
     rf"\s*(?!.*(?<![a-z])(?:best|was|train(?:ing)?|test|thr\w*|loss|{_ANOTHER}|std|delta|change|gain"
@@ -407,6 +478,7 @@ def _score_on(
     where the rest gives a number that can be the newer. ``best``: the better of two, which a row
     of the try's own models gives, the first named with a model of its own."""
     line = _ITS_THRESHOLD.sub(r"\1\2", line.lower())
+    line = _each_with_its_number(line, own) if own else line
     parts = _BESIDE.split(line)
     scores = [(n, score) for n, part in enumerate(parts) if (score := _score_in(part, own))]
     if not scores:
@@ -437,11 +509,14 @@ def _best_of(metric: str) -> Callable[[list[float]], float] | None:
     return None if spec is None else max if spec.direction == "maximize" else min
 
 
+_R2 = re.compile(r"(?i)(?<![a-z0-9])r(?:\u00b2|\^2|[ -]squared)")
+
+
 def _as_scored(line: str, metric: str) -> str:
     """A line with its numbers as the run's score counts them: no comma in 58,493.81, and
     where the best there is is 1, 61.2% as 0.612 and no number above 1. Where lower is better
     a percentage is a change or a share of something, never the score."""
-    line = _THOUSANDS.sub(lambda m: m.group().replace(",", ""), line)
+    line = _R2.sub("R2", _THOUSANDS.sub(lambda m: m.group().replace(",", ""), line))
     if (best := _best_of(metric)) is None:
         return line
     if best is min and "percentage" not in metric:

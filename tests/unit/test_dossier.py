@@ -8,6 +8,7 @@ that could hallucinate would be worse than none.
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 import pytest
@@ -211,7 +212,10 @@ def test_a_table_sessions_line_in_an_image_sessions_words_is_one_line_of_its_tra
         ("f1", "old F1 0.5568, new F1 0.6278", 0.6278),
         ("f1_macro", "Macro F1: 0.7121", 0.7121),
         ("average_precision", "New Model Average Precision: 0.6473", 0.6473),
+        ("average_precision", "Precision-Recall AUC: 0.6473", 0.6473),
         ("roc_auc", "ROC-AUC 0.8421 with 300 trees", 0.8421),
+        ("roc_auc", "AUC (probabilities): 0.8421", 0.8421),
+        ("r2", "R\u00b2: 0.8712", 0.8712),
         ("rmse", "Tuned Model RMSE: 305.3246", 305.3246),
     ],
 )
@@ -273,6 +277,8 @@ def test_what_stands_between_the_scores_name_and_the_score_is_not_read_for_it(
         ("f1", "Macro F1: 0.7121"),
         ("f1 of 1", "f1_weighted: 0.8034"),
         ("f1", "column f12 0.5000"),
+        ("roc_auc", "AUC-PR: 0.6412"),
+        ("roc_auc", "Precision-Recall AUC: 0.6412"),
     ],
 )
 def test_a_training_score_and_another_score_are_not_on_the_trail(metric: str, line: str) -> None:
@@ -365,6 +371,9 @@ def test_the_words_of_such_a_number_do_not_hide_a_score(line: str) -> None:
         ("f1", "f0    0.1234\nf1    0.3512\nf2    0.0512\ndtype: float64"),
         ("f1_macro", "{'f1': 0.35, 'f12': 0.31}"),
         ("r2", "r1    0.1234\nr2    0.3512"),
+        ("accuracy", "acc_x    0.4321\nacc_y    0.2111"),
+        ("average_precision", "ap_hi    0.4321\nap_lo    0.0812"),
+        ("matthews_corrcoef", "mcc_5411    0.4321\nmcc_5812    0.0812"),
     ],
 )
 def test_a_column_that_is_called_like_the_score_gives_no_score(metric: str, printed: str) -> None:
@@ -601,6 +610,21 @@ def test_a_librarys_log_a_models_answer_and_printed_data_are_no_scores(
 def test_a_score_is_read_as_the_run_counts_it(metric: str, line: str, score: float) -> None:
     """A percentage as a share of 1, and no comma. No percentage is an mae or a log loss."""
     assert _trail(line, metric) == [score]
+
+
+def test_a_try_that_ended_without_answers_gives_its_scores_and_not_its_settings() -> None:
+    cells = [_cell("threshold 0.26 val f1 0.6245"), _cell("lr 0.05 val f1 0.6471 at 0.39")]
+
+    assert dossier.build(_experiment(cells, score=None)).val_trail == [0.6245, 0.6471]
+
+
+@pytest.mark.parametrize("name", ["f1", "acc_auc"])
+def test_a_line_full_of_scores_names_is_read_at_once(name: str) -> None:
+    began = time.perf_counter()
+
+    assert _trail(" ".join([name] * 22)) == []
+
+    assert time.perf_counter() - began < 1
 
 
 def test_a_number_above_1_is_no_score_whose_best_is_1() -> None:

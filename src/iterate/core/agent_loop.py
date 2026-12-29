@@ -621,7 +621,7 @@ def run_supervised(
                             "brief", iteration=iteration, title=decision.title, brief=decision.brief
                         )
                     # carry the best working code forward
-                    start_code, start_val = (
+                    start_code, start_output = (
                         (_own_code(best), None)
                         if vision is not None
                         else _to_start_from(best, family)
@@ -644,7 +644,7 @@ def run_supervised(
                             target.name,
                             start_code,
                             start_score,
-                            starting_val=start_val,
+                            starting_output=start_output,
                             seen_digests=frozenset(seen_digests),
                             findings=last_findings,
                             vision=vision,
@@ -1710,11 +1710,11 @@ def _winning_code(best: Experiment | None) -> str | None:
     return dossier.code_that_ran(best) if best is not None else None
 
 
-def _to_start_from(best: Experiment | None, family: str) -> tuple[str | None, float | None]:
+def _to_start_from(best: Experiment | None, family: str) -> tuple[str | None, str | None]:
     """The best's code for the next session to start from. On a table the models that lost to it
-    on the way are left out, for a session builds the first one it reads, and what its own model
-    scored on the validation rows goes with it, the only number a session can hold its own
-    against."""
+    on the way are left out, for a session builds the first one it reads, and what the cell with
+    its validation score printed goes with it: what a session measures itself can be held against
+    that alone."""
     if best is not None and family == "tabular":
         try:
             return dossier.to_build_on(best)
@@ -1732,7 +1732,7 @@ def _run_experiment(
     starting_code: str | None,
     starting_score: float | None,
     *,
-    starting_val: float | None = None,
+    starting_output: str | None = None,
     seen_digests: frozenset[str] = frozenset(),
     findings: Findings | None = None,
     vision: dict[str, Any] | None = None,
@@ -1772,8 +1772,8 @@ def _run_experiment(
             "lever_gate": gate,
             "lever_name": lever,
         }
-    if starting_val is not None:
-        extra["starting_val"] = starting_val
+    if starting_output is not None:
+        extra["starting_output"] = starting_output
     if decision.earlier_tries:
         extra["earlier_tries"] = decision.earlier_tries
     if hasattr(coder, "more_scores"):

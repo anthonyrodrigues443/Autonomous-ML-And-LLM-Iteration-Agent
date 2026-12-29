@@ -101,7 +101,7 @@ What happens in a run:
 - **You get the winner as a notebook that runs again**, or as `prompts.yaml` on a prompt run.
 - **The agents run on a free local model or a paid API.** The tweet and EuroSAT runs above used gemma4:12b on my Mac, and the plant runs used Claude.
 
-12,161 unit tests across 162 files; 65 of them need torch, a few need a Mac, and CI runs the rest on every pull request and every push to main.
+12,237 unit tests across 162 files; 65 of them need torch, a few need a Mac, and CI runs the rest on every pull request and every push to main.
 
 | v0.7 today | On the roadmap |
 |---|---|
@@ -321,7 +321,7 @@ So on a free model read the lines under `main` before you say yes. If they name 
 Each iteration is a real R&D session, not a script dump:
 
 1. The **Supervisor** compresses everything tried so far into a two-line brief: the banked best (exact config, threshold, components), the known dead ends (on a table the coding agent reads a line on each earlier try instead), and exactly ONE new move to try.
-2. The **coding agent** rebuilds the carried best, applies the brief's one change, measures it like-for-like on a validation split, and submits only what it can defend. On a table it is handed the best's code without the models that lost on the way to it, and what the best scored on its own validation rows. Errors are debugged from real tracebacks, cell by cell.
+2. The **coding agent** rebuilds the carried best, applies the brief's one change, measures it like-for-like on a validation split, and submits only what it can defend. On a table it is handed the best's code without the models that lost on the way to it, and what the cell with the best's validation score printed. Errors are debugged from real tracebacks, cell by cell.
 3. The **Summarizer** digests the session (what helped, what hurt, the takeaway), so iteration 7 knows what iteration 3 learned.
 4. The harness scores the submission on the sealed holdout, holds it to the bars of the run (since v0.8, on a table), and saves the notebook immediately. Ctrl-C keeps everything already earned.
 

@@ -487,7 +487,9 @@ class Supervisor:
                 ):
                     violation = (
                         f"banked-work re-brief — {banked_reason}",
-                        _PROMPTS["banked_rebrief_nudge"].format(reason=banked_reason),
+                        _PROMPTS[
+                            "banked_rebrief_nudge" if carried_best else "nothing_banked_rebrief_nudge"
+                        ].format(reason=banked_reason),
                         banked_nudged,
                     )
                     banked_nudged = True
@@ -2225,6 +2227,9 @@ _LEAVES_OUT = re.compile(
     r"\b(?:drop|remove|exclude|discard|leave out)\b(.*?)"
     r"(?=[.;:](?:\s|$)|$|\s(?:as|because|for|from|in order|since|so|to|which)\s)"
 )
+# A choice of columns by a measure, which can leave out more than the ones it names.
+_BY_A_MEASURE = re.compile(r"importance|\bk ?best|kbest|frommodel|\brfe|variance|\btop[ -]\w+")
+_CLAUSE = re.compile(r"[.;:,](?:\s|$)|\s(?:but|so|then)\s")
 # The words that such an order can hold beside the columns' names.
 _A_COLUMN = re.compile(
     r"\([^)]*\)|\b(?:the|this|these|it|them|both|two|three|and|columns?|features?|identifiers?|ids?"
@@ -2239,7 +2244,8 @@ def _drops_what_is_gone(
     the best, or while nothing has beaten the baseline in the best-scored try. The next session
     starts from nothing then, and can only make that try's answers again. Read off the code its
     answers rest on, by the columns' names."""
-    move = _ordered(_move_text(brief))
+    said = _move_text(brief)
+    move = _ordered(said)
     if lever_class_for_brief(brief) != "feature-selection" or _ANOTHER_ORDER.search(move):
         return None
     numeric, words = _NUMERIC.search(data_summary), _CARDINALITIES.search(data_summary)
@@ -2251,12 +2257,20 @@ def _drops_what_is_gone(
     left_out = _LEAVES_OUT.findall(move)
     if not named or not left_out or built_on is None:
         return None
+    # Read in what it keeps too: "keep the top 8". Behind the column's name it is the reason.
+    them = "|".join([r"^\W*its?\b", *(names[column] for column in named)])
+    if any(_BY_A_MEASURE.search(re.split(them, each)[0]) for each in _CLAUSE.split(said)):
+        return None
     # An order that names anything else asks for more than these columns.
     if any(_A_COLUMN.sub("", re.sub("|".join(names.values()), "", each)) for each in left_out):
         return None
     code = _handed_on(built_on)
     if len(set(_ASKED.findall(code))) > 1:
         return None  # one model of a blend can go without a column that another has
+    its_model = _neutralize_hgb((codegen.final_model(code) or "").lower())
+    swapped = [*map(re.escape, _LEVER_MARKERS["model-swap"]), _BY_HAND["model-swap"].pattern]
+    if carried is None and re.search("|".join(swapped), its_model):
+        return None  # without a best the next session starts with the baseline's model
     for column in named:
         name = rf"['\"]{re.escape(column)}['\"]"
         # Named once more, it is still in: in another list, or in a number made of it.
@@ -2320,7 +2334,7 @@ _ORDERS = (
 )
 # Beside leaving out columns: another change, or another try to change.
 _ANOTHER_ORDER = re.compile(
-    rf"\b(?:(?!(?:drop|keep|remove)\b)(?:{_ORDERS})|bring|iteration|log|prune|put|restore)\b"
+    rf"\b(?:(?!(?:drop|keep|remove)\b)(?:{_ORDERS})|bring|iteration|log|prune|put|restore|select)\b"
 )
 _ASKED = re.compile(r"(\w+)\.predict(?:_proba)?\(")
 _RULED_OUT = re.compile(

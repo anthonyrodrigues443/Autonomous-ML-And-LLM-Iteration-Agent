@@ -332,6 +332,12 @@ coder:
     {preamble_output}
 
     Do this now, ONE action per cell, printing the one result each cell produces and reading it before the next. Begin with a dtype-split SETUP cell that computes num_cols and cat_cols in one cell — the profile already gives their cardinality, class balance, and missingness, so do NOT add a cell to re-derive those. If a 'BEST APPROACH SO FAR' block appears above, do NOT paste it as one cell: find its score line, then rebuild it incrementally as separate cells (reproduce each step and read its output), then apply the brief's ONE change to beat that score. Otherwise build the strong simple baseline (one-hot, median-impute, a gradient-boosted tree) one small cell at a time: carve the validation split from the training data FIRST, fit each transform on the training fold only and transform both folds into NEW variables, combine each fold into one named matrix, fit and score one model, transform X_holdout with the SAME fitted objects, then write holdout predictions to '{predictions_csv}'. Never bundle transform, fit, and write into one cell. After your first valid submission, keep improving one measured change at a time, reusing the variables already in memory, until the budget warning, then call the finish tool.
+  # Below the best's code on a table, where a cell of it scored it on validation rows.
+  # Placeholder: {printed}
+  best_printed: |-
+    When that ran, the cell with its validation score printed:
+    {printed}
+    Hold your own validation score against that, not against the one on the sealed holdout.
   # Heads the lines on this run's earlier tries, in front of the best so far.
   earlier_tries: >-
     EARLIER TRIES of this run, each with the best holdout score before it -> its own, then
@@ -855,6 +861,12 @@ supervisor:
     experiment. Walk the ladder again and brief a genuinely NEW move — a different
     lever class, or a new dimension not yet tried — and call plan_next with that ONE
     move (name its lever class in the brief).
+
+  # The same while nothing has beaten the baseline, so no facts list a best. Placeholder: {reason}
+  nothing_banked_rebrief_nudge: >-
+    Rejected: {reason}. Walk the ladder again and brief a genuinely NEW move, a different lever
+    class or a new dimension not yet tried, and call plan_next with that ONE move (name its lever
+    class in the brief).
 
   # Sent ONCE when the move is ill-formed (fused lever tags, or a claimed
   # best/previous score that matches neither the banked best nor the baseline).
