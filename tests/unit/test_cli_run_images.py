@@ -1056,6 +1056,7 @@ def test_an_image_run_host_never_loads_lightgbm(tmp_path: Path) -> None:
         patch = pytest.MonkeyPatch()
         stub_image_run(patch, Path({str(tmp_path)!r}))
         patch.setattr("iterate.core.prices._start_refresh", lambda jobs: None)
+        patch.setattr("iterate.llm.factory._ollama_show", lambda host, model, timeout: {{}})
         result = CliRunner().invoke(app, ["run", "--data", {str(csv)!r}, "--target", "label", "--plain"])
         assert result.exit_code == 0, result.output
         print("lightgbm" in sys.modules)
