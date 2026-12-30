@@ -591,6 +591,28 @@ The discovery agent is what makes the demo wow. It does:
 
 ## Done
 
+### 2026-12-30 | Sprint 6 Day 5, PR 1 of 4 | The model that runs the loop is checked before anything else
+
+**Task:** The first of four PRs of v0.8's Day 5, from the plan Tony approved on Dec 30 ("approved both a"). That day lets you give a file and one line in plain English, and the run works out what to predict. Before a run asks you anything, the model that will do the asking has to be there. Until now nobody asked Ollama. A mistyped name or a stopped server was one dim line above the question, the run went on, failed three tries and ended with the exit code of a success. In the trial for this plan a prompt run on 400 rows had sent 280 calls to its model under test by then.
+
+**What a run does now.**
+- **Ollama is asked for the harness's model first**, on every kind of run, before the run asks for an install, copies a photo, writes a file or pays for a call. A name it does not have, a model that cannot call tools and a server that is not there each end the run with the words to type: `Did you mean gemma4:12b? Pass --model gemma4:12b, or run ...`. Only a model that can run the loop is ever offered.
+- **What Ollama would serve starts:** a name in other letter case or with no tag, a cloud model nobody pulled, an older server that does not say what a model can do, and one that is only busy. The model under test of a prompt run is asked about the same way, so `--target-model gemma4:cloud` starts too, which was refused.
+- **With no model named and no qwen3:14b there, gemma4:12b runs the loop** where Ollama has it, and a line says so. Quick start has people pull that one, so this was the first thing a new user ran into. A model somebody named is never swapped.
+- **A run whose model answers none of its calls ends at once**, `stopped: no_answer`, exit code 1, on the `--spec` path too. Before it gives up it asks one small question more, so one bad moment ends no run. At the question before the first try it ends there, and no run starts.
+- **`OLLAMA_HOST` is read as Ollama reads it.** `0.0.0.0:11434`, which Ollama's own FAQ tells people to set, was no address to iterate. `--base-url` on Ollama is read the same way.
+- **An address that is not Ollama's says what it is:** a company's, the `/v1` door of a server, a proxy that turns the call away, or a server that answers like something else.
+
+**Live**, on the real Ollama 0.40.26 of my Mac, no model loaded: a mistyped name and a stopped server end the run after about 2 seconds, on a table and on a prompt run, with exit code 2 and no file written. On main the same two commands ran to the end and exited with 0. A far machine that is switched off takes 5 seconds. And a whole run on gemma4:12b with `OLLAMA_HOST=0.0.0.0:11434`, on churn with one try: 33 calls, 10 minutes in calls, f1 of the leavers 0.5676 to 0.5793, exit code 0.
+
+**What the trial's draft had wrong.** The code came from the trial for the plan, 180 lines with tests that passed. Four readers went over it, and three more tried to refute the findings of three of them and could not: 41 findings, 36 settled. Of the five left three stand in LIMITATIONS and two are small: `ollama pull` is offered for a name with a space in it, and `.env.example` does not tell of the step to gemma4:12b. The heaviest: the `--spec` path has a loop of its own and still ended like a success, a dead address was asked four times over (19 seconds), a list that does not say which models call tools led to the advice to pass the very model just refused, a proxy's 403 was told as a sign-in to Ollama, and the refusal at the question was caught on a `start over`, so the screen said `No run started` and then started one.
+
+**Tests.** 13,088 unit tests in 171 files, 119 more than on Day 4. Without torch 13,022 pass and 66 skip, with torch 13,087 pass and 1 skips. None fails. 41 rules were broken on purpose, one at a time, and a test fails for each.
+
+**What changes for a command that works today.** A script that got exit code 0 from a run with no working model now gets 2, or 1. With no model named and only gemma4:12b pulled, a run uses that one.
+
+**Not in it.** Claude's own model list is not asked, so a wrong name at Claude's address is found at the first call, and ends the run there. A model that hangs, where a call neither fails nor answers, still costs its timeouts. A package that the last run saved for the next is installed before the check, since it has to be in place before the libraries load. The plain English line and what the run makes of it are PR 2.
+
 ### 2026-12-29 | Sprint 6 Day 4, PR 4 of 4 | Photo runs are judged like the others, say which classes the network mixes up, and keep every network that can still win
 
 **Task:** The last of four PRs of v0.8's Day 4. A photo run asked nothing before it began, and no try could be thrown out for missing the one class that must not be missed. Which classes a network was weak on stood only in the table at the end, which one it took for which stood nowhere, and the Coder of a later try knew the best try so far and none of the others.
