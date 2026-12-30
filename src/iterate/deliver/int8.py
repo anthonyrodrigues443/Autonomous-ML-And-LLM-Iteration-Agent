@@ -4,9 +4,10 @@ The torch work runs in a child process, `python -m iterate.targets.quant`: torch
 lightgbm cannot share a process on macOS, so nothing here imports torch. This side
 decides which winners qualify and whether the step fits the time left, hands the child
 its image lists, scores what the child predicted through the scorer the session's own
-score came from, and keeps the copy beside best_model.pt only when its score holds. The
-copy is judged on the run's own metric where higher is better and on accuracy when the run
-is scored on a loss, and it is never priced: the run's serving price stays fp32's.
+score came from, and keeps the copy beside best_model.pt only when its score holds and it
+breaks no bar of the run beside fp32's own answers. The copy is judged on the run's own
+metric where higher is better and on accuracy when the run is scored on a loss, and it is
+never priced: the run's serving price stays fp32's.
 """
 
 from __future__ import annotations
@@ -81,7 +82,8 @@ _KILLS = tuple(getattr(signal, name) for name in ("SIGTERM", "SIGHUP") if hasatt
 class Step:
     """What the run hands the step: the dataset the session was scored on, the session's
     own meta.json, the `time.monotonic()` at which --until ends, where generated code
-    ran, whether the step is on at all, and what to call when the user stops it by hand."""
+    ran, whether the step is on at all, what to call when the user stops it by hand, and
+    what says which bar of the run the copy's answers break beside fp32's, "" for none."""
 
     dataset: Any
     meta: Mapping[str, Any]
@@ -89,6 +91,7 @@ class Step:
     compute: str = "local"
     on: bool = True
     on_stop: Callable[[], None] | None = None
+    breaks: Callable[[Sequence[Any], Sequence[Any]], str] | None = None
 
 
 @dataclass(frozen=True)
@@ -516,6 +519,12 @@ def _make(
             holdout=len(plan.holdout),
             recorded=recorded,
         )
+        if verdict.kept and step.breaks is not None:
+            copy, full = (
+                [plan.classes[i] for i in out.argmax(axis=1)] for out in (int8_out, fp32_out)
+            )
+            if broke := step.breaks(copy, full):
+                verdict = replace(verdict, kept=False, words=f"{verdict.words}, but it {broke}")
         block = _judged_block(verdict, status, sizes, metric, holdout=len(plan.holdout))
         block["seconds"] = {
             "calibrate": status["seconds"]["calibrate"],

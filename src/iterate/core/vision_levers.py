@@ -783,6 +783,12 @@ def _score(exp: Experiment) -> float | None:
     )
 
 
+def _thrown_out(exp: Experiment) -> str:
+    """What the bar says that a try broke, "" where it broke none. Such a try won nothing,
+    whatever it scored."""
+    return str(exp.candidate.changes.get("failed_eval") or "")
+
+
 def _lost(
     key: str, value: Any, history: Sequence[Experiment], carried: Experiment | None, direction: str
 ) -> bool:
@@ -834,14 +840,15 @@ def _pivot_closed(
     history: Sequence[Experiment], best_score: float | None, direction: str
 ) -> set[str]:
     """Classes the last two experiments both spent an experiment on without either
-    beating the best. A failed try counts: it spent the experiment either way."""
+    beating the best. A failed try and one a bar threw out count: they spent the
+    experiment either way."""
     if len(history) < 2 or best_score is None:
         return set()
     last_two = history[-2:]
     shared = _classes_spent(last_two[0]) & _classes_spent(last_two[1])
 
     def beat(e: Experiment) -> bool:
-        s = _score(e)
+        s = None if _thrown_out(e) else _score(e)
         return s is not None and (s < best_score if direction == "minimize" else s > best_score)
 
     return set() if any(beat(e) for e in last_two) else shared
@@ -926,8 +933,9 @@ def ready(
     name = model_name(recipe)
     own_code = bool(recipe.get("model"))
     if not recipe or name in FROM_ZERO:
-        # A network that lost at this size would come out the same again.
+        # A network that lost at this size, or that a bar threw out, would come out the same again.
         spent = _spent_at(history, default_size or 64)
+        spent |= {model_name(recipe_of(exp)) for exp in history if _thrown_out(exp)}
         if left := [b for b in STRENGTH if b not in FROM_ZERO | spent]:
             out.append(
                 Ready(
@@ -1096,6 +1104,8 @@ def _why_no_pretrained_best(history: Sequence[Experiment]) -> str:
         at = f" at {recipe['image_size']} px" if recipe.get("image_size") else ""
         if changes.get("over_budget"):
             return f"{name}{at} was over the serving budget"
+        if broke := _thrown_out(exp):
+            return f"{name}{at} was thrown out: it {broke}"
         return f"{name}{at} did not beat the best so far"
     return "no pretrained model has scored this run"
 
@@ -1750,19 +1760,29 @@ def banked(brief: str, carried: Experiment | None) -> str | None:
 def measured_lost(
     brief: str, history: Sequence[Experiment], carried: Experiment | None, direction: str
 ) -> str | None:
+    """Why a brief orders a value that this run has submitted and that did not win, or None.
+    One that a bar threw out did not win whatever it scored, also while nothing has beaten
+    the baseline."""
     lever = lever_class(brief)
     best = _score(carried) if carried is not None else None
-    if best is None or lever not in _LEVER_KEY or lever == "own-model":
+    if lever not in _LEVER_KEY or lever == "own-model":
         return None
     value = proposed_value(lever, change_clause(brief))
     if value is None:
         return None
     key = _LEVER_KEY[lever]
+    # With no best yet only the order itself says on which network.
+    network = model_name(recipe_of(carried)) or _backbone_named(change_clause(brief))
     for exp in reversed(history):
         score = _score(exp)
         if exp is carried or score is None or _value_of(recipe_of(exp), key) != value:
             continue
-        if key != "backbone" and model_name(recipe_of(exp)) != model_name(recipe_of(carried)):
+        # What a value did on another network says nothing of this one.
+        if key != "backbone" and network and model_name(recipe_of(exp)) != network:
+            continue
+        if broke := _thrown_out(exp):
+            return f"{key}={value} was already submitted this run and thrown out: it {broke}"
+        if best is None:
             continue
         if (score > best) if direction == "minimize" else (score < best):
             return f"{key}={value} was already submitted this run (holdout {score:.4f}, did not beat {best:.4f})"

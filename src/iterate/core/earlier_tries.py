@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     from iterate.schemas.experiment import Experiment, ExperimentResult
 
 # The families whose Coder reads the lines, in place of the dead ends in its brief.
-ON = frozenset({"tabular", "prompt", "prompt_scoring"})
+ON = frozenset({"tabular", "prompt", "prompt_scoring", "vision"})
 ROOM = 800  # characters for all the lines
 TRIES = 10
 IDEAS = 3  # a try, at most

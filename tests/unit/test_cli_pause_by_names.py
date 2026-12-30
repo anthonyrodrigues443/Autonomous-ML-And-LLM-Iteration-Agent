@@ -8,6 +8,8 @@ import json
 import re
 import sqlite3
 import sys
+import unicodedata
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import pandas as pd
@@ -18,6 +20,7 @@ from typer.testing import CliRunner
 
 from iterate import cli as cli_module
 from iterate.core import evals, memory, operating
+from iterate.core.orchestrator import RunResult
 from iterate.schemas.experiment import ExperimentResult
 from iterate.schemas.llm import ChatResponse
 from tests.unit import evals_fixtures as fx
@@ -36,7 +39,6 @@ from tests.unit.test_eval_builder import Model
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-    from pathlib import Path
 
     from iterate.adapters.data.tabular import TabularDataset
 
@@ -761,14 +763,19 @@ def _photo_run(
     *flags: str,
     rows: dict[str, int] | None = None,
     typed: str | None = None,
+    loop: Callable[..., RunResult] | None = None,
 ) -> tuple[Any, list[dict[str, Any]]]:
-    """`iterate run` on a folder of photos up to its loop, and what reached that."""
+    """`iterate run` on a folder of photos up to its loop, and what reached that. ``loop``: one
+    in its place that hands back tries."""
     from iterate.config import get_settings
+    from iterate.core import agent_loop
     from iterate.llm import factory
     from tests.unit.image_fixtures import stub_image_run
     from tests.unit.test_cli_run import app, runner
 
     calls = stub_image_run(monkeypatch, tmp_path)
+    if loop is not None:
+        monkeypatch.setattr(agent_loop, "run_supervised", loop)
     monkeypatch.setattr(factory, "build_client", lambda *args, **more: models)
     monkeypatch.setenv("ITERATE_RUNS_DIR", str(tmp_path / "dot" / "runs"))
     monkeypatch.setenv("COLUMNS", "1000")
@@ -785,20 +792,179 @@ def _photo_run(
     return result, calls
 
 
-def test_the_help_promises_a_photo_run_no_score_from_its_classes() -> None:
-    from tests.unit.test_cli_run import app, runner
-
-    said = " ".join(runner.invoke(app, ["run", "--help"], env={"COLUMNS": "200"}).output.split())
-    assert "photo classes" not in said
-
-
-def test_a_photo_run_is_judged_by_its_main_score_alone(
+def test_a_photo_run_asks_once_the_photos_are_copied(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _terminal(monkeypatch)
     models = _Weighs([], says=_WASP)
-    result, (call,) = _photo_run(tmp_path, monkeypatch, models)
+    result, calls = _photo_run(tmp_path, monkeypatch, models, typed="yes\n")
     assert result.exit_code == 0, result.output
-    assert "How every try will be judged" not in result.output
+    lines = result.output.splitlines()
+    (copied,) = (n for n, line in enumerate(lines) if line.startswith("images: 270 train"))
+    (screen,) = (n for n, line in enumerate(lines) if line.startswith("How every try will be"))
+    assert copied < screen
+    assert models.asked[0][1].startswith(
+        "THE PHOTOS\n270 training photos in the folder `my garden`, sorted into classes:\n"
+    )
+    assert models.tools == ["the Eval Builder"]
+    (call,) = calls
+    assert (call["target"]._metric, call["judge"].evals.main) == ("f1_macro", "f1_macro")
+    assert _of(call["judge"]) == ("f1_macro", [("a wasp (small)", "agent")])
+    assert "metric: " not in result.output
+    # The kernel's own line on what cells may open stands once.
+    assert sum("cells are " in line for line in lines) == 1
+    ((_, shown),) = _screens(result.output)
+    must = f"label = a wasp (small) must not be missed: it stings again and again. {_THROWN}"
+    assert must in " ".join(" ".join(shown).split())
+
+
+def test_no_path_of_a_photo_stands_on_the_screen_or_in_what_is_kept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _terminal(monkeypatch)
+    models = _Weighs([], says=_WASP)
+    typed = [
+        *("watch image is empty", "label = Ольха where size > 3 must not get worse"),
+        *("find at least 8 in 10 of label = 蜂の巣", "the bees have to stay as good", "yes"),
+    ]
+    result, (call,) = _photo_run(tmp_path, monkeypatch, models, typed="\n".join(typed) + "\n")
+    assert result.exit_code == 0, result.output
+    after = result.output.partition("looking at the labels of your")[2].partition("\nRunning on")[0]
+    kept = json.dumps(call["judge"].evals.kept(), ensure_ascii=False)
+    for text in (after, kept, *(sent for _, sent in models.asked)):
+        assert not re.search(r"\.png|/cache|/train|/test|iterate/images", text), text
+    assert after.count("A photo run has no columns, so a bar can stand on a class only") == 2
+
+
+@pytest.mark.parametrize(
+    ("given", "name"),
+    [
+        (["pets"], "pets"),
+        (["pets/"], "pets"),
+        (["pets/train", "pets/test"], "pets"),
+        (["pets/Train"], "pets"),
+        (["pets/cats"], "cats"),
+        (["pets/data.csv"], "pets"),
+        (["pets/../pets/data.csv"], "pets"),
+        (["."], "here"),
+        (["data.csv"], "here"),
+    ],
+)
+def test_the_folder_of_a_photo_run_is_told_by_its_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, given: list[str], name: str
+) -> None:
+    here = tmp_path / "here"
+    for folder in ("pets/train", "pets/test", "pets/cats", "pets/Train"):
+        (here / folder).mkdir(parents=True, exist_ok=True)
+    for file in ("data.csv", "pets/data.csv"):
+        (here / file).touch()
+    monkeypatch.chdir(here)
+    assert cli_module._photos_folder([*map(Path, given)]) == name
+
+
+def test_the_home_folder_is_not_told_by_the_name_of_its_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "ann"
+    (home / "train").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    for given in (home, home / "train", home / "data.csv"):
+        assert cli_module._photos_folder([given]) == "photos"
+    (home / "pets").mkdir()
+    assert cli_module._photos_folder([home / "pets"]) == "pets"
+
+
+def test_a_class_whose_folder_a_mac_named_is_named_as_a_keyboard_types_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Mac's disk can hold the accent of a letter as a sign of its own."""
+    _terminal(monkeypatch)
+    typed = "label = mélèze must not get worse"
+    stored = unicodedata.normalize("NFD", "mélèze")
+    assert stored not in typed
+    says = "most dangerous to overlook: mélèze, because it falls"
+    rows = {stored: 70, "oak": 200, "ash": 70}
+    models = _Weighs([], says=says)
+    result, (call,) = _photo_run(tmp_path, monkeypatch, models, typed=f"{typed}\nyes\n", rows=rows)
+    assert result.exit_code == 0, result.output
+    first, second = (" ".join(lines) for _, lines in _screens(result.output))
+    assert "label = mélèze must not be missed: it falls." in first
+    assert "label = mélèze has a bar, as you asked." in second
+    assert models.tools == ["the Eval Builder"]
+    assert [(bar.label, bar.by) for bar in call["judge"].evals.bars] == [("mélèze", "you")]
+
+
+@pytest.mark.parametrize("metric", [None, "accuracy", "f1"])
+def test_photos_of_two_classes_keep_a_metric_typed_with_the_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, metric: str | None
+) -> None:
+    falls = "they use it to: x\nworse mistake: real ash, said oak, because it falls"
+    models = _Weighs([], says=falls)
+    flags = () if metric is None else ("--metric", metric)
+    result, (call,) = _photo_run(
+        tmp_path, monkeypatch, models, "--yes", *flags, rows={"ash": 70, "oak": 200}
+    )
+    assert result.exit_code == 0, result.output
+    main = {None: "f1 of ash", "accuracy": "accuracy", "f1": "f1 of oak"}[metric]
+    assert (call["target"]._metric, call["judge"].evals.main) == (main, main)
+    assert models.tools == (["the Eval Builder"] if metric is None else [])
+    assert [bar.label for bar in call["judge"].evals.bars] == ["ash"]
+
+
+def test_where_the_evals_cannot_be_worked_out_a_photo_run_goes_on_as_it_did(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fx.with_no_evals(monkeypatch)
+    result, (call,) = _photo_run(tmp_path, monkeypatch, _Weighs([]), "--yes")
+    assert result.exit_code == 0, result.output
+    assert _NO_EVALS in result.output
     assert (call["judge"], call["target"]._metric) == (None, "f1_macro")
-    assert "the Eval Builder" not in models.tools
+    assert "f1_macro: the macro average over the 4 labels" in result.output
+
+
+def test_a_photo_run_whose_only_better_try_broke_a_bar_says_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The base calls every photo a wasp, and the try names all the others and no wasp."""
+    wasp, other = [*_PETS][:2]
+
+    def loop(*, dataset: Any, judge: evals.Judge, **_: Any) -> RunResult:
+        truth = [*map(str, dataset.test_target)]
+        base = fx.passed([wasp] * len(truth), 0.1).result
+        better = fx.passed([other if label == wasp else label for label in truth], 0.7)
+        assert base is not None
+        judge.start(base)
+        judge.stamp(better)
+        (tmp_path / "dot" / "runs" / "r1").mkdir(parents=True)
+        end = {"best": None, "stopped_because": "max_iterations", "run_id": "r1"}
+        return RunResult(baseline=base, history=[better], **end)
+
+    models = _Weighs([], says=_WASP)
+    result, _ = _photo_run(tmp_path, monkeypatch, models, "--yes", loop=loop)
+    assert result.exit_code == 0, result.output
+    said = " ".join(result.output.split())
+    assert "no network was saved: no try won" in said
+    assert f"1 thrown out: finds 0 of the 30 with label = {wasp}, the base 30" in said
+    lost = f"it finds clearly fewer with label = {wasp} than the base."
+    assert f"Try 1 beat the base on f1_macro (0.7000) and broke a bar: {lost}" in said
+    assert said.endswith(f"at your next run type: drop the bar on label = {wasp}")
+
+
+def test_the_evals_a_person_changed_come_back_with_the_same_photos(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _terminal(monkeypatch)
+    models = _Weighs([], says=_WASP)
+    typed = "label = Ольха must not get worse\nyes\n"
+    _, (call,) = _photo_run(tmp_path, monkeypatch, models, typed=typed)
+    kept = memory.SqliteMemory(tmp_path / "m.db")
+    evals.begin(call["judge"], ExperimentResult(experiment_id="b", error="x"), kept, "r1")
+    kept.close()
+    with sqlite3.connect(tmp_path / "m.db") as db:
+        assert db.execute("SELECT count(*) FROM run_evals").fetchone() == (1,)
+    db.close()
+    models = _Weighs([], says=_WASP)
+    result, (again,) = _photo_run(tmp_path, monkeypatch, models, typed="yes\n")
+    assert result.exit_code == 0, result.output
+    assert again["judge"].evals == call["judge"].evals
+    assert models.tools == []

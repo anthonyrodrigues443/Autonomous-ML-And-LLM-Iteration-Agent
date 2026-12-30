@@ -51,7 +51,7 @@ if TYPE_CHECKING:
 
     from iterate.adapters.data.tabular import TabularDataset
     from iterate.core.groups import Rule
-    from iterate.core.weak_spots import First, Paid, Spot
+    from iterate.core.weak_spots import First, Paid, Spot, Wrong
     from iterate.schemas.experiment import Experiment, ExperimentResult
 
 log = logging.getLogger(__name__)
@@ -1050,6 +1050,13 @@ def answers_of(result: ExperimentResult) -> np.ndarray | None:
     return np.array([str(a) for a in json.loads(kept)], dtype=object)
 
 
+def called_of(result: ExperimentResult) -> dict[str, dict[str, int]] | None:
+    """For each class, how many of its validation photos a photo network called which class, as
+    its session counted them. None where it left no counts."""
+    recipe = json.loads(result.artifacts.get(codegen.RECIPE_JSON) or "{}")
+    return recipe.get(codegen.VAL_CALLED) or None
+
+
 def answered(*passes: np.ndarray) -> np.ndarray:
     """The records with an answer in each of these passes. A provider can leave some out, and
     those count for no side."""
@@ -1084,6 +1091,9 @@ class Judge:
     # which try each change came.
     before: list[Evals] = field(default_factory=list)
     changed: list[int] = field(default_factory=list)
+    # What the first network of a photo run gets wrong, and the try it is of.
+    wrong: Wrong | None = None
+    wrong_in: int = 0
     _base: np.ndarray | None = None
     _plain: np.ndarray | None = None
     _held: dict[str, np.ndarray] = field(default_factory=dict)
@@ -1170,6 +1180,14 @@ class Judge:
             changes[REACHED] = f"finds {self.asked_for(asked)}, which {self.base} does not"
         return None
 
+    def breaks(self, copy: Sequence[Any], fp32: Sequence[Any]) -> str:
+        """Which bars the answers of a network's int8 copy break, held against the network's own
+        in the place of the base's, "" where they break none. For the user alone."""
+        said, full = (np.array([str(a) for a in each], dtype=object) for each in (copy, fp32))
+        held = replace(self, _base=full)
+        broken = (held._broken(bar, said) for bar in self.evals.bars)
+        return " and ".join(replace(v, whose="fp32").why for v in broken if v is not None)
+
     def missed_by_the_base(self) -> list[Bar]:
         """The bars with a number of the user's own that the base does not reach."""
         if self._base is None:
@@ -1212,6 +1230,20 @@ class Judge:
         rows = answered(old, new)
         held, truth, old, new = held[rows], self._truth[rows], old[rows], new[rows]
         return weak_spots.who_paid(held, truth, list(old), list(new), watched, whole)
+
+    def what_it_gets_wrong(self, tried: Experiment) -> list[str]:
+        """Which classes the network of a photo run's try gets wrong, by its session's counts.
+        Only the first one with counts is looked at, whether it won or not, and what it gets
+        wrong is kept for the table at the end. A try with a leak may have learned from the very
+        photos it is counted on."""
+        result = tried.result
+        if self.wrong is not None or self.look.nameless or result is None or not result.succeeded:
+            return []
+        if "critic_rejected" in tried.candidate.changes or not (called := called_of(result)):
+            return []
+        self.wrong, self.wrong_in = weak_spots.gets_wrong(called), tried.iteration
+        own = "model" in json.loads(result.artifacts[codegen.RECIPE_JSON])
+        return weak_spots.wrong_lines(self.wrong, self.look.target, own=own)
 
     def to_drop(self, experiment_id: str, *, now: bool = False) -> str:
         """What to type at the next pause so that a try like this one can win. ``now``: while
@@ -1467,6 +1499,18 @@ def say_who_paid(judge: Judge | None, before: Experiment | None, after: Experime
             log.info("evals: %s", line)
     except Exception as exc:
         _went_on(exc, f"what iteration {after.iteration} gives up is not known")
+
+
+def say_what_it_gets_wrong(judge: Judge | None, tried: Experiment) -> None:
+    """For the user, once in a photo run: which classes its first network gets wrong. No agent
+    reads it."""
+    if judge is None:
+        return
+    try:
+        for line in judge.what_it_gets_wrong(tried):
+            log.info("evals: %s", line)
+    except Exception as exc:
+        _went_on(exc, f"which classes iteration {tried.iteration} gets wrong is not known")
 
 
 def say_how_to_refuse(judge: Judge | None, before: Experiment | None, after: Experiment) -> None:
@@ -1993,10 +2037,12 @@ def _groups(evals: Evals, look: Look) -> list[str | Row]:
 
 
 def _classes(look: Look) -> list[tuple[str, list[str]]]:
-    """What stands in the place of the groups on a photo run, nothing where it has no classes."""
+    """What stands in the place of the groups on a photo run, nothing where it has no classes. A
+    model reads it while the run goes too, so it is true before the first try and after it."""
     if look.nameless:
         return []
-    return [("classes", ["Which ones are hard is not known yet: no network has seen your photos."])]
+    when = "After the first try you see which ones its network gets wrong or mixes up most."
+    return [("classes", [when])]
 
 
 def _left_out(aside: Evals, main: str, look: Look) -> list[str]:

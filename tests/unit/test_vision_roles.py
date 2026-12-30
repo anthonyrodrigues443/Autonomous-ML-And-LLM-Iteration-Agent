@@ -788,6 +788,116 @@ def test_a_pretrained_network_that_scored_is_named_with_what_it_lacked(
     )
 
 
+_BROKE = "finds clearly fewer with label = melanoma than the base"
+
+
+def _out(network: str, score: float = 0.999, **recipe: Any) -> Experiment:
+    """A pretrained network that scored high and that a bar threw out."""
+    cell, payload = fit_cell({**RECIPE, "backbone": network, **recipe}, [0.9, 0.95, 0.97], 0.98)
+    tried = experiment(
+        [cell, submit_cell(payload)], f"next: backbone: {network}", score, carried=BASELINE
+    )
+    tried.candidate.changes["failed_eval"] = _BROKE
+    return tried
+
+
+@pytest.mark.parametrize("from_zero", [False, True], ids=["no best", "a network from zero"])
+def test_after_a_network_a_bar_threw_out_the_line_offers_the_next_one(from_zero: bool) -> None:
+    """The same network again would be the same training, and the guard refuses it. Beside a best,
+    two in a row close the class."""
+    best = stack_try(score=0.98) if from_zero else None
+    history = [best] if best else []
+
+    offered = []
+    for network in ("resnet18", "resnet50", "convnext_tiny"):
+        history.append(_out(network))
+        offered.append(vl.ready_line(ready_for(history, best)))
+
+    why = f"at 64 px was thrown out: it {_BROKE}"
+    move = "through fit(), all layers, 3 epochs, at the session image size"
+    none = "Levers ready now: none; no lever's evidence fires on this run's numbers."
+    last = f"Levers ready now: backbone: fine-tune convnext_tiny {move} (because resnet50 {why})."
+    assert offered == [
+        f"Levers ready now: backbone: fine-tune resnet50 {move} (because resnet18 {why}).",
+        none if from_zero else last,
+        none,
+    ]
+
+
+def test_a_bar_is_named_only_where_the_price_was_no_reason() -> None:
+    dear = _out("resnet18")
+    dear.candidate.changes["over_budget"] = 24.53
+    (entry,) = ready_for([dear], None)
+    assert entry.reason == "resnet18 at 64 px was over the serving budget"
+
+
+@pytest.mark.parametrize("carried", [True, False], ids=["after a best", "with no best"])
+def test_a_value_a_bar_threw_out_is_not_ordered_again(carried: bool) -> None:
+    """It scored higher than the best, and that is no win."""
+    best = _out("resnet50", image_size=160) if carried else None
+    if best is not None:
+        del best.candidate.changes["failed_eval"]
+    history = [*([best] if best else []), _out("resnet18"), _out("resnet50", image_size=128)]
+    for brief, value in (
+        ("next: backbone: swap the backbone to resnet18", "backbone=resnet18"),
+        ("next: image-size: keep the best and train at 128 px", "image_size=128"),
+    ):
+        assert vl.measured_lost(brief, history, best, "maximize") == (
+            f"{value} was already submitted this run and thrown out: it {_BROKE}"
+        )
+    other = "next: backbone: swap the backbone to convnext_tiny"
+    assert vl.measured_lost(other, history, best, "maximize") is None
+
+
+def test_a_size_a_bar_threw_out_on_another_network_can_be_ordered() -> None:
+    best = first_try()
+    history = [best, _out("resnet50", image_size=128)]
+    order = "next: image-size: keep the best and train at 128 px"
+    assert vl.measured_lost(order, history, best, "maximize") is None
+
+
+def test_with_no_best_a_size_is_spent_on_the_network_that_the_order_names() -> None:
+    """Every try was thrown out, and only one network was trained at 128 px."""
+    history = [_out("resnet18"), _out("resnet50"), _out("resnet18", image_size=128)]
+    order = "next: image-size: fine-tune {} through fit(), all layers, at 128 px"
+    assert vl.measured_lost(order.format("resnet50"), history, None, "maximize") is None
+    assert vl.measured_lost(order.format("resnet18"), history, None, "maximize") == (
+        f"image_size=128 was already submitted this run and thrown out: it {_BROKE}"
+    )
+
+
+def test_two_tries_a_bar_threw_out_close_their_class_whatever_they_scored() -> None:
+    """Both score over the best, and a finding names a third model of the class."""
+    best = first_try()
+    history = [best, own_try("mobilenetv3_small_100", 0.99), own_try("resnet26", 0.995)]
+
+    def levers() -> list[str]:
+        return [r.lever for r in ready_for(history, best, findings=FINDINGS)]
+
+    assert "own-model" in levers()
+    for tried in history[1:]:
+        tried.candidate.changes["failed_eval"] = _BROKE
+    assert "own-model" not in levers()
+
+
+def test_the_supervisor_briefs_the_next_network_after_one_a_bar_threw_out() -> None:
+    """The model asks for the network that was thrown out, is told so, and asks for it again."""
+    again = "next: backbone: fine-tune resnet18 through fit(), all layers, 3 epochs"
+    client = Scripted(again, again)
+
+    decision = vision_supervisor(client).decide(
+        data_summary="d",
+        baseline=baseline_result(),
+        history=[_out("resnet18")],
+        carried_best=None,
+        this_run=[_out("resnet18")],
+    )
+
+    told = client.seen[1][0][-1].content
+    assert f"backbone=resnet18 was already submitted this run and thrown out: it {_BROKE}" in told
+    assert "next: backbone: fine-tune resnet50 through fit()" in decision.brief
+
+
 def test_each_pretrained_network_is_the_first_one_once_at_the_sessions_size() -> None:
     """One whose try broke has had its repair, so the ladder goes on to the next as well."""
 
@@ -2189,7 +2299,8 @@ def test_two_iterations_through_the_real_supervisor_read_each_other() -> None:
 # from this one only in its last paragraph, cut to "Call plan_next.".
 # And once more for one clause: the try that opens only its repair is one the budget stopped
 # part way, no longer any it cut.
-_IMAGE_CALL_ON_MAIN = "462d9db450aa793942863e7ec85ec2d115dd1addafa0c0cc6a4f3bd83218808b"
+# And again for one: the coder sees a line on each earlier try too.
+_IMAGE_CALL_ON_MAIN = "966581c8a219202ceec6271b1c3900047993fff09692734703da7f4d573452b9"
 _SWAP_BRIEF = (
     "next: backbone: keep the recipe and swap the backbone to convnext_tiny (because resnet18 "
     "took 12s an epoch, so convnext_tiny fits the budget at about 126s)"

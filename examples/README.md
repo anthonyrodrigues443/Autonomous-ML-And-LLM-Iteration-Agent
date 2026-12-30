@@ -94,8 +94,8 @@ iterate run --train train.csv --holdout holdout.csv --target label --metric rmse
 The EuroSAT line adds a serving budget, as its run of 2026-12-23 did: the winner must
 cost $40 a month or less to serve at 600,000 requests an hour.
 
-`--target label` is required on the CSV form. Name the metric: left to pick for
-itself the agent usually chooses `f1_macro` on the two class datasets, and the number
+`--target label` is required on the CSV form. Name the metric: with none, a run on
+either of the two class datasets is scored by `f1_macro`, and the number
 then does not line up with the accuracy these READMEs and the stored ceilings quote.
 An image run needs torch: the harness installs it at the start of the run with your
 consent, or install it yourself with `pip install 'iterate-ai[vision]'`. It trains on

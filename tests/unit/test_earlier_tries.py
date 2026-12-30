@@ -42,6 +42,10 @@ _TELL = {
     "prompt": (
         f"{_ASKED}what its prompt added, with its score on the training rows it was asked on"
     ),
+    "vision": (
+        "with the best holdout score before it -> its own, then what it trained, with the scores "
+        "on its own validation photos"
+    ),
 }
 
 
@@ -154,8 +158,8 @@ def test_a_family_that_is_not_on_reads_its_dead_ends_and_no_lines(
     assert decision.earlier_tries == ""
 
 
-def test_table_and_prompt_runs_have_the_lines() -> None:
-    assert frozenset({"tabular", "prompt", "prompt_scoring"}) == module.ON
+def test_every_kind_of_run_has_the_lines() -> None:
+    assert frozenset({"tabular", "prompt", "prompt_scoring", "vision"}) == module.ON
 
 
 def test_before_the_first_try_there_is_no_line() -> None:
@@ -180,6 +184,7 @@ _OPENING: dict[str, Any] = {
     [
         ("tabular", "BEST APPROACH SO FAR (scored f1=0.6100 on the sealed holdout)"),
         ("prompt", "BEST APPROACH SO FAR (scored f1=0.6100)"),
+        ("vision", "BEST RECIPE SO FAR (holdout f1 0.6100)"),
     ],
 )
 def test_the_lines_stand_in_front_of_the_best_so_far(family: str, best: str) -> None:
@@ -1044,7 +1049,7 @@ def test_a_photo_try_names_its_own_side_of_a_setting_two_fits_differ_in(every_fa
 
 @pytest.mark.parametrize(
     ("family", "system"),
-    [("tabular", "system")],
+    [("tabular", "system"), ("vision", "vision_system")],
 )
 def test_a_supervisor_is_told_that_its_coder_reads_the_lines(family: str, system: str) -> None:
     assert family in ON

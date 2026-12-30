@@ -30,11 +30,12 @@ from typer.testing import CliRunner
 from iterate import cli as cli_module
 from iterate.adapters.compute import deps
 from iterate.cli import app
-from iterate.core import codegen
+from iterate.core import codegen, evals
 from iterate.core import researcher as researcher_module
 from iterate.deliver import int8, saved_model
 from iterate.schemas.llm import ChatResponse, ToolCall
 from iterate.targets import net
+from tests.unit.evals_fixtures import passed, with_no_evals
 from tests.unit.image_fixtures import (
     CLASSES,
     class_tree,
@@ -537,8 +538,10 @@ class _Chooser:
 def test_the_metric_step_speaks_images_offers_what_scores_and_chooses_without_papers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calls: list[dict[str, Any]]
 ) -> None:
+    """It is asked where the run's evals cannot be worked out."""
     from iterate.core import setup
 
+    with_no_evals(monkeypatch)
     monkeypatch.setattr(researcher_module.Researcher, "research", _RESEARCH)
     monkeypatch.setattr(researcher_module, "OpenAlexClient", _Papers)
     monkeypatch.setattr(researcher_module, "ArxivClient", _Papers)
@@ -603,7 +606,7 @@ def test_the_monitor_report_lands_in_the_run_folder_at_the_first_experiment_and_
     seen: list[bool] = []
 
     def loop(**kw: Any) -> RunResult:
-        kw["on_experiment"](experiment=None, baseline=None, is_best=False, run_id="r1")
+        kw["on_experiment"](experiment=passed([]), baseline=None, is_best=False, run_id="r1")
         seen.append((runs / "r1" / "monitor.json").is_file())
         return RunResult(
             baseline=ExperimentResult(experiment_id="baseline", error="stub"),
@@ -724,9 +727,6 @@ def _run_with_a_winner(
         assert slot.parent.is_dir()
         if network is not None:
             slot.write_bytes(network)
-        # The real loop logs a hook's error and goes on.
-        with contextlib.suppress(Exception):
-            kw["on_experiment"](experiment=None, baseline=None, is_best=wins, run_id="r1")
         changes = {"code": "fit()", "cells": [], "recipe": recipe or _FIT}
         tried = Experiment(
             candidate=Candidate(description="a fine-tune", changes=changes, rationale="r"),
@@ -736,6 +736,9 @@ def _run_with_a_winner(
             iteration=1,
             result=scored("e1", 0.9).model_copy(update={"artifacts": artifacts}),
         )
+        # The real loop logs a hook's error and goes on.
+        with contextlib.suppress(Exception):
+            kw["on_experiment"](experiment=tried, baseline=None, is_best=wins, run_id="r1")
         if on_loop is not None:
             on_loop(kw)
         if kw["controller"] is not None:
@@ -1451,6 +1454,28 @@ def test_a_fit_winner_gets_an_int8_copy_beside_best_model_pt_and_said_after_serv
         f"saved int8 copy → {copy}",
     ]
     assert [text.index(part) for part in order] == sorted(text.index(part) for part in order)
+
+
+def test_the_int8_copy_of_a_run_is_held_to_the_bars_of_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[tuple[int, int]] = []
+
+    def breaks(self: evals.Judge, copy: list[Any], fp32: list[Any]) -> str:
+        seen.append((len(copy), len(fp32)))
+        assert {*copy, *fp32} == {*CLASSES}
+        return "finds 1 of the 2 with label = cat, fp32 2"
+
+    monkeypatch.setattr(evals.Judge, "breaks", breaks)
+    _fake_child(monkeypatch, tmp_path)
+    result, _ = _run_with_a_winner(tmp_path, monkeypatch, network=_WEIGHTS)
+    assert result.exit_code == 0, result.output
+    ((many, _),) = seen
+    assert many > 0
+    assert "int8 copy not kept: accuracy 1.0" in _plain(result.output)
+    assert ", but it finds 1 of the 2 with label = cat, fp32 2" in _plain(result.output)
+    assert not (tmp_path / _RUN / "best_model.int8.pt").exists()
+    assert json.loads((tmp_path / _RUN / "best.json").read_text())["int8"]["kept"] is False
 
 
 def test_no_int8_runs_no_child_writes_no_file_and_leaves_best_json_as_it_was(

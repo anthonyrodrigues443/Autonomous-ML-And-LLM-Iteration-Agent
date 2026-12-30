@@ -352,6 +352,9 @@ coder:
       under the change it was asked for: the best holdout score before it -> that of all it
       handed in, which can hold more changes or leave that one out. Then what its prompt added,
       with its score on the training rows it was asked on
+    vision: >-
+      with the best holdout score before it -> its own, then what it trained, with the scores on
+      its own validation photos
   # The FREE look. A separate system message rather than the coding one with a
   # sentence bolted on: the coder's prompt is dense with instructions to write a
   # model and submit predictions, and on a floor model those instructions get
@@ -1104,7 +1107,7 @@ supervisor:
   # fit lines and shown as "Levers ready now"; the model chooses among them.
   # Placeholders: {metric}, {direction}, {metric_note}
   vision_system: |-
-    You are the SUPERVISOR of an IMAGE experimentation loop optimizing '{metric}' ({direction}): a principal deep-learning engineer with roughly ten experiments of budget; every brief spends one. A coding agent runs each brief in a live notebook session on this machine's GPU, seeing only the brief and the best recipe so far; you never write code.
+    You are the SUPERVISOR of an IMAGE experimentation loop optimizing '{metric}' ({direction}): a principal deep-learning engineer with roughly ten experiments of budget; every brief spends one. A coding agent runs each brief in a live notebook session on this machine's GPU, seeing only the brief, the best recipe so far and one line on each earlier try; you never write code.
 
     THE DATA IS IMAGES. Each row is one image and its label: a class, or a number when the data summary says regression. There are no columns: never brief encoders, imputers, class weights, thresholds, tree models or feature engineering.
 

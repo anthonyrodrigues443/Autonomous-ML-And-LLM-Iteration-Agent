@@ -1,4 +1,5 @@
-"""Where a first model goes wrong on the training rows, and who paid for a new best.
+"""Where a first model goes wrong on the training rows, what a photo network gets wrong, and
+who paid for a new best.
 
 The first model is the run's own baseline, fitted on four fifths of the training rows and
 asked the fifth, five times, so every training row has an answer from a model that never
@@ -28,7 +29,7 @@ from iterate.core.groups import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from iterate.adapters.data.tabular import TabularDataset
 
@@ -64,6 +65,12 @@ ENDS = (0.05, 0.1, 0.9, 0.95)
 # A second column has to be this clear, since no shuffle says what luck finds there.
 CLEAR_INSIDE = 4.0
 _BLOCK = 256
+
+# A photo class is looked at from this many validation photos on, and it is weak where it is
+# this far under the others. A pair is a mix-up where this part of a class is called the other.
+LEAST_PHOTOS, UNDER, MIXED_UP = 10, 0.05, 0.05
+# Of either, the lines name this many at most.
+MOST_NAMED = 3
 
 
 @dataclass(frozen=True)
@@ -759,6 +766,141 @@ def _corrected(first: First, label: str) -> np.ndarray:
     for fit, held in StratifiedKFold(FOLDS, shuffle=True, random_state=1).split(x, is_it):
         out[held] = LogisticRegression(C=1e6).fit(x[fit], is_it[fit]).predict_proba(x[held])[:, 1]
     return out
+
+
+# ─── What a photo network gets wrong ───────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class WeakClass:
+    """A class a network gets wrong more often than the others."""
+
+    label: str
+    photos: int
+    right: int
+    # The share of the other classes' photos that it gets right.
+    others: float
+
+
+@dataclass(frozen=True)
+class MixUp:
+    """Two classes a network takes for each other. ``there``: how many photos of the one it
+    calls the other, ``back``: the other way round, which is no more often."""
+
+    one: str
+    other: str
+    there: int
+    photos: int
+    back: int
+    back_photos: int
+
+
+@dataclass(frozen=True)
+class Wrong:
+    """What a network gets wrong on photos it did not learn from: ``missed`` of them all, the
+    classes clearly under the others and the pairs taken for each other, the most mistakes
+    first."""
+
+    photos: int
+    missed: int
+    classes: int
+    # How many of the classes have too few photos to tell.
+    few: int
+    weak: tuple[WeakClass, ...]
+    mixed: tuple[MixUp, ...]
+
+
+def gets_wrong(called: Mapping[str, Mapping[str, int]]) -> Wrong:
+    """``called``: for each true class, how many of its photos the network called which class."""
+    from scipy.stats import binom, hypergeom
+
+    photos = {label: sum(said.values()) for label, said in called.items()}
+    wrong = {label: many - called[label].get(label, 0) for label, many in photos.items()}
+    every, missed, classes = sum(photos.values()), sum(wrong.values()), len(photos)
+    enough = [
+        label
+        for label, many in photos.items()
+        if many >= LEAST_PHOTOS and every - many >= LEAST_PHOTOS
+    ]
+    weak = []
+    for label in enough:
+        many, bad = photos[label], wrong[label]
+        others = (missed - bad) / (every - many)
+        # Luck is shared out among all the classes looked at, and below among all the pairs.
+        luck = hypergeom.sf(bad - 1, every, missed, many) * len(enough)
+        if bad / many - others > UNDER - 1e-9 and luck < LUCK:
+            weak.append(WeakClass(label, many, many - bad, 1 - others))
+    pairs = {(a, b): n for a, said in called.items() for b, n in said.items() if a != b and n}
+    looked_at = sum(many >= FEWEST for many in photos.values()) * (classes - 1)
+
+    def taken_for(one: str, other: str) -> bool:
+        """Whether more photos of the one are called the other than an even spread of all the
+        mistakes would put there."""
+        many, of = pairs.get((one, other), 0), photos.get(one, 0)
+        if of < FEWEST or many / of < MIXED_UP - 1e-9:
+            return False
+        even = max(missed / every, wrong[one] / of) / (classes - 1)
+        return bool(binom.sf(many - 1, of, even) * looked_at < LUCK)
+
+    mixed = []
+    # Of two classes every mistake calls one the other, which the class itself says already.
+    for one, other in pairs if classes > 2 else ():
+        there, back = pairs[one, other], pairs.get((other, one), 0)
+        if back > there or (back == there and other < one):
+            continue
+        if taken_for(one, other) or taken_for(other, one):
+            mixed.append(MixUp(one, other, there, photos[one], back, photos.get(other, 0)))
+    return Wrong(
+        every,
+        missed,
+        classes,
+        classes - len(enough),
+        tuple(sorted(weak, key=lambda x: x.right - x.photos)[:MOST_NAMED]),
+        tuple(sorted(mixed, key=lambda x: -x.there - x.back)[:MOST_NAMED]),
+    )
+
+
+def wrong_lines(wrong: Wrong, target: str, *, own: bool = False) -> list[str]:
+    """What a network gets wrong, in words for the user. No share here is one of the holdout's,
+    so none is offered as a number for a bar. ``own``: the agent's code trained it, and only its
+    word says on which photos."""
+    these = f"{wrong.photos:,} training photos"
+    unseen = "its code was told not to learn from" if own else "it did not learn from"
+
+    def who(label: str) -> str:
+        return on_one_line(f"{target} = {label}")
+
+    if wrong.weak or wrong.mixed:
+        others = f"the other class{'es' * (wrong.classes > 2)}"
+        out = [f"What this network gets wrong, counted on {these} {unseen}, not on the holdout:"]
+        for weak in wrong.weak:
+            rest = wrong.photos - weak.photos
+            right = f"{weak.right:,} of {weak.photos:,} right"
+            out.append(
+                f"{who(weak.label)}: {right}, {others} {round(weak.others * rest):,} of {rest:,}"
+            )
+        for x in wrong.mixed:
+            ways = [(x.one, x.other, x.there, x.photos), (x.other, x.one, x.back, x.back_photos)]
+            each = [
+                f"{who(true)}, {many:,} of {of:,} called {on_one_line(said)}"
+                for true, said, many, of in ways
+                if many
+            ]
+            out.append(f"Mixed up: {'; '.join(each)}")
+        return [*out, "The table at the end counts these on the holdout, for every try."]
+    if wrong.few == wrong.classes:
+        return [
+            "Too few photos to tell which classes this network gets wrong most: that takes"
+            f" {LEAST_PHOTOS} of a class among the training photos {unseen}."
+        ]
+    line = f"No class stands out: of {these} {unseen}, this network gets"
+    if not wrong.missed:
+        return [f"{line} none wrong."]
+    line += f" {wrong.missed:,} wrong, and no class clearly more often than the others."
+    if wrong.few:
+        have = "has" if wrong.few == 1 else "have"
+        line += f" {wrong.few:,} of the {wrong.classes:,} classes {have} too few photos to tell."
+    return [line]
 
 
 # ─── Who paid for a new best ───────────────────────────────────────────────

@@ -80,11 +80,12 @@ through `fit()` or the agent's own torch code, a sealed holdout, and `best.ipynb
 iterate run --train train.csv --holdout holdout.csv --target label --metric rmse
 ```
 
+It first shows how every try will be judged and waits for your yes (`--yes` skips that).
 The split by storm is yours, so the holdout is sealed exactly as `prepare.py` wrote it.
 `--target label` is required on the CSV form. The live run below passed no `--metric`
-and the metric step picked rmse by itself; naming it makes the run repeatable. The run
-needs torch, which the harness installs at the start with your consent, or
-`pip install 'iterate-ai[vision]'`.
+and the metric step of that time picked rmse by itself. Since v0.8 a run with none takes
+`mae`, so name it. The run needs torch, which the harness installs at the start with your
+consent, or `pip install 'iterate-ai[vision]'`.
 
 Live on gemma4:12b, Apple M5 with MPS (on a build from before v0.6's release,
 with the machine short of memory): the baseline scored 13.12 knots, as stored, iteration 1 9.16 and

@@ -49,10 +49,12 @@ torch code, a sealed holdout, and `best.ipynb`.
 iterate run --data data.csv --target label --metric accuracy
 ```
 
+It first shows how every try will be judged and waits for your yes (`--yes` skips that).
 `--target label` is required on the CSV form. Pass `--metric accuracy` so the run's
-numbers line up with the stored baseline and ceiling: left to pick for itself, the
-metric step chose `f1_macro` here 3 times of 3. The run needs torch, which the harness
-installs at the start with your consent, or `pip install 'iterate-ai[vision]'`.
+numbers line up with the stored baseline and ceiling: with none it is scored by
+`f1_macro`, which the metric step of earlier versions chose here 3 times of 3. The run needs
+torch, which the harness installs at the start with your consent, or
+`pip install 'iterate-ai[vision]'`.
 
 Live on gemma4:12b, Apple M5 with MPS, 2026-09-20, on the keep-best code: the baseline
 scored 0.5544, as stored. Iteration 1, resnet18 fine-tuned at 160 px, 0.9523.

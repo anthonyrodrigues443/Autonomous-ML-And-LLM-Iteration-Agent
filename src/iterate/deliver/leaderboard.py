@@ -99,6 +99,8 @@ class Board:
     thrown: dict[str, str] = field(default_factory=dict)
     # How every try did on the groups the run watches.
     cases: cases.Cases | None = None
+    # What the user calls the records.
+    what: str = "rows"
 
     @property
     def best(self) -> Row | None:
@@ -208,6 +210,7 @@ def add_evals(board: Board, result: RunResult, judge: Judge) -> None:
         for exp in result.history
         if exp.id in judge.broken and not exp.candidate.changes.get(REJECTED)
     }
+    board.what = judge.look.rows
     board.cases = cases.build(result, judge)
 
 
@@ -547,7 +550,7 @@ def render(board: Board, width: int) -> list[Any]:
     out: list[Any] = []
     if base.values:
         records = board.holdout or base.records
-        rows = f", {records:,} holdout rows" if records else ""
+        rows = f", {records:,} holdout {board.what}" if records else ""
         label = split_name(board.metric)[1]
         about = f" ({board.target} = {label})" if board.bare and label is not None else ""
         better = "lower" if direction(board.metric) == "minimize" else "higher"

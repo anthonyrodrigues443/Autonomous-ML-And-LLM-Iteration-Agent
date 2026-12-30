@@ -25,9 +25,10 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from iterate.core import prices, serving
+from iterate.core import evals, prices, serving
 from iterate.deliver import int8
 from iterate.targets import net
+from tests.unit import evals_fixtures as fx
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -754,6 +755,92 @@ def test_an_own_network_or_a_step_turned_off_is_silent_and_writes_no_block(
     assert (own, said) == (int8.Outcome(), [])
     off, said = _made(tmp_path, monkeypatch, _step(on=False), _RESNET)
     assert (off, said) == (int8.Outcome(), [])
+
+
+# ─── a copy whose score holds is held to the bars of the run too ───
+
+
+def _held(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, copy: tuple[int, int], *bars: evals.Bar
+) -> int8.Outcome:
+    """The step on photos of 60 cracks and 440 sound walls. The network finds 55 and 420 of them,
+    its copy as many as ``copy`` has."""
+    walls = {"crack": 120, "sound": 880}
+    judge = evals.Judge(evals.Evals("accuracy", bars), fx.album("walls", walls))
+    classes = [*walls]
+    meta = {"task": "classification", "classes": classes, "image_column": "image", "seed": 42}
+    data = fx.photos_of(walls, {label: many // 2 for label, many in walls.items()})
+    nth = data.test_target.groupby(data.test_target.to_numpy()).cumcount()
+
+    def sure(*finds: int) -> np.ndarray:
+        right = nth < data.test_target.map(dict(zip(classes, finds, strict=True)))
+        crack = np.asarray(right == (data.test_target == "crack"))
+        return np.where(crack[:, None], [0.9, 0.1], [0.1, 0.9])
+
+    fp32 = tmp_path / "best_model.pt"
+    fp32.write_bytes(b"weights" * 100)
+
+    def run(plan: Any, fp32: Path, work: Path, step: int8.Step) -> tuple[Any, ...]:
+        (work / "out").mkdir()
+        (work / "out" / int8.MODEL_FILE).write_bytes(b"small")
+        return _status(classes=classes), sure(55, 420), sure(*copy)
+
+    monkeypatch.setattr(int8, "torch_here", lambda: True)
+    monkeypatch.setattr(int8, "_run", run)
+    monkeypatch.setattr(int8, "written_by_iterate", lambda path: True)
+    step = int8.Step(dataset=data, meta=meta, breaks=judge.breaks)
+    return int8.make(
+        fp32, _RESNET, step=step, metric="accuracy", recorded=None, say=lambda line: None
+    )
+
+
+_AS_GOOD = "accuracy 0.9500 on the CPU, the same as fp32's 0.9500 (one image of 500 is 0.0020)"
+
+
+@pytest.mark.parametrize(
+    ("copy", "bars", "says"),
+    [
+        ((45, 430), [], None),
+        ((52, 423), [evals.Bar("crack")], None),
+        (
+            (45, 430),
+            [evals.Bar("sound"), evals.Bar("crack")],
+            f"{_AS_GOOD}, but it finds 45 of the 60 with label = crack, fp32 55",
+        ),
+        ((54, 421), [evals.Bar("crack", floor=0.9, by="you")], None),
+        (
+            (53, 422),
+            [evals.Bar("crack", floor=0.9, by="you")],
+            f"{_AS_GOOD}, but it finds 53 of the 60 with label = crack, under the 90 of 100 you"
+            " asked for",
+        ),
+        (
+            (20, 440),
+            [evals.Bar("crack")],
+            "accuracy 0.9200 on the CPU, 0.0300 under fp32's 0.9500 (one image of 500 is 0.0020),"
+            " more than the 0.0100 allowed (one point, the most allowed)",
+        ),
+    ],
+    ids=[
+        *("no bar", "a small loss", "clearly fewer", "your number, reached", "your number, missed"),
+        "its score is reason enough",
+    ],
+)
+def test_a_copy_that_breaks_a_bar_is_not_kept_and_the_line_says_which(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    copy: tuple[int, int],
+    bars: list[evals.Bar],
+    says: str | None,
+) -> None:
+    """The base of this run is not known here: the copy is held against its own network."""
+    outcome = _held(tmp_path, monkeypatch, copy, *bars)
+    assert outcome.block is not None
+    assert (outcome.path is not None, outcome.block["kept"]) == (says is None, says is None)
+    assert (tmp_path / "best_model.int8.pt").exists() == (says is None)
+    if says is not None:
+        assert outcome.lines == (f"int8 copy not kept: {says}",)
+        assert outcome.block["why"] == says
 
 
 # ─── a run stopped or killed while the step runs ───

@@ -928,7 +928,7 @@ def test_a_runner_that_cannot_save_submits_exactly_as_before(tmp_path: Path, cap
     names = {p.name for p in session.workdir.iterdir()}
     assert codegen.NETWORK_PT not in names
     assert vision_session.FITS_DIR not in names
-    assert set(_recorded(session)) == {*fit.line, "predictions_sha256"}
+    assert set(_recorded(session)) == {*fit.line, "predictions_sha256", codegen.VAL_CALLED}
 
 
 @pytest.mark.parametrize(
@@ -1047,6 +1047,133 @@ def test_evaluate_refuses_a_shape_that_is_not_the_fold(tmp_path: Path) -> None:
     session = _session(tmp_path, per_class=10)
     with pytest.raises(ValueError, match="VAL_IDX order"):
         session.evaluate(np.full((2, 3), 1 / 3), model="own")
+
+
+# ─── which class the validation photos were called ────────────────────────────
+
+
+def _sure(said: Any, classes: int = 3) -> np.ndarray:
+    """Probabilities that call each photo what ``said`` has, by the class's place."""
+    out = np.full((len(said), classes), 0.1 / (classes - 1))
+    out[np.arange(len(said)), np.asarray(said)] = 0.9
+    return out
+
+
+class _Says(SavingRunner):
+    """A runner whose next fits call the photos what a test says, the validation photos first."""
+
+    def __init__(self, *said: list[int]) -> None:
+        super().__init__()
+        self.said = [*said]
+
+    def fit(self, job: Any) -> Any:
+        return replace(super().fit(job), outputs=_sure(self.said.pop(0), job.outputs))
+
+
+# Ten photos of each of three classes hold back two of each: c0, c0, c1, c1, c2, c2.
+_MIXED, _HELD = [0, 1, 1, 1, 0, 2], [0, 1, 2, 0, 1, 2]
+_CALLED = {"c0": {"c0": 1, "c1": 1}, "c1": {"c1": 2}, "c2": {"c0": 1, "c2": 1}}
+_RIGHT = {"c0": {"c0": 2}, "c1": {"c1": 2}, "c2": {"c2": 2}}
+
+
+def test_a_fit_leaves_its_counts_in_recipe_json_and_on_no_line(tmp_path: Path, capsys: Any) -> None:
+    session = _session(tmp_path, per_class=10, runner=_Says(_MIXED + _HELD))
+    fit = session.fit(backbone="resnet18", epochs=2)
+    session.submit(fit)
+
+    assert _recorded(session)[codegen.VAL_CALLED] == _CALLED
+    out = capsys.readouterr().out
+    (printed,), (submitted,) = _printed_in(out, "FIT"), _printed_in(out, "SUBMITTED")
+    assert submitted == printed
+    assert printed["val_accuracy"] == pytest.approx(4 / 6, abs=1e-4)
+    # A cell can end in the name of its fit.
+    assert "_called" not in out + repr(fit) + json.dumps(fit.recipe)
+
+
+def test_the_counts_are_those_of_the_fit_that_was_submitted(tmp_path: Path) -> None:
+    """Two fits in a session: the first is handed in, then the better one, then the worse one
+    again, which is not kept."""
+    runner = _Says(_MIXED + _HELD, [0, 0, 1, 1, 2, 2, *_HELD])
+    session = _session(tmp_path, per_class=10, runner=runner)
+    first = session.fit(backbone="resnet18", epochs=2)
+    better = session.fit(epochs=3)
+
+    session.submit(first)
+    assert _recorded(session)[codegen.VAL_CALLED] == _CALLED
+    session.submit(better)
+    assert _recorded(session)[codegen.VAL_CALLED] == _RIGHT
+    session.submit(first)
+    assert _recorded(session)[codegen.VAL_CALLED] == _RIGHT
+
+
+def test_an_own_network_leaves_the_counts_of_its_last_evaluate(tmp_path: Path, capsys: Any) -> None:
+    session = _session(tmp_path, per_class=10, holdout=6)
+    session.evaluate(_sure([0, 0, 1, 1, 2, 2]), model="vit")
+    session.evaluate(_sure(_MIXED), model="vit", epochs=3)
+    session.submit_probabilities(_sure(_HELD), model="vit")
+
+    assert _recorded(session)[codegen.VAL_CALLED] == _CALLED
+    assert _recorded(session)["epochs"] == 3
+    out = capsys.readouterr().out
+    assert _printed_in(out, "SUBMITTED") == _printed_in(out, "MODEL")[1:]
+    assert codegen.VAL_CALLED not in out
+
+
+@pytest.mark.parametrize("scored", [None, "another"], ids=["nothing", "another network"])
+def test_an_own_network_handed_in_with_no_evaluate_of_its_own_leaves_no_counts(
+    tmp_path: Path, scored: str | None
+) -> None:
+    session = _session(tmp_path, per_class=10, holdout=6)
+    if scored is not None:
+        session.evaluate(_sure(_MIXED), model=scored)
+    session.submit_probabilities(_sure(_HELD), model="vit")
+    assert set(_recorded(session)) == {"model", "predictions_sha256"}
+
+
+def test_a_session_stopped_in_the_middle_of_evaluate_keeps_what_belongs_together(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cell that runs out of time is stopped anywhere. What is handed in behind it carries the
+    score and the counts of the same answers, those of the evaluate before."""
+    session = _session(tmp_path, per_class=10, holdout=6)
+    session.evaluate(_sure([0, 0, 1, 1, 2, 2]), model="vit")
+    for inside in ("_score", "_called"):
+        with monkeypatch.context() as patch:
+
+            def stopped(out: Any) -> Any:
+                raise KeyboardInterrupt
+
+            patch.setattr(session, inside, stopped)
+            with pytest.raises(KeyboardInterrupt):
+                session.evaluate(_sure(_MIXED), model="vit")
+    session.submit_probabilities(_sure(_HELD), model="vit")
+    assert _recorded(session)["val"] == pytest.approx(1.0)
+    assert _recorded(session)[codegen.VAL_CALLED] == _RIGHT
+
+
+def test_a_session_that_predicts_a_number_counts_no_class(tmp_path: Path) -> None:
+    session = _session(tmp_path, task="regression", metric="rmse", per_class=10)
+    session.submit(session.fit(backbone="resnet18", epochs=2))
+    assert codegen.VAL_CALLED not in _recorded(session)
+    session.evaluate(np.zeros(len(session.val_idx)), model="own")
+    session.submit_numbers(np.zeros(6), model="own")
+    assert codegen.VAL_CALLED not in _recorded(session)
+
+
+@pytest.mark.parametrize("first", [1, True, 0.5])
+def test_a_class_is_counted_under_its_name_whatever_it_looks_like(
+    tmp_path: Path, first: Any
+) -> None:
+    names = [first, "a/b", "\u0915\u093e\u0932\u0940 \u0918\u093e\u0938"]
+    session = _session(tmp_path, per_class=10, runner=_Says(_MIXED + _HELD))
+    session.classes = names
+    session.submit(session.fit(backbone="resnet18", epochs=2))
+    one, path, hindi = map(str, names)
+    assert _recorded(session)[codegen.VAL_CALLED] == {
+        one: {one: 1, path: 1},
+        path: {path: 2},
+        hindi: {one: 1, hindi: 1},
+    }
 
 
 # ─── the cell prefix ─────────────────────────────────────────────────────────

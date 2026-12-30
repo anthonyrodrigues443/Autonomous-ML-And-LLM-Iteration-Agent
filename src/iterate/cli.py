@@ -1339,11 +1339,9 @@ def run(
         None,
         "--metric",
         help="Primary metric: f1 | accuracy | roc_auc | average_precision | rmse | r2 | … "
-        "Omit it and a table run works it out from your training rows, a prompt run from the "
-        "words of --task and the labels, and both from which mistake costs you more, and shows it "
-        "with the reason before the first try; on a photo run the agent picks one from your data "
-        "profile and the literature, then states why. What you name here wins over that. Only "
-        "what you type "
+        "Omit it and the run works it out from your training rows, the words of --task or the "
+        "names of the photo classes, and from which mistake costs you more, and shows it with the "
+        "reason before the first try. What you name here wins over that. Only what you type "
         "before your yes takes its place, also when the same command runs again: another main "
         "score, which mistake is worse, or what you use the answers for. f1, precision, recall, "
         "jaccard and average_precision can name the label they score: "
@@ -1618,7 +1616,8 @@ def run(
         "fp32's distance from a perfect score (a quarter of its errors, on accuracy), and "
         "never by more than one point, judged on the run's own metric when higher is better "
         "and on accuracy when the run is scored on a loss such as log_loss. It runs on the "
-        "CPU only and is priced as fp32. --no-int8 skips it.",
+        "CPU only and is priced as fp32. A copy that breaks a bar of the run is not kept. "
+        "--no-int8 skips it.",
     ),
     plain: bool = typer.Option(
         False,
@@ -2250,26 +2249,26 @@ def run(
     with_python = a_table and code and compute == "local"
     if with_python:
         _say_what_cells_open()
-    if prepared is None:
-        builder = _eval_builder(client, tally, protected=protected if with_python else None)
-        try:
-            judge = _settle_evals(
-                # The rows the loop scores its tries on.
-                with_smaller_holdout(dataset, scored_in_loop) if scored_in_loop else dataset,
-                metric=metric,
-                average=average,
-                yes=yes,
-                memory=None if fresh or source is not None else resolved_memory_path,
-                builder=builder,
-                task=task,
-            )
-        except (typer.Exit, typer.Abort, KeyboardInterrupt):
-            # A key held down sends more of them, which would cut the way out.
-            with contextlib.suppress(ValueError):
-                signal.signal(signal.SIGINT, signal.SIG_IGN)
-            if builder is not None:
-                builder.no_run()
-            raise
+    builder = _eval_builder(client, tally, protected=protected if with_python else None)
+    try:
+        judge = _settle_evals(
+            # The rows the loop scores its tries on.
+            with_smaller_holdout(dataset, scored_in_loop) if scored_in_loop else dataset,
+            metric=metric,
+            average=average,
+            yes=yes,
+            memory=None if fresh or source is not None else resolved_memory_path,
+            builder=builder,
+            task=task,
+            photos=_photos_folder(given) if prepared is not None else None,
+        )
+    except (typer.Exit, typer.Abort, KeyboardInterrupt):
+        # A key held down sends more of them, which would cut the way out.
+        with contextlib.suppress(ValueError):
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+        if builder is not None:
+            builder.no_run()
+        raise
     if judge is not None:
         run_setup = run_setup_mod.resolve(dataset, explicit=judge.evals.main)
         if a_table and code:
@@ -2636,6 +2635,7 @@ def run(
 
     # Set when the TUI hands back the loop's snapshot on a hard quit.
     hard_quit = False
+    networks: saved_model.Networks | None = None
     # Set while a prompt run's winner is scored again, the one step after the loop that a stop
     # cuts, for the int8 step takes its own stops; and once the user asked for the end after the
     # loop was over, so that neither of the two is begun.
@@ -2786,6 +2786,11 @@ def run(
                         with contextlib.suppress(Exception):
                             switcher.follow(cast("RunResult", result).best)
                     folder = Path(settings.iterate_runs_dir) / (tally.run_id or "run")
+                    if networks is not None:
+                        with contextlib.suppress(Exception):
+                            if result is not None:
+                                _bring_back(networks, cast("RunResult", result).best, folder)
+                            networks.close()
                     if result is not None:
                         with contextlib.suppress(Exception):
                             _render_summary(
@@ -2892,10 +2897,12 @@ def run(
             if prepared is not None
             else None
         )
-        # A hard quit in the TUI leaves the loop thread running while this thread deletes
-        # the slot and delivers the winner.
-        slot_lock = threading.Lock()
-        slot_open = [True]
+        if staged_model is not None:
+            for line in saved_model.sweep(Path(settings.iterate_runs_dir)):
+                _dim(line)
+            # Only a bar moves the best, and only a class with enough holdout photos takes one.
+            typing = controller is not None and judge is not None and bool(judge.look.judged)
+            networks = saved_model.Networks(staged_model, typing=typing)
 
         # The run's token only: a key never rides this door, and the ledger it names
         # holds the prices and the cap.
@@ -3009,12 +3016,10 @@ def run(
         ) -> None:
             # First and on its own: the loop swallows a hook's error, and the next
             # session clears the slot, so anything failing ahead of this loses the winner.
-            if staged_model is not None:
+            if networks is not None:
                 kept = Path(settings.iterate_runs_dir) / run_id / saved_model.BEST_MODEL
                 try:
-                    with slot_lock:
-                        if slot_open[0]:
-                            saved_model.settle(staged_model, kept, is_best=is_best)
+                    networks.settle(kept, is_best=is_best, score=_can_win(experiment))
                 except OSError as exc:
                     logging.getLogger(__name__).warning(
                         "the saved network did not reach %s: %s", kept, exc
@@ -3043,9 +3048,10 @@ def run(
         def on_best_moved(
             *, best: Experiment | None, baseline: ExperimentResult, run_id: str
         ) -> None:
+            run_dir = Path(settings.iterate_runs_dir) / run_id
+            _bring_back(networks, best, run_dir)
             if notebooks == "none":
                 return
-            run_dir = Path(settings.iterate_runs_dir) / run_id
             if best is None:
                 (run_dir / "best.ipynb").unlink(missing_ok=True)
                 return
@@ -3155,6 +3161,9 @@ def run(
             if switcher is not None:
                 switcher.follow(result.best)
             hard_quit = controller is not None and controller.quit_now
+            # A stop can come between a new best's network and the loop's own word that it is.
+            if result.run_id:
+                _bring_back(networks, result.best, Path(settings.iterate_runs_dir) / result.run_id)
             if hard_quit:
                 _end_stopped_run(tally)
             if deadline_seconds is not None:
@@ -3164,10 +3173,8 @@ def run(
                 paused = controller.paused_seconds_total if controller is not None else 0.0
                 int8_deadline = loop_began + deadline_seconds + paused
         finally:
-            if staged_model is not None:
-                with slot_lock:
-                    slot_open[0] = False
-                    shutil.rmtree(staged_model.parent, ignore_errors=True)
+            if networks is not None:
+                networks.close()
     else:
         # ─── Spec path (allow-listed estimators) + the baseline precedence ─────
         memory: Memory = SqliteMemory(resolved_memory_path)  # main thread creates + uses
@@ -3366,9 +3373,11 @@ def run(
                     compute=compute,
                     on=int8_copy and not hard_quit,
                     on_stop=int8_on_stop,
+                    breaks=None if judge is None else judge.breaks,
                 ),
                 lost=lost,
                 notebook=notebooks != "none",
+                dropped=networks.dropped if networks is not None else None,
             )
         else:
             out_path = output or (run_dir / "best_model.joblib")
@@ -11533,6 +11542,18 @@ def _trained(exp: Experiment) -> str:
     return f" (trained: {name} at {size} px)" if size else f" (trained: {name})"
 
 
+def _photos_folder(given: Sequence[Path]) -> str:
+    """The name of the folder a photo run was given, or that its file is in, and never the path
+    to it. Of a train/ folder that says nothing: the name of the one around it."""
+    from iterate.adapters.data.images import SPLIT_FOLDERS
+
+    first = Path(os.path.abspath(given[0]))
+    folder = first if first.is_dir() else first.parent
+    if any(folder.name.lower() in pair for pair in SPLIT_FOLDERS) and folder.parent.name:
+        folder = folder.parent
+    # A home folder is called by the name of its owner.
+    return "photos" if folder == Path.home() else folder.name or "photos"
+
 def _by_the_harness(exp: Experiment) -> str:
     """Beside the title of a try whose session handed in nothing, since the title names what was
     ordered; "" for any other. A prompt's fallback has a mark of its own."""
@@ -12465,6 +12486,7 @@ def _save_best_model(
     int8: Int8Step | None = None,
     lost: list[str] | None = None,
     notebook: bool = True,
+    dropped: Mapping[str, str] | None = None,
 ) -> Int8Outcome | None:
     """Persist the winning approach + a sidecar best.json.
 
@@ -12480,6 +12502,7 @@ def _save_best_model(
     again with its block. A kill signal the step held back is sent again after that.
     A file that cannot be written is named in ``lost``, and the others still are.
     ``notebook`` is whether the run writes best.ipynb, which best.json stands in for.
+    ``dropped``: the networks that could not be kept while the run went, and why.
     Returns the step's outcome for the summary, or None when the step never ran.
     """
     from iterate.core.prices import _write_atomic
@@ -12532,9 +12555,12 @@ def _save_best_model(
             )
         else:
             own = isinstance(spec.get("recipe"), dict) and spec["recipe"].get("model")
+            why = (dropped or {}).get(_recorded_network(best_result) or "")
             load_hint = "no network was saved: " + (
                 "the winner is the agent's own network, which this version does not save"
                 if own
+                else f"the winning try's could not be kept ({why})"
+                if why
                 else "the winning try left no network file"
             )
             code_hint = f"; {holds_code} holds the code that built it"
@@ -12608,6 +12634,37 @@ def _recorded_network(result: ExperimentResult) -> str | None:
         return str(json.loads(recorded).get("model_sha256") or "")
     except (ValueError, AttributeError):
         return ""
+
+
+def _can_win(experiment: Experiment) -> float | None:
+    """The main score of a try that a typed line can still make the best, the higher the better.
+    None for one no line lets win: with a leak, over the serving budget or without a score."""
+    from iterate.core.critic import REJECTED
+
+    if {REJECTED, "over_budget"} & {*experiment.candidate.changes}:
+        return None
+    return _scored(experiment.result)
+
+
+def _bring_back(
+    networks: saved_model.Networks | None, best: Experiment | None, run_dir: Path
+) -> None:
+    """The best's own network at best_model.pt, where the best has moved: a typed line can make
+    an earlier try the best, or none. A line where it is not there any more."""
+    if networks is None:
+        return
+    result = best.result if best is not None else None
+    digest = (_recorded_network(result) if result is not None else "") or ""
+    said = logging.getLogger(__name__).warning
+    kept = run_dir / saved_model.BEST_MODEL
+    try:
+        there = networks.bring_back(kept, digest)
+    except OSError as exc:
+        said("the network of the best try did not reach %s: %s", kept, exc)
+        return
+    if best is not None and not there and (why := networks.dropped.get(digest)):
+        line = "the network of try %d could not be kept (%s): only its code is left"
+        said(line, best.iteration, why)
 
 
 def _ignore_run_folder(runs_dir: Path) -> None:

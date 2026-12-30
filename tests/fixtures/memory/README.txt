@@ -42,3 +42,11 @@ every technique the try had named. Both seeds were byte-identical again, and not
 Recorded again on 2026-12-29, when a prompt run began to keep the ideas of its papers in view:
 in its requests 2 to 4 the list of those ideas, in request 2 in place of the line of that
 search. The table run and the image run did not change.
+
+Changed on 2026-12-29, when the coder of an image run began to read a line on each earlier
+try: in the three requests of the image run the system prompt says so, "seeing only the brief,
+the best recipe so far and one line on each earlier try". Nothing else changed.
+
+Changed by hand on 2026-12-29: in requests 2 to 6 of the table run the line above the list of
+ideas says that a score is that of the whole try. The test holds the file against what the code
+sends, byte for byte.
