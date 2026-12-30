@@ -104,7 +104,7 @@ What happens in a run:
 - **You get the winner as a notebook that runs again**, or as `prompts.yaml` on a prompt run.
 - **The agents run on a free local model or a paid API.** The tweet and EuroSAT runs above used gemma4:12b on my Mac, and the plant runs used Claude.
 
-13,088 unit tests across 171 files; 66 of them need torch, a few need a Mac, and CI runs the rest on every pull request and every push to main.
+13,849 unit tests across 175 files; 66 of them need torch, a few need a Mac, and CI runs the rest on every pull request and every push to main.
 
 | v0.7 today | On the roadmap |
 |---|---|
@@ -229,7 +229,7 @@ Since v0.8 `--target` is optional. Say what you want to know, or nothing at all,
 
 ```bash
 iterate run "which customers are about to leave us" --data churn.csv
-iterate run "which customers are about to leave us" churn.csv   # the same
+iterate run "which customers are about to leave us" churn.csv
 iterate run churn.csv
 ```
 
@@ -240,7 +240,7 @@ I would predict Churn: it directly identifies which customers are planning to le
 Enter for yes, no to stop, or type another column:
 ```
 
-A line about the other columns, such as `leave out gender`, is no yes to that: the run takes it over and asks again. Your first line only helps to pick the column to predict. It leaves no column out and keeps none, for `predict churn for customers without a partner` is about people and no wish about the column `Partner`. Where it names another column, the question before the first try says that nothing was done with that, and what to type: `leave out Partner`.
+A line about the other columns, such as `leave out gender`, is no yes to that: the run takes it over and asks again. Your first line only helps to pick the column to predict. It leaves no column out and keeps none, for `predict churn for customers without a partner` is about people and no wish about the column `Partner`. Where it says to leave one out, as `predict churn, ignore gender` does, the question before the first try says that nothing was done with that, and what to type: `leave out gender`.
 
 The question before the first try then has both on top, on tables, prompt runs and lists of photos. A folder of photos has no columns, so it has neither.
 
@@ -263,7 +263,7 @@ It proposes to leave out ids, columns with one value on every row, empty ones an
 
 The run then starts over as if you had typed `--target`, `--drop` or `--labels-as`. What cannot be, such as a column with empty cells to predict, is said right there and nothing is lost. Where only columns change, the evals stay with all you typed, unless a group or a bar stands on a column that goes. What the Eval Builder saw of such a column is forgotten. For another column to predict the evals are made anew, without what you typed about them.
 
-**Nothing about your columns changes without a yes or a flag.** With `--target` the question still shows what the run would leave out, and your yes takes that along. `--drop customerID` leaves out that column and proposes no other, and `--drop none` keeps them all. With `--yes`, or no terminal to ask at, no column is left out by itself, and a line names the flag that does it, such as `--drop customerID`. Another one does so for a column that your own line names. Such a run starts only where `--target` or your line names the column in full. Otherwise it stops in seconds with exit code 2, asks no model, and prints the commands to copy:
+**Nothing about your columns changes without a yes or a flag.** With `--target` the question still shows what the run would leave out, and your yes takes that along. `--drop customerID` leaves out that column and proposes no other, and `--drop none` keeps them all. With `--yes`, or no terminal to ask at, no column is left out by itself, and a line names the flag that does it, such as `--drop customerID`. Another one does so for a column that your own line says to leave out. Such a run starts only where `--target` or your line names the column in full. Otherwise it stops in seconds with exit code 2, asks no model, and prints the commands to copy:
 
 ```
 No --target was given, so no run was started. Type the one you mean:
