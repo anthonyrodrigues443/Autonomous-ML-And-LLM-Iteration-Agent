@@ -20,9 +20,11 @@ from iterate.core.memory import (
     InMemoryMemory,
     Memory,
     ProposerFailure,
+    RunRecord,
     SqliteMemory,
     cannot_keep,
     record_stop,
+    saved_columns,
     saved_evals,
 )
 from iterate.schemas.experiment import Candidate, Experiment, ExperimentResult, Metrics
@@ -564,3 +566,106 @@ def test_a_file_another_run_writes_to_right_now_is_no_reason(
 def test_a_try_waits_a_minute_for_another_process_that_holds_the_file(tmp_path: Path) -> None:
     (waits,) = SqliteMemory(tmp_path / "m.db")._conn.execute("PRAGMA busy_timeout").fetchone()
     assert waits == 60_000
+
+
+# ─── what a run left out, for the next run on the same file ──────────────────
+
+NAMES = ["customerID", "tenure", "plan", "Churn"]
+
+
+def _record(**changed: Any) -> RunRecord:
+    fields: dict[str, Any] = {
+        "data_file": "churn.csv",
+        "fingerprint": "9f2c",
+        "columns": ("tenure", "plan"),
+        "target": "Churn",
+        "task": "classification",
+        "metric": "f1",
+        "direction": "maximize",
+        "rows": 80,
+        "holdout_rows": 20,
+        "dropped": ("customerID",),
+    }
+    return RunRecord(**{**fields, **changed})
+
+
+def _ran(db: Path, record: RunRecord, *, before_day_5: bool = False) -> datetime:
+    """A run that kept this record, in the words of an older version where asked; its start."""
+    memory = SqliteMemory(db)
+    run_id = memory.start_run("tabular-model", _baseline())
+    memory.describe_run(run_id, record)
+    if before_day_5:
+        kept = json.loads(record.to_json())
+        del kept["dropped"]
+        with sqlite3.connect(db) as conn:
+            conn.execute(
+                "UPDATE run_records SET record_json = ? WHERE run_id = ?",
+                (json.dumps(kept), run_id),
+            )
+    return next(run.started_at for run in memory.earlier_runs("tabular-model"))
+
+
+@pytest.mark.parametrize("dropped", [("customerID",), (), None])
+def test_a_record_keeps_what_was_left_out_and_nothing_is_not_unknown(
+    memory: Memory, dropped: tuple[str, ...] | None
+) -> None:
+    memory.describe_run(memory.start_run("tabular-model", _baseline()), _record(dropped=dropped))
+    (run,) = memory.earlier_runs("tabular-model")
+    assert run.record is not None
+    assert run.record.dropped == dropped
+
+
+def test_a_record_from_before_day_5_does_not_say_what_was_left_out() -> None:
+    kept = json.loads(_record().to_json())
+    del kept["dropped"]
+    record = RunRecord.from_json(json.dumps(kept))
+    assert record == _record(dropped=None)
+    untold = RunRecord("churn.csv", "9f2c", ("a",), "y", "classification", "f1", "maximize", 8, 2)
+    assert untold.dropped is None
+    assert RunRecord.from_json(json.dumps({**kept, "dropped": [1]})) is None
+    assert RunRecord.from_json(json.dumps({**kept, "dropped": 7})) is None
+
+
+def test_the_next_run_on_a_file_reads_what_the_last_one_predicted_and_left_out(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / "m.db"
+    _ran(db, _record(target="plan", columns=("tenure", "Churn")))
+    last = _ran(db, _record())
+    before = db.read_bytes()
+    assert saved_columns(db, "churn.csv", NAMES[::-1]) == (last, "Churn", ("customerID",))
+    assert db.read_bytes() == before
+
+
+def test_a_user_who_kept_every_column_is_remembered_too(tmp_path: Path) -> None:
+    db = tmp_path / "m.db"
+    when = _ran(db, _record(columns=("customerID", "tenure", "plan"), dropped=()))
+    assert saved_columns(db, "churn.csv", NAMES) == (when, "Churn", ())
+
+
+def test_a_run_from_before_day_5_never_looks_as_if_every_column_was_kept(tmp_path: Path) -> None:
+    db = tmp_path / "m.db"
+    every = _record(columns=("customerID", "tenure", "plan"), dropped=())
+    _ran(db, every, before_day_5=True)
+    assert saved_columns(db, "churn.csv", NAMES) is None
+    when = _ran(db, _record())
+    _ran(db, every, before_day_5=True)
+    assert saved_columns(db, "churn.csv", NAMES) == (when, "Churn", ("customerID",))
+
+
+def test_a_run_on_another_file_or_on_other_columns_tells_nothing(tmp_path: Path) -> None:
+    db = tmp_path / "m.db"
+    _ran(db, _record())
+    assert saved_columns(db, "sales.csv", NAMES) is None
+    assert saved_columns(db, "churn.csv", [*NAMES, "gender"]) is None
+    assert saved_columns(db, "churn.csv", NAMES[1:]) is None
+
+
+def test_a_db_that_cannot_be_read_tells_nothing(tmp_path: Path) -> None:
+    words, folder, old = tmp_path / "words.db", tmp_path / "folder", tmp_path / "old.db"
+    words.write_text("text and more text. " * 100)
+    folder.mkdir()
+    sqlite3.connect(old).executescript("CREATE TABLE runs (id TEXT)")
+    for db in (words, folder, old, tmp_path / "none.db"):
+        assert saved_columns(db, "churn.csv", NAMES) is None
+    assert not (tmp_path / "none.db").exists()

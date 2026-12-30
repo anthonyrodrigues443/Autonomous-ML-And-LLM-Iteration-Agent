@@ -833,8 +833,16 @@ def fallback_baseline(task: str, *, with_proba: bool = False) -> str:
         "import pandas as pd\n"
         + import_line
         + "_fb_cats = X_train.select_dtypes(exclude='number').columns.tolist()\n"
-        "_fb_Xt = pd.get_dummies(X_train, columns=_fb_cats)\n"
-        "_fb_Xh = pd.get_dummies(X_holdout, columns=_fb_cats).reindex(columns=_fb_Xt.columns, fill_value=0)\n"
+        # A text on one row alone teaches nothing, and a column for each takes minutes.
+        "_fb_Xt, _fb_Xh = X_train.copy(), X_holdout.copy()\n"
+        "for _fb_c in _fb_cats:\n"
+        "    _fb_n = X_train[_fb_c].value_counts()\n"
+        "    for _fb_X in (_fb_Xt, _fb_Xh):\n"
+        "        _fb_X[_fb_c] = _fb_X[_fb_c].where(_fb_X[_fb_c].isin(_fb_n.index[_fb_n > 1]))\n"
+        "_fb_Xt = pd.get_dummies(_fb_Xt, columns=_fb_cats)\n"
+        "_fb_Xh = pd.get_dummies(_fb_Xh, columns=_fb_cats).reindex(columns=_fb_Xt.columns, fill_value=0)\n"
+        "if not _fb_Xt.shape[1]:\n"
+        "    _fb_Xt['one'] = _fb_Xh['one'] = 1\n"
         "_fb_med = _fb_Xt.median()\n"
         "_fb_Xt = _fb_Xt.fillna(_fb_med)\n"
         "_fb_Xh = _fb_Xh.fillna(_fb_med)\n"

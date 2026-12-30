@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 import numpy as np
 import pandas as pd
 
-from iterate.core import codegen, groups, profile, weak_spots
+from iterate.core import codegen, columns, groups, profile, weak_spots
 from iterate.core.prompt_runtime import NO_REPLY, UNPARSEABLE
 from iterate.core.scoring import (
     PANEL,
@@ -513,6 +513,10 @@ class Look:
                 return spot.rule
         return groups.read(text, self.dataset.train_features, saved=True)
 
+    def columns(self, text: str) -> set[str]:
+        """The columns a rule stands on."""
+        return {test.column for way in self.rule(text).ways for test in way} if text else set()
+
     def finds(self, on: On) -> float | None:
         """The share of a label's training records the base finds, all of them or a group's.
         None where there are too few to say."""
@@ -964,6 +968,36 @@ def without_kinds(saved: Evals, look: Look) -> Evals:
         return saved
     held = {bar.on for bar in saved.bars if bar.by == "you"}
     return replace(saved, groups=tuple(g for g in saved.groups if g.by != "code" or g.on in held))
+
+
+def without_columns(evals: Evals, look: Look, gone: Collection[str]) -> Evals:
+    """The evals for a run that leaves these columns out. Agents read them, so nothing stays that
+    the Eval Builder saw or said of such a column. ``look``: the one that still has them."""
+
+    def stays(on: On) -> bool:
+        return look.columns(on[0]).isdisjoint(gone)
+
+    def said(words: str, by: str = "agent") -> str:
+        return "" if by == "agent" and columns.mentioned(words, [*gone]) else words
+
+    notes, danger, aside = evals.notes, evals.danger, evals.aside
+    if notes is not None:
+        means = tuple(replace(m, words=said(m.words, m.by)) for m in notes.means)
+        notes = replace(notes, use=said(notes.use, notes.use_by), means=means, seen=())
+    return replace(
+        evals,
+        bars=tuple(bar for bar in evals.bars if stays(bar.on)),
+        groups=tuple(
+            replace(group, name=said(group.name, group.by))
+            for group in evals.groups
+            if stays(group.on)
+        ),
+        why=said(evals.why, evals.main_by),
+        aside=None if aside is None else _some(without_columns(aside, look, gone)),
+        off=tuple(on for on in evals.off if stays(on)),
+        notes=notes,
+        danger=None if danger is None else danger._replace(why=said(danger.why)),
+    )
 
 
 def _with_what_you_said(fresh: Notes | None, saved: Notes | None) -> Notes | None:
@@ -2160,13 +2194,15 @@ def read_reply(
     *,
     fresh: Evals | None = None,
     before: Evals | None = None,
+    undo: bool = False,
 ) -> Evals | Ask | bool | str | None:
     """True to start, False to stop, the evals as changed, a line to say back, what only the
     Eval Builder can act on, or None for words code cannot read. ``fresh``: the first ones of
     this pause, for a start over; None where they are to be asked for anew. ``before``: the
-    evals the last change was made to, for an undo."""
+    evals the last change was made to, for an undo. ``undo``: whether there is another one."""
     if said.strip(" \t.!?").lower() in _HELP:
-        return can_read(evals, look, undo=before is not None).removeprefix(f"{_NOT_READ}. ")
+        undo = undo or before is not None
+        return can_read(evals, look, undo=undo).removeprefix(f"{_NOT_READ}. ")
     for typed in _readings(said):
         text = typed.lower()
         if text in _YES:

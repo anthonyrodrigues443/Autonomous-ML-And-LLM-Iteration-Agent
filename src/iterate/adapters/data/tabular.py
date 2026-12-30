@@ -13,16 +13,21 @@ later concern (see IDEAS / Week 8 discovery).
 
 from __future__ import annotations
 
+import functools
 import hashlib
+import io
 import logging
 import math
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pandas as pd
 from sklearn.model_selection import train_test_split
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
 
 DEFAULT_TEST_SIZE = 0.2
 DEFAULT_SEED = 42
@@ -201,8 +206,39 @@ def _resolve_task(target: pd.Series, task: str | None, labels_as: str | None = N
 log = logging.getLogger(__name__)
 
 
-def _read_csv_any_encoding(path: str | Path) -> pd.DataFrame:
-    """Read a CSV without demanding it be UTF-8.
+class ExcelFileError(ValueError):
+    """The file is an Excel file, whatever its name says; the message says what to do."""
+
+
+_EXCEL_NAMES = {".xlsx", ".xlsm", ".xlsb"}
+# An .xlsx file is a zip file. pandas opens a CSV in a .zip by its name.
+_ZIP, _OLD_EXCEL = b"PK\x03\x04", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+
+
+@functools.cache
+def _from_a_pipe(path: Path) -> bytes:
+    """What a pipe holds, kept because it can be read only once."""
+    return path.read_bytes()
+
+
+@functools.cache
+def _say_latin(path: Path) -> None:
+    """Said once: a run reads its file for every column it may offer."""
+    log.info("%s is not UTF-8; re-reading as latin-1", path)
+
+
+def _refuse_excel(path: Path, first: bytes) -> None:
+    zipped = first.startswith(_ZIP) and path.suffix.lower() != ".zip"
+    if zipped or first == _OLD_EXCEL or path.suffix.lower() in _EXCEL_NAMES:
+        raise ExcelFileError(
+            f"{path.name} is an Excel file, and iterate reads CSV files; open it in Excel, save "
+            "the sheet as CSV (File, Save As) and start again with that file"
+        )
+
+
+def read_table(path: str | Path) -> pd.DataFrame:
+    """The rows of a file as its user knows them: split by commas, semicolons or tabs, in UTF-8
+    or not.
 
     Plain `pd.read_csv` assumes UTF-8 and raises `UnicodeDecodeError` on anything
     else. That is not an edge case: any European export with a euro sign or an
@@ -210,11 +246,68 @@ def _read_csv_any_encoding(path: str | Path) -> pd.DataFrame:
     would be a decoding traceback on a file that opens fine in every spreadsheet.
     Try UTF-8 first, then latin-1, which is byte-complete and cannot itself fail.
     """
+    path = Path(path)
+    # A Mac goes on reading a file under /dev where the last look at it stopped.
+    piped = path.exists() and (not path.is_file() or path.is_relative_to("/dev"))
+
+    def opened() -> Path | io.BytesIO:
+        return io.BytesIO(_from_a_pipe(path)) if piped else path
+
+    with io.BytesIO(_from_a_pipe(path)) if piped else path.open("rb") as file:
+        _refuse_excel(path, file.read(8))
     try:
-        return pd.read_csv(path)
+        return _read_split(opened)
     except UnicodeDecodeError:
-        log.info("%s is not UTF-8; re-reading as latin-1", path)
-        return pd.read_csv(path, encoding="latin-1")
+        _say_latin(path)
+        return _read_split(opened, encoding="latin-1")
+
+
+# Commas that can stand between thousands.
+_THOUSANDS = r"[-+]?[1-9]\d{0,2}(?:,\d{3})+"
+
+
+def _read_split(opened: Callable[[], Path | io.BytesIO], **how: Any) -> pd.DataFrame:
+    # The header alone, since commas in a text can make the rows under it unreadable.
+    first, *more = map(str, pd.read_csv(opened(), nrows=0, **how).columns)
+    sign = max(";\t", key=first.count)
+    if more or sign not in first:
+        return pd.read_csv(opened(), **how)
+    frame = pd.read_csv(opened(), sep=sign, **how)
+    texts = {
+        name: frame[name].dropna().astype(str)
+        for name in frame
+        if not pd.api.types.is_numeric_dtype(frame[name])
+    }
+    if not any(cells.str.contains(",").any() for cells in texts.values()):
+        return frame
+    commas = pd.read_csv(opened(), sep=sign, decimal=",", **how)
+    numbers = [name for name in texts if pd.api.types.is_numeric_dtype(commas[name])]
+    # Where every comma can stand between thousands, 999 and 1,234 would turn into 999 and 1.234.
+    if any(
+        (texts[name].str.contains(",") & ~texts[name].str.fullmatch(_THOUSANDS)).any()
+        for name in numbers
+    ):
+        return frame.assign(**{name: commas[name].to_numpy() for name in numbers})
+    return frame
+
+
+def _without(frame: pd.DataFrame, drop: Sequence[str], target: str) -> pd.DataFrame:
+    """The rows without these columns. One that this file does not have is left out already."""
+    if not drop:
+        return frame
+    if target in drop:
+        raise ValueError(f"{target!r} is the column to predict, so it cannot be left out")
+    left = frame.drop(columns=[*drop], errors="ignore")
+    if target in left.columns and len(left.columns) == 1:
+        raise ValueError("no column is left to learn from; leave out fewer of them")
+    return left
+
+
+def _refuse_unknown(drop: Sequence[str], *files: pd.DataFrame) -> None:
+    names = [str(name) for name in files[0].columns]
+    for one in drop:
+        if not any(one in file.columns for file in files):
+            raise ValueError(f"there is no column {one!r} to leave out; the columns are {names}")
 
 
 def split_frame(
@@ -444,10 +537,14 @@ def load_csv(
     stratify: bool = True,
     task: str | None = None,
     labels_as: str | None = None,
+    drop: Sequence[str] = (),
 ) -> TabularDataset:
-    """Load a CSV and return a deterministic train/holdout split."""
+    """Load a CSV and return a deterministic train/holdout split. ``drop``: the columns that
+    nothing after this may see. The split is the same with them and without."""
+    frame = read_table(path)
+    _refuse_unknown(drop, frame)
     dataset = split_frame(
-        _read_csv_any_encoding(path),
+        _without(frame, drop, target),
         target,
         test_size=test_size,
         seed=seed,
@@ -466,11 +563,15 @@ def load_split(
     seed: int = DEFAULT_SEED,
     task: str | None = None,
     labels_as: str | None = None,
+    drop: Sequence[str] = (),
 ) -> TabularDataset:
-    """Two CSVs the user split themselves; the holdout is sealed as it stands."""
+    """Two CSVs the user split themselves; the holdout is sealed as it stands. ``drop``: as in
+    ``load_csv``, where a column that only one of the files has can go too."""
+    train, holdout = read_table(train_path), read_table(holdout_path)
+    _refuse_unknown(drop, train, holdout)
     dataset = dataset_from_frames(
-        _read_csv_any_encoding(train_path),
-        _read_csv_any_encoding(holdout_path),
+        _without(train, drop, target),
+        _without(holdout, drop, target),
         target,
         seed=seed,
         task=task,
@@ -499,6 +600,7 @@ __all__ = [
     "DEFAULT_SEED",
     "DEFAULT_TEST_SIZE",
     "LABELS_AS",
+    "ExcelFileError",
     "LabelsAsError",
     "OwnAnswersError",
     "TabularDataset",
@@ -508,6 +610,7 @@ __all__ = [
     "load_split",
     "no_answer",
     "no_numbers",
+    "read_table",
     "split_frame",
     "task_for_labels",
     "train_fingerprint",

@@ -285,15 +285,16 @@ replay_settings.py  how far one setting moves from itself, replayed on recorded 
 replay_switch.py    how often a switch between two tied (model, setting) pairs wins
 replay_evals.py     whether the groups and bars code writes for a table hold on its holdout
 builder.py          how well a model does the Eval Builder's jobs, on cases of builder_cases.json
+replay_infer.py     how often a run names the right column to predict, by code and by a model
 ```
 
 `.work/` (per-cell memory dbs and logs) and `results.db` are gitignored. `RESULTS.md`
 is committed. `CLAIMS.md`, README's claims beside their proof, is written by hand and
 committed; `make eval-report` rebuilds only `RESULTS.md`.
 
-The five `replay_*.py` scripts are run by hand, for example
-`python -m evals.replay_screen RUN_DIR [RUN_DIR ...]`; no make target calls them. They
-call no model. Four open the recorded answer caches and memory dbs read-only. Those
+The `replay_*.py` scripts are run by hand, for example
+`python -m evals.replay_screen RUN_DIR [RUN_DIR ...]`; no make target calls them. All but
+`replay_infer.py` call no model. Four open the recorded answer caches and memory dbs read-only. Those
 recorded runs are not in the repo, so such a replay runs again only where they are kept.
 `replay_slices.py` finds its sessions through `--evidence` and `--demo`, whose defaults
 are folders on the machine that recorded them, and the other three take the run folders
@@ -302,6 +303,11 @@ evals.replay_evals` takes about two minutes for the six it knows, names those th
 on this machine (churn is in the repo), and exits with 1 when one of its four floors is not
 kept. Run it after any change to how groups are found or bars are held. Each one's numbers
 are in the BUILD_LOG.md entry that built it, with the runs or tables it read.
+
+`replay_infer.py` asks a real model which column to predict: `python -m evals.replay_infer
+MODEL`, by the names and kinds of the columns alone, as a run does. It takes gemma4:12b about
+four minutes on the 24 made-up tables, each in two orders. `--table FILE TARGET LINE` adds one
+of yours. Run it after any change to that question.
 
 `builder.py` asks a real model: `python -m evals.builder MODEL [--backend NAME]`, a Claude
 model with `--backend openai-compatible --base-url https://api.anthropic.com/v1/`. Its cases

@@ -609,7 +609,9 @@ def run_supervised(
                     decision, budget_rounds, last_findings = within_the_wall(findings=last_findings)
                     if earlier_index and decision.read_runs:
                         log.info("agent loop: %s", _runs_read(earlier, decision.read_runs))
-                        earlier_read = earlier_runs_read(earlier, decision.read_runs, family)
+                        earlier_read = earlier_runs_read(
+                            earlier, decision.read_runs, family, run_record
+                        )
                         earlier_index = ""
                         del extra["earlier_runs"]
                         if earlier_read:

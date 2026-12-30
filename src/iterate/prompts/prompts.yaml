@@ -1838,6 +1838,43 @@ eval_builder:
   # main score out of the worse mistake and refuses what cannot be right. Nothing here may hold
   # a word or a count of the holdout, or a text that few rows share.
 
+  # In front of all steps, and only where neither the user nor code names the column to predict.
+  # The rows are not split yet, so the request holds the user's line and the name and the kind of
+  # each column. A value, a count, a range or a share may not stand in it.
+  target:
+    system: "You are the Eval Builder. A person gives you a table and wants a model that fills in one of its columns for new rows. Before any model is tried, you say which column that is. You do not build models."
+    # The trial on free models asked for both lines of the reply, so this does too. Code reads only
+    # the first. Placeholders: {columns}, {said}
+    user: |-
+      THE COLUMNS
+      {columns}
+
+      {said}WHICH COLUMN SHOULD THE MODEL FILL IN? It is the one thing this person wants to know about a new row before anybody knows it: what will happen, what it is, or how much it will be. The other columns are what they know by then. A column that only says which row it is cannot be it, and neither can one that says the answer again in another form. You cannot ask that person, so think of what such a table is kept for. Behind `also possible` stands the one other column they may want just as well, or `none` where the first is clear. Only where every column is as likely as the next, write `predict: not sure`. Your whole reply is two lines like these, with your own words in place of the capitals:
+      predict: COLUMN, because WHY, in one short sentence of everyday words
+      also possible: COLUMN OR none
+    # Sent back once. Placeholders: {why}
+    again: "Not taken: {why}. Write both lines again."
+    # Placeholders: {name}, {columns}
+    no_column: "there is no column {name}. It can be one of these: {columns}"
+    not_that_one: "{name} cannot be the one. It can be one of these: {columns}"
+    no_line: "the reply needs a line that starts with `predict:` and one that starts with `also possible:`"
+    # In a wide table, in the place of all but the first and the last columns, the names of those
+    # that could be the answer. Placeholders: {names}
+    more: "more columns: {names}"
+    # What stands behind the name of a column, by the kind that code gives it.
+    kinds:
+      number: "a number"
+      numbers as text: "numbers stored as text"
+      labels: "a few values"
+      yes or no: "one of two values"
+      dates: "a date"
+      row name: "another one on every row"
+      files: "names of files"
+      long text: "long texts, nearly all different"
+      texts: "short texts, nearly all different"
+      one value: "the same on every row"
+      nothing: "empty on every row"
+
   # What each step is told of the data. Placeholders: {data}, {target}, {columns}
   seen: |-
     THE DATA
@@ -2219,7 +2256,8 @@ eval_words:
     - A percentage or "8 in 10" they want found is a "find at least" line.
     - "the tenure one" means the group on the screen that is about tenure. If the screen has no such group, say so with "say:".
     - A question is never a change: answer it with "say:" in one or two short sentences, from what is on the screen.
-    - If the lines cannot do it, write "say:" and why in one sentence. They cannot choose a model, change the data, or make a rule on {target} itself, because no model sees that column.
+    - If the lines cannot do it, write "say:" and why in one sentence. They cannot choose a model, or make a rule on {target} itself, because no model sees that column.
+    - No line here changes which columns the models get or which one they predict, but the person can. At the question before a run starts they type `leave out NAME`, `keep NAME` or `predict NAME`. Answer such a wish with "say:" and those words, with the name of the column they mean.
     - Your whole reply is the lines, one under the other, and nothing else.
 
     EXAMPLES, from another table (target defaulted, 1 = did not pay back; group 2 is defaulted = 1 where purpose is Holiday)
@@ -2230,6 +2268,7 @@ eval_words:
     i only want to see the self employed -> only watch job == "Self-employed"{more}
     why is group 2 there? -> say: The base gets more of those rows wrong than elsewhere.
     try a neural net -> say: This screen is only about how models are judged, not which model is tried.
+    dont let it look at the age -> say: At the question before a run starts, type: leave out age
 
   # Each line the program reads, with what it does. Placeholders: {scores}
   lines:

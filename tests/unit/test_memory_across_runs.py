@@ -6,8 +6,10 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import shutil
 import sqlite3
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +21,12 @@ from iterate.core.agent_loop import run_supervised
 from iterate.core.coder import Cell, CodingResult
 from iterate.core.memory import InMemoryMemory, Memory, RunRecord, SqliteMemory
 from iterate.core.researcher import Findings
-from iterate.core.supervisor import Supervisor, SupervisorDecision, earlier_runs_index
+from iterate.core.supervisor import (
+    Supervisor,
+    SupervisorDecision,
+    earlier_runs_index,
+    earlier_runs_read,
+)
 from iterate.core.terminator import MaxIterations
 from iterate.schemas.experiment import (
     Candidate,
@@ -353,6 +360,113 @@ def test_an_index_line_names_the_columns_this_run_adds_or_drops(memory: Memory) 
         "; same training rows as this run; this run adds 2 columns: age, region; this run "
         "drops 5 columns: fee, a, b and 2 more"
     )
+
+
+@pytest.mark.parametrize(
+    ("changed", "said"),
+    [
+        ({}, "as many rows of the same file, with other columns"),
+        ({"rows": 1700}, "other training rows"),
+        ({"data_file": "new.csv"}, "other training rows"),
+        ({"columns": ("tenure", "plan", "gender")}, "other training rows"),
+        ({"fingerprint": "aaaaaaaaaaaaaaaa"}, "same training rows as this run"),
+    ],
+    ids=["a column less", "more rows", "another file", "the same columns", "the same rows"],
+)
+def test_rows_without_a_left_out_column_are_not_called_other_rows(
+    memory: Memory, changed: dict[str, Any], said: str
+) -> None:
+    then = _record(columns=("tenure", "plan", "gender"))
+    _earlier(memory, [_experiment("class weights", 0.81)], record=then)
+    now = memory.start_run("tabular-model", _scored(0.5))
+    this = {"columns": ("tenure", "plan"), "dropped": ("gender",), "fingerprint": "b" * 16}
+
+    line = earlier_runs_index(
+        memory.earlier_runs("tabular-model", now), _record(**this | changed), "tabular-model"
+    )
+
+    out = "; this run leaves 1 of its columns out" if "columns" not in changed else ""
+    assert line.endswith(f"1 experiment; {said}{out}")
+    assert "gender" not in line
+
+
+def test_an_earlier_run_does_not_name_a_column_that_is_left_out_now(memory: Memory) -> None:
+    tried = _experiment("one-hot gender", 0.81, code="X['gender_known'] = X['gender'].notna()")
+    _earlier(memory, [tried], record=_record(columns=("tenure", "gender")))
+    now = memory.start_run("tabular-model", _scored(0.5))
+    earlier = memory.earlier_runs("tabular-model", now)
+    this = _record(columns=("tenure",), dropped=("gender",))
+
+    index = earlier_runs_index(earlier, this, "tabular-model")
+    read = earlier_runs_read(earlier, [earlier[0].run_id[:8]], "tabular", this)
+
+    assert "by 'one-hot a left-out column'" in index
+    assert "one-hot a left-out column" in read
+    assert "one-hot gender" in earlier_runs_read(earlier, [earlier[0].run_id[:8]], "tabular")
+    assert re.search(r"\bgender\b", index + read) is None
+
+
+@pytest.mark.parametrize(
+    ("column", "tried", "left"),
+    [
+        ("gender", "one-hot gender_Male and is_gender_known", "one-hot {} and {}"),
+        ("gender", "Gender by plan, genderMale, OneHotGender", "{} by plan, {}, {}"),
+        ("gender", "two genders engender no gain", "two {} engender no gain"),
+        ("tenure", "log_tenure, tenure2 and 2tenure", "{}, {} and {}"),
+        ("MonthlyCharges", "monthly charges, monthly_charges_log", "{}, {}"),
+        ("customer_age", "bins of customer age", "bins of {}"),
+        # Signs that mean something in a pattern.
+        ("income (k$)", "log of income (k$), income_k squared", "log of {}, {} squared"),
+        ("a(b", "a(b in bins", "{} in bins"),
+        # V1 is no part of V10, and columns that stay keep their names.
+        ("V1", "V1_sq beside V10", "{} beside V10"),
+        ("rate", "rate by plan_rate", "{} by plan_rate"),
+        # A name without a letter would take the scores.
+        ("0", "0 as a flag", "0 as a flag"),
+    ],
+)
+def test_names_made_from_a_left_out_column_are_not_told(
+    memory: Memory, column: str, tried: str, left: str
+) -> None:
+    stay = ("plan", "plan_rate")
+    _earlier(memory, [_experiment(tried, 0.81)], record=_record(columns=(*stay, column)))
+    now = memory.start_run("tabular-model", _scored(0.5))
+    earlier = memory.earlier_runs("tabular-model", now)
+    this = _record(columns=stay, dropped=(column,))
+
+    index = earlier_runs_index(earlier, this, "tabular-model")
+    read = earlier_runs_read(earlier, [earlier[0].run_id[:8]], "tabular", this)
+
+    said = left.format(*["a left-out column"] * left.count("{}"))
+    assert f"by '{said}'" in index
+    assert f"what won: '{said}'" in read
+    assert "0.8100" in index
+
+
+def test_a_short_name_takes_neither_the_id_of_a_run_nor_its_score(memory: Memory) -> None:
+    _earlier(memory, [_experiment("bins", 0.81)], record=_record(columns=("tenure", "f1", "a")))
+    now = memory.start_run("tabular-model", _scored(0.5))
+    (run,) = memory.earlier_runs("tabular-model", now)
+    run = replace(run, run_id="a1b2c3d4e5")
+    this = _record(columns=("tenure",), dropped=("f1", "a"))
+
+    assert "- run a1b2c3d4, " in earlier_runs_index([run], this, "tabular-model")
+    assert "best f1 0.8100" in earlier_runs_index([run], this, "tabular-model")
+    assert earlier_runs_read([run], ["a1b2c3d4"], "tabular", this).startswith("run a1b2c3d4, ")
+
+
+def test_the_supervisor_never_reads_the_name_of_a_left_out_column(memory: Memory) -> None:
+    old = _record(columns=("tenure", "gender"))
+    chosen = _earlier(memory, [_experiment("one-hot gender_Male", 0.80)], record=old)
+    llm = _LLM(
+        _plan("next: reading first", "read", read_runs=[chosen[:8]]), _plan(BASELINE, "baseline")
+    )
+    this = _record(columns=("tenure",), dropped=("gender",), fingerprint="b" * 16)
+
+    _run(memory, llm, [_Session(0.6)], run_record=this)
+
+    assert "WHAT THE EARLIER RUNS YOU CHOSE LEARNED" in llm.everything()
+    assert "gender" not in llm.everything()
 
 
 def test_an_earlier_runs_best_is_a_switch_only_when_the_run_took_it(memory: Memory) -> None:

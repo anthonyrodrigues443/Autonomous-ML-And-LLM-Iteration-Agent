@@ -120,6 +120,23 @@ def test_unknown_metric_raises(tmp_path: Path) -> None:
         ModelTarget(ds, metric="bleu")
 
 
+def test_a_table_of_texts_that_stand_on_one_row_each_stays_narrow(tmp_path: Path) -> None:
+    """No tree can split on them, so the baseline says one label, and at once."""
+    csv = tmp_path / "texts.csv"
+    said = [f"text {n} and {n * 7}" for n in range(500)]
+    y = ["yes", "no", "no"] * 166 + ["no"] * 2
+    pd.DataFrame({"empty": None, "text": said, "y": y}).to_csv(csv, index=False)
+    target = ModelTarget(load_csv(csv, target="y"), metric="accuracy")
+
+    fitted = target._build_and_fit({})
+
+    rows = target._dataset.train_features.head(3)
+    assert fitted.named_steps["preprocess"].transform(rows).shape == (3, 1)
+    result = target.baseline()
+    assert result.metrics is not None
+    assert result.metrics.primary_value == pytest.approx(0.67, abs=0.02)
+
+
 def test_early_stopping_param_triggers_internal_eval_set(tmp_path: Path) -> None:
     """When a candidate asks for early stopping, we carve a 90/10 eval slice off
     the training set so XGBoost/LightGBM can monitor it. The sealed holdout is

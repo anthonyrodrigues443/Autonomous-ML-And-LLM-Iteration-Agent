@@ -29,6 +29,7 @@ from iterate.adapters.data.images import (
     load_image_folder,
     load_image_split,
     materialise,
+    photo_column,
     profile_images,
     resolve_paths,
     split_folders,
@@ -107,6 +108,51 @@ def test_a_second_feature_column_makes_it_tabular(tmp_path: Path) -> None:
     frame = pd.read_csv(path)
     frame["extra"] = 1
     assert detect_image_column(frame, [IMAGE_COLUMN, "extra"], path) is None
+
+
+def _with_columns(path: Path, **columns: object) -> Path:
+    pd.read_csv(path).assign(**columns).to_csv(path, index=False)
+    return path
+
+
+def test_a_photo_list_with_a_column_too_many_is_found_and_runs_once_that_is_left_out(
+    tmp_path: Path,
+) -> None:
+    path = _make_csv_dataset(tmp_path)
+    alone = load_csv(path, target=LABEL_COLUMN)
+    _with_columns(path, camera=["canon", "nikon"] * 12, taken=range(24))
+    assert photo_column(pd.read_csv(path), path) == IMAGE_COLUMN
+    # Nobody said yes yet, so the run is the table it was.
+    assert image_column(load_csv(path, target=LABEL_COLUMN)) is None
+    left = load_csv(path, target=LABEL_COLUMN, drop=["camera", "taken"])
+    assert image_column(left) == image_column(alone)
+    assert image_column(left) is not None
+    assert left.data_hash == alone.data_hash
+
+
+def test_a_table_with_names_of_photos_that_are_not_there_is_no_photo_list(tmp_path: Path) -> None:
+    path = tmp_path / "shop.csv"
+    names = [f"img/{i}.jpg" for i in range(24)]
+    pd.DataFrame({"photo": names, "price": range(24), "sold": [0, 1] * 12}).to_csv(
+        path, index=False
+    )
+    assert photo_column(pd.read_csv(path), path) is None
+
+
+def test_two_columns_of_photos_are_no_photo_list(tmp_path: Path) -> None:
+    path = _make_csv_dataset(tmp_path)
+    frame = pd.read_csv(path)
+    _with_columns(path, back=frame[IMAGE_COLUMN][::-1].to_list())
+    assert photo_column(pd.read_csv(path), path) is None
+
+
+def test_a_table_whose_photos_lie_elsewhere_goes_on_as_a_table(tmp_path: Path) -> None:
+    (tmp_path / "in").mkdir()
+    path = _with_columns(_make_csv_dataset(tmp_path / "in"), camera="canon")
+    _png(tmp_path / "out.png")
+    frame = pd.read_csv(path)
+    frame.loc[frame.index[-1], IMAGE_COLUMN] = "../out.png"
+    assert photo_column(frame, path) is None
 
 
 def test_a_string_column_that_is_not_paths_is_tabular(tmp_path: Path) -> None:

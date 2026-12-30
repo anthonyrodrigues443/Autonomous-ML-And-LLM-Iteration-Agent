@@ -3,25 +3,30 @@
 from __future__ import annotations
 
 import math
+import os
 import re
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pandas as pd
 import pytest
 
+from iterate.adapters.data import tabular
 from iterate.adapters.data.tabular import (
+    ExcelFileError,
     OwnAnswersError,
     TabularDataset,
     dataset_from_frames,
     load_csv,
+    load_split,
     no_numbers,
+    read_table,
     split_frame,
     why_not_labels,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
-    from pathlib import Path
+    from collections.abc import Callable, Iterable, Iterator
 
 
 def _make_csv(tmp_path: Path, *, n: int = 100, positives: int = 20) -> Path:
@@ -117,6 +122,17 @@ def test_a_non_utf8_csv_loads_instead_of_raising(tmp_path: Path) -> None:
     ds = load_csv(path, target="label")
     assert ds.n_train + ds.n_test == 40
     assert "b" in ds.features
+
+
+def test_the_other_encoding_of_a_file_is_said_once(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("INFO")
+    for name in ("one.csv", "two.csv"):
+        path = tmp_path / name
+        path.write_bytes("a,g\xe9nre\n1,2\n".encode("latin-1"))
+        assert all([*read_table(path)] == ["a", "g\xe9nre"] for _ in range(3))
+        assert sum(name in line and "latin-1" in line for line in caplog.messages) == 1
 
 
 def test_an_integer_regression_target_loads_instead_of_stratifying(tmp_path: Path) -> None:
@@ -722,3 +738,198 @@ def test_labels_as_that_agrees_with_text_or_fractional_labels_reads_them_as_they
         floats, index=False
     )
     assert load_csv(floats, target="y", labels_as="numbers").task == "regression"
+
+
+# ─── files split by another sign, and Excel files ────────────────────────
+
+
+@pytest.mark.parametrize(
+    "file",
+    [
+        "weight;tweet;y\n1.5;hi, you, there;yes\n12;bye;no\n",
+        '"weight";"tweet";"y"\n1.5;"hi, you, there";"yes"\n12;"bye";"no"\n',
+        "weight;tweet;y\n1,5;hi, you, there;yes\n12;bye;no\n",
+        "weight\ttweet\ty\n1.5\thi, you, there\tyes\n12\tbye\tno\n",
+        "weight\ttweet\ty\n1,5\thi, you, there\tyes\n12\tbye\tno\n",
+        "\ufeffweight;tweet;y\n1,5;hi, you, there;yes\n12;bye;no\n",
+    ],
+    ids=["semicolons", "quoted", "decimal commas", "tabs", "tabs and decimal commas", "a mark"],
+)
+def test_a_file_split_by_another_sign_reads_as_one_split_by_commas(
+    tmp_path: Path, file: str
+) -> None:
+    path, commas = tmp_path / "other.csv", tmp_path / "commas.csv"
+    path.write_text(file, encoding="utf-8")
+    commas.write_text('weight,tweet,y\n1.5,"hi, you, there",yes\n12,bye,no\n', encoding="utf-8")
+    pd.testing.assert_frame_equal(read_table(path), read_table(commas))
+
+
+def test_a_file_from_europe_need_not_be_utf_8(tmp_path: Path) -> None:
+    path = tmp_path / "prices.csv"
+    path.write_bytes("what;price;y\ncaf\xe9;1,25;1\nth\xe9;0,998;0\n".encode("latin-1"))
+    frame = read_table(path)
+    assert list(frame["what"]) == ["caf\xe9", "th\xe9"]
+    assert list(frame["price"]) == [1.25, 0.998]
+
+
+def test_a_decimal_point_and_a_decimal_comma_can_stand_in_one_file(tmp_path: Path) -> None:
+    path = tmp_path / "both.csv"
+    path.write_text("a;b;note;y\n1.5;2,5;1,5 or 2;1\n2.25;1,234;none;0\n", encoding="utf-8")
+    frame = read_table(path)
+    assert (list(frame["a"]), list(frame["b"])) == ([1.5, 2.25], [2.5, 1.234])
+    assert list(frame["note"]) == ["1,5 or 2", "none"]
+
+
+@pytest.mark.parametrize("sign", [";", "\t"])
+def test_a_comma_between_thousands_never_turns_1234_into_less_than_999(
+    tmp_path: Path, sign: str
+) -> None:
+    path = tmp_path / "sales.csv"
+    rows = [("sold", "price", "y"), ("999", "1.5", "1"), ("1,234", "2.5", "0")]
+    path.write_text("\n".join(sign.join(row) for row in rows), encoding="utf-8")
+    frame = read_table(path)
+    assert list(frame["sold"]) == ["999", "1,234"]
+    assert list(frame["price"]) == [1.5, 2.5]
+
+
+def test_a_file_with_more_than_one_column_or_no_such_sign_is_read_as_before(
+    tmp_path: Path,
+) -> None:
+    two, one = tmp_path / "two.csv", tmp_path / "one.csv"
+    two.write_text('a;b,y\n"1,5;2",1\n', encoding="utf-8")
+    one.write_text("note\nhello; you\n1;5\n", encoding="utf-8")
+    assert read_table(two).to_dict("list") == {"a;b": ["1,5;2"], "y": [1]}
+    assert read_table(one).to_dict("list") == {"note": ["hello; you", "1;5"]}
+
+
+def test_a_run_on_semicolons_is_the_run_on_commas(tmp_path: Path) -> None:
+    commas = _make_csv(tmp_path)
+    semicolons = tmp_path / "semicolons.csv"
+    pd.read_csv(commas).to_csv(semicolons, index=False, sep=";", decimal=",")
+    ds, plain = load_csv(semicolons, target="churn"), load_csv(commas, target="churn")
+    assert ds.data_hash == plain.data_hash
+    assert ds.features == plain.features == ["f1", "f2"]
+
+
+@pytest.mark.parametrize(
+    ("name", "content"),
+    [
+        ("churn.xlsx", b"PK\x03\x04\x14\x00\x06\x00"),
+        ("churn.csv", b"PK\x03\x04\x14\x00\x06\x00"),
+        ("churn.xls", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1\x00\x00"),
+        ("CHURN.XLSX", b"a,y\n1,2\n"),
+    ],
+)
+def test_an_excel_file_is_refused_with_what_to_do(
+    tmp_path: Path, name: str, content: bytes
+) -> None:
+    path = tmp_path / name
+    path.write_bytes(content)
+    with pytest.raises(ExcelFileError) as refused:
+        load_csv(path, target="y")
+    said = str(refused.value)
+    assert said.startswith(f"{name} is an Excel file")
+    assert "save the sheet as CSV (File, Save As) and start again with that file" in said
+    assert "PK" not in said
+
+
+def test_a_csv_in_a_zip_file_or_under_an_old_excel_name_still_opens(tmp_path: Path) -> None:
+    frame = pd.DataFrame({"a": [1, 2], "y": [0, 1]})
+    zipped, named = tmp_path / "churn.csv.zip", tmp_path / "churn.xls"
+    frame.to_csv(zipped, index=False)
+    frame.to_csv(named, index=False, sep="\t")
+    for path in (zipped, named):
+        pd.testing.assert_frame_equal(read_table(path), frame)
+
+
+@pytest.fixture
+def piped() -> Iterator[Callable[[bytes], Path]]:
+    """Rows as `iterate run --data <(cat churn.csv)` hands them over."""
+    ends: list[int] = []
+
+    def made(rows: bytes) -> Path:
+        out, into = os.pipe()
+        ends.append(out)
+        with os.fdopen(into, "wb") as writer:
+            writer.write(rows)
+        return Path(f"/dev/fd/{out}")
+
+    tabular._from_a_pipe.cache_clear()
+    yield made
+    tabular._from_a_pipe.cache_clear()
+    for end in ends:
+        os.close(end)
+
+
+_NO_PIPES = pytest.mark.skipif(os.name == "nt", reason="Windows has no /dev/fd")
+
+
+@_NO_PIPES
+@pytest.mark.parametrize("sign", [",", ";"])
+def test_rows_from_a_pipe_can_be_read_only_once(piped: Callable[[bytes], Path], sign: str) -> None:
+    rows = "f1,caf\xe9,churn\n1,2,0\n3,4,1\n5,6,0\n7,8,1\n".replace(",", sign)
+    path = piped(rows.encode("latin-1"))
+    first = read_table(path)
+    assert first.to_dict("list") == {
+        "f1": [1, 3, 5, 7],
+        "caf\xe9": [2, 4, 6, 8],
+        "churn": [0, 1, 0, 1],
+    }
+    # A run looks at the columns first and loads the rows after that.
+    dataset = load_csv(path, target="churn", test_size=0.5, drop=["f1"])
+    assert (dataset.features, dataset.n_train) == (["caf\xe9"], 2)
+
+
+@_NO_PIPES
+def test_an_excel_file_from_a_pipe_is_refused_too(piped: Callable[[bytes], Path]) -> None:
+    with pytest.raises(ExcelFileError):
+        read_table(piped(b"PK\x03\x04\x14\x00\x06\x00"))
+
+
+# ─── columns that are left out ───────────────────────────────────────────
+
+
+def test_a_left_out_column_is_as_if_the_file_never_had_it(tmp_path: Path) -> None:
+    path = _make_csv(tmp_path)
+    without = tmp_path / "without.csv"
+    pd.read_csv(path).drop(columns=["f1"]).to_csv(without, index=False)
+    ds, plain, whole = (
+        load_csv(path, target="churn", drop=["f1"]),
+        load_csv(without, target="churn"),
+        load_csv(path, target="churn"),
+    )
+    assert ds.features == [*ds.train_features] == [*ds.test_features] == ["f2"]
+    assert ds.data_hash == plain.data_hash != whole.data_hash
+    pd.testing.assert_frame_equal(ds.test_features, plain.test_features)
+    assert list(ds.test_features.index) == list(whole.test_features.index)
+
+
+def test_a_left_out_column_goes_from_both_files_of_a_split(tmp_path: Path) -> None:
+    train, holdout = _make_split(tmp_path)
+    ds = load_split(train, holdout, target="churn", drop=["f1"])
+    assert ds.features == [*ds.train_features] == [*ds.test_features] == ["f2"]
+
+
+@pytest.mark.parametrize("lacks", ["train", "holdout"])
+def test_a_left_out_column_that_one_file_lacks_is_no_error(tmp_path: Path, lacks: str) -> None:
+    files = dict(zip(("train", "holdout"), _make_split(tmp_path), strict=True))
+    pd.read_csv(files[lacks]).drop(columns=["f1"]).to_csv(files[lacks], index=False)
+    with pytest.raises(ValueError, match="columns differ"):
+        load_split(files["train"], files["holdout"], target="churn")
+    ds = load_split(files["train"], files["holdout"], target="churn", drop=["f1"])
+    assert ds.features == ["f2"]
+
+
+@pytest.mark.parametrize(
+    ("drop", "said"),
+    [
+        (["f3"], "there is no column 'f3' to leave out; the columns are ['f1', "),
+        (["churn"], "'churn' is the column to predict, so it cannot be left out"),
+        (["f1", "f2"], "no column is left to learn from; leave out fewer of them"),
+    ],
+)
+def test_what_cannot_be_left_out_is_refused(tmp_path: Path, drop: list[str], said: str) -> None:
+    with pytest.raises(ValueError, match=re.escape(said)):
+        load_csv(_make_csv(tmp_path), target="churn", drop=drop)
+    with pytest.raises(ValueError, match=re.escape(said)):
+        load_split(*_make_split(tmp_path), target="churn", drop=drop)

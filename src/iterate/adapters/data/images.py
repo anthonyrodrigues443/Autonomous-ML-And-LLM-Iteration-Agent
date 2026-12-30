@@ -160,6 +160,27 @@ def detect_image_column(
     return ImageColumn(features[0], Path(paths.root)) if _on_disk(values, paths) else None
 
 
+def photo_column(frame: pd.DataFrame, csv_path: Path) -> str | None:
+    """The one column of a CSV that names photos beside it, whatever other columns there are.
+
+    ``image_column`` makes a photo run of such a list only once the others are left out, which
+    takes a yes or a flag. Nothing is refused here: a list that leads outside its folder, or has
+    two columns of photos, goes on as a table.
+    """
+    paths = Paths(csv_path.resolve().parent)
+    found = []
+    for name in frame.columns:
+        # A few cells first, for a long table has many columns that are none.
+        if _image_values(frame[[name]].dropna().head(_DETECT_SAMPLE), [name]) is None:
+            continue
+        values = _image_values(frame, [name])
+        if values is None or not all(paths.within(paths.physical(v)) for v in values.unique()):
+            continue
+        if _on_disk(values, paths):
+            found.append(str(name))
+    return found[0] if len(found) == 1 else None
+
+
 def image_column(dataset: TabularDataset, csv_path: Path | None = None) -> ImageColumn | None:
     """``detect_image_column`` for a loaded dataset: the rows of each CSV refused
     against that CSV's own folder, and the holdout's paths resolved there. ``csv_path``
@@ -629,6 +650,7 @@ __all__ = [
     "load_image_folder",
     "load_image_split",
     "materialise",
+    "photo_column",
     "prepare_images",
     "profile_images",
     "refuse_outside",
