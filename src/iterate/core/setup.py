@@ -170,6 +170,15 @@ def no_label_to_pick(dataset: TabularDataset) -> str:
     )
 
 
+def no_probabilities(metric: str) -> str:
+    """Why a prompt run takes no score that reads probabilities: a text model returns a label,
+    not a calibrated probability."""
+    return (
+        f"{metric!r} needs probabilities, which a prompt run cannot produce. "
+        "Pick a label metric such as f1, accuracy or f1_macro."
+    )
+
+
 def to_pick(dataset: TabularDataset) -> list[str]:
     """The labels a message may offer, in the order they sort: both sides hold them, so
     they can be learned and scored."""
@@ -525,6 +534,7 @@ __all__ = [
     "default_setup",
     "is_free_text",
     "no_label_to_pick",
+    "no_probabilities",
     "offered_for_images",
     "refuse_labels",
     "resolve",

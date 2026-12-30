@@ -130,10 +130,20 @@ def test_the_supervisors_history_names_the_switch_and_each_sessions_pair() -> No
     assert lines[1] == (
         "- switch: the prompt from iteration 2 asked at claude-haiku-5-5 (effort medium): f1 "
         "0.8120 on the holdout against 0.8090 at claude-haiku-5-5 (effort high); 0.7710 "
-        "against 0.7700 on training rows 200 to 300 -> switched, the run goes on there"
+        "against 0.7700 on training rows 200 to 300 -> switched, the run went on there"
     )
     assert lines[2].endswith("-> stayed (it did not beat the best on the holdout)")
     assert "0.7710" not in lines[2]
+
+
+def test_a_switch_that_a_typed_bar_threw_out_says_so_behind_its_line() -> None:
+    broke = "finds clearly fewer with y = good than the base"
+    out = {"switch": _switch("switched", [0.771, 0.770], "it beat the best"), "failed_eval": broke}
+    (line,) = _format_history([_experiment(out)], "f1", "prompt")
+    assert line.endswith(
+        f"-> switched, the run went on there [thrown out, it {broke}: a real score, but never the"
+        " winner]"
+    )
 
 
 def test_a_history_with_no_pair_reads_as_it_did() -> None:

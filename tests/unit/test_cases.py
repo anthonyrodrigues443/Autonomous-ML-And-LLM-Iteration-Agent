@@ -20,13 +20,25 @@ from rich.text import Text
 
 from iterate.adapters.data.tabular import dataset_from_frames
 from iterate.core import codegen, groups
-from iterate.core.evals import STAMP, Bar, Evals, Group, Judge, Look, read_reply
+from iterate.core.evals import STAMP, Bar, Evals, Group, Judge, Look, by_code, read_reply
 from iterate.core.orchestrator import RunResult
+from iterate.core.prompt_runtime import NO_REPLY, UNPARSEABLE
 from iterate.core.weak_spots import Spot
 from iterate.deliver import cases
 from iterate.deliver.cases import Cases, Line
 from iterate.schemas.experiment import Candidate, Experiment, ExperimentResult
-from tests.unit.evals_fixtures import churn, frame, judged, moved, sides, table, tried
+from tests.unit.evals_fixtures import (
+    album,
+    asked,
+    churn,
+    frame,
+    judged,
+    moved,
+    passed,
+    sides,
+    table,
+    tried,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -559,6 +571,94 @@ def test_forty_labels_show_ten(count: int, tmp_path: Path) -> None:
     assert [(line["iter"], line["label"]) for line in whole] == [
         (name, label) for name in ("base", "1") for label in labels
     ]
+
+
+# ─── a photo run, and what a provider left out ───────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("classes", "head", "name"),
+    [
+        ({"crack": 120, "sound": 880}, "photos each try got right", "label = crack (bar)"),
+        ({n / 4: 20 for n in range(30)}, "off by, on average", "all photos"),
+    ],
+    ids=["classes", "a number"],
+)
+def test_the_table_of_a_photo_run_counts_photos(
+    classes: dict[Any, int], head: str, name: str
+) -> None:
+    seen = album("walls", classes)
+    truth = [str(label) for label in seen.dataset.test_target]
+    start, winner = passed([*truth[1:], truth[0]]), passed(truth, 0.9)
+    found = _built(_finished(start, winner, best=winner), by_code(seen), seen)
+    parts = cases.render(found, 100)
+    lines = [" ".join(line.split()) for line in _printed(parts, 100)]
+    assert lines[0] == f"{head} photos base try 1, best vs base"
+    assert any(line.startswith(f"{name} ") for line in lines)
+    assert not any(re.search(r"\brows?\b", line) for line in lines)
+
+
+def test_a_rating_with_no_number_is_the_training_median_and_one_never_given_is_left_out() -> None:
+    """The first could not be read as a number, and cost the run this table."""
+    seen = asked("rate this review", {n / 4: 20 for n in range(30)})
+    truth = seen.dataset.test_target.astype(float).to_list()
+    middle = float(seen.dataset.train_target.median())
+    start = passed([str(x + 1) for x in truth])
+    winner = passed([UNPARSEABLE, NO_REPLY, *map(str, truth[2:])], 0.9)
+    found = _built(_finished(start, winner, best=winner), by_code(seen), seen)
+    (line,) = found.lines
+    assert line.counts == pytest.approx((1.0, abs(truth[0] - middle) / (len(truth) - 1)))
+    nothing = passed([NO_REPLY] * len(truth), 0.1)
+    (line,) = _built(_finished(start, nothing), by_code(seen), seen).lines
+    assert str(line.counts[1]) == "nan"
+
+
+def test_a_record_with_no_answer_is_no_loss_of_the_winner() -> None:
+    """The base finds 14 "yes" on a year's plan, and the winner's pass got no reply on them."""
+    start, truth = _base(), _seen().dataset.test_target
+    after = _after(start, [("yes", 30, 0, "month")])
+    year = (_seen().dataset.test_features["plan"] == "year").to_numpy()
+    its = (start == "yes") & (truth == "yes").to_numpy() & year
+    assert its.sum() == 14
+    after[its] = NO_REPLY
+    winner = passed(after, 0.9)
+    found = _built(_finished(passed(start), winner, best=winner), _EVALS, _seen())
+    assert [line for line in found.changed if "Worse" in line] == []
+    assert found.changed[0].endswith(_NOT_WORSE)
+    # Nor is it a mistake in the table: each row counts what every pass has an answer for.
+    counted = {(x.label, x.group): (x.records, *x.counts) for x in found.lines}
+    assert counted["yes", 0] == (182 - 14, 103 - 14, 103 - 14 + 30)
+    assert counted["yes", 1] == (63 - 14, 0, 0)
+    assert counted["no", 0] == (418, 390, 390)
+
+
+def test_records_that_a_losing_try_lacks_change_nothing_of_the_winner() -> None:
+    start = _base()
+    winner = passed(_after(start, [("yes", 30, 0, "month")]), 0.9)
+    lacks = start.copy()
+    lacks[:40] = NO_REPLY
+    lost = passed(lacks, 0.5).model_copy(update={"iteration": 2})
+    whole = _built(_finished(passed(start), winner, best=winner), _EVALS, _seen())
+    again = _built(_finished(passed(start), winner, lost, best=winner), _EVALS, _seen())
+    assert [(x.records, *x.counts) for x in whole.lines] == [
+        (x.records, *x.counts[:2]) for x in again.lines
+    ]
+    assert again.changed == (
+        "No answer came for 40 rows in try 2: there they count as not right.",
+        *whole.changed,
+    )
+
+
+def test_an_average_over_fewer_rows_says_so_where_a_number_is_predicted() -> None:
+    dataset = _numbers(0.01)
+    truth = dataset.test_target.to_numpy()
+    start, near = (tried(dataset, truth + off, "mae", iteration=i) for i, off in enumerate((3, 2)))
+    lacks = (truth + 1).astype(str).astype(object)
+    lacks[:40] = NO_REPLY
+    lost = passed(lacks, 1.0, metric="mae").model_copy(update={"iteration": 2})
+    found = _built(_finished(start, near, lost, best=near), Evals("mae"), Look(dataset))
+    said = "No answer came for 40 rows in try 2: the average there leaves them out."
+    assert found.changed == (said,)
 
 
 # ─── what the winner made better and worse ───────────────────────────────────

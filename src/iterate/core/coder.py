@@ -1519,11 +1519,12 @@ def name_error_hint(error: str | None, namespace: str) -> str:
     )
 
 
-def _with_earlier_tries(earlier_tries: str, starting_point: str) -> str:
+def _with_earlier_tries(earlier_tries: str, starting_point: str, family: str) -> str:
     """The best so far with the lines on the earlier tries in front of it, where there are any."""
     if not earlier_tries:
         return starting_point
-    return f"\n{_PROMPTS['earlier_tries']}\n{earlier_tries}\n{starting_point}"
+    head = _PROMPTS["earlier_tries"].format(what=_PROMPTS["earlier_tries_tell"][family])
+    return f"\n{head}\n{earlier_tries}\n{starting_point}"
 
 
 def _build_messages(
@@ -1605,7 +1606,7 @@ def _build_messages(
         metric=metric,
         predictions_csv=codegen.PREDICTIONS_CSV,
         preamble_output=preamble_output,
-        starting_point=_with_earlier_tries(earlier_tries, starting_point),
+        starting_point=_with_earlier_tries(earlier_tries, starting_point, family),
     )
     return [Message(role="system", content=system), Message(role="user", content=user)]
 
@@ -1656,7 +1657,7 @@ def _vision_messages(
         _PROMPTS["vision_user_template"]
         .replace("{data_summary}", data_summary)
         .replace("{brief}", brief or "(no brief: choose a strong first try yourself)")
-        .replace("{starting_point}", _with_earlier_tries(earlier_tries, starting_point))
+        .replace("{starting_point}", _with_earlier_tries(earlier_tries, starting_point, "vision"))
         .replace("{predictions_csv}", codegen.PREDICTIONS_CSV)
         .replace("{preamble_output}", preamble_output)
     )

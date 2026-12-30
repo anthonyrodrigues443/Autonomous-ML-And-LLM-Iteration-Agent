@@ -111,7 +111,8 @@ class Pair:
 class Chunks:
     """The training rows in the sample's order as a session reads train.csv, their
     answers, the base sample's end and the check rows', and the session's scorer
-    (higher is better; ``sign`` turns it back into the metric)."""
+    (higher is better; ``sign`` turns it back into the metric). ``places``: where each row
+    stands among the training rows."""
 
     rows: list[dict[str, Any]]
     truth: list[Any]
@@ -119,6 +120,7 @@ class Chunks:
     check: int
     score: Callable[[Sequence[Any], Sequence[Any]], float]
     sign: float = 1.0
+    places: Sequence[int] = ()
 
     def fresh(self, k: int) -> tuple[int, int] | None:
         """The k-th chunk past the check rows, the base sample's size, or None when the
@@ -373,7 +375,7 @@ class Switcher:
             if pair.name not in seen:
                 seen.add(pair.name)
                 self.pool.append(pair)
-        self._at = at
+        self._at = self._first = at
         self._hooks = hooks
         self._chunks = chunks
         self._starting = starting_prompt
@@ -386,7 +388,8 @@ class Switcher:
         for pair in self.pool:
             self._seen.setdefault((pair.scope, pair.model), _spend(hooks, pair))
         self._asked: dict[Prompt, set[str]] = {starting_prompt: {at.name}}
-        self._fresh = False
+        # The try that brought a new best prompt, until a switch asks it.
+        self._fresh = ""
         self._dry = 0
         # A session the wall stamped over the serving budget whose prompt out-scored the
         # best: asked once, at the first pair whose estimate for it is under the budget.
@@ -427,13 +430,27 @@ class Switcher:
             f"model: {self._at.provider} {self._at.model}; settings: {settings} ({self._reached})"
         )
 
+    def follow(self, best: Experiment | None) -> None:
+        """A typed line made another finished try the best, or none: the run goes on, and
+        ends, at the pair that one is at."""
+        pair = self._first
+        if best is not None and isinstance(at := best.candidate.changes.get("pair"), dict):
+            pair = next((p for p in self.pool if p.name == at.get("name")), pair)
+        if pair.name == self._at.name:
+            return
+        self._at, self._reached = pair, None
+        if best is not None and pair.name != self._first.name:
+            self._reached = f"a typed line made iteration {best.iteration} the best again"
+        self._hooks.moved(pair, own=self.own(pair), call_usd=self.call_usd(pair))
+
     # ─── the trigger ──────────────────────────────────────────────────────
 
     def next(self, best: Experiment | None, iteration: int) -> Planned | None:
         """The switch this iteration runs, or None for a session. Pairs that fail a check
         are marked asked for the prompt, each with its line."""
         source: Experiment | None = best
-        if self._fresh:
+        # A line typed since can have thrown it out.
+        if best is not None and best.id == self._fresh:
             trigger: Trigger = "new_best"
         elif self._stamped is not None:
             trigger, source = "over_budget", self._stamped
@@ -442,7 +459,7 @@ class Switcher:
         else:
             return None
         prompt = self._starting if source is None else prompt_of(source)
-        self._fresh, self._stamped = False, None
+        self._fresh, self._stamped = "", None
         if prompt is None:
             return None
         held = self._held(best)
@@ -479,8 +496,8 @@ class Switcher:
         prompt = prompt_of(experiment)
         if prompt is not None:
             self._asked.setdefault(prompt, set()).add(self._at.name)
-        if outcome == "improved" and prompt is not None:
-            self._fresh = True
+        if outcome == "improved" and prompt is not None and experiment is not None:
+            self._fresh = experiment.id
             self._dry = 0
             return
         self._dry += 1
@@ -705,7 +722,7 @@ class Switcher:
         row.usd = sum(usd for _, usd in spent)
         experiment.candidate.changes["switch"] = row.as_dict()
         self._asked.setdefault(planned.prompt, {came_from.name}).add(pair.name)
-        self._fresh = False
+        self._fresh = ""
         self._dry = 0
         if row.won:
             self._at = pair

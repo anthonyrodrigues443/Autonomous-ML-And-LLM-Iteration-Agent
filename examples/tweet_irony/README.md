@@ -59,8 +59,15 @@ parquet engine.
 ```bash
 iterate run --data data.csv --target verdict \
   --task "decide whether this tweet is ironic" \
-  --metric f1 --backend ollama --model gemma4:12b
+  --backend ollama --model gemma4:12b
 ```
+
+It first shows how every try will be judged and waits for your yes (`--yes` skips that).
+
+With no `--metric` the run is judged by `f1_macro`, which counts both labels, for half of
+these tweets are ironic. A prompt that finds clearly fewer of the ironic ones than the
+starting one is thrown out, because the task names that label. Where a false alarm is
+taken for the worse mistake, it stays in if it saves at least as many false alarms.
 
 With no list of providers saved by `iterate setup`, that is the free run: gemma4:12b
 on Ollama runs the loop and is also the model whose prompt is tuned. Every run on
@@ -74,7 +81,7 @@ and a Claude model needs `pip install 'iterate-ai[anthropic]'` (or pass `--insta
 
 ```bash
 iterate run --data data.csv --target verdict \
-  --task "decide whether this tweet is ironic" --metric f1 \
+  --task "decide whether this tweet is ironic" \
   --backend ollama --model gemma4:12b \
   --target-backend anthropic --target-model claude-haiku-5-5 --tuning-budget 3
 ```
@@ -97,10 +104,11 @@ setting's score moved by up to 0.045 f1 on 100 training records, in a free repla
 recorded runs, so a small gap between two rows can be noise.
 
 **Unless a line says otherwise, every f1 on this page is about the label `not ironic`.**
-With two labels iterate scores
+With two labels v0.7 scored
 the one that sorts last, and these runs did not say so. Since v0.8 a run does, in the
-score's name and in the table at the end, which has both labels, and
-`--metric "f1 of ironic"` scores the other one. The TweetEval benchmark
+score's name and in the table at the end, which has both labels. A plain `--metric f1`
+is now about the label your task names, so with it the commands above score `f1 of ironic`,
+and `--metric "f1 of not ironic"` scores the label of this page. The TweetEval benchmark
 scores `ironic`, and there the tuned prompts mostly do worse: re-scored from the stored
 answers on 2026-12-23, recall on `ironic` fell in 21 of the 22 v0.7 runs on record that
 had a winner (10 of them are on this page), and in 18 of the 22 f1 on `ironic` fell too.

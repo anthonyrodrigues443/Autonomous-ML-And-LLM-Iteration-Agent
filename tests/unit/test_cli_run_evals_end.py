@@ -777,6 +777,8 @@ def test_a_bar_that_cost_no_win_leaves_the_price_its_words(monkeypatch: pytest.M
 _REACHES = "finds at least 70 of 100 with y = yes, but"
 _LEAKS = f"{_REACHES} the Critic found a leak in it."
 _COSTS = f"{_REACHES} it costs more to serve than your budget."
+_LOST = "it did not beat the best on the holdout, so no second pass"
+_SWITCH = {"switch": {"outcome": "stayed", "why": _LOST}}
 
 
 @pytest.mark.parametrize(
@@ -785,6 +787,7 @@ _COSTS = f"{_REACHES} it costs more to serve than your budget."
         ([("reach", _LEAK)], ["no try was kept. Try 1 {leaks}"]),
         ([("reach", _DEAR)], ["no try was kept. Try 1 {costs}"]),
         ([("reach", {**_LEAK, **_DEAR})], ["no try was kept. Try 1 {leaks}"]),
+        ([("reach", _SWITCH)], [f"no try was kept. Try 1 {_REACHES} the switch did not stay: {_LOST}."]),
         ([("costly", _LEAK), ("reach", _DEAR)], ["no try was kept. Try 2 {costs}"]),
         ([("reach", _DEAR), ("costly", _DEAR)], ["no try was kept. Try 2 {costs}"]),
         (
@@ -804,7 +807,7 @@ _COSTS = f"{_REACHES} it costs more to serve than your budget."
         ),
     ],
     ids=[
-        *("a leak", "a price", "both", "a leak and a price", "the higher of two"),
+        *("a leak", "a price", "both", "a switch", "a leak and a price", "the higher of two"),
         *("a leak that would have won and a price", "a leak that would have won"),
     ],
 )

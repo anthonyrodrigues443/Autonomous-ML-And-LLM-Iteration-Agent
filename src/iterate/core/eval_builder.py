@@ -1,7 +1,9 @@
 """The Eval Builder: the agent that decides, before the first try, how every try of a run is
 judged. It says what the labels stand for, which of two mistakes costs the owner more, which
 groups of rows are watched and what to call them. Code measures what it names, makes the main
-score out of the worse mistake and refuses what cannot be right."""
+score out of the worse mistake and refuses what cannot be right. On a prompt run and a photo run
+no model has answered yet, so there it goes by the task or the folder and the names of the
+labels: of three or more it says which one must not be missed, and it watches no group."""
 
 from __future__ import annotations
 
@@ -24,8 +26,10 @@ from pandas.api.types import is_bool_dtype, is_numeric_dtype
 
 from iterate.core import eval_words, groups, profile, weak_spots
 from iterate.core.evals import (
+    A_CODE,
     FEW,
     MOST_GROUPS,
+    Danger,
     Group,
     Meaning,
     Notes,
@@ -33,6 +37,7 @@ from iterate.core.evals import (
     mistake_as_said,
     to_say,
     too_many,
+    with_danger,
     with_mistake,
 )
 from iterate.core.groups import NoValueError, Rule, RuleError, Test, on_one_line
@@ -77,13 +82,13 @@ COLUMNS = 40
 # The weak groups on the list, each with its worst part behind it.
 LISTED = 7
 MOST_LABELS = 6
+# With more labels nobody is asked which one must not be missed.
+MOST_ASKED = 40
 # Two groups that share this part of their rows are one and the same.
 SAME = 0.7
 # The part of the mistakes in code's own groups that the agent's have to hold.
 COVER = 0.9
 
-# A label that does not speak for itself, unlike `clay` or `malignant`.
-_CODE = re.compile(r"-?\d+(\.\d+)?|yes|no|true|false|.{1,2}", re.I)
 _LETTERS = "ABCDEF"
 # A key by its own shape, or by the word before it, which may stay.
 _KEY = re.compile(
@@ -102,9 +107,12 @@ _NO_SIGN = re.compile(
 _ONE_ROW = re.compile(r"(?im)^[^\w\n]*one row is[^\w\n]*(.+)$")
 _USE = re.compile(r"(?im)^[^\w\n]*they use it to[^\w\n]*(.+)$")
 _WORSE = re.compile(r"(?im)^[^\w\n]*worse mistake[ \t*]*:(.+)$")
+_MOST_DANGEROUS = re.compile(r"(?im)^[^\w\n]*most dangerous to overlook[ \t*]*:(.+)$")
+_IN_DANGER = re.compile(r"\bdanger\W*(yes|no)\b|\b(no)\s+danger\b", re.I)
 # A key with nothing behind it, where the next line is no key itself.
 _ALONE = re.compile(
-    r"(?im)^([ \t*]*(?:they use it to|worse mistake|one row is|[a-f]|\d{1,3})[ \t*]*[.:)])[ \t*]*"
+    r"(?im)^([ \t*]*(?:they use it to|worse mistake|most dangerous to overlook|one row is|[a-f]"
+    r"|\d{1,3})[ \t*]*[.:)])[ \t*]*"
     r"\n+(?![ \t*]*(?:[a-f]|\d{1,3})[ \t*]*[.)])(?=[^\n:]+$)"
 )
 
@@ -131,18 +139,38 @@ class Python(Protocol):
         ...
 
 
-def can_ask(look: Look) -> bool:
-    """Whether there is something for the agent to decide: the worse of two mistakes, or a group
-    to watch. Where there is not, code's evals stand."""
-    if look.free_text or look.first is None:
+def can_ask(look: Look, code: Evals | None = None) -> bool:
+    """Whether there is something for the agent to decide: the worse of two mistakes, a label
+    that must not be missed, or a group to watch. Where there is not, code's evals stand.
+    ``code``: a main score from the command leaves a run by names no question on two labels."""
+    if look.free_text:
+        return False
+    if look.by_names:
+        typed = code is not None and code.main_by == "command"
+        two = look.pair is not None and not typed
+        return two or (look.pair is None and len(look.judged) > 1 and not too_many_labels(look))
+    if look.first is None:
         return False
     return look.pair is not None or _can_watch(look)
+
+
+def can_read(look: Look) -> bool:
+    """Whether the agent can read what a person types in their own words: wherever it can be
+    asked, and on every run by names but one of free text."""
+    return can_ask(look) or (look.by_names and not look.free_text)
+
+
+def too_many_labels(look: Look) -> bool:
+    """Whether the labels are more than the agent is asked about in one question."""
+    return len(look.labels) > MOST_ASKED
 
 
 def can_look(look: Look) -> bool:
     """Whether the agent can test a group of rows here, so that it can look at the data again
     while the run goes."""
-    return not look.free_text and look.first is not None and _can_watch(look)
+    if look.free_text or look.by_names or look.first is None:
+        return False
+    return _can_watch(look)
 
 
 def _can_watch(look: Look) -> bool:
@@ -186,16 +214,23 @@ class EvalBuilder:
         with self._job():
             table = _Table(look)
             typed, yours = told.typed, told.use_by == "you"
-            means = self._meanings(table, tuple(m for m in told.means if m.by == "you"))
+            means = tuple(m for m in told.means if m.by == "you")
+            if look.pair is not None or not look.by_names:
+                means = self._meanings(table, means)
             own = [spot for group in code.groups if (spot := look.spot(group.on)) is not None]
             listed = table.weak_groups(own)
-            tools, watch = _tools(table, self._python), _can_watch(look)
+            watch = not look.by_names and _can_watch(look)
+            tools = _tools(table, self._python)
             talk, seen = self._look(table, listed, tools) if watch else ([], [])
             mistake: Mistake = ""
             why = use = ""
+            danger: Danger | None = None
+            of_each: list[str] = []
             if look.pair is not None and code.main_by != "command":
                 mistake, why, use = self._weigh(table, look.pair, means, typed)
                 mistake = mistake or "neither"
+            elif look.pair is None and look.by_names:
+                danger, of_each = self._must_not_be_missed(table, _owner_says(look, typed, means))
             picked = self._pick(table, listed, talk, tools) if watch else []
             picks = _with_codes(picked, own, table)
             if watch:
@@ -208,13 +243,21 @@ class EvalBuilder:
             use = told.use if yours else "" if typed else use
             by: By = "you" if yours else "agent"
             lines = tuple(line for _, line in seen)
-            notes = Notes(self._client.model, use, by, means, lines, told.said)
-            return by_agent(code, look, watched, notes, mistake=mistake, why=why)
+            notes = Notes(self._client.model, use, by, means, (*of_each, *lines), told.said)
+            return by_agent(code, look, watched, notes, mistake=mistake, why=why, danger=danger)
 
     def decide(self, evals: Evals, look: Look, use: str = "") -> Evals:
-        """The evals with the worse mistake weighed again, after the owner said what a label
-        stands for or, in ``use``, what the answers are for. Only for two labels."""
+        """The evals weighed again, after the owner said what a label stands for or, in ``use``,
+        what the answers are for: the worse of two mistakes, or, of more labels on a run by
+        names, the one that must not be missed."""
         with self._job():
+            if look.pair is None:
+                notes = evals.notes or Notes()
+                owner = _owner_says(look, notes.typed, notes.means)
+                danger, of_each = self._must_not_be_missed(_Table(look), owner)
+                return with_danger(
+                    replace(evals, notes=replace(notes, seen=tuple(of_each))), look, danger
+                )
             if (now := self._decided(evals, look, use=use)) is None:
                 raise Stopped(f"{self._client.model} gave no answer to that")
             return now
@@ -363,7 +406,9 @@ class EvalBuilder:
             if isinstance(failed[0], (Exception, KeyboardInterrupt)):
                 raise failed[0]
             raise Stopped(_reason(failed[0])) from failed[0]
-        return came[0].model_copy(update={"content": _plain(came[0].content or "")})
+        # A line for each of many labels is longer than any other answer. A token has four letters.
+        room = max(ANSWER, 4 * most)
+        return came[0].model_copy(update={"content": _plain(came[0].content or "", room)})
 
     # ─── What the labels stand for ─────────────────────────────────────────
 
@@ -372,7 +417,7 @@ class EvalBuilder:
         What the owner said of one stands."""
         ask, target = _WORDS["meanings"], table.target
         known = {m.label for m in theirs}
-        labels = [x for x in table.look.pair or table.look.judged if _CODE.fullmatch(x)]
+        labels = [x for x in table.look.pair or table.look.judged if A_CODE.fullmatch(x)]
         codes = [label for label in labels if label not in known]
         if not codes or len(labels) > MOST_LABELS:
             return theirs
@@ -579,6 +624,23 @@ class EvalBuilder:
         self._say("weighed the two mistakes")
         return mistake, why, use
 
+    def _must_not_be_missed(self, table: _Table, owner: str) -> tuple[Danger, list[str]]:
+        """The one label of many that puts somebody in danger when a model overlooks it, or none,
+        and what it says of each label."""
+        ask, look = _WORDS["danger"], table.look
+        labels = [label for label in look.labels if eval_words.can_be_told(label, look)]
+        listed = "\n".join(map(on_one_line, labels))
+        user = ask["user"].format(seen=table.seen, said=owner, labels=listed)
+        talk = _talk(_WORDS["question"]["system"], user)
+        for _ in range(2):
+            text = self._text(talk, max(400, 100 + 40 * len(labels)))
+            danger, said = _overlooked(text, labels)
+            if danger is not None:
+                self._say("weighed what happens when a label is overlooked")
+                return danger, said
+            talk += _back(text, ask["again"])
+        raise Stopped(f"{self._client.model} did not say which label is dangerous to miss")
+
     # ─── The groups to watch ───────────────────────────────────────────────
 
     def _pick(
@@ -712,6 +774,19 @@ def told(evals: Evals, look: Look, *, typed: bool = True) -> str:
     return _handed_on([*lines, say["weak"] if weak else "", *weak])
 
 
+def told_by_names(evals: Evals, look: Look) -> str:
+    """What the Supervisor of a prompt or a photo run is told: what throws a try out, and what
+    the owner typed of the labels and of the use, which a prompt can say."""
+    say, notes = _WORDS["told"], evals.notes or Notes()
+    typed = [say["owner_says"].format(words=_short(notes.typed, SAID))] if notes.typed else []
+    typed += [
+        say["owner_means"].format(target=look.target, label=m.label, words=_short(m.words, SAID))
+        for m in notes.means
+        if m.by == "you" and m.words and eval_words.can_be_told(m.label, look)
+    ]
+    return _handed_on([bars_told(evals, look), *typed])
+
+
 def _is_worse(spot: Spot, look: Look) -> bool:
     """Whether the base is clearly worse on a group. One that somebody typed can be any rows."""
     return spot.here - spot.elsewhere >= _lift(spot, look) and spot.clear >= weak_spots.CLEAR
@@ -781,14 +856,17 @@ def bars_told(evals: Evals, look: Look) -> str:
     """What throws a try out, in one line with no number the user did not type, "" where
     nothing does."""
     say, safe, ways = _WORDS["told"], eval_words.as_told(evals, look), []
+    kind = "prompt" if look.asked is not None else "photos" if look.photos is not None else "table"
+    what = {"rows": look.rows, "base": say["base"][kind]}
     for bar, own in zip(safe.bars, evals.bars, strict=True):
         form = "further_off" if not bar.label else "fewer" if bar.floor is None else "under"
         least = "" if bar.floor is None else f"{100 * bar.floor:.3g} of 100"
-        way = say[form].format(who=bar.who(look.target), least=least)
-        ways.append(way + (say["alarms"] if evals.weighs_alarms(own) else ""))
+        way = say[form].format(who=bar.who(look.target), least=least, **what)
+        ways.append(way + (say["alarms"] if own.lenient else ""))
     out = say["bars"].format(ways=say["or"].join(ways)) if ways else ""
     # One line: the Coder reads it behind its brief.
-    out += f" {say['reaches']}" if any(bar.floor is not None for bar in evals.bars) else ""
+    if any(bar.floor is not None for bar in evals.bars):
+        out += f" {say['reaches'].format(**what)}"
     return _handed_on([out])
 
 
@@ -808,8 +886,9 @@ class _Table:
         self.look, self.target = look, look.target
         # The labels a group can have, "" where a number is predicted.
         self.labels = ("",) if look.numbers else look.judged
-        x = look.dataset.train_features
-        self.frame = (x if look.first is None else x.iloc[look.first.rows]).reset_index(drop=True)
+        # A starting prompt has answered a few rows of a prompt run, and the agent reads them all.
+        rows = slice(None) if look.first is None or look.by_names else look.first.rows
+        self.frame = look.dataset.train_features.iloc[rows].reset_index(drop=True)
         # So many rows have to share a text that is told.
         self.least = eval_words.enough(self.frame)
 
@@ -828,14 +907,37 @@ class _Table:
         """The rows with that label, every row where a number is predicted."""
         if self.look.numbers:
             return np.ones(len(self.frame), dtype=bool)
-        return np.asarray(self.first.truth == label, dtype=bool)
+        truth = self.look.truth if self.look.by_names else self.first.truth
+        return np.asarray(truth == label, dtype=bool)
 
     # ─── The data and its columns, in words ────────────────────────────────
 
     @cached_property
     def seen(self) -> str:
+        if self.look.photos is not None:
+            return self._photos()
         words = {"data": self._data(), "target": self.target, "columns": self.columns}
-        return str(_WORDS["seen"].format(**words))
+        asked = ""
+        if self.look.asked is not None:
+            # Somebody can paste a whole prompt there.
+            asked = _WORDS["seen_task"].format(task=_short(self.look.asked, ANSWER))
+        return f"{asked}{_WORDS['seen'].format(**words)}"
+
+    def _photos(self) -> str:
+        """A photo run as the agent reads it: how many photos, the name of their folder and the
+        share of each class. A rare class can be a person's name, as a rare text can."""
+        look, each, rare = self.look, _WORDS["class_of_photos"], _WORDS["rare_label"]
+        classes = "\n".join(
+            each.format(
+                label=on_one_line(label) if eval_words.can_be_told(label, look) else rare,
+                share=_of_100(look.shares[label]),
+            )
+            for label in look.labels
+            if label in look.shares.index
+        )
+        many = f"{look.dataset.n_train:,}"
+        words = {"many": many, "folder": on_one_line(str(look.photos)), "classes": classes}
+        return str(_WORDS["seen_photos"].format(**words))
 
     def _data(self) -> str:
         look = self.look
@@ -860,6 +962,10 @@ class _Table:
 
     @cached_property
     def columns(self) -> str:
+        if self.look.photos is not None:
+            told = (x for x in self.look.labels if eval_words.can_be_told(x, self.look))
+            labels = _short(", ".join(map(on_one_line, told)), ANSWER)
+            return str(_WORDS["no_columns"].format(target=self.target, labels=labels))
         lines = (f"{on_one_line(column)}: {self._told(column)}" for column in self.shown)
         return "\n".join(_short(line, LINE) for line in lines)
 
@@ -1264,10 +1370,10 @@ def _step(head: str, words: str, tail: str = "") -> str:
     return f"{head}{_short(on_one_line(words), STEP - len(head) - len(tail))}{tail}"
 
 
-def _plain(text: str) -> str:
+def _plain(text: str, room: int = ANSWER) -> str:
     """What a model wrote, cut to a length, without what it thought aloud before it and without
     the signs that a screen or a file cannot take."""
-    return _NO_SIGN.sub("", re.sub(r"(?s)^.*</think>", "", text))[:ANSWER]
+    return _NO_SIGN.sub("", re.sub(r"(?s)^.*</think>", "", text))[:room]
 
 
 def _reason(exc: BaseException, *, call: bool = False) -> str:
@@ -1511,6 +1617,46 @@ def _weighed(text: str, names: Mapping[Mistake, str]) -> tuple[Mistake, str, str
     if any(ask[form].lower() in use.lower() for form in ("use_by_a_guess", "use_by_their_words")):
         use = ""
     return mistake, why, use
+
+
+def _overlooked(text: str, labels: Sequence[str]) -> tuple[Danger | None, list[str]]:
+    """The label a reply calls the most dangerous to overlook, and its line on each. None where
+    no line says one, or gives the form back. One that is no label, or that its own line calls no
+    danger, comes to none."""
+    text, each, harmless = _behind_keys(text), dict[str, str](), set[str]()
+    for line in text.splitlines():
+        label, rest = _first_label(line, labels)
+        if label is not None and label not in each:
+            each[label] = _clean(rest.lstrip(" \t*`\"':-"))
+            told = _IN_DANGER.findall(rest)
+            harmless |= {label} if told and "".join(told[-1]).lower() == "no" else set()
+    said = [f"{label}: {words}" for label, words in each.items()]
+    if (last := _MOST_DANGEROUS.search(text)) is None or "LABEL OR" in last[1]:
+        return None, said
+    label, rest = _first_label(last[1], [x for x in labels if x.lower() != "none"])
+    if label is None and re.match(r"\W*(?:none|no|nothing)\b", last[1], re.I) is not None:
+        return Danger("", _because(last[1])), said
+    if label is None or label in harmless:
+        return Danger("", ""), said
+    return Danger(label, _because(rest)), said
+
+
+def _first_label(said: str, labels: Sequence[str]) -> tuple[str | None, str]:
+    """The label that a line begins with, the longest that does, and what stands behind it. Two
+    labels can differ in their capitals alone, so those count at first. A small model writes the
+    word LABEL or a number before it."""
+    for flag, before in product((re.NOFLAG, re.I), ("", r"(?:\d+[.)]\s+)?(?:LABEL\s*:\s*)?")):
+        for label in sorted(labels, key=len, reverse=True):
+            its = rf"[\s*`\"'-]*{before}[\s*`\"'-]*{_spelled(_bare(label))}(?!\w)(.*)$"
+            if (found := re.match(its, said, flag)) is not None:
+                return label, found[1]
+    return None, said
+
+
+def _because(said: str) -> str:
+    """The reason on a line, "" where none stands there or only the form is given back."""
+    found = re.search(r"\bbecause\b\W*(.+)$", said, re.I) or re.search(r"[,:;(-]\s*(.+)$", said)
+    return "" if found is None or found[1].startswith("WHY") else _clean(found[1])
 
 
 def _watched(text: str, table: _Table, listed: list[Spot]) -> tuple[list[Spot], list[str]]:

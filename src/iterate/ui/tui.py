@@ -17,7 +17,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import threading
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from pygments.token import (
     Comment,
@@ -46,7 +46,7 @@ from textual.widgets.option_list import Option
 from iterate.core.scoring import equals
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
 
     from rich.console import RenderableType
     from textual import events
@@ -331,7 +331,11 @@ class IterateTUI(App[Any]):
         status and seconds, a score row per iteration. Presentation only — any
         rendering surprise is swallowed, never surfaced to the run."""
         with contextlib.suppress(Exception):
-            if kind == "brief":
+            if kind == "screen":
+                # A head and the lines under it, drawn already.
+                for part in ("", *cast("Iterable[RenderableType]", payload["parts"]), ""):
+                    self.post_line(part)
+            elif kind == "brief":
                 self.post_line(Rule(style="magenta"))
                 self.post_line(
                     Text(

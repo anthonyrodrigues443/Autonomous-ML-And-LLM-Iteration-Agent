@@ -40,6 +40,7 @@ from iterate.core.supervisor import (
     earlier_runs_index,
     earlier_runs_read,
     every_idea,
+    ideas_in_view,
     ideas_so_far,
     ideas_taken,
     its_move,
@@ -98,7 +99,7 @@ _TUNING_LINE = re.compile(
 )
 _ASK_SHOWN = 5
 # The kinds of runs whose Supervisor keeps every idea of the papers in view.
-_KEEPS_IDEAS = frozenset({"tabular"})
+_KEEPS_IDEAS = frozenset({"tabular", "prompt", "prompt_scoring"})
 # So many tries in a row that brought nothing make code ask the Eval Builder to look again. One
 # more ends a run of the default patience.
 _STUCK = 2
@@ -238,6 +239,9 @@ def run_supervised(
     # run goes, "" where it brought nothing. None: a session of the Coder looks.
     look_again: Callable[[str, Evals, Look], str] | None = None,
     on_best_moved: Callable[..., None] | None = None,
+    # Called once, between the baseline and the first try, for what a run asks its baseline
+    # about the training rows. What it adds to the evals is kept with them.
+    before_the_first_try: Callable[[], str | None] | None = None,
 ) -> RunResult:
     """Run the Supervisor + Coder loop until the terminator, the user or the serving
     budget stops it; the Supervisor's model never does.
@@ -332,6 +336,7 @@ def run_supervised(
             move_the_best=_move_the_best,
             left=_left,
             read_words=read_words,
+            paired=getattr(target, "paired_scores", None),
         )
     if controller is not None:
         # Q&A is scoped to THIS run: current_run is appended in place below, so
@@ -388,7 +393,17 @@ def run_supervised(
             )
 
     try:
-        while True:
+        ends, over = controller is not None and controller.abort_requested, None
+        if before_the_first_try is not None and not ends:
+            began = perf_counter()
+            over = before_the_first_try()
+            if judge is not None:
+                evals.keep_for_later(judge, memory, run_id)
+            # Like the baseline's, its time is none of the working time that --until counts.
+            started_at += perf_counter() - began
+        if over is not None:
+            stopped_because = over
+        while over is None:
             iteration += 1
             if operating is not None:
                 operating.iteration(iteration)
@@ -402,6 +417,9 @@ def run_supervised(
                     break
                 guidance = controller.take_brief_notes()
                 rules = controller.rules
+            if switcher is not None:
+                # A line typed since can have moved the best to a try of another pair.
+                switcher.follow(best)
             outcome: AttemptOutcome
             broke = False
             before = best
@@ -434,6 +452,8 @@ def run_supervised(
                     asked_first = False
                     if found := _found(judge, family):
                         extra["found"] = found
+                    elif by_names := _judged_by_names(judge):
+                        extra["judged"] = by_names
                     if guidance:
                         extra["user_guidance"] = "; ".join(guidance)
                     if rules:
@@ -539,10 +559,11 @@ def run_supervised(
                     if family in _KEEPS_IDEAS and iteration > 1 and last_findings:
                         # What a later search brought stands in the list, with what became of it.
                         extra.pop("research", None)
-                        if ideas := ideas_so_far(
-                            last_findings, current_run, metric, best, baseline
-                        ):
-                            extra["ideas"] = ideas
+                        extra["ideas"] = (
+                            ideas_so_far(last_findings, current_run, metric, best, baseline)
+                            if family == "tabular"
+                            else ideas_in_view(last_findings)
+                        )
                     if last_inspection:
                         extra["inspection"] = last_inspection
                     if last_look:
@@ -809,6 +830,13 @@ def _found(judge: Judge | None, family: str, *, typed: bool = True) -> str:
     if judge is None or family != "tabular":
         return ""
     return _in_words(partial(eval_builder.told, judge.evals, judge.look, typed=typed))
+
+
+def _judged_by_names(judge: Judge | None) -> str:
+    """The same for the Supervisor of a prompt or a photo run, where no row is answered yet."""
+    if judge is None or not judge.look.by_names:
+        return ""
+    return _in_words(partial(eval_builder.told_by_names, judge.evals, judge.look))
 
 
 def _bars(judge: Judge | None) -> str:
@@ -1101,6 +1129,8 @@ class _TypedBars:
     # How many tries may still come, None where nothing counts them.
     left: Callable[[], int | None]
     read_words: Callable[[str, Evals, Look], Reading] | None = None
+    # Two passes on the records both got an answer for, None where neither left some out.
+    paired: Callable[[ExperimentResult, ExperimentResult], tuple[float, float] | None] | None = None
     waits: Evals | None = None
     # Whether the lines read now were typed before the question about ``waits`` was there.
     early: bool = False
@@ -1194,7 +1224,7 @@ class _TypedBars:
         return f"The answers of {self.judge.base} were not kept, so no bar can hold a try here."
 
     def _best_of(self, judged: Sequence[Experiment]) -> Experiment | None:
-        best = best_of_run(judged, self.baseline)
+        best = best_of_run(judged, self.baseline, self.paired)
         return next((one for one in self.tries if best is not None and one.id == best.id), None)
 
     def _take(self, new: Evals, goes_on: Callable[[], bool]) -> str:

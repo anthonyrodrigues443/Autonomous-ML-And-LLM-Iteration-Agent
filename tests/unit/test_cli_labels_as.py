@@ -14,6 +14,7 @@ from typer.testing import CliRunner
 from iterate import cli as cli_module
 from iterate.cli import app
 from iterate.core import researcher as researcher_module
+from tests.unit.evals_fixtures import with_no_evals
 from tests.unit.image_fixtures import class_tree, png, stub_image_run
 from tests.unit.test_cli_run import _plain, _stub_run_orchestrator, _stub_run_supervised
 from tests.unit.test_cli_run_images import _Chooser, _csv, _Papers
@@ -121,8 +122,8 @@ def test_a_spec_runs_notebook_loads_the_split_the_run_measured_on_as_the_flag_re
 def test_the_metric_step_still_picks_the_metric_from_the_metrics_of_the_flags_task(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calls: list[dict[str, Any]]
 ) -> None:
-    """On images. Code picks a table's metric: its --spec run is offered no other, and keeps
-    it whatever the step answers."""
+    """On images whose evals cannot be worked out. Code picks a table's metric: its --spec run
+    is offered no other, and keeps it whatever the step answers."""
     from iterate.core.researcher import Findings, Setup
     from iterate.core.scoring import CLASSIFICATION_METRICS, REGRESSION_METRICS
 
@@ -133,6 +134,7 @@ def test_the_metric_step_still_picks_the_metric_from_the_metrics_of_the_flags_ta
         pick = "mse" if "mae" in allowed_metrics else "balanced_accuracy"
         return Findings(setup=Setup(metric=pick, why="w"))
 
+    with_no_evals(monkeypatch)
     monkeypatch.setattr(researcher_module.Researcher, "research", research)
     for labels, labels_as, pick in (
         ([i % 25 for i in range(125)], "classes", "balanced_accuracy"),
@@ -285,8 +287,10 @@ def test_labels_as_flips_an_image_csvs_whole_number_labels_and_says_it_came_from
 def test_the_picked_metrics_line_prints_a_label_in_brackets_as_the_file_has_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, label: str
 ) -> None:
+    """A prompt run prints that line where its evals cannot be worked out."""
     from iterate.core.researcher import Findings, Setup
 
+    with_no_evals(monkeypatch)
     picked = Findings(setup=Setup(metric="f1", why="the rare one [matters]"))
     monkeypatch.setattr(researcher_module.Researcher, "research", lambda self, **_: picked)
     _stub_run_supervised(monkeypatch)
@@ -306,8 +310,10 @@ def test_the_picked_metrics_line_prints_a_label_in_brackets_as_the_file_has_it(
 def test_the_image_metric_step_still_chooses_among_the_metrics_of_the_flags_task(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calls: list[dict[str, Any]]
 ) -> None:
+    """It is asked where the run's evals cannot be worked out."""
     from iterate.core import setup
 
+    with_no_evals(monkeypatch)
     monkeypatch.setattr(researcher_module.Researcher, "research", _RESEARCH)
     monkeypatch.setattr(researcher_module, "OpenAlexClient", _Papers)
     monkeypatch.setattr(researcher_module, "ArxivClient", _Papers)

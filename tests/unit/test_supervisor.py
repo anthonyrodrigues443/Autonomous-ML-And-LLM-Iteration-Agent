@@ -2790,19 +2790,20 @@ def test_a_plan_written_out_that_asks_for_an_earlier_run_gets_it(text: str) -> N
 
 
 @pytest.mark.parametrize("family", ["prompt", "vision"])
-def test_a_plan_written_out_is_asked_for_again_on_a_prompt_and_a_photo_run(family: str) -> None:
+def test_a_plan_written_out_is_taken_on_every_kind_of_run(family: str) -> None:
     move = {
         "prompt": "next: read-the-mistakes: rank the prompt on SAMPLE and print the misses.",
         "vision": "next: backbone: resnet18, because no pretrained model has scored this run.",
     }[family]
     photos = {"image_size": 64, "task": "classification", "outputs": 2}
-    fake = _FakeLLM([ChatResponse(model="fake", content=move), _plan(False, "Called", move)])
+    fake = _FakeLLM([ChatResponse(model="fake", content=move)])
 
     decision = Supervisor(
         fake, metric="f1", family=family, **(photos if family == "vision" else {})
     ).decide(data_summary="d", baseline=_baseline(), history=[], carried_best=None, this_run=[])
 
-    assert decision.title == "Called"
+    assert decision.brief.endswith(move)
+    assert len(fake.calls) == 1
 
 
 @pytest.mark.parametrize(
@@ -4684,11 +4685,12 @@ def test_the_loops_own_best_settles_the_dead_ends() -> None:
     ids=["it scored lower", "a bar threw it out"],
 )
 def test_the_prompt_a_won_switch_carries_is_no_dead_end(
-    marks: dict[str, Any], lost_by: str
+    marks: dict[str, Any], lost_by: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The switch asked the prompt of try 1 at another model and won, so the best scores higher
     than the try that wrote its prompt. What that try said to hurt stays, and so does what
     helped a try whose prompt the switch does not carry."""
+    _no_lines_on_earlier_tries(monkeypatch)
 
     def session(iteration: int, brief: str, score: float, **said: list[str]) -> Experiment:
         digest = ExperimentDigest(**said)  # type: ignore[arg-type]

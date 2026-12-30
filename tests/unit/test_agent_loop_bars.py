@@ -4,18 +4,22 @@ finished tries, the best, the memory and the next brief, and what the person rea
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 from functools import partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import pytest
+from sklearn.metrics import f1_score
 
-from iterate.core import evals
+from iterate.core import codegen, evals
 from iterate.core.agent_loop import _answered, _make_interpreter, _TypedBars
 from iterate.core.eval_words import Reading
 from iterate.core.interactive import RunController
 from iterate.core.memory import InMemoryMemory, SqliteMemory, saved_evals
+from iterate.core.prompt_runtime import NO_REPLY
 from iterate.core.terminator import Composite, MaxIterations, Patience
 from tests.unit import evals_fixtures as fx
 from tests.unit.test_agent_loop import (
@@ -26,6 +30,7 @@ from tests.unit.test_agent_loop import (
     _KeptTarget,
     _one_bar,
     _RoutingSupervisor,
+    _yes_no,
 )
 
 if TYPE_CHECKING:
@@ -131,6 +136,43 @@ def test_a_typed_bar_judges_the_finished_tries_and_the_ones_to_come(tmp_path: Pa
     _, kept = saved_evals(tmp_path / "memory.db", "") or (None, {})
     assert run.judge.evals.read(kept) == run.judge.evals
     assert evals.Bar("no", by="you") in run.judge.evals.bars
+
+
+class _SomeLost(_KeptTarget):
+    """Passes that can lack answers, weighed as a prompt's are: on the records both have."""
+
+    def paired_scores(
+        self, result: ExperimentResult, bar: ExperimentResult
+    ) -> tuple[float, float] | None:
+        said = [evals.answers_of(one) for one in (result, bar)]
+        both = evals.answered(*said)  # type: ignore[arg-type]
+        if both.all():
+            return None
+        truth = _yes_no().test_target.astype(str).to_numpy()[both]
+        new, old = (f1_score(truth, one[both], pos_label="yes") for one in said)  # type: ignore[index]
+        return float(new), float(old)
+
+
+def test_a_try_with_lost_records_is_weighed_against_the_best_that_stands_now() -> None:
+    """The second try lost to the first on what both have. The bar throws the first one out."""
+    result = _finds(60, 52)
+    said = evals.answers_of(result)
+    assert said is not None
+    # "no" in both tries, and rightly.
+    said[np.flatnonzero(_yes_no().test_target == "no")[-20:]] = NO_REPLY
+    kept = {codegen.ANSWERS_JSON: json.dumps([*said])}
+    lost = result.model_copy(update={"artifacts": result.artifacts | kept})
+    sessions = iter([_CarryingCoder(_finds(*_LOSES_NO)), _CarryingCoder(lost)])
+
+    run = _typed(
+        {2: [_NO]},
+        *(_LOSES_NO, (60, 52)),
+        target=_SomeLost(),
+        make_coder=lambda: next(sessions),
+    )
+
+    assert "Try 1 is thrown out, and try 2 is the best now." in run.said[0]
+    assert run.best == 2
 
 
 def test_an_earlier_try_can_be_the_best_again() -> None:

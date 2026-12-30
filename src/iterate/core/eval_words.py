@@ -10,7 +10,15 @@ from dataclasses import dataclass, replace
 from math import isfinite
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from iterate.core.evals import FEW, Evals, lines, read_line, why_not, without_counts
+from iterate.core.evals import (
+    FEW,
+    ONE_LABEL_HELD,
+    Evals,
+    lines,
+    read_line,
+    why_not,
+    without_counts,
+)
 from iterate.core.groups import Test, as_numbers, on_one_line, plain
 from iterate.core.profile import rounded
 from iterate.core.scoring import ONE_LABEL, split_name
@@ -184,7 +192,7 @@ def _judged(evals: Evals) -> tuple[object, ...]:
     """What the evals hold a try to, what they watch and what they take each label for."""
     return (
         evals.main,
-        {(bar.on, bar.floor, evals.weighs_alarms(bar)) for bar in evals.bars},
+        {(bar.on, bar.floor, bar.lenient) for bar in evals.bars},
         {group.on for group in evals.groups},
         None if evals.notes is None else {(m.label, m.words) for m in evals.notes.means},
         None if evals.aside is None else _judged(evals.aside),
@@ -196,7 +204,8 @@ def _judged(evals: Evals) -> tuple[object, ...]:
 
 def screen(evals: Evals, look: Look) -> str:
     """What the pause shows, as plain text and without what no model may read: a count of the
-    holdout, the largest value of the target, a text or a label that only a few rows have."""
+    holdout or its one label, the largest value of the target, a text or a label that only a few
+    rows have."""
     known = {_RARE_LABEL, *(label for label in look.labels if can_be_told(label, look))}
     # The longest first: one label can be the start of another.
     names = "|".join(map(re.escape, sorted({*look.labels, *known}, key=len, reverse=True)))
@@ -209,12 +218,16 @@ def screen(evals: Evals, look: Look) -> str:
     for head, rows in lines(as_told(evals, look), told):
         for n, row in enumerate(rows):
             text = row if isinstance(row, str) else "".join(row)
-            if text.startswith("Too few holdout rows"):
+            if text.startswith(ONE_LABEL_HELD):
+                continue
+            if text.startswith(("Too few holdout rows", "Too few holdout photos")):
                 text = re.sub(
-                    r"(?s)(?<=group: ).+(?=\. \d+ are needed)", lambda _: _too_few(look), text
+                    r"(?s)(?<=(?:group|a bar): ).+(?=\. \d+ are needed)",
+                    lambda _: _too_few(look),
+                    text,
                 )
             text = re.sub(
-                r"has [\d,]+ such rows? and \d+ are needed", "has too few such rows", text
+                r"has [\d,]+ such (row|photo)s? and \d+ are needed", r"has too few such \1s", text
             )
             text = re.sub(r", the largest is \S+?\.(?=\s|$)", ".", text)
             text = label.sub(lambda own: own[0] if own[0] in known else _RARE_LABEL, text)
@@ -298,13 +311,18 @@ def _label(evals: Evals, look: Look) -> str:
         return label
     if look.pair is not None:
         return look.pair[0]
+    must = None if evals.danger is None else evals.danger.label
+    for label in (must, look.named):
+        if label is not None and label in look.judged:
+            return label
     known = [label for label in look.labels if can_be_told(label, look)]
     return (look.judged or known or ["LABEL"])[-1]
 
 
 def _system(look: Look, label: str, more: dict[str, str]) -> str:
     kind = "number_" if look.numbers else ""
-    scores = _WORDS[f"{kind}scores"].format(label=label)
+    named = "prompt_scores" if look.asked is not None and not look.numbers else f"{kind}scores"
+    scores = _WORDS[named].format(label=label)
     every = _WORDS["lines"] | (_WORDS["number_lines"] if look.numbers else {})
     each = {line: does.format(scores=scores) for line, does in every.items() if does}
     # The line of an answer stays the last.
@@ -549,6 +567,9 @@ def _taken(line: str, each: Sequence[str], now: Evals, pause: _Pause) -> Evals |
                 _WORDS[f"{kind}on_the_target"].format(target=look.target),
                 f"No rule can use {look.target}, because it is what the models predict",
             )
+    if because and look.photos is not None:
+        says = f"{because[0].upper()}{because[1:]}"
+        return _No(says, says)
     if because:
         return _No(_for_a_model(because, line, look), f"I could not find those rows: {because}")
     return no_line
@@ -701,8 +722,11 @@ def _other_group(number: int, about: Sequence[str], gone: set[int], pause: _Paus
     many = len(pause.screen.groups)
     if not 1 <= number <= many:
         those = "group 1" if many == 1 else f"1 to {many}"
-        whole = {"number": number, "those": those, "rule": _example(pause.look)}
         person = f"There is no group {number} on the screen"
+        if pause.look.photos is not None:
+            target = pause.look.target
+            return _No(_WORDS["no_groups_of_photos"].format(target=target), person)
+        whole = {"number": number, "those": those, "rule": _example(pause.look)}
         return _No(_WORDS["no_such_group" if many else "no_groups"].format(**whole), person)
     typed = _numbers(_BY_NUMBER, pause)
     named = typed - _in_lines(about)

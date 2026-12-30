@@ -1,0 +1,3326 @@
+{
+ "two labels": {
+  "code": {
+   "lines": [
+    [
+     "your data",
+     [
+      [
+       "27 of 100 rows have Churn = 1. Contract, tenure and OnlineSecurity tell the most about it."
+      ],
+      [
+       "8 cells of TotalCharges are empty, and 15 rows repeat an earlier one."
+      ]
+     ]
+    ],
+    [
+     "main",
+     [
+      [
+       "f1 of Churn = 1, because that label is rare: a try that finds none of them is still right 73 of 100 times."
+      ]
+     ]
+    ],
+    [
+     "important",
+     [
+      [
+       "Code put a bar on Churn = 1, because a better f1 can hide a loss there. A try that finds clearly fewer than the base is thrown out."
+      ]
+     ]
+    ],
+    [
+     "measured",
+     [
+      [
+       "accuracy, and f1, precision and recall of every label. They decide nothing."
+      ],
+      [
+       "roc_auc, average_precision, log_loss and brier too, where a try's model gives them."
+      ]
+     ]
+    ],
+    [
+     "groups",
+     [
+      [
+       "The base gets these wrong more often than the rest. They decide nothing until you give one a bar."
+      ],
+      [
+       "of 100 with Churn = 1 it gets wrong"
+      ],
+      [
+       "  1  tenure over 10  65 (elsewhere 31)"
+      ],
+      [
+       "  2  OnlineSecurity is Yes or No internet service  78 (elsewhere 40)"
+      ],
+      [
+       "  3  Contract is One year or Two year  99 (elsewhere 41)"
+      ],
+      [
+       "of 100 with Churn = 0 it gets wrong"
+      ],
+      [
+       "  4  Contract is Month-to-month  25 (elsewhere 1)"
+      ]
+     ]
+    ]
+   ],
+   "with nobody asked": [
+    [
+     "your data",
+     [
+      "27 of 100 rows have Churn = 1. Contract, tenure and OnlineSecurity tell the most about it.",
+      "8 cells of TotalCharges are empty, and 15 rows repeat an earlier one."
+     ]
+    ],
+    [
+     "main",
+     [
+      "f1 of Churn = 1, because that label is rare: a try that finds none of them is still right 73 of 100 times."
+     ]
+    ],
+    [
+     "important",
+     [
+      "Code put a bar on Churn = 1, because a better f1 can hide a loss there. A try that finds clearly fewer than the base is thrown out."
+     ]
+    ],
+    [
+     "measured",
+     [
+      "accuracy, and f1, precision and recall of every label. They decide nothing.",
+      "roc_auc, average_precision, log_loss and brier too, where a try's model gives them."
+     ]
+    ],
+    [
+     "groups",
+     [
+      "The base gets these wrong more often than the rest. They decide nothing until you give one a bar.",
+      "of 100 with Churn = 1 it gets wrong",
+      "  1  tenure over 10  65 (elsewhere 31)",
+      "  2  OnlineSecurity is Yes or No internet service  78 (elsewhere 40)",
+      "  3  Contract is One year or Two year  99 (elsewhere 41)",
+      "of 100 with Churn = 0 it gets wrong",
+      "  4  Contract is Month-to-month  25 (elsewhere 1)"
+     ]
+    ]
+   ],
+   "for a model": "your data   27 of 100 rows have Churn = 1. Contract, tenure and OnlineSecurity tell the most about it.\n            8 cells of TotalCharges are empty, and 15 rows repeat an earlier one.\nmain        f1 of Churn = 1, because that label is rare: a try that finds none of them is still right 73 of 100 times.\nimportant   Code put a bar on Churn = 1, because a better f1 can hide a loss there. A try that finds clearly fewer than the base is thrown out.\nmeasured    accuracy, and f1, precision and recall of every label. They decide nothing.\n            roc_auc, average_precision, log_loss and brier too, where a try's model gives them.\ngroups      The base gets these wrong more often than the rest. They decide nothing until you give one a bar.\n            of 100 with Churn = 1 it gets wrong\n              1  tenure over 10  65 (elsewhere 31)\n              2  OnlineSecurity is Yes or No internet service  78 (elsewhere 40)\n              3  Contract is One year or Two year  99 (elsewhere 41)\n            of 100 with Churn = 0 it gets wrong\n              4  Contract is Month-to-month  25 (elsewhere 1)",
+   "kept": {
+    "main": "f1 of 1",
+    "why": "because that label is rare: a try that finds none of them is still right 73 of 100 times",
+    "bars": [
+     {
+      "label": "1",
+      "group": "",
+      "at_least": null,
+      "by": "code",
+      "words": "",
+      "lenient": false
+     }
+    ],
+    "groups": [
+     {
+      "rule": "tenure > 10",
+      "label": "1",
+      "words": "tenure over 10",
+      "name": "",
+      "by": "code"
+     },
+     {
+      "rule": "OnlineSecurity in [\"Yes\", \"No internet service\"]",
+      "label": "1",
+      "words": "OnlineSecurity is Yes or No internet service",
+      "name": "",
+      "by": "code"
+     },
+     {
+      "rule": "Contract in [\"One year\", \"Two year\"]",
+      "label": "1",
+      "words": "Contract is One year or Two year",
+      "name": "",
+      "by": "code"
+     },
+     {
+      "rule": "Contract == \"Month-to-month\"",
+      "label": "0",
+      "words": "Contract is Month-to-month",
+      "name": "",
+      "by": "code"
+     }
+    ],
+    "by": "code",
+    "main_by": "code",
+    "worse_mistake": "",
+    "taken_off": []
+   }
+  },
+  "typed: the other mistake is worse": "'The screen names no worse mistake. Type: to say 0 where Churn = 1 is worse   or: to say 1 where Churn = 0 is worse'",
+  "cannot be read: the other mistake is worse": "I could not read that. I can read: yes, no, group 4 must not get worse, Churn = 0 must not get worse, find at least 1 in 10 of group 4, drop group 4, drop the bar on Churn = 1, main is f1_macro, to say 0 where Churn = 1 is worse, start over.",
+  "typed: both are as bad": [
+   [
+    "your data",
+    [
+     [
+      "27 of 100 rows have Churn = 1. Contract, tenure and OnlineSecurity tell the most about it."
+     ],
+     [
+      "8 cells of TotalCharges are empty, and 15 rows repeat an earlier one."
+     ]
+    ]
+   ],
+   [
+    "main",
+    [
+     [
+      "f1_macro, the average of f1 over both labels"
+     ],
+     [
+      "Either mistake is as bad, as you said."
+     ]
+    ]
+   ],
+   [
+    "important",
+    [
+     [
+      "Code put a bar on Churn = 1, because a better f1_macro can hide a loss there. A try that finds clearly fewer than the base is thrown out."
+     ]
+    ]
+   ],
+   [
+    "measured",
+    [
+     [
+      "accuracy, and f1, precision and recall of every label. They decide nothing."
+     ],
+     [
+      "roc_auc, average_precision, log_loss and brier too, where a try's model gives them."
+     ]
+    ]
+   ],
+   [
+    "groups",
+    [
+     [
+      "The base gets these wrong more often than the rest. They decide nothing until you give one a bar."
+     ],
+     [
+      "of 100 with Churn = 1 it gets wrong"
+     ],
+     [
+      "  1  tenure over 10  65 (elsewhere 31)"
+     ],
+     [
+      "  2  OnlineSecurity is Yes or No internet service  78 (elsewhere 40)"
+     ],
+     [
+      "  3  Contract is One year or Two year  99 (elsewhere 41)"
+     ],
+     [
+      "of 100 with Churn = 0 it gets wrong"
+     ],
+     [
+      "  4  Contract is Month-to-month  25 (elsewhere 1)"
+     ]
+    ]
+   ]
+  ],
+  "cannot be read: both are as bad": "I could not read that. I can read: yes, no, group 4 must not get worse, Churn = 0 must not get worse, find at least 1 in 10 of group 4, drop group 4, drop the bar on Churn = 1, main is f1_macro, to say 0 where Churn = 1 is worse, start over.",
+  "typed: main is accuracy": [
+   [
+    "your data",
+    [
+     [
+      "27 of 100 rows have Churn = 1. Contract, tenure and OnlineSecurity tell the most about it."
+     ],
+     [
+      "8 cells of TotalCharges are empty, and 15 rows repeat an earlier one."
+     ]
+    ]
+   ],
+   [
+    "main",
+    [
+     [
+      "accuracy, as you asked."
+     ],
+     [
+      "Careful: a model that gives every row the same answer gets 0.73 on it."
+     ]
+    ]
+   ],
+   [
+    "important",
+    [
+     [
+      "Code put a bar on Churn = 1, because a better accuracy can hide a loss there. A try that finds clearly fewer than the base is thrown out."
+     ]
+    ]
+   ],
+   [
+    "measured",
+    [
+     [
+      "f1, precision and recall of every label. They decide nothing."
+     ],
+     [
+      "roc_auc, average_precision, log_loss and brier too, where a try's model gives them."
+     ]
+    ]
+   ],
+   [
+    "groups",
+    [
+     [
+      "The base gets these wrong more often than the rest. They decide nothing until you give one a bar."
+     ],
+     [
+      "of 100 with Churn = 1 it gets wrong"
+     ],
+     [
+      "  1  tenure over 10  65 (elsewhere 31)"
+     ],
+     [
+      "  2  OnlineSecurity is Yes or No internet service  78 (elsewhere 40)"
+     ],
+     [
+      "  3  Contract is One year or Two year  99 (elsewhere 41)"
+     ],
+     [
+      "of 100 with Churn = 0 it gets wrong"
+     ],
+     [
+      "  4  Contract is Month-to-month  25 (elsewhere 1)"
+     ]
+    ]
+   ]
+  ],
+  "cannot be read: main is accuracy": "I could not read that. I can read: yes, no, group 4 must not get worse, Churn = 0 must not get worse, find at least 1 in 10 of group 4, drop group 4, drop the bar on Churn = 1, main is f1_macro, to say 0 where Churn = 1 is worse, start over.",
+  "typed: main is precision": [
+   [
+    "your data",
+    [
+     [
+      "27 of 100 rows have Churn = 1. Contract, tenure and OnlineSecurity tell the most about it."
+     ],
+     [
+      "8 cells of TotalCharges are empty, and 15 rows repeat an earlier one."
+     ]
+    ]
+   ],
+   [
+    "main",
+    [
+     [
+      "precision of Churn = 1, the label that sorts last, because you typed precision and no label. For the other, type: main is precision of 0 (in a script: --metric \"precision of 0\")."
+     ]
+    ]
+   ],
+   [
+    "important",
+    [
+     [
+      "Code put a bar on Churn = 1, because a try could win by saying 1 on a few sure rows only. A try that finds clearly fewer than the base is thrown out, unless it saves at least as many false alarms."
+     ]
+    ]
+   ],
+   [
+    "measured",
+    [
+     [
+      "accuracy, and f1, precision and recall of every label. They decide nothing."
+     ],
+     [
+      "roc_auc, average_precision, log_loss and brier too, where a try's model gives them."
+     ]
+    ]
+   ],
+   [
+    "groups",
+    [
+     [
+      "The base gets these wrong more often than the rest. They decide nothing until you give one a bar."
+     ],
+     [
+      "of 100 with Churn = 1 it gets wrong"
+     ],
+     [
+      "  1  tenure over 10  65 (elsewhere 31)"
+     ],
+     [
+      "  2  OnlineSecurity is Yes or No internet service  78 (elsewhere 40)"
+     ],
+     [
+      "  3  Contract is One year or Two year  99 (elsewhere 41)"
+     ],
+     [
+      "of 100 with Churn = 0 it gets wrong"
+     ],
+     [
+      "  4  Contract is Month-to-month  25 (elsewhere 1)"
+     ]
+    ]
+   ]
+  ],
+  "cannot be read: main is precision": "I could not read that. I can read: yes, no, group 4 must not get worse, Churn = 0 must not get worse, find at least 1 in 10 of group 4, drop group 4, drop the bar on Churn = 1, main is f1_macro, to say 0 where Churn = 1 is worse, start over.",
+  "typed: group 1 must not get worse": [
+   [
+    "your data",
+    [
+     [
+      "27 of 100 rows have Churn = 1. Contract, tenure and OnlineSecurity tell the most about it."
+     ],
+     [
+      "8 cells of TotalCharges are empty, and 15 rows repeat an earlier one."
+     ]
+    ]
+   ],
+   [
+    "main",
+    [
+     [
+      "f1 of Churn = 1, because that label is rare: a try that finds none of them is still right 73 of 100 times."
+     ]
+    ]
+   ],
+   [
+    "important",
+    [
+     [
+      "Code put a bar on Churn = 1, because a better f1 can hide a loss there. A try that finds clearly fewer than the base is thrown out."
+     ],
+     [
+      "Group 1 has a bar, as you asked. A try that finds clearly fewer there than the base is thrown out."
+     ]
+    ]
+   ],
+   [
+    "measured",
+    [
+     [
+      "accuracy, and f1, precision and recall of every label. They decide nothing."
+     ],
+     [
+      "roc_auc, average_precision, log_loss and brier too, where a try's model gives them."
+     ]
+    ]
+   ],
+   [
+    "groups",
+    [
+     [
+      "The base gets these wrong more often than the rest. Only one with a bar can throw a try out."
+     ],
+     [
+      "of 100 with Churn = 1 it gets wrong"
+     ],
+     [
+      "  1  tenure over 10  65 (elsewhere 31)  has a bar"
+     ],
+     [
+      "  2  OnlineSecurity is Yes or No internet service  78 (elsewhere 40)"
+     ],
+     [
+      "  3  Contract is One year or Two year  99 (elsewhere 41)"
+     ],
+     [
+      "of 100 with Churn = 0 it gets wrong"
+     ],
+     [
+      "  4  Contract is Month-to-month  25 (elsewhere 1)"
+     ]
+    ]
+   ]
+  ],
+  "cannot be read: group 1 must not get worse": "I could not read that. I can read: yes, no, group 4 must not get worse, Churn = 0 must not get worse, find at least 1 in 10 of group 4, drop group 4, drop the bar on Churn = 1, main is f1_macro, to say 0 where Churn = 1 is worse, start over.",
+  "typed: find at least 8 in 10 of group 1": [
+   [
+    "your data",
+    [
+     [
+      "27 of 100 rows have Churn = 1. Contract, tenure and OnlineSecurity tell the most about it."
+     ],
+     [
+      "8 cells of TotalCharges are empty, and 15 rows repeat an earlier one."
+     ]
+    ]
+   ],
+   [
+    "main",
+    [
+     [
+      "f1 of Churn = 1, because that label is rare: a try that finds none of them is still right 73 of 100 times."
+     ]
+    ]
+   ],
+   [
+    "important",
+    [
+     [
+      "Code put a bar on Churn = 1, because a better f1 can hide a loss there. A try that finds clearly fewer than the base is thrown out."
+     ],
+     [
+      "Group 1 has a bar, as you asked: a try must find at least 80 of 100 there. The base finds 35 of 100. If the base misses it, a try that reaches it wins, even with a lower main score."
+     ]
+    ]
+   ],
+   [
+    "measured",
+    [
+     [
+      "accuracy, and f1, precision and recall of every label. They decide nothing."
+     ],
+     [
+      "roc_auc, average_precision, log_loss and brier too, where a try's model gives them."
+     ]
+    ]
+   ],
+   [
+    "groups",
+    [
+     [
+      "The base gets these wrong more often than the rest. Only one with a bar can throw a try out."
+     ],
+     [
+      "of 100 with Churn = 1 it gets wrong"
+     ],
+     [
+      "  1  tenure over 10  65 (elsewhere 31)  has a bar"
+     ],
+     [
+      "  2  OnlineSecurity is Yes or No internet service  78 (elsewhere 40)"
+     ],
+     [
+      "  3  Contract is One year or Two year  99 (elsewhere 41)"
+     ],
+     [
+      "of 100 with Churn = 0 it gets wrong"
+     ],
+     [
+      "  4  Contract is Month-to-month  25 (elsewhere 1)"
+     ]
+    ]
+   ]
+  ],
+  "cannot be read: find at least 8 in 10 of group 1": "I could not read that. I can read: yes, no, group 4 must not get worse, Churn = 0 must not get worse, find at least 1 in 10 of group 4, drop group 4, drop the bar on Churn = 1, main is f1_macro, to say 0 where Churn = 1 is worse, start over.",
+  "typed: drop all bars": [
+   [
+    "your data",
+    [
+     [
+      "27 of 100 rows have Churn = 1. Contract, tenure and OnlineSecurity tell the most about it."
+     ],
+     [
+      "8 cells of TotalCharges are empty, and 15 rows repeat an earlier one."
+     ]
+    ]
+   ],
+   [
+    "main",
+    [
+     [
+      "f1 of Churn = 1, because that label is rare: a try that finds none of them is still right 73 of 100 times."
+     ]
+    ]
+   ],
+   [
+    "important",
+    [
+     [
+      "No bar, as you asked, so only the main score decides. To add one, type: group 4 must not get worse"
+     ]
+    ]
+   ],
+   [
+    "measured",
+    [
+     [
+      "accuracy, and f1, precision and recall of every label. They decide nothing."
+     ],
+     [
+      "roc_auc, average_precision, log_loss and brier too, where a try's model gives them."
+     ]
+    ]
+   ],
+   [
+    "groups",
+    [
+     [
+      "The base gets these wrong more often than the rest. They decide nothing until you give one a bar."
+     ],
+     [
+      "of 100 with Churn = 1 it gets wrong"
+     ],
+     [
+      "  1  tenure over 10  65 (elsewhere 31)"
+     ],
+     [
+      "  2  OnlineSecurity is Yes or No internet service  78 (elsewhere 40)"
+     ],
+     [
+      "  3  Contract is One year or Two year  99 (elsewhere 41)"
+     ],
+     [
+      "of 100 with Churn = 0 it gets wrong"
+     ],
+     [
+      "  4  Contract is Month-to-month  25 (elsewhere 1)"
+     ]
+    ]
+   ]
+  ],
+  "cannot be read: drop all bars": "I could not read that. I can read: yes, no, group 4 must not get worse, Churn = 0 must not get worse, find at least 1 in 10 of group 4, drop group 4, drop the bar on Churn = 1, main is f1_macro, to say 0 where Churn = 1 is worse, start over.",
+  "typed: main is f1": [
+   [
+    "your data",
+    [
+     [
+      "27 of 100 rows have Churn = 1. Contract, tenure and OnlineSecurity tell the most about it."
+     ],
+     [
+      "8 cells of TotalCharges are empty, and 15 rows repeat an earlier one."
+     ]
+    ]
+   ],
+   [
+    "main",
+    [
+     [
+      "f1 of Churn = 1, the label that sorts last, because you typed f1 and no label. For the other, type: main is f1 of 0 (in a script: --metric \"f1 of 0\")."
+     ]
+    ]
+   ],
+   [
+    "important",
+    [
+     [
+      "Code put a bar on Churn = 1, because a better f1 can hide a loss there. A try that finds clearly fewer than the base is thrown out."
+     ]
+    ]
+   ],
+   [
+    "measured",
+    [
+     [
+      "accuracy, and f1, precision and recall of every label. They decide nothing."
+     ],
+     [
+      "roc_auc, average_precision, log_loss and brier too, where a try's model gives them."
+     ]
+    ]
+   ],
+   [
+    "groups",
+    [
+     [
+      "The base gets these wrong more often than the rest. They decide nothing until you give one a bar."
+     ],
+     [
+      "of 100 with Churn = 1 it gets wrong"
+     ],
+     [
+      "  1  tenure over 10  65 (elsewhere 31)"
+     ],
+     [
+      "  2  OnlineSecurity is Yes or No internet service  78 (elsewhere 40)"
+     ],
+     [
+      "  3  Contract is One year or Two year  99 (elsewhere 41)"
+     ],
+     [
+      "of 100 with Churn = 0 it gets wrong"
+     ],
+     [
+      "  4  Contract is Month-to-month  25 (elsewhere 1)"
+     ]
+    ]
+   ]
+  ],
+  "cannot be read: main is f1": "I could not read that. I can read: yes, no, group 4 must not get worse, Churn = 0 must not get worse, find at least 1 in 10 of group 4, drop group 4, drop the bar on Churn = 1, main is f1_macro, to say 0 where Churn = 1 is worse, start over.",
+  "typed: watch nothing at all": "None",
+  "cannot be read: watch nothing at all": "I could not read that: no column 'nothing'; the columns are gender, SeniorCitizen, Partner, Dependents, tenure, PhoneService, MultipleLines, InternetService, OnlineSecurity, OnlineBackup, DeviceProtection, TechSupport and 7 more. I can read: yes, no, group 4 must not get worse, Churn = 0 must not get worse, find at least 1 in 10 of group 4, drop group 4, drop the bar on Churn = 1, main is f1_macro, to say 0 where Churn = 1 is worse, start over.",
+  "typed: main is roc_auc": [
+   [
+    "your data",
+    [
+     [
+      "27 of 100 rows have Churn = 1. Contract, tenure and OnlineSecurity tell the most about it."
+     ],
+     [
+      "8 cells of TotalCharges are empty, and 15 rows repeat an earlier one."
+     ]
+    ]
+   ],
+   [
+    "main",
+    [
+     [
+      "roc_auc, as you asked."
+     ]
+    ]
+   ],
+   [
+    "important",
+    [
+     [
+      "No bar, because roc_auc ranks the rows and does not count who is found: a try that finds no Churn = 1 at all can win. To stop that, type: Churn = 1 must not get worse"
+     ]
+    ]
+   ],
+   [
+    "measured",
+    [
+     [
+      "accuracy, and f1, precision and recall of every label. They decide nothing."
+     ],
+     [
+      "average_precision, log_loss and brier too."
+     ]
+    ]
+   ],
+   [
+    "groups",
+    [
+     [
+      "The base gets these wrong more often than the rest. They decide nothing until you give one a bar."
+     ],
+     [
+      "of 100 with Churn = 1 it gets wrong"
+     ],
+     [
+      "  1  tenure over 10  65 (elsewhere 31)"
+     ],
+     [
+      "  2  OnlineSecurity is Yes or No internet service  78 (elsewhere 40)"
+     ],
+     [
+      "  3  Contract is One year or Two year  99 (elsewhere 41)"
+     ],
+     [
+      "of 100 with Churn = 0 it gets wrong"
+     ],
+     [
+      "  4  Contract is Month-to-month  25 (elsewhere 1)"
+     ]
+    ]
+   ]
+  ],
+  "cannot be read: main is roc_auc": "I could not read that. I can read: yes, no, group 4 must not get worse, Churn = 0 must not get worse, find at least 1 in 10 of group 4, drop group 4, drop the bar on Churn = 1, main is f1_macro, to say 0 where Churn = 1 is worse, start over.",
+  "typed: I use it to call them": "Ask(kind='use', words='I use it to call them')",
+  "cannot be read: I use it to call them": "I could not read that. I can read: yes, no, group 4 must not get worse, Churn = 0 must not get worse, find at least 1 in 10 of group 4, drop group 4, drop the bar on Churn = 1, main is f1_macro, to say 0 where Churn = 1 is worse, start over.",
+  "typed: help": "'I can read: yes, no, group 4 must not get worse, Churn = 0 must not get worse, find at least 1 in 10 of group 4, drop group 4, drop the bar on Churn = 1, main is f1_macro, to say 0 where Churn = 1 is worse, start over.'",
+  "cannot be read: help": "I could not read that. I can read: yes, no, group 4 must not get worse, Churn = 0 must not get worse, find at least 1 in 10 of group 4, drop group 4, drop the bar on Churn = 1, main is f1_macro, to say 0 where Churn = 1 is worse, start over.",
+  "the agent": {
+   "shows": {
+    "lines": [
+     [
+      "your data",
+      [
+       [
+        "27 of 100 rows have Churn = 1. Contract, tenure and OnlineSecurity tell the most about it."
+       ],
+       [
+        "8 cells of TotalCharges are empty, and 15 rows repeat an earlier one."
+       ],
+       [
+        "I read Churn = 1 as: they left; 0 as: they stayed. Wrong? Type: 1 means ..."
+       ]
+      ]
+     ],
+     [
+      "main",
+      [
+       [
+        "f1 of Churn = 1"
+       ],
+       [
+        "I assume you use this to call them."
+       ],
+       [
+        "The worse mistake is then to say 0 where Churn = 1: a lost one is gone."
+       ],
+       [
+        "Something else? Type: the other mistake is worse   or: I use it to ..."
+       ]
+      ]
+     ],
+     [
+      "important",
+      [
+       [
+        "Code put a bar on Churn = 1, because a better f1 can hide a loss there. A try that finds clearly fewer than the base is thrown out."
+       ]
+      ]
+     ],
+     [
+      "measured",
+      [
+       [
+        "accuracy, and f1, precision and recall of every label. They decide nothing."
+       ],
+       [
+        "roc_auc, average_precision, log_loss and brier too, where a try's model gives them."
+       ]
+      ]
+     ],
+     [
+      "groups",
+      [
+       [
+        "The base gets these wrong more often than the rest. They decide nothing until you give one a bar."
+       ],
+       [
+        "of 100 with Churn = 1 it gets wrong"
+       ],
+       [
+        "  1  tenure over 10  65 (elsewhere 31)"
+       ],
+       [
+        "of 100 with Churn = 0 it gets wrong"
+       ],
+       [
+        "  2  Contract is Month-to-month  25 (elsewhere 1)"
+       ]
+      ]
+     ]
+    ],
+    "with nobody asked": [
+     [
+      "your data",
+      [
+       "27 of 100 rows have Churn = 1. Contract, tenure and OnlineSecurity tell the most about it.",
+       "8 cells of TotalCharges are empty, and 15 rows repeat an earlier one.",
+       "I read Churn = 1 as: they left; 0 as: they stayed."
+      ]
+     ],
+     [
+      "main",
+      [
+       "f1 of Churn = 1",
+       "I assume you use this to call them.",
+       "The worse mistake is then to say 0 where Churn = 1: a lost one is gone."
+      ]
+     ],
+     [
+      "important",
+      [
+       "Code put a bar on Churn = 1, because a better f1 can hide a loss there. A try that finds clearly fewer than the base is thrown out."
+      ]
+     ],
+     [
+      "measured",
+      [
+       "accuracy, and f1, precision and recall of every label. They decide nothing.",
+       "roc_auc, average_precision, log_loss and brier too, where a try's model gives them."
+      ]
+     ],
+     [
+      "groups",
+      [
+       "The base gets these wrong more often than the rest. They decide nothing until you give one a bar.",
+       "of 100 with Churn = 1 it gets wrong",
+       "  1  tenure over 10  65 (elsewhere 31)",
+       "of 100 with Churn = 0 it gets wrong",
+       "  2  Contract is Month-to-month  25 (elsewhere 1)"
+      ]
+     ]
+    ],
+    "for a model": "your data   27 of 100 rows have Churn = 1. Contract, tenure and OnlineSecurity tell the most about it.\n            8 cells of TotalCharges are empty, and 15 rows repeat an earlier one.\n            I read Churn = 1 as: they left; 0 as: they stayed. Wrong? Type: 1 means ...\nmain        f1 of Churn = 1\n            I assume you use this to call them.\n            The worse mistake is then to say 0 where Churn = 1: a lost one is gone.\n            Something else? Type: the other mistake is worse   or: I use it to ...\nimportant   Code put a bar on Churn = 1, because a better f1 can hide a loss there. A try that finds clearly fewer than the base is thrown out.\nmeasured    accuracy, and f1, precision and recall of every label. They decide nothing.\n            roc_auc, average_precision, log_loss and brier too, where a try's model gives them.\ngroups      The base gets these wrong more often than the rest. They decide nothing until you give one a bar.\n            of 100 with Churn = 1 it gets wrong\n              1  tenure over 10  65 (elsewhere 31)\n            of 100 with Churn = 0 it gets wrong\n              2  Contract is Month-to-month  25 (elsewhere 1)",
+    "kept": {
+     "main": "f1 of 1",
+     "why": "a lost one is gone",
+     "bars": [
+      {
+       "label": "1",
+       "group": "",
+       "at_least": null,
+       "by": "code",
+       "words": "",
+       "lenient": false
+      }
+     ],
+     "groups": [
+      {
+       "rule": "tenure > 10",
+       "label": "1",
+       "words": "tenure over 10",
+       "name": "",
+       "by": "agent"
+      },
+      {
+       "rule": "Contract == \"Month-to-month\"",
+       "label": "0",
+       "words": "Contract is Month-to-month",
+       "name": "",
+       "by": "agent"
+      }
+     ],
+     "by": "agent",
+     "main_by": "agent",
+     "worse_mistake": "missed",
+     "taken_off": [],
+     "eval_builder": {
+      "model": "gemma4:12b",
+      "use": "call them",
+      "use_by": "agent",
+      "labels": [
+       {
+        "label": "1",
+        "means": "they left",
+        "by": "agent"
+       },
+       {
+        "label": "0",
+        "means": "they stayed",
+        "by": "agent"
+       }
+      ],
+      "seen": [],
+      "said": ""
+     }
+    }
+   },
+   "is sent": [
+    {
+     "step": "means",
+     "after": 0,
+     "says": [
+      [
+       "system",
+       "You name kinds of rows in a table, for the person who owns the data. A name says WHO or WHAT these rows are, the way that person would say it at work, such as `flights that leave after 6 pm`, `orders above 50 euros` or `houses without a garden`. It says what the rule says and nothing else: no guess at why and no word about another column. A number in the rule stands in the name as it is (`orders above 50 euros`), never `above the limit`, and no other number comes in. A rule that lists several values holds every one of them, so the name has to fit them all. Three to nine words.",
+       []
+      ],
+      [
+       "user",
+       "THE DATA\n27 of 100 rows have Churn = 1. Contract, tenure and OnlineSecurity tell the most about it.\n\nTHE COLUMNS (target: Churn)\ngender: \"Male\", \"Female\"\nSeniorCitizen: 0, 1\nPartner: \"No\", \"Yes\"\nDependents: \"No\", \"Yes\"\ntenure: a number, mostly 1 to 72, half at most 29\nPhoneService: \"Yes\", \"No\"\nMultipleLines: \"No\", \"Yes\", \"No phone service\"\nInternetService: \"Fiber optic\", \"DSL\", \"No\"\nOnlineSecurity: \"No\", \"Yes\", \"No internet service\"\nOnlineBackup: \"No\", \"Yes\", \"No internet service\"\nDeviceProtection: \"No\", \"Yes\", \"No internet service\"\nTechSupport: \"No\", \"Yes\", \"No internet service\"\nStreamingTV: \"No\", \"Yes\", \"No internet service\"\nStreamingMovies: \"No\", \"Yes\", \"No internet service\"\nContract: \"Month-to-month\", \"Two year\", \"One year\"\nPaperlessBilling: \"Yes\", \"No\"\nPaymentMethod: \"Electronic check\", \"Mailed check\", \"Bank transfer (automatic)\", \"Credit card (automatic)\"\nMonthlyCharges: a number, mostly 19 to 115, half at most 70\nTotalCharges: a number, mostly 20 to 8000, half at most 1400\n\nTHE VALUES OF Churn\nA. Churn = 1 (27 of 100 rows)\nB. Churn = 0 (73 of 100 rows)\n\nYour whole reply is one line for each letter: the letter, a colon, what you think that value stands for. Read the column's name and the other columns, and say it as the owner would, such as `the flight left late` for late = 1, in three to nine words.",
+       []
+      ]
+     ],
+     "most": 120
+    },
+    {
+     "step": "look",
+     "after": 0,
+     "says": [
+      [
+       "system",
+       "You are the Eval Builder. Before any model is tried on this data, you decide how every model will be judged: which mistake costs the owner most, and the groups of rows every model is watched on. You do not build models. Code measures everything you name.\n\nA plain first model, the base, was asked about every training row. A WEAK GROUP is a kind of row where the base is wrong MORE often than elsewhere. Code found the weak groups on the list. It does not know what the columns mean. You do.\n\nFirst look: open a column that puzzles you, and test one or two ideas of your own that the list does not hold, such as two columns together that mean something. One tool call at a time, at most 12, and about one minute in all. Call write_evals when you have seen enough.",
+       []
+      ],
+      [
+       "user",
+       "THE DATA\n27 of 100 rows have Churn = 1. Contract, tenure and OnlineSecurity tell the most about it.\n\nTHE COLUMNS (target: Churn)\ngender: \"Male\", \"Female\"\nSeniorCitizen: 0, 1\nPartner: \"No\", \"Yes\"\nDependents: \"No\", \"Yes\"\ntenure: a number, mostly 1 to 72, half at most 29\nPhoneService: \"Yes\", \"No\"\nMultipleLines: \"No\", \"Yes\", \"No phone service\"\nInternetService: \"Fiber optic\", \"DSL\", \"No\"\nOnlineSecurity: \"No\", \"Yes\", \"No internet service\"\nOnlineBackup: \"No\", \"Yes\", \"No internet service\"\nDeviceProtection: \"No\", \"Yes\", \"No internet service\"\nTechSupport: \"No\", \"Yes\", \"No internet service\"\nStreamingTV: \"No\", \"Yes\", \"No internet service\"\nStreamingMovies: \"No\", \"Yes\", \"No internet service\"\nContract: \"Month-to-month\", \"Two year\", \"One year\"\nPaperlessBilling: \"Yes\", \"No\"\nPaymentMethod: \"Electronic check\", \"Mailed check\", \"Bank transfer (automatic)\", \"Credit card (automatic)\"\nMonthlyCharges: a number, mostly 19 to 115, half at most 70\nTotalCharges: a number, mostly 20 to 8000, half at most 1400\n\nTHE WEAK GROUPS CODE FOUND\nRows with Churn = 1, where the base is wrong on 48 of 100:\n  group 1: tenure > 10: wrong on 65 of 100, elsewhere 31. It holds 67 of 100 of these mistakes\n  group 2: tenure > 10 and Contract == \"One year\": wrong on 100 of 100, elsewhere 43. It holds 18 of 100 of these mistakes\n  group 3: OnlineSecurity in [\"Yes\", \"No internet service\"]: wrong on 78 of 100, elsewhere 40. It holds 35 of 100 of these mistakes\n  group 4: Contract in [\"One year\", \"Two year\"]: wrong on 99 of 100, elsewhere 41. It holds 23 of 100 of these mistakes\nRows with Churn = 0, where the base is wrong on 11 of 100:\n  group 5: Contract == \"Month-to-month\": wrong on 25 of 100, elsewhere 1. It holds 95 of 100 of these mistakes",
+       []
+      ]
+     ],
+     "most": 500,
+     "tools": [
+      [
+       "look_at_column",
+       "How often the base is wrong in each part of one column.",
+       {
+        "type": "object",
+        "properties": {
+         "column": {
+          "type": "string",
+          "description": "its name"
+         },
+         "label": {
+          "type": "string",
+          "description": "the true label the rows have, one of 1, 0"
+         }
+        },
+        "required": [
+         "column"
+        ]
+       }
+      ],
+      [
+       "test_group",
+       "Measure one group of rows: how often the base is wrong there and elsewhere.",
+       {
+        "type": "object",
+        "properties": {
+         "rule": {
+          "type": "string",
+          "description": "a test on the columns, such as: tenure > 10 and Contract == \"One year\""
+         },
+         "label": {
+          "type": "string",
+          "description": "the true label the rows have, one of 1, 0"
+         }
+        },
+        "required": [
+         "rule"
+        ]
+       }
+      ],
+      [
+       "write_evals",
+       "You are done looking and want to write the evals.",
+       {
+        "type": "object",
+        "properties": {},
+        "required": []
+       }
+      ]
+     ]
+    },
+    {
+     "step": "look",
+     "after": 2,
+     "says": [
+      [
+       "assistant",
+       null,
+       [
+        [
+         "test_group",
+         {
+          "rule": "group 1"
+         }
+        ]
+       ]
+      ],
+      [
+       "tool",
+       "That rule cannot be read: no column 'group'; the columns are gender, SeniorCitizen, Partner, Dependents, tenure, PhoneService, MultipleLines, InternetService, OnlineSecurity, OnlineBackup, DeviceProtection, TechSupport and 7 more",
+       []
+      ]
+     ],
+     "most": 500
+    },
+    {
+     "step": "look",
+     "after": 4,
+     "says": [
+      [
+       "assistant",
+       null,
+       [
+        [
+         "look_at_column",
+         {
+          "column": "z"
+         }
+        ]
+       ]
+      ],
+      [
+       "tool",
+       "There is no such column. The columns: gender, SeniorCitizen, Partner, Dependents, tenure, PhoneService, MultipleLines, InternetService, OnlineSecurity, OnlineBackup, DeviceProtection, TechSupport, StreamingTV, StreamingMovies, Contract, PaperlessBilling, PaymentMethod, MonthlyCharges, TotalCharges",
+       []
+      ]
+     ],
+     "most": 500
+    },
+    {
+     "step": "question",
+     "after": 0,
+     "says": [
+      [
+       "system",
+       "You are the Eval Builder. Before any model is tried on this data, you decide how every model will be judged. You do not build models.",
+       []
+      ],
+      [
+       "user",
+       "THE DATA\n27 of 100 rows have Churn = 1. Contract, tenure and OnlineSecurity tell the most about it.\n\nTHE COLUMNS (target: Churn)\ngender: \"Male\", \"Female\"\nSeniorCitizen: 0, 1\nPartner: \"No\", \"Yes\"\nDependents: \"No\", \"Yes\"\ntenure: a number, mostly 1 to 72, half at most 29\nPhoneService: \"Yes\", \"No\"\nMultipleLines: \"No\", \"Yes\", \"No phone service\"\nInternetService: \"Fiber optic\", \"DSL\", \"No\"\nOnlineSecurity: \"No\", \"Yes\", \"No internet service\"\nOnlineBackup: \"No\", \"Yes\", \"No internet service\"\nDeviceProtection: \"No\", \"Yes\", \"No internet service\"\nTechSupport: \"No\", \"Yes\", \"No internet service\"\nStreamingTV: \"No\", \"Yes\", \"No internet service\"\nStreamingMovies: \"No\", \"Yes\", \"No internet service\"\nContract: \"Month-to-month\", \"Two year\", \"One year\"\nPaperlessBilling: \"Yes\", \"No\"\nPaymentMethod: \"Electronic check\", \"Mailed check\", \"Bank transfer (automatic)\", \"Credit card (automatic)\"\nMonthlyCharges: a number, mostly 19 to 115, half at most 70\nTotalCharges: a number, mostly 20 to 8000, half at most 1400\n\nTHE TWO MISTAKES A MODEL CAN MAKE\n- real 0, said 1: really they stayed, and the model says they left\n- real 1, said 0: really they left, and the model says they stayed\n\nWHICH ONE COSTS THE PERSON WHO OWNS THIS DATA MORE? You cannot ask that person, so think of what they most likely do with the model's answer, and judge by that. Your whole reply is four lines like these, with your own words in place of the capitals:\nthey use it to: WHAT THEY MOST LIKELY DO WITH THE ANSWER, in a few everyday words\nreal 0, said 1: WHAT THEN HAPPENS, AND WHO PAYS, in a few everyday words\nreal 1, said 0: WHAT THEN HAPPENS, AND WHO PAYS, in a few everyday words\nworse mistake: real 0, said 1 OR real 1, said 0 OR neither, because WHY, in one short sentence of everyday words",
+       []
+      ]
+     ],
+     "most": 360,
+     "tools": []
+    },
+    {
+     "step": "groups",
+     "after": 0,
+     "says": [
+      [
+       "system",
+       "You are the Eval Builder. Before any model is tried on this data, you decide how every model will be judged: which mistake costs the owner most, and the groups of rows every model is watched on. You do not build models. Code measures everything you name.\n\nA plain first model, the base, was asked about every training row. A WEAK GROUP is a kind of row where the base is wrong MORE often than elsewhere. Code found the weak groups on the list. It does not know what the columns mean. You do.\n\nFirst look: open a column that puzzles you, and test one or two ideas of your own that the list does not hold, such as two columns together that mean something. One tool call at a time, at most 12, and about one minute in all. Call write_evals when you have seen enough.",
+       []
+      ],
+      [
+       "user",
+       "THE DATA\n27 of 100 rows have Churn = 1. Contract, tenure and OnlineSecurity tell the most about it.\n\nTHE COLUMNS (target: Churn)\ngender: \"Male\", \"Female\"\nSeniorCitizen: 0, 1\nPartner: \"No\", \"Yes\"\nDependents: \"No\", \"Yes\"\ntenure: a number, mostly 1 to 72, half at most 29\nPhoneService: \"Yes\", \"No\"\nMultipleLines: \"No\", \"Yes\", \"No phone service\"\nInternetService: \"Fiber optic\", \"DSL\", \"No\"\nOnlineSecurity: \"No\", \"Yes\", \"No internet service\"\nOnlineBackup: \"No\", \"Yes\", \"No internet service\"\nDeviceProtection: \"No\", \"Yes\", \"No internet service\"\nTechSupport: \"No\", \"Yes\", \"No internet service\"\nStreamingTV: \"No\", \"Yes\", \"No internet service\"\nStreamingMovies: \"No\", \"Yes\", \"No internet service\"\nContract: \"Month-to-month\", \"Two year\", \"One year\"\nPaperlessBilling: \"Yes\", \"No\"\nPaymentMethod: \"Electronic check\", \"Mailed check\", \"Bank transfer (automatic)\", \"Credit card (automatic)\"\nMonthlyCharges: a number, mostly 19 to 115, half at most 70\nTotalCharges: a number, mostly 20 to 8000, half at most 1400\n\nTHE WEAK GROUPS CODE FOUND\nRows with Churn = 1, where the base is wrong on 48 of 100:\n  group 1: tenure > 10: wrong on 65 of 100, elsewhere 31. It holds 67 of 100 of these mistakes\n  group 2: tenure > 10 and Contract == \"One year\": wrong on 100 of 100, elsewhere 43. It holds 18 of 100 of these mistakes\n  group 3: OnlineSecurity in [\"Yes\", \"No internet service\"]: wrong on 78 of 100, elsewhere 40. It holds 35 of 100 of these mistakes\n  group 4: Contract in [\"One year\", \"Two year\"]: wrong on 99 of 100, elsewhere 41. It holds 23 of 100 of these mistakes\nRows with Churn = 0, where the base is wrong on 11 of 100:\n  group 5: Contract == \"Month-to-month\": wrong on 25 of 100, elsewhere 1. It holds 95 of 100 of these mistakes",
+       []
+      ],
+      [
+       "assistant",
+       null,
+       [
+        [
+         "test_group",
+         {
+          "rule": "group 1"
+         }
+        ]
+       ]
+      ],
+      [
+       "tool",
+       "That rule cannot be read: no column 'group'; the columns are gender, SeniorCitizen, Partner, Dependents, tenure, PhoneService, MultipleLines, InternetService, OnlineSecurity, OnlineBackup, DeviceProtection, TechSupport and 7 more",
+       []
+      ],
+      [
+       "assistant",
+       null,
+       [
+        [
+         "look_at_column",
+         {
+          "column": "z"
+         }
+        ]
+       ]
+      ],
+      [
+       "tool",
+       "There is no such column. The columns: gender, SeniorCitizen, Partner, Dependents, tenure, PhoneService, MultipleLines, InternetService, OnlineSecurity, OnlineBackup, DeviceProtection, TechSupport, StreamingTV, StreamingMovies, Contract, PaperlessBilling, PaymentMethod, MonthlyCharges, TotalCharges",
+       []
+      ],
+      [
+       "user",
+       "Now pick the groups to watch.\n\nYour whole reply is lines like these, with your own words in place of the capitals:\nwatch: group 1\nwatch: Churn = 1 where COLUMN > 10 and COLUMN == \"VALUE\"\n\nWrite 2 to 4 watch lines, no names and no comments on them. `watch: group N` takes a group of the list. The other form is a rule of your own that a test called WEAK. Take groups that hold many of the mistakes and differ from each other, at least one for each label on the list.",
+       []
+      ]
+     ],
+     "most": 400
+    },
+    {
+     "step": "names",
+     "after": 0,
+     "says": [
+      [
+       "system",
+       "You name kinds of rows in a table, for the person who owns the data. A name says WHO or WHAT these rows are, the way that person would say it at work, such as `flights that leave after 6 pm`, `orders above 50 euros` or `houses without a garden`. It says what the rule says and nothing else: no guess at why and no word about another column. A number in the rule stands in the name as it is (`orders above 50 euros`), never `above the limit`, and no other number comes in. A rule that lists several values holds every one of them, so the name has to fit them all. Three to nine words.",
+       []
+      ],
+      [
+       "user",
+       "THE DATA\n27 of 100 rows have Churn = 1. Contract, tenure and OnlineSecurity tell the most about it.\n\nTHE COLUMNS (target: Churn)\ngender: \"Male\", \"Female\"\nSeniorCitizen: 0, 1\nPartner: \"No\", \"Yes\"\nDependents: \"No\", \"Yes\"\ntenure: a number, mostly 1 to 72, half at most 29\nPhoneService: \"Yes\", \"No\"\nMultipleLines: \"No\", \"Yes\", \"No phone service\"\nInternetService: \"Fiber optic\", \"DSL\", \"No\"\nOnlineSecurity: \"No\", \"Yes\", \"No internet service\"\nOnlineBackup: \"No\", \"Yes\", \"No internet service\"\nDeviceProtection: \"No\", \"Yes\", \"No internet service\"\nTechSupport: \"No\", \"Yes\", \"No internet service\"\nStreamingTV: \"No\", \"Yes\", \"No internet service\"\nStreamingMovies: \"No\", \"Yes\", \"No internet service\"\nContract: \"Month-to-month\", \"Two year\", \"One year\"\nPaperlessBilling: \"Yes\", \"No\"\nPaymentMethod: \"Electronic check\", \"Mailed check\", \"Bank transfer (automatic)\", \"Credit card (automatic)\"\nMonthlyCharges: a number, mostly 19 to 115, half at most 70\nTotalCharges: a number, mostly 20 to 8000, half at most 1400\n\nTHE RULES\n1. tenure over 10 (72 of 100 rows)\n2. Contract is Month-to-month (55 of 100 rows)\n\nYour whole reply is `one row is:` and what one row of this table is, in one or two everyday words, such as `a flight`, `an order` or `a house`. Then one line for each rule: its number, a colon, its name, which says that word.",
+       []
+      ]
+     ],
+     "most": 180
+    }
+   ]
+  },
+  "a use weighed": {
+   "shows": {
+    "lines": [
+     [
+      "your data",
+      [
+       [
+        "27 of 100 rows have Churn = 1. Contract, tenure and OnlineSecurity tell the most about it."
+       ],
+       [
+        "8 cells of TotalCharges are empty, and 15 rows repeat an earlier one."
+       ],
+       [
+        "I read Churn = 1 as: they left; 0 as: they stayed. Wrong? Type: 1 means ..."
+       ]
+      ]
+     ],
+     [
+      "main",
+      [
+       [
+        "precision of Churn = 1: of 100 rows a try calls 1, how many are"
+       ],
+       [
+        "You said: I use it to visit everyone it marks."
+       ],
+       [
+        "The worse mistake is then to say 1 where Churn = 0: you drive there for nothing."
+       ],
+       [
+        "Read you wrong? Type: the other mistake is worse"
+       ]
+      ]
+     ],
+     [
+      "important",
+      [
+       [
+        "Code put a bar on Churn = 1, because a try could win by saying 1 on a few sure rows only. A try that finds clearly fewer than the base is thrown out, unless it saves at least as many false alarms."
+       ]
+      ]
+     ],
+     [
+      "measured",
+      [
+       [
+        "accuracy, and f1, precision and recall of every label. They decide nothing."
+       ],
+       [
+        "roc_auc, average_precision, log_loss and brier too, where a try's model gives them."
+       ]
+      ]
+     ],
+     [
+      "groups",
+      [
+       [
+        "The base gets these wrong more often than the rest. They decide nothing until you give one a bar."
+       ],
+       [
+        "of 100 with Churn = 1 it gets wrong"
+       ],
+       [
+        "  1  tenure over 10  65 (elsewhere 31)"
+       ],
+       [
+        "of 100 with Churn = 0 it gets wrong"
+       ],
+       [
+        "  2  Contract is Month-to-month  25 (elsewhere 1)"
+       ]
+      ]
+     ]
+    ],
+    "with nobody asked": [
+     [
+      "your data",
+      [
+       "27 of 100 rows have Churn = 1. Contract, tenure and OnlineSecurity tell the most about it.",
+       "8 cells of TotalCharges are empty, and 15 rows repeat an earlier one.",
+       "I read Churn = 1 as: they left; 0 as: they stayed."
+      ]
+     ],
+     [
+      "main",
+      [
+       "precision of Churn = 1: of 100 rows a try calls 1, how many are",
+       "You said: I use it to visit everyone it marks.",
+       "The worse mistake is then to say 1 where Churn = 0: you drive there for nothing."
+      ]
+     ],
+     [
+      "important",
+      [
+       "Code put a bar on Churn = 1, because a try could win by saying 1 on a few sure rows only. A try that finds clearly fewer than the base is thrown out, unless it saves at least as many false alarms."
+      ]
+     ],
+     [
+      "measured",
+      [
+       "accuracy, and f1, precision and recall of every label. They decide nothing.",
+       "roc_auc, average_precision, log_loss and brier too, where a try's model gives them."
+      ]
+     ],
+     [
+      "groups",
+      [
+       "The base gets these wrong more often than the rest. They decide nothing until you give one a bar.",
+       "of 100 with Churn = 1 it gets wrong",
+       "  1  tenure over 10  65 (elsewhere 31)",
+       "of 100 with Churn = 0 it gets wrong",
+       "  2  Contract is Month-to-month  25 (elsewhere 1)"
+      ]
+     ]
+    ],
+    "for a model": "your data   27 of 100 rows have Churn = 1. Contract, tenure and OnlineSecurity tell the most about it.\n            8 cells of TotalCharges are empty, and 15 rows repeat an earlier one.\n            I read Churn = 1 as: they left; 0 as: they stayed. Wrong? Type: 1 means ...\nmain        precision of Churn = 1: of 100 rows a try calls 1, how many are\n            You said: I use it to visit everyone it marks.\n            The worse mistake is then to say 1 where Churn = 0: you drive there for nothing.\n            Read you wrong? Type: the other mistake is worse\nimportant   Code put a bar on Churn = 1, because a try could win by saying 1 on a few sure rows only. A try that finds clearly fewer than the base is thrown out, unless it saves at least as many false alarms.\nmeasured    accuracy, and f1, precision and recall of every label. They decide nothing.\n            roc_auc, average_precision, log_loss and brier too, where a try's model gives them.\ngroups      The base gets these wrong more often than the rest. They decide nothing until you give one a bar.\n            of 100 with Churn = 1 it gets wrong\n              1  tenure over 10  65 (elsewhere 31)\n            of 100 with Churn = 0 it gets wrong\n              2  Contract is Month-to-month  25 (elsewhere 1)",
+    "kept": {
+     "main": "precision of 1",
+     "why": "you drive there for nothing",
+     "bars": [
+      {
+       "label": "1",
+       "group": "",
+       "at_least": null,
+       "by": "code",
+       "words": "",
+       "lenient": true
+      }
+     ],
+     "groups": [
+      {
+       "rule": "tenure > 10",
+       "label": "1",
+       "words": "tenure over 10",
+       "name": "",
+       "by": "agent"
+      },
+      {
+       "rule": "Contract == \"Month-to-month\"",
+       "label": "0",
+       "words": "Contract is Month-to-month",
+       "name": "",
+       "by": "agent"
+      }
+     ],
+     "by": "you",
+     "main_by": "agent",
+     "worse_mistake": "false alarm",
+     "taken_off": [],
+     "eval_builder": {
+      "model": "gemma4:12b",
+      "use": "I use it to visit everyone it marks",
+      "use_by": "you",
+      "labels": [
+       {
+        "label": "1",
+        "means": "they left",
+        "by": "agent"
+       },
+       {
+        "label": "0",
+        "means": "they stayed",
+        "by": "agent"
+       }
+      ],
+      "seen": [],
+      "said": ""
+     }
+    }
+   },
+   "is sent": [
+    {
+     "step": "question",
+     "after": 0,
+     "says": [
+      [
+       "system",
+       "You are the Eval Builder. Before any model is tried on this data, you decide how every model will be judged. You do not build models.",
+       []
+      ],
+      [
+       "user",
+       "THE DATA\n27 of 100 rows have Churn = 1. Contract, tenure and OnlineSecurity tell the most about it.\n\nTHE COLUMNS (target: Churn)\ngender: \"Male\", \"Female\"\nSeniorCitizen: 0, 1\nPartner: \"No\", \"Yes\"\nDependents: \"No\", \"Yes\"\ntenure: a number, mostly 1 to 72, half at most 29\nPhoneService: \"Yes\", \"No\"\nMultipleLines: \"No\", \"Yes\", \"No phone service\"\nInternetService: \"Fiber optic\", \"DSL\", \"No\"\nOnlineSecurity: \"No\", \"Yes\", \"No internet service\"\nOnlineBackup: \"No\", \"Yes\", \"No internet service\"\nDeviceProtection: \"No\", \"Yes\", \"No internet service\"\nTechSupport: \"No\", \"Yes\", \"No internet service\"\nStreamingTV: \"No\", \"Yes\", \"No internet service\"\nStreamingMovies: \"No\", \"Yes\", \"No internet service\"\nContract: \"Month-to-month\", \"Two year\", \"One year\"\nPaperlessBilling: \"Yes\", \"No\"\nPaymentMethod: \"Electronic check\", \"Mailed check\", \"Bank transfer (automatic)\", \"Credit card (automatic)\"\nMonthlyCharges: a number, mostly 19 to 115, half at most 70\nTotalCharges: a number, mostly 20 to 8000, half at most 1400\n\nTHE PERSON WHO OWNS THIS DATA SAYS: I use it to visit everyone it marks\n\nTHE TWO MISTAKES A MODEL CAN MAKE\n- real 0, said 1: really they stayed, and the model says they left\n- real 1, said 0: really they left, and the model says they stayed\n\nWHICH ONE COSTS THE PERSON WHO OWNS THIS DATA MORE? Judge by what that person said, not by what others do with such data. Your whole reply is four lines like these, with your own words in place of the capitals:\nthey use it to: WHAT THAT PERSON DOES WITH THE ANSWER, in a few everyday words\nreal 0, said 1: WHAT THEN HAPPENS, AND WHO PAYS, in a few everyday words\nreal 1, said 0: WHAT THEN HAPPENS, AND WHO PAYS, in a few everyday words\nworse mistake: real 0, said 1 OR real 1, said 0 OR neither, because WHY, in one short sentence of everyday words, said to that person as `you`",
+       []
+      ]
+     ],
+     "most": 360
+    },
+    {
+     "step": "question",
+     "after": 2,
+     "says": [
+      [
+       "assistant",
+       "worse mistake: real 0, said 1, because you drive there for nothing",
+       []
+      ],
+      [
+       "user",
+       "Not taken: the reply needs a line that starts with `they use it to:` and one that starts with `worse mistake: real 0, said 1`, `worse mistake: real 1, said 0` or `worse mistake: neither`. Write all four lines again.",
+       []
+      ]
+     ],
+     "most": 360
+    }
+   ]
+  },
+  "own words": {
+   "shows": {
+    "lines": [
+     [
+      "your data",
+      [
+       [
+        "27 of 100 rows have Churn = 1. Contract, tenure and OnlineSecurity tell the most about it."
+       ],
+       [
+        "8 cells of TotalCharges are empty, and 15 rows repeat an earlier one."
+       ],
+       [
+        "I read Churn = 1 as: they left; 0 as: they stayed. Wrong? Type: 1 means ..."
+       ]
+      ]
+     ],
+     [
+      "main",
+      [
+       [
+        "f1 of Churn = 1"
+       ],
+       [
+        "I assume you use this to call them."
+       ],
+       [
+        "The worse mistake is then to say 0 where Churn = 1: a lost one is gone."
+       ],
+       [
+        "Something else? Type: the other mistake is worse   or: I use it to ..."
+       ]
+      ]
+     ],
+     [
+      "important",
+      [
+       [
+        "Code put a bar on Churn = 1, because a better f1 can hide a loss there. A try that finds clearly fewer than the base is thrown out."
+       ],
+       [
+        "Group 1 has a bar, as you asked. A try that finds clearly fewer there than the base is thrown out."
+       ]
+      ]
+     ],
+     [
+      "measured",
+      [
+       [
+        "accuracy, and f1, precision and recall of every label. They decide nothing."
+       ],
+       [
+        "roc_auc, average_precision, log_loss and brier too, where a try's model gives them."
+       ]
+      ]
+     ],
+     [
+      "groups",
+      [
+       [
+        "The base gets these wrong more often than the rest. Only one with a bar can throw a try out."
+       ],
+       [
+        "of 100 with Churn = 1 it gets wrong"
+       ],
+       [
+        "  1  tenure over 10  65 (elsewhere 31)  has a bar"
+       ],
+       [
+        "of 100 with Churn = 0 it gets wrong"
+       ],
+       [
+        "  2  Contract is Month-to-month  25 (elsewhere 1)"
+       ]
+      ]
+     ]
+    ],
+    "with nobody asked": [
+     [
+      "your data",
+      [
+       "27 of 100 rows have Churn = 1. Contract, tenure and OnlineSecurity tell the most about it.",
+       "8 cells of TotalCharges are empty, and 15 rows repeat an earlier one.",
+       "I read Churn = 1 as: they left; 0 as: they stayed."
+      ]
+     ],
+     [
+      "main",
+      [
+       "f1 of Churn = 1",
+       "I assume you use this to call them.",
+       "The worse mistake is then to say 0 where Churn = 1: a lost one is gone."
+      ]
+     ],
+     [
+      "important",
+      [
+       "Code put a bar on Churn = 1, because a better f1 can hide a loss there. A try that finds clearly fewer than the base is thrown out.",
+       "Group 1 has a bar, as you asked. A try that finds clearly fewer there than the base is thrown out."
+      ]
+     ],
+     [
+      "measured",
+      [
+       "accuracy, and f1, precision and recall of every label. They decide nothing.",
+       "roc_auc, average_precision, log_loss and brier too, where a try's model gives them."
+      ]
+     ],
+     [
+      "groups",
+      [
+       "The base gets these wrong more often than the rest. Only one with a bar can throw a try out.",
+       "of 100 with Churn = 1 it gets wrong",
+       "  1  tenure over 10  65 (elsewhere 31)  has a bar",
+       "of 100 with Churn = 0 it gets wrong",
+       "  2  Contract is Month-to-month  25 (elsewhere 1)"
+      ]
+     ]
+    ],
+    "for a model": "your data   27 of 100 rows have Churn = 1. Contract, tenure and OnlineSecurity tell the most about it.\n            8 cells of TotalCharges are empty, and 15 rows repeat an earlier one.\n            I read Churn = 1 as: they left; 0 as: they stayed. Wrong? Type: 1 means ...\nmain        f1 of Churn = 1\n            I assume you use this to call them.\n            The worse mistake is then to say 0 where Churn = 1: a lost one is gone.\n            Something else? Type: the other mistake is worse   or: I use it to ...\nimportant   Code put a bar on Churn = 1, because a better f1 can hide a loss there. A try that finds clearly fewer than the base is thrown out.\n            Group 1 has a bar, as you asked. A try that finds clearly fewer there than the base is thrown out.\nmeasured    accuracy, and f1, precision and recall of every label. They decide nothing.\n            roc_auc, average_precision, log_loss and brier too, where a try's model gives them.\ngroups      The base gets these wrong more often than the rest. Only one with a bar can throw a try out.\n            of 100 with Churn = 1 it gets wrong\n              1  tenure over 10  65 (elsewhere 31)  has a bar\n            of 100 with Churn = 0 it gets wrong\n              2  Contract is Month-to-month  25 (elsewhere 1)",
+    "kept": {
+     "main": "f1 of 1",
+     "why": "a lost one is gone",
+     "bars": [
+      {
+       "label": "1",
+       "group": "",
+       "at_least": null,
+       "by": "code",
+       "words": "",
+       "lenient": false
+      },
+      {
+       "label": "1",
+       "group": "tenure > 10",
+       "at_least": null,
+       "by": "you",
+       "words": "tenure over 10",
+       "lenient": false
+      }
+     ],
+     "groups": [
+      {
+       "rule": "tenure > 10",
+       "label": "1",
+       "words": "tenure over 10",
+       "name": "",
+       "by": "agent"
+      },
+      {
+       "rule": "Contract == \"Month-to-month\"",
+       "label": "0",
+       "words": "Contract is Month-to-month",
+       "name": "",
+       "by": "agent"
+      }
+     ],
+     "by": "you",
+     "main_by": "agent",
+     "worse_mistake": "missed",
+     "taken_off": [],
+     "eval_builder": {
+      "model": "gemma4:12b",
+      "use": "call them",
+      "use_by": "agent",
+      "labels": [
+       {
+        "label": "1",
+        "means": "they left",
+        "by": "agent"
+       },
+       {
+        "label": "0",
+        "means": "they stayed",
+        "by": "agent"
+       }
+      ],
+      "seen": [],
+      "said": ""
+     }
+    }
+   },
+   "is sent": [
+    {
+     "step": "about",
+     "after": 0,
+     "says": [
+      [
+       "system",
+       "A person looks at a screen that says how models will be judged on their data. The models predict Churn, which is 1 or 0. The person types something. What is it?\nwish      a change they ask for: some rows must not get worse, at least 8 of 10 have to be found, go by recall, drop a group, show some rows, leave a column out\nquestion  they ask something\nmistake   no wish and no question: they tell which wrong answer costs or hurts them more, or which one they can live with\nboth      no wish and no question: they tell that both wrong answers are as bad\nlabel     no wish and no question: they tell what a value of Churn stands for, or that the screen has it wrong\n\nEXAMPLES, from a table of loans (defaulted, 1 = did not pay back)\nthe travel loans must not get worse -> wish\n3 of 4 bad loans have to be caught -> wish\njust take accuracy -> wish\nno groups please -> wish\nwhy is group 2 there -> question\nwe lend to the wrong one and 5000 are gone -> mistake\nif an honest man gets a no he tells the whole town -> mistake\nit hurts us the same both ways -> both\nif its wrong its wrong -> both\na 1 never paid us back -> label\nzeros are the good payers, not the bad ones -> label\n\nReply with one word: wish, question, mistake, both or label.",
+       []
+      ],
+      [
+       "user",
+       "the first group must stay as it is",
+       []
+      ]
+     ],
+     "most": 300
+    },
+    {
+     "step": "look",
+     "after": 0,
+     "says": [
+      [
+       "system",
+       "You turn what a person typed into lines a program reads. The person is looking at a screen that says how every model will be judged on their data. They want to change it, or they ask something about it.\n\nTHE LINES\nWHO must not get worse    a bar: a model that finds clearly fewer of WHO than the base model is thrown out\nfind at least N% of WHO   a bar with the person's own number\nwatch WHO                 count WHO for every model and show it; it decides nothing\nonly watch WHO            the same, and take the other groups off the screen\ndrop group N              take that group off the screen\ndrop all groups           take all of them off\ndrop the bar on WHO       take that bar off\nmain is SCORE             another main score. SCORE is one of: f1 of 1 (finding 1 and being right about it), recall of 1 (how many of them are found), precision of 1 (how many called 1 are), each also of another label, f1_macro (every label counts the same), accuracy (how many rows are right, whatever the label), roc_auc or log_loss\nsay: TEXT                 nothing changes, the person reads TEXT\n\nWHO is one of\n- group N, a group on the screen\n- Churn = LABEL, every row with that label\n- Churn = LABEL where RULE, those of them the rule holds for\n- RULE alone, only after watch: the rows of every label. A bar needs its label: where the person names none, take Churn = 1\nRULE is a test on the columns of the data: column == \"value\", column != \"value\", column in [\"a\", \"b\"], column > 10, column <= 10. Join tests with and / or. Use only columns and values from the list you get.\n\nHOW TO READ THEM\n- Write only what they asked for. One wish is one line. Never add a bar, a score or a group they did not ask for.\n- \"must not get worse\", \"as good as today\", \"do not lose more\", \"not more mistakes than now\" ask for a bar. \"watch\", \"also look at\", \"I care about\" do not: they ask to watch.\n- A percentage or \"8 in 10\" they want found is a \"find at least\" line.\n- \"the tenure one\" means the group on the screen that is about tenure. If the screen has no such group, say so with \"say:\".\n- A question is never a change: answer it with \"say:\" in one or two short sentences, from what is on the screen.\n- If the lines cannot do it, write \"say:\" and why in one sentence. They cannot choose a model, change the data, or make a rule on Churn itself, because no model sees that column.\n- Your whole reply is the lines, one under the other, and nothing else.\n\nEXAMPLES, from another table (target defaulted, 1 = did not pay back; group 2 is defaulted = 1 where purpose is Holiday)\nthe travel loans must not get worse -> group 2 must not get worse\nalso look at people under 25 with two loans -> watch age < 25 and loans == 2\ndont turn away more good payers than now -> defaulted = 0 must not get worse\ni want 3 of 4 bad loans caught -> find at least 75% of defaulted = 1\ni only want to see the self employed -> only watch job == \"Self-employed\"\nwhy is group 2 there? -> say: The base gets more of those rows wrong than elsewhere.\ntry a neural net -> say: This screen is only about how models are judged, not which model is tried.",
+       []
+      ],
+      [
+       "user",
+       "THE SCREEN\nyour data   27 of 100 rows have Churn = 1. Contract, tenure and OnlineSecurity tell the most about it.\n            8 cells of TotalCharges are empty, and 15 rows repeat an earlier one.\n            I read Churn = 1 as: they left; 0 as: they stayed. Wrong? Type: 1 means ...\nmain        f1 of Churn = 1\n            I assume you use this to call them.\n            The worse mistake is then to say 0 where Churn = 1: a lost one is gone.\n            Something else? Type: the other mistake is worse   or: I use it to ...\nimportant   Code put a bar on Churn = 1, because a better f1 can hide a loss there. A try that finds clearly fewer than the base is thrown out.\nmeasured    accuracy, and f1, precision and recall of every label. They decide nothing.\n            roc_auc, average_precision, log_loss and brier too, where a try's model gives them.\ngroups      The base gets these wrong more often than the rest. They decide nothing until you give one a bar.\n            of 100 with Churn = 1 it gets wrong\n              1  tenure over 10  65 (elsewhere 31)\n            of 100 with Churn = 0 it gets wrong\n              2  Contract is Month-to-month  25 (elsewhere 1)\n\nTHE COLUMNS\ngender: \"Male\", \"Female\"\nSeniorCitizen: 0, 1\nPartner: \"No\", \"Yes\"\nDependents: \"No\", \"Yes\"\ntenure: a number, mostly 1 to 72, half at most 29\nPhoneService: \"Yes\", \"No\"\nMultipleLines: \"No\", \"Yes\", \"No phone service\"\nInternetService: \"Fiber optic\", \"DSL\", \"No\"\nOnlineSecurity: \"No\", \"Yes\", \"No internet service\"\nOnlineBackup: \"No\", \"Yes\", \"No internet service\"\nDeviceProtection: \"No\", \"Yes\", \"No internet service\"\nTechSupport: \"No\", \"Yes\", \"No internet service\"\nStreamingTV: \"No\", \"Yes\", \"No internet service\"\nStreamingMovies: \"No\", \"Yes\", \"No internet service\"\nContract: \"Month-to-month\", \"Two year\", \"One year\"\nPaperlessBilling: \"Yes\", \"No\"\nPaymentMethod: \"Electronic check\", \"Mailed check\", \"Bank transfer (automatic)\", \"Credit card (automatic)\"\nMonthlyCharges: a number, mostly 19 to 115, half at most 70\nTotalCharges: a number, mostly 20 to 8000, half at most 1400\n\nTHE PERSON TYPED\nthe first group must stay as it is",
+       []
+      ]
+     ],
+     "most": 300
+    }
+   ]
+  },
+  "the pause": "looking at your 5,634 training rows to work out how every try will be judged\nasking the Eval Builder (gemma4:12b) how every try should be judged. This can take 3 minutes.\n  read what Churn = 1 and 0 may stand for\n  weighed the two mistakes\n  picked 2 groups\n\nHow every try will be judged      by the Eval Builder (gemma4:12b) in N s, 7 calls, no live price\n\nyour data   27 of 100 rows have Churn = 1. Contract, tenure and OnlineSecurity tell the most about it.\n            8 cells of TotalCharges are empty, and 15 rows repeat an earlier one.\n            I read Churn = 1 as: they left; 0 as: they stayed. Wrong? Type: 1 means ...\nmain        f1 of Churn = 1\n            I assume you use this to call them.\n            The worse mistake is then to say 0 where Churn = 1: a lost one is gone.\n            Something else? Type: the other mistake is worse   or: I use it to ...\nimportant   Code put a bar on Churn = 1, because a better f1 can hide a loss there. A try that finds clearly fewer than the base is thrown out.\nmeasured    accuracy, and f1, precision and recall of every label. They decide nothing.\n            roc_auc, average_precision, log_loss and brier too, where a try's model gives them.\ngroups      The base gets these wrong more often than the rest. They decide nothing until you give one a bar.\n            of 100 with Churn = 1 it gets wrong\n              1  tenure over 10              65 (elsewhere 31)\n            of 100 with Churn = 0 it gets wrong\n              2  Contract is Month-to-month  25 (elsewhere 1)\n\nyes to start, no to stop, or type a change (--yes skips this): help\nI can read: yes, no, group 2 must not get worse, Churn = 0 must not get worse, find at least 1 in 10 of group 2, drop group 2, drop the bar on Churn = 1, watch Churn = 1 where Contract is One year or Two year, main is f1_macro, the other mistake is worse, start over.\nyes to start, no to stop, or type a change (--yes skips this): group 1 must not get worse\n\nHow every try will be judged      by the Eval Builder (gemma4:12b) in N s, 7 calls, no live price, with your changes\n\nyour data   27 of 100 rows have Churn = 1. Contract, tenure and OnlineSecurity tell the most about it.\n            8 cells of TotalCharges are empty, and 15 rows repeat an earlier one.\n            I read Churn = 1 as: they left; 0 as: they stayed. Wrong? Type: 1 means ...\nmain        f1 of Churn = 1\n            I assume you use this to call them.\n            The worse mistake is then to say 0 where Churn = 1: a lost one is gone.\n            Something else? Type: the other mistake is worse   or: I use it to ...\nimportant   Code put a bar on Churn = 1, because a better f1 can hide a loss there. A try that finds clearly fewer than the base is thrown out.\n            Group 1 has a bar, as you asked. A try that finds clearly fewer there than the base is thrown out.\nmeasured    accuracy, and f1, precision and recall of every label. They decide nothing.\n            roc_auc, average_precision, log_loss and brier too, where a try's model gives them.\ngroups      The base gets these wrong more often than the rest. Only one with a bar can throw a try out.\n            of 100 with Churn = 1 it gets wrong\n              1  tenure over 10              65 (elsewhere 31)  has a bar\n            of 100 with Churn = 0 it gets wrong\n              2  Contract is Month-to-month  25 (elsewhere 1)\n\nyes to start, no to stop, or type a change (--yes skips this): undo\n\nHow every try will be judged      by the Eval Builder (gemma4:12b) in N s, 7 calls, no live price\n\nyour data   27 of 100 rows have Churn = 1. Contract, tenure and OnlineSecurity tell the most about it.\n            8 cells of TotalCharges are empty, and 15 rows repeat an earlier one.\n            I read Churn = 1 as: they left; 0 as: they stayed. Wrong? Type: 1 means ...\nmain        f1 of Churn = 1\n            I assume you use this to call them.\n            The worse mistake is then to say 0 where Churn = 1: a lost one is gone.\n            Something else? Type: the other mistake is worse   or: I use it to ...\nimportant   Code put a bar on Churn = 1, because a better f1 can hide a loss there. A try that finds clearly fewer than the base is thrown out.\nmeasured    accuracy, and f1, precision and recall of every label. They decide nothing.\n            roc_auc, average_precision, log_loss and brier too, where a try's model gives them.\ngroups      The base gets these wrong more often than the rest. They decide nothing until you give one a bar.\n            of 100 with Churn = 1 it gets wrong\n              1  tenure over 10              65 (elsewhere 31)\n            of 100 with Churn = 0 it gets wrong\n              2  Contract is Month-to-month  25 (elsewhere 1)\n\nyes to start, no to stop, or type a change (--yes skips this): yes\n"
+ },
+ "three labels": {
+  "code": {
+   "lines": [
+    [
+     "your data",
+     [
+      [
+       "y has 3 labels, from 0 (36 of 100 rows) to 2 (29 of 100). z and x tell the most about it."
+      ]
+     ]
+    ],
+    [
+     "main",
+     [
+      [
+       "f1_macro, the average of f1 over the labels, because no label is rare and each counts the same."
+      ]
+     ]
+    ],
+    [
+     "important",
+     [
+      [
+       "No bar, because no label is rare, so only the main score decides. To add one, type: group 2 must not get worse"
+      ]
+     ]
+    ],
+    [
+     "measured",
+     [
+      [
+       "accuracy, and f1, precision and recall of every label. They decide nothing."
+      ],
+      [
+       "roc_auc, average_precision and log_loss too, where a try's model gives them."
+      ]
+     ]
+    ],
+    [
+     "groups",
+     [
+      [
+       "The base gets these wrong more often than the rest. They decide nothing until you give one a bar."
+      ],
+      [
+       "of 100 with y = 0 it gets wrong"
+      ],
+      [
+       "  1  plan is year  69 (elsewhere 5)"
+      ],
+      [
+       "of 100 with y = 1 it gets wrong"
+      ],
+      [
+       "  2  plan is year  55 (elsewhere 4)"
+      ],
+      [
+       "of 100 with y = 2 it gets wrong"
+      ],
+      [
+       "  3  plan is year  60 (elsewhere 4)"
+      ]
+     ]
+    ]
+   ],
+   "with nobody asked": [
+    [
+     "your data",
+     [
+      "y has 3 labels, from 0 (36 of 100 rows) to 2 (29 of 100). z and x tell the most about it."
+     ]
+    ],
+    [
+     "main",
+     [
+      "f1_macro, the average of f1 over the labels, because no label is rare and each counts the same."
+     ]
+    ],
+    [
+     "important",
+     [
+      "No bar, because no label is rare, so only the main score decides."
+     ]
+    ],
+    [
+     "measured",
+     [
+      "accuracy, and f1, precision and recall of every label. They decide nothing.",
+      "roc_auc, average_precision and log_loss too, where a try's model gives them."
+     ]
+    ],
+    [
+     "groups",
+     [
+      "The base gets these wrong more often than the rest. They decide nothing until you give one a bar.",
+      "of 100 with y = 0 it gets wrong",
+      "  1  plan is year  69 (elsewhere 5)",
+      "of 100 with y = 1 it gets wrong",
+      "  2  plan is year  55 (elsewhere 4)",
+      "of 100 with y = 2 it gets wrong",
+      "  3  plan is year  60 (elsewhere 4)"
+     ]
+    ]
+   ],
+   "for a model": "your data   y has 3 labels, from 0 (36 of 100 rows) to 2 (29 of 100). z and x tell the most about it.\nmain        f1_macro, the average of f1 over the labels, because no label is rare and each counts the same.\nimportant   No bar, because no label is rare, so only the main score decides. To add one, type: group 2 must not get worse\nmeasured    accuracy, and f1, precision and recall of every label. They decide nothing.\n            roc_auc, average_precision and log_loss too, where a try's model gives them.\ngroups      The base gets these wrong more often than the rest. They decide nothing until you give one a bar.\n            of 100 with y = 0 it gets wrong\n              1  plan is year  69 (elsewhere 5)\n            of 100 with y = 1 it gets wrong\n              2  plan is year  55 (elsewhere 4)\n            of 100 with y = 2 it gets wrong\n              3  plan is year  60 (elsewhere 4)",
+   "kept": {
+    "main": "f1_macro",
+    "why": "because no label is rare and each counts the same",
+    "bars": [],
+    "groups": [
+     {
+      "rule": "plan == \"year\"",
+      "label": "0",
+      "words": "plan is year",
+      "name": "",
+      "by": "code"
+     },
+     {
+      "rule": "plan == \"year\"",
+      "label": "1",
+      "words": "plan is year",
+      "name": "",
+      "by": "code"
+     },
+     {
+      "rule": "plan == \"year\"",
+      "label": "2",
+      "words": "plan is year",
+      "name": "",
+      "by": "code"
+     }
+    ],
+    "by": "code",
+    "main_by": "code",
+    "worse_mistake": "",
+    "taken_off": []
+   }
+  },
+  "typed: the other mistake is worse": "'The worse mistake can set the main score only where there are two labels, each with 30 holdout rows or more. To set it, type: main is accuracy'",
+  "cannot be read: the other mistake is worse": "I could not read that. I can read: yes, no, group 2 must not get worse, y = 0 must not get worse, find at least 1 in 10 of group 3, drop group 3, main is accuracy, start over.",
+  "typed: both are as bad": "'The worse mistake can set the main score only where there are two labels, each with 30 holdout rows or more. To set it, type: main is accuracy'",
+  "cannot be read: both are as bad": "I could not read that. I can read: yes, no, group 2 must not get worse, y = 0 must not get worse, find at least 1 in 10 of group 3, drop group 3, main is accuracy, start over.",
+  "typed: main is accuracy": [
+   [
+    "your data",
+    [
+     [
+      "y has 3 labels, from 0 (36 of 100 rows) to 2 (29 of 100). z and x tell the most about it."
+     ]
+    ]
+   ],
+   [
+    "main",
+    [
+     [
+      "accuracy, as you asked."
+     ]
+    ]
+   ],
+   [
+    "important",
+    [
+     [
+      "No bar, because no label is rare, so only the main score decides. To add one, type: group 2 must not get worse"
+     ]
+    ]
+   ],
+   [
+    "measured",
+    [
+     [
+      "f1, precision and recall of every label. They decide nothing."
+     ],
+     [
+      "roc_auc, average_precision and log_loss too, where a try's model gives them."
+     ]
+    ]
+   ],
+   [
+    "groups",
+    [
+     [
+      "The base gets these wrong more often than the rest. They decide nothing until you give one a bar."
+     ],
+     [
+      "of 100 with y = 0 it gets wrong"
+     ],
+     [
+      "  1  plan is year  69 (elsewhere 5)"
+     ],
+     [
+      "of 100 with y = 1 it gets wrong"
+     ],
+     [
+      "  2  plan is year  55 (elsewhere 4)"
+     ],
+     [
+      "of 100 with y = 2 it gets wrong"
+     ],
+     [
+      "  3  plan is year  60 (elsewhere 4)"
+     ]
+    ]
+   ]
+  ],
+  "cannot be read: main is accuracy": "I could not read that. I can read: yes, no, group 2 must not get worse, y = 0 must not get worse, find at least 1 in 10 of group 3, drop group 3, main is accuracy, start over.",
+  "typed: main is precision": [
+   [
+    "your data",
+    [
+     [
+      "y has 3 labels, from 0 (36 of 100 rows) to 2 (29 of 100). z and x tell the most about it."
+     ]
+    ]
+   ],
+   [
+    "main",
+    [
+     [
+      "precision_macro, as you asked."
+     ]
+    ]
+   ],
+   [
+    "important",
+    [
+     [
+      "No bar, because no label is rare, so only the main score decides. To add one, type: group 2 must not get worse"
+     ]
+    ]
+   ],
+   [
+    "measured",
+    [
+     [
+      "accuracy, and f1, precision and recall of every label. They decide nothing."
+     ],
+     [
+      "roc_auc, average_precision and log_loss too, where a try's model gives them."
+     ]
+    ]
+   ],
+   [
+    "groups",
+    [
+     [
+      "The base gets these wrong more often than the rest. They decide nothing until you give one a bar."
+     ],
+     [
+      "of 100 with y = 0 it gets wrong"
+     ],
+     [
+      "  1  plan is year  69 (elsewhere 5)"
+     ],
+     [
+      "of 100 with y = 1 it gets wrong"
+     ],
+     [
+      "  2  plan is year  55 (elsewhere 4)"
+     ],
+     [
+      "of 100 with y = 2 it gets wrong"
+     ],
+     [
+      "  3  plan is year  60 (elsewhere 4)"
+     ]
+    ]
+   ]
+  ],
+  "cannot be read: main is precision": "I could not read that. I can read: yes, no, group 2 must not get worse, y = 0 must not get worse, find at least 1 in 10 of group 3, drop group 3, main is accuracy, start over.",
+  "typed: group 1 must not get worse": [
+   [
+    "your data",
+    [
+     [
+      "y has 3 labels, from 0 (36 of 100 rows) to 2 (29 of 100). z and x tell the most about it."
+     ]
+    ]
+   ],
+   [
+    "main",
+    [
+     [
+      "f1_macro, the average of f1 over the labels, because no label is rare and each counts the same."
+     ]
+    ]
+   ],
+   [
+    "important",
+    [
+     [
+      "Group 1 has a bar, as you asked. A try that finds clearly fewer there than the base is thrown out."
+     ]
+    ]
+   ],
+   [
+    "measured",
+    [
+     [
+      "accuracy, and f1, precision and recall of every label. They decide nothing."
+     ],
+     [
+      "roc_auc, average_precision and log_loss too, where a try's model gives them."
+     ]
+    ]
+   ],
+   [
+    "groups",
+    [
+     [
+      "The base gets these wrong more often than the rest. Only one with a bar can throw a try out."
+     ],
+     [
+      "of 100 with y = 0 it gets wrong"
+     ],
+     [
+      "  1  plan is year  69 (elsewhere 5)  has a bar"
+     ],
+     [
+      "of 100 with y = 1 it gets wrong"
+     ],
+     [
+      "  2  plan is year  55 (elsewhere 4)"
+     ],
+     [
+      "of 100 with y = 2 it gets wrong"
+     ],
+     [
+      "  3  plan is year  60 (elsewhere 4)"
+     ]
+    ]
+   ]
+  ],
+  "cannot be read: group 1 must not get worse": "I could not read that. I can read: yes, no, group 2 must not get worse, y = 0 must not get worse, find at least 1 in 10 of group 3, drop group 3, main is accuracy, start over.",
+  "typed: find at least 8 in 10 of group 1": [
+   [
+    "your data",
+    [
+     [
+      "y has 3 labels, from 0 (36 of 100 rows) to 2 (29 of 100). z and x tell the most about it."
+     ]
+    ]
+   ],
+   [
+    "main",
+    [
+     [
+      "f1_macro, the average of f1 over the labels, because no label is rare and each counts the same."
+     ]
+    ]
+   ],
+   [
+    "important",
+    [
+     [
+      "Group 1 has a bar, as you asked: a try must find at least 80 of 100 there. The base finds 31 of 100. If the base misses it, a try that reaches it wins, even with a lower main score."
+     ]
+    ]
+   ],
+   [
+    "measured",
+    [
+     [
+      "accuracy, and f1, precision and recall of every label. They decide nothing."
+     ],
+     [
+      "roc_auc, average_precision and log_loss too, where a try's model gives them."
+     ]
+    ]
+   ],
+   [
+    "groups",
+    [
+     [
+      "The base gets these wrong more often than the rest. Only one with a bar can throw a try out."
+     ],
+     [
+      "of 100 with y = 0 it gets wrong"
+     ],
+     [
+      "  1  plan is year  69 (elsewhere 5)  has a bar"
+     ],
+     [
+      "of 100 with y = 1 it gets wrong"
+     ],
+     [
+      "  2  plan is year  55 (elsewhere 4)"
+     ],
+     [
+      "of 100 with y = 2 it gets wrong"
+     ],
+     [
+      "  3  plan is year  60 (elsewhere 4)"
+     ]
+    ]
+   ]
+  ],
+  "cannot be read: find at least 8 in 10 of group 1": "I could not read that. I can read: yes, no, group 2 must not get worse, y = 0 must not get worse, find at least 1 in 10 of group 3, drop group 3, main is accuracy, start over.",
+  "typed: drop all bars": [
+   [
+    "your data",
+    [
+     [
+      "y has 3 labels, from 0 (36 of 100 rows) to 2 (29 of 100). z and x tell the most about it."
+     ]
+    ]
+   ],
+   [
+    "main",
+    [
+     [
+      "f1_macro, the average of f1 over the labels, because no label is rare and each counts the same."
+     ]
+    ]
+   ],
+   [
+    "important",
+    [
+     [
+      "No bar, because no label is rare, so only the main score decides. To add one, type: group 2 must not get worse"
+     ]
+    ]
+   ],
+   [
+    "measured",
+    [
+     [
+      "accuracy, and f1, precision and recall of every label. They decide nothing."
+     ],
+     [
+      "roc_auc, average_precision and log_loss too, where a try's model gives them."
+     ]
+    ]
+   ],
+   [
+    "groups",
+    [
+     [
+      "The base gets these wrong more often than the rest. They decide nothing until you give one a bar."
+     ],
+     [
+      "of 100 with y = 0 it gets wrong"
+     ],
+     [
+      "  1  plan is year  69 (elsewhere 5)"
+     ],
+     [
+      "of 100 with y = 1 it gets wrong"
+     ],
+     [
+      "  2  plan is year  55 (elsewhere 4)"
+     ],
+     [
+      "of 100 with y = 2 it gets wrong"
+     ],
+     [
+      "  3  plan is year  60 (elsewhere 4)"
+     ]
+    ]
+   ]
+  ],
+  "cannot be read: drop all bars": "I could not read that. I can read: yes, no, group 2 must not get worse, y = 0 must not get worse, find at least 1 in 10 of group 3, drop group 3, main is accuracy, start over.",
+  "typed: main is f1": [
+   [
+    "your data",
+    [
+     [
+      "y has 3 labels, from 0 (36 of 100 rows) to 2 (29 of 100). z and x tell the most about it."
+     ]
+    ]
+   ],
+   [
+    "main",
+    [
+     [
+      "f1_macro, the average of f1 over the labels, as you asked."
+     ]
+    ]
+   ],
+   [
+    "important",
+    [
+     [
+      "No bar, because no label is rare, so only the main score decides. To add one, type: group 2 must not get worse"
+     ]
+    ]
+   ],
+   [
+    "measured",
+    [
+     [
+      "accuracy, and f1, precision and recall of every label. They decide nothing."
+     ],
+     [
+      "roc_auc, average_precision and log_loss too, where a try's model gives them."
+     ]
+    ]
+   ],
+   [
+    "groups",
+    [
+     [
+      "The base gets these wrong more often than the rest. They decide nothing until you give one a bar."
+     ],
+     [
+      "of 100 with y = 0 it gets wrong"
+     ],
+     [
+      "  1  plan is year  69 (elsewhere 5)"
+     ],
+     [
+      "of 100 with y = 1 it gets wrong"
+     ],
+     [
+      "  2  plan is year  55 (elsewhere 4)"
+     ],
+     [
+      "of 100 with y = 2 it gets wrong"
+     ],
+     [
+      "  3  plan is year  60 (elsewhere 4)"
+     ]
+    ]
+   ]
+  ],
+  "cannot be read: main is f1": "I could not read that. I can read: yes, no, group 2 must not get worse, y = 0 must not get worse, find at least 1 in 10 of group 3, drop group 3, main is accuracy, start over.",
+  "typed: watch nothing at all": "None",
+  "cannot be read: watch nothing at all": "I could not read that: no column 'nothing'; the columns are x, plan, colour, z. I can read: yes, no, group 2 must not get worse, y = 0 must not get worse, find at least 1 in 10 of group 3, drop group 3, main is accuracy, start over.",
+  "typed: main is roc_auc": [
+   [
+    "your data",
+    [
+     [
+      "y has 3 labels, from 0 (36 of 100 rows) to 2 (29 of 100). z and x tell the most about it."
+     ]
+    ]
+   ],
+   [
+    "main",
+    [
+     [
+      "roc_auc, as you asked."
+     ]
+    ]
+   ],
+   [
+    "important",
+    [
+     [
+      "No bar, because no label is rare, so only the main score decides. To add one, type: group 2 must not get worse"
+     ]
+    ]
+   ],
+   [
+    "measured",
+    [
+     [
+      "accuracy, and f1, precision and recall of every label. They decide nothing."
+     ],
+     [
+      "average_precision and log_loss too."
+     ]
+    ]
+   ],
+   [
+    "groups",
+    [
+     [
+      "The base gets these wrong more often than the rest. They decide nothing until you give one a bar."
+     ],
+     [
+      "of 100 with y = 0 it gets wrong"
+     ],
+     [
+      "  1  plan is year  69 (elsewhere 5)"
+     ],
+     [
+      "of 100 with y = 1 it gets wrong"
+     ],
+     [
+      "  2  plan is year  55 (elsewhere 4)"
+     ],
+     [
+      "of 100 with y = 2 it gets wrong"
+     ],
+     [
+      "  3  plan is year  60 (elsewhere 4)"
+     ]
+    ]
+   ]
+  ],
+  "cannot be read: main is roc_auc": "I could not read that. I can read: yes, no, group 2 must not get worse, y = 0 must not get worse, find at least 1 in 10 of group 3, drop group 3, main is accuracy, start over.",
+  "typed: I use it to call them": "'The worse mistake can set the main score only where there are two labels, each with 30 holdout rows or more. To set it, type: main is accuracy'",
+  "cannot be read: I use it to call them": "I could not read that. I can read: yes, no, group 2 must not get worse, y = 0 must not get worse, find at least 1 in 10 of group 3, drop group 3, main is accuracy, start over.",
+  "typed: help": "'I can read: yes, no, group 2 must not get worse, y = 0 must not get worse, find at least 1 in 10 of group 3, drop group 3, main is accuracy, start over.'",
+  "cannot be read: help": "I could not read that. I can read: yes, no, group 2 must not get worse, y = 0 must not get worse, find at least 1 in 10 of group 3, drop group 3, main is accuracy, start over.",
+  "the agent": {
+   "shows": {
+    "lines": [
+     [
+      "your data",
+      [
+       [
+        "y has 3 labels, from 0 (36 of 100 rows) to 2 (29 of 100). z and x tell the most about it."
+       ],
+       [
+        "I read y = 0 as: they left; 1 as: they stayed. Wrong? Type: 0 means ..."
+       ],
+       [
+        "I can't tell what y = 2 stands for. Type: 2 means ..."
+       ]
+      ]
+     ],
+     [
+      "main",
+      [
+       [
+        "f1_macro, the average of f1 over the labels, because no label is rare and each counts the same."
+       ]
+      ]
+     ],
+     [
+      "important",
+      [
+       [
+        "No bar, because no label is rare, so only the main score decides. To add one, type: group 2 must not get worse"
+       ]
+      ]
+     ],
+     [
+      "measured",
+      [
+       [
+        "accuracy, and f1, precision and recall of every label. They decide nothing."
+       ],
+       [
+        "roc_auc, average_precision and log_loss too, where a try's model gives them."
+       ]
+      ]
+     ],
+     [
+      "groups",
+      [
+       [
+        "The base gets these wrong more often than the rest. They decide nothing until you give one a bar."
+       ],
+       [
+        "of 100 with y = 0 it gets wrong"
+       ],
+       [
+        "  1  plan is year  69 (elsewhere 5)"
+       ],
+       [
+        "of 100 with y = 1 it gets wrong"
+       ],
+       [
+        "  2  plan is year  55 (elsewhere 4)"
+       ],
+       [
+        "of 100 with y = 2 it gets wrong"
+       ],
+       [
+        "  3  plan is year  60 (elsewhere 4)"
+       ]
+      ]
+     ]
+    ],
+    "with nobody asked": [
+     [
+      "your data",
+      [
+       "y has 3 labels, from 0 (36 of 100 rows) to 2 (29 of 100). z and x tell the most about it.",
+       "I read y = 0 as: they left; 1 as: they stayed.",
+       "I can't tell what y = 2 stands for."
+      ]
+     ],
+     [
+      "main",
+      [
+       "f1_macro, the average of f1 over the labels, because no label is rare and each counts the same."
+      ]
+     ],
+     [
+      "important",
+      [
+       "No bar, because no label is rare, so only the main score decides."
+      ]
+     ],
+     [
+      "measured",
+      [
+       "accuracy, and f1, precision and recall of every label. They decide nothing.",
+       "roc_auc, average_precision and log_loss too, where a try's model gives them."
+      ]
+     ],
+     [
+      "groups",
+      [
+       "The base gets these wrong more often than the rest. They decide nothing until you give one a bar.",
+       "of 100 with y = 0 it gets wrong",
+       "  1  plan is year  69 (elsewhere 5)",
+       "of 100 with y = 1 it gets wrong",
+       "  2  plan is year  55 (elsewhere 4)",
+       "of 100 with y = 2 it gets wrong",
+       "  3  plan is year  60 (elsewhere 4)"
+      ]
+     ]
+    ],
+    "for a model": "your data   y has 3 labels, from 0 (36 of 100 rows) to 2 (29 of 100). z and x tell the most about it.\n            I read y = 0 as: they left; 1 as: they stayed. Wrong? Type: 0 means ...\n            I can't tell what y = 2 stands for. Type: 2 means ...\nmain        f1_macro, the average of f1 over the labels, because no label is rare and each counts the same.\nimportant   No bar, because no label is rare, so only the main score decides. To add one, type: group 2 must not get worse\nmeasured    accuracy, and f1, precision and recall of every label. They decide nothing.\n            roc_auc, average_precision and log_loss too, where a try's model gives them.\ngroups      The base gets these wrong more often than the rest. They decide nothing until you give one a bar.\n            of 100 with y = 0 it gets wrong\n              1  plan is year  69 (elsewhere 5)\n            of 100 with y = 1 it gets wrong\n              2  plan is year  55 (elsewhere 4)\n            of 100 with y = 2 it gets wrong\n              3  plan is year  60 (elsewhere 4)",
+    "kept": {
+     "main": "f1_macro",
+     "why": "because no label is rare and each counts the same",
+     "bars": [],
+     "groups": [
+      {
+       "rule": "plan == \"year\"",
+       "label": "0",
+       "words": "plan is year",
+       "name": "",
+       "by": "agent"
+      },
+      {
+       "rule": "plan == \"year\"",
+       "label": "1",
+       "words": "plan is year",
+       "name": "",
+       "by": "agent"
+      },
+      {
+       "rule": "plan == \"year\"",
+       "label": "2",
+       "words": "plan is year",
+       "name": "",
+       "by": "agent"
+      }
+     ],
+     "by": "agent",
+     "main_by": "code",
+     "worse_mistake": "",
+     "taken_off": [],
+     "eval_builder": {
+      "model": "gemma4:12b",
+      "use": "",
+      "use_by": "agent",
+      "labels": [
+       {
+        "label": "0",
+        "means": "they left",
+        "by": "agent"
+       },
+       {
+        "label": "1",
+        "means": "they stayed",
+        "by": "agent"
+       },
+       {
+        "label": "2",
+        "means": "",
+        "by": "agent"
+       }
+      ],
+      "seen": [],
+      "said": ""
+     }
+    }
+   },
+   "is sent": [
+    {
+     "step": "means",
+     "after": 0,
+     "says": [
+      [
+       "system",
+       "You name kinds of rows in a table, for the person who owns the data. A name says WHO or WHAT these rows are, the way that person would say it at work, such as `flights that leave after 6 pm`, `orders above 50 euros` or `houses without a garden`. It says what the rule says and nothing else: no guess at why and no word about another column. A number in the rule stands in the name as it is (`orders above 50 euros`), never `above the limit`, and no other number comes in. A rule that lists several values holds every one of them, so the name has to fit them all. Three to nine words.",
+       []
+      ],
+      [
+       "user",
+       "THE DATA\ny has 3 labels, from 0 (36 of 100 rows) to 2 (29 of 100). z and x tell the most about it.\n\nTHE COLUMNS (target: y)\nx: a number, mostly -1.6 to 4.4, half at most 0.76\nplan: \"month\", \"year\"\ncolour: \"green\", \"blue\", \"red\"\nz: a number, mostly -2.5 to 2.3, half at most -0.016\n\nTHE VALUES OF y\nA. y = 0 (36 of 100 rows)\nB. y = 1 (36 of 100 rows)\nC. y = 2 (29 of 100 rows)\n\nYour whole reply is one line for each letter: the letter, a colon, what you think that value stands for. Read the column's name and the other columns, and say it as the owner would, such as `the flight left late` for late = 1, in three to nine words.",
+       []
+      ]
+     ],
+     "most": 180
+    },
+    {
+     "step": "means",
+     "after": 2,
+     "says": [
+      [
+       "assistant",
+       "A: they left\nB: they stayed",
+       []
+      ],
+      [
+       "user",
+       "Not taken: a line is missing. That only says the column and the value again. Say what the value says about `y` itself, in real life, not what else those rows have in common. Make your best guess: the owner sees it and can put it right. Write all the lines again.",
+       []
+      ]
+     ],
+     "most": 180
+    },
+    {
+     "step": "look",
+     "after": 0,
+     "says": [
+      [
+       "system",
+       "You are the Eval Builder. Before any model is tried on this data, you decide how every model will be judged: which mistake costs the owner most, and the groups of rows every model is watched on. You do not build models. Code measures everything you name.\n\nA plain first model, the base, was asked about every training row. A WEAK GROUP is a kind of row where the base is wrong MORE often than elsewhere. Code found the weak groups on the list. It does not know what the columns mean. You do.\n\nFirst look: open a column that puzzles you, and test one or two ideas of your own that the list does not hold, such as two columns together that mean something. One tool call at a time, at most 12, and about one minute in all. Call write_evals when you have seen enough.",
+       []
+      ],
+      [
+       "user",
+       "THE DATA\ny has 3 labels, from 0 (36 of 100 rows) to 2 (29 of 100). z and x tell the most about it.\n\nTHE COLUMNS (target: y)\nx: a number, mostly -1.6 to 4.4, half at most 0.76\nplan: \"month\", \"year\"\ncolour: \"green\", \"blue\", \"red\"\nz: a number, mostly -2.5 to 2.3, half at most -0.016\n\nTHE WEAK GROUPS CODE FOUND\nRows with y = 0, where the base is wrong on 33 of 100:\n  group 1: plan == \"year\": wrong on 69 of 100, elsewhere 5. It holds 91 of 100 of these mistakes\nRows with y = 1, where the base is wrong on 26 of 100:\n  group 2: plan == \"year\": wrong on 55 of 100, elsewhere 4. It holds 92 of 100 of these mistakes\nRows with y = 2, where the base is wrong on 28 of 100:\n  group 3: plan == \"year\": wrong on 60 of 100, elsewhere 4. It holds 92 of 100 of these mistakes",
+       []
+      ]
+     ],
+     "most": 500,
+     "tools": [
+      [
+       "look_at_column",
+       "How often the base is wrong in each part of one column.",
+       {
+        "type": "object",
+        "properties": {
+         "column": {
+          "type": "string",
+          "description": "its name"
+         },
+         "label": {
+          "type": "string",
+          "description": "the true label the rows have, one of 0, 1, 2"
+         }
+        },
+        "required": [
+         "column"
+        ]
+       }
+      ],
+      [
+       "test_group",
+       "Measure one group of rows: how often the base is wrong there and elsewhere.",
+       {
+        "type": "object",
+        "properties": {
+         "rule": {
+          "type": "string",
+          "description": "a test on the columns, such as: tenure > 10 and Contract == \"One year\""
+         },
+         "label": {
+          "type": "string",
+          "description": "the true label the rows have, one of 0, 1, 2"
+         }
+        },
+        "required": [
+         "rule"
+        ]
+       }
+      ],
+      [
+       "write_evals",
+       "You are done looking and want to write the evals.",
+       {
+        "type": "object",
+        "properties": {},
+        "required": []
+       }
+      ]
+     ]
+    },
+    {
+     "step": "look",
+     "after": 2,
+     "says": [
+      [
+       "assistant",
+       null,
+       [
+        [
+         "test_group",
+         {
+          "rule": "group 1"
+         }
+        ]
+       ]
+      ],
+      [
+       "tool",
+       "That rule cannot be read: no column 'group'; the columns are x, plan, colour, z",
+       []
+      ]
+     ],
+     "most": 500
+    },
+    {
+     "step": "look",
+     "after": 4,
+     "says": [
+      [
+       "assistant",
+       null,
+       [
+        [
+         "look_at_column",
+         {
+          "column": "z"
+         }
+        ]
+       ]
+      ],
+      [
+       "tool",
+       "Rows with y = 0, the base gets 33 of 100 wrong overall.\nz over -1.3, at most -0.82: 94 rows, 34 of 100 wrong\nz over -0.82, at most -0.48: 86 rows, 23 of 100 wrong\nz over -0.48, at most -0.23: 86 rows, 40 of 100 wrong\nz over -0.23: 86 rows, 40 of 100 wrong\nz at most -1.3: 79 rows, 28 of 100 wrong",
+       []
+      ]
+     ],
+     "most": 500
+    },
+    {
+     "step": "groups",
+     "after": 6,
+     "says": [
+      [
+       "user",
+       "Now pick the groups to watch.\n\nYour whole reply is lines like these, with your own words in place of the capitals:\nwatch: group 1\nwatch: y = 0 where COLUMN > 10 and COLUMN == \"VALUE\"\n\nWrite 2 to 4 watch lines, no names and no comments on them. `watch: group N` takes a group of the list. The other form is a rule of your own that a test called WEAK. Take groups that hold many of the mistakes and differ from each other, at least one for each label on the list.",
+       []
+      ]
+     ],
+     "most": 400,
+     "tools": []
+    },
+    {
+     "step": "names",
+     "after": 0,
+     "says": [
+      [
+       "system",
+       "You name kinds of rows in a table, for the person who owns the data. A name says WHO or WHAT these rows are, the way that person would say it at work, such as `flights that leave after 6 pm`, `orders above 50 euros` or `houses without a garden`. It says what the rule says and nothing else: no guess at why and no word about another column. A number in the rule stands in the name as it is (`orders above 50 euros`), never `above the limit`, and no other number comes in. A rule that lists several values holds every one of them, so the name has to fit them all. Three to nine words.",
+       []
+      ],
+      [
+       "user",
+       "THE DATA\ny has 3 labels, from 0 (36 of 100 rows) to 2 (29 of 100). z and x tell the most about it.\n\nTHE COLUMNS (target: y)\nx: a number, mostly -1.6 to 4.4, half at most 0.76\nplan: \"month\", \"year\"\ncolour: \"green\", \"blue\", \"red\"\nz: a number, mostly -2.5 to 2.3, half at most -0.016\n\nTHE RULES\n1. plan is year (43 of 100 rows)\n2. plan is year (43 of 100 rows)\n3. plan is year (43 of 100 rows)\n\nYour whole reply is `one row is:` and what one row of this table is, in one or two everyday words, such as `a flight`, `an order` or `a house`. Then one line for each rule: its number, a colon, its name, which says that word.",
+       []
+      ]
+     ],
+     "most": 240
+    }
+   ]
+  },
+  "own words": {
+   "shows": {
+    "lines": [
+     [
+      "your data",
+      [
+       [
+        "y has 3 labels, from 0 (36 of 100 rows) to 2 (29 of 100). z and x tell the most about it."
+       ],
+       [
+        "I read y = 0 as: they left; 1 as: they stayed. Wrong? Type: 0 means ..."
+       ],
+       [
+        "I can't tell what y = 2 stands for. Type: 2 means ..."
+       ]
+      ]
+     ],
+     [
+      "main",
+      [
+       [
+        "f1_macro, the average of f1 over the labels, because no label is rare and each counts the same."
+       ]
+      ]
+     ],
+     [
+      "important",
+      [
+       [
+        "Group 1 has a bar, as you asked. A try that finds clearly fewer there than the base is thrown out."
+       ]
+      ]
+     ],
+     [
+      "measured",
+      [
+       [
+        "accuracy, and f1, precision and recall of every label. They decide nothing."
+       ],
+       [
+        "roc_auc, average_precision and log_loss too, where a try's model gives them."
+       ]
+      ]
+     ],
+     [
+      "groups",
+      [
+       [
+        "The base gets these wrong more often than the rest. Only one with a bar can throw a try out."
+       ],
+       [
+        "of 100 with y = 0 it gets wrong"
+       ],
+       [
+        "  1  plan is year  69 (elsewhere 5)  has a bar"
+       ],
+       [
+        "of 100 with y = 1 it gets wrong"
+       ],
+       [
+        "  2  plan is year  55 (elsewhere 4)"
+       ],
+       [
+        "of 100 with y = 2 it gets wrong"
+       ],
+       [
+        "  3  plan is year  60 (elsewhere 4)"
+       ]
+      ]
+     ]
+    ],
+    "with nobody asked": [
+     [
+      "your data",
+      [
+       "y has 3 labels, from 0 (36 of 100 rows) to 2 (29 of 100). z and x tell the most about it.",
+       "I read y = 0 as: they left; 1 as: they stayed.",
+       "I can't tell what y = 2 stands for."
+      ]
+     ],
+     [
+      "main",
+      [
+       "f1_macro, the average of f1 over the labels, because no label is rare and each counts the same."
+      ]
+     ],
+     [
+      "important",
+      [
+       "Group 1 has a bar, as you asked. A try that finds clearly fewer there than the base is thrown out."
+      ]
+     ],
+     [
+      "measured",
+      [
+       "accuracy, and f1, precision and recall of every label. They decide nothing.",
+       "roc_auc, average_precision and log_loss too, where a try's model gives them."
+      ]
+     ],
+     [
+      "groups",
+      [
+       "The base gets these wrong more often than the rest. Only one with a bar can throw a try out.",
+       "of 100 with y = 0 it gets wrong",
+       "  1  plan is year  69 (elsewhere 5)  has a bar",
+       "of 100 with y = 1 it gets wrong",
+       "  2  plan is year  55 (elsewhere 4)",
+       "of 100 with y = 2 it gets wrong",
+       "  3  plan is year  60 (elsewhere 4)"
+      ]
+     ]
+    ],
+    "for a model": "your data   y has 3 labels, from 0 (36 of 100 rows) to 2 (29 of 100). z and x tell the most about it.\n            I read y = 0 as: they left; 1 as: they stayed. Wrong? Type: 0 means ...\n            I can't tell what y = 2 stands for. Type: 2 means ...\nmain        f1_macro, the average of f1 over the labels, because no label is rare and each counts the same.\nimportant   Group 1 has a bar, as you asked. A try that finds clearly fewer there than the base is thrown out.\nmeasured    accuracy, and f1, precision and recall of every label. They decide nothing.\n            roc_auc, average_precision and log_loss too, where a try's model gives them.\ngroups      The base gets these wrong more often than the rest. Only one with a bar can throw a try out.\n            of 100 with y = 0 it gets wrong\n              1  plan is year  69 (elsewhere 5)  has a bar\n            of 100 with y = 1 it gets wrong\n              2  plan is year  55 (elsewhere 4)\n            of 100 with y = 2 it gets wrong\n              3  plan is year  60 (elsewhere 4)",
+    "kept": {
+     "main": "f1_macro",
+     "why": "because no label is rare and each counts the same",
+     "bars": [
+      {
+       "label": "0",
+       "group": "plan == \"year\"",
+       "at_least": null,
+       "by": "you",
+       "words": "plan is year",
+       "lenient": false
+      }
+     ],
+     "groups": [
+      {
+       "rule": "plan == \"year\"",
+       "label": "0",
+       "words": "plan is year",
+       "name": "",
+       "by": "agent"
+      },
+      {
+       "rule": "plan == \"year\"",
+       "label": "1",
+       "words": "plan is year",
+       "name": "",
+       "by": "agent"
+      },
+      {
+       "rule": "plan == \"year\"",
+       "label": "2",
+       "words": "plan is year",
+       "name": "",
+       "by": "agent"
+      }
+     ],
+     "by": "you",
+     "main_by": "code",
+     "worse_mistake": "",
+     "taken_off": [],
+     "eval_builder": {
+      "model": "gemma4:12b",
+      "use": "",
+      "use_by": "agent",
+      "labels": [
+       {
+        "label": "0",
+        "means": "they left",
+        "by": "agent"
+       },
+       {
+        "label": "1",
+        "means": "they stayed",
+        "by": "agent"
+       },
+       {
+        "label": "2",
+        "means": "",
+        "by": "agent"
+       }
+      ],
+      "seen": [],
+      "said": ""
+     }
+    }
+   },
+   "is sent": [
+    {
+     "step": "about",
+     "after": 0,
+     "says": [
+      [
+       "system",
+       "A person looks at a screen that says how models will be judged on their data. The models predict y, which is 0, 1 or 2. The person types something. What is it?\nwish      a change they ask for: some rows must not get worse, at least 8 of 10 have to be found, go by recall, drop a group, show some rows, leave a column out\nquestion  they ask something\nmistake   no wish and no question: they tell which wrong answer costs or hurts them more, or which one they can live with\nboth      no wish and no question: they tell that both wrong answers are as bad\nlabel     no wish and no question: they tell what a value of y stands for, or that the screen has it wrong\n\nEXAMPLES, from a table of loans (defaulted, 1 = did not pay back)\nthe travel loans must not get worse -> wish\n3 of 4 bad loans have to be caught -> wish\njust take accuracy -> wish\nno groups please -> wish\nwhy is group 2 there -> question\nwe lend to the wrong one and 5000 are gone -> mistake\nif an honest man gets a no he tells the whole town -> mistake\nit hurts us the same both ways -> both\nif its wrong its wrong -> both\na 1 never paid us back -> label\nzeros are the good payers, not the bad ones -> label\n\nReply with one word: wish, question, mistake, both or label.",
+       []
+      ],
+      [
+       "user",
+       "the first group must stay as it is",
+       []
+      ]
+     ],
+     "most": 300
+    },
+    {
+     "step": "look",
+     "after": 0,
+     "says": [
+      [
+       "system",
+       "You turn what a person typed into lines a program reads. The person is looking at a screen that says how every model will be judged on their data. They want to change it, or they ask something about it.\n\nTHE LINES\nWHO must not get worse    a bar: a model that finds clearly fewer of WHO than the base model is thrown out\nfind at least N% of WHO   a bar with the person's own number\nwatch WHO                 count WHO for every model and show it; it decides nothing\nonly watch WHO            the same, and take the other groups off the screen\ndrop group N              take that group off the screen\ndrop all groups           take all of them off\ndrop the bar on WHO       take that bar off\nmain is SCORE             another main score. SCORE is one of: f1 of 2 (finding 2 and being right about it), recall of 2 (how many of them are found), precision of 2 (how many called 2 are), each also of another label, f1_macro (every label counts the same), accuracy (how many rows are right, whatever the label), roc_auc or log_loss\nsay: TEXT                 nothing changes, the person reads TEXT\n\nWHO is one of\n- group N, a group on the screen\n- y = LABEL, every row with that label\n- y = LABEL where RULE, those of them the rule holds for\n- RULE alone, only after watch: the rows of every label. A bar needs its label: where the person names none, take y = 2\nRULE is a test on the columns of the data: column == \"value\", column != \"value\", column in [\"a\", \"b\"], column > 10, column <= 10. Join tests with and / or. Use only columns and values from the list you get.\n\nHOW TO READ THEM\n- Write only what they asked for. One wish is one line. Never add a bar, a score or a group they did not ask for.\n- \"must not get worse\", \"as good as today\", \"do not lose more\", \"not more mistakes than now\" ask for a bar. \"watch\", \"also look at\", \"I care about\" do not: they ask to watch.\n- A percentage or \"8 in 10\" they want found is a \"find at least\" line.\n- \"the tenure one\" means the group on the screen that is about tenure. If the screen has no such group, say so with \"say:\".\n- A question is never a change: answer it with \"say:\" in one or two short sentences, from what is on the screen.\n- If the lines cannot do it, write \"say:\" and why in one sentence. They cannot choose a model, change the data, or make a rule on y itself, because no model sees that column.\n- Your whole reply is the lines, one under the other, and nothing else.\n\nEXAMPLES, from another table (target defaulted, 1 = did not pay back; group 2 is defaulted = 1 where purpose is Holiday)\nthe travel loans must not get worse -> group 2 must not get worse\nalso look at people under 25 with two loans -> watch age < 25 and loans == 2\ndont turn away more good payers than now -> defaulted = 0 must not get worse\ni want 3 of 4 bad loans caught -> find at least 75% of defaulted = 1\ni only want to see the self employed -> only watch job == \"Self-employed\"\nwhy is group 2 there? -> say: The base gets more of those rows wrong than elsewhere.\ntry a neural net -> say: This screen is only about how models are judged, not which model is tried.",
+       []
+      ],
+      [
+       "user",
+       "THE SCREEN\nyour data   y has 3 labels, from 0 (36 of 100 rows) to 2 (29 of 100). z and x tell the most about it.\n            I read y = 0 as: they left; 1 as: they stayed. Wrong? Type: 0 means ...\n            I can't tell what y = 2 stands for. Type: 2 means ...\nmain        f1_macro, the average of f1 over the labels, because no label is rare and each counts the same.\nimportant   No bar, because no label is rare, so only the main score decides. To add one, type: group 2 must not get worse\nmeasured    accuracy, and f1, precision and recall of every label. They decide nothing.\n            roc_auc, average_precision and log_loss too, where a try's model gives them.\ngroups      The base gets these wrong more often than the rest. They decide nothing until you give one a bar.\n            of 100 with y = 0 it gets wrong\n              1  plan is year  69 (elsewhere 5)\n            of 100 with y = 1 it gets wrong\n              2  plan is year  55 (elsewhere 4)\n            of 100 with y = 2 it gets wrong\n              3  plan is year  60 (elsewhere 4)\n\nTHE COLUMNS\nx: a number, mostly -1.6 to 4.4, half at most 0.76\nplan: \"month\", \"year\"\ncolour: \"green\", \"blue\", \"red\"\nz: a number, mostly -2.5 to 2.3, half at most -0.016\n\nTHE PERSON TYPED\nthe first group must stay as it is",
+       []
+      ]
+     ],
+     "most": 300
+    }
+   ]
+  },
+  "the pause": "looking at your 1,200 training rows to work out how every try will be judged\nasking the Eval Builder (gemma4:12b) how every try should be judged. This can take 3 minutes.\n  read what y = 0, 1 and 2 may stand for\n  looked at z\n  picked 3 groups\n\nHow every try will be judged      by the Eval Builder (gemma4:12b) in N s, 7 calls, no live price\n\nyour data   y has 3 labels, from 0 (36 of 100 rows) to 2 (29 of 100). z and x tell the most about it.\n            I read y = 0 as: they left; 1 as: they stayed. Wrong? Type: 0 means ...\n            I can't tell what y = 2 stands for. Type: 2 means ...\nmain        f1_macro, the average of f1 over the labels, because no label is rare and each counts the same.\nimportant   No bar, because no label is rare, so only the main score decides. To add one, type: group 2 must not get worse\nmeasured    accuracy, and f1, precision and recall of every label. They decide nothing.\n            roc_auc, average_precision and log_loss too, where a try's model gives them.\ngroups      The base gets these wrong more often than the rest. They decide nothing until you give one a bar.\n            of 100 with y = 0 it gets wrong\n              1  plan is year  69 (elsewhere 5)\n            of 100 with y = 1 it gets wrong\n              2  plan is year  55 (elsewhere 4)\n            of 100 with y = 2 it gets wrong\n              3  plan is year  60 (elsewhere 4)\n\nyes to start, no to stop, or type a change (--yes skips this): help\nI can read: yes, no, group 2 must not get worse, y = 0 must not get worse, find at least 1 in 10 of group 3, drop group 3, main is accuracy, start over.\nyes to start, no to stop, or type a change (--yes skips this): group 1 must not get worse\n\nHow every try will be judged      by the Eval Builder (gemma4:12b) in N s, 7 calls, no live price, with your changes\n\nyour data   y has 3 labels, from 0 (36 of 100 rows) to 2 (29 of 100). z and x tell the most about it.\n            I read y = 0 as: they left; 1 as: they stayed. Wrong? Type: 0 means ...\n            I can't tell what y = 2 stands for. Type: 2 means ...\nmain        f1_macro, the average of f1 over the labels, because no label is rare and each counts the same.\nimportant   Group 1 has a bar, as you asked. A try that finds clearly fewer there than the base is thrown out.\nmeasured    accuracy, and f1, precision and recall of every label. They decide nothing.\n            roc_auc, average_precision and log_loss too, where a try's model gives them.\ngroups      The base gets these wrong more often than the rest. Only one with a bar can throw a try out.\n            of 100 with y = 0 it gets wrong\n              1  plan is year  69 (elsewhere 5)  has a bar\n            of 100 with y = 1 it gets wrong\n              2  plan is year  55 (elsewhere 4)\n            of 100 with y = 2 it gets wrong\n              3  plan is year  60 (elsewhere 4)\n\nyes to start, no to stop, or type a change (--yes skips this): undo\n\nHow every try will be judged      by the Eval Builder (gemma4:12b) in N s, 7 calls, no live price\n\nyour data   y has 3 labels, from 0 (36 of 100 rows) to 2 (29 of 100). z and x tell the most about it.\n            I read y = 0 as: they left; 1 as: they stayed. Wrong? Type: 0 means ...\n            I can't tell what y = 2 stands for. Type: 2 means ...\nmain        f1_macro, the average of f1 over the labels, because no label is rare and each counts the same.\nimportant   No bar, because no label is rare, so only the main score decides. To add one, type: group 2 must not get worse\nmeasured    accuracy, and f1, precision and recall of every label. They decide nothing.\n            roc_auc, average_precision and log_loss too, where a try's model gives them.\ngroups      The base gets these wrong more often than the rest. They decide nothing until you give one a bar.\n            of 100 with y = 0 it gets wrong\n              1  plan is year  69 (elsewhere 5)\n            of 100 with y = 1 it gets wrong\n              2  plan is year  55 (elsewhere 4)\n            of 100 with y = 2 it gets wrong\n              3  plan is year  60 (elsewhere 4)\n\nyes to start, no to stop, or type a change (--yes skips this): yes\n"
+ },
+ "a number": {
+  "code": {
+   "lines": [
+    [
+     "your data",
+     [
+      [
+       "y is a number: half are at most 576, 95 of 100 at most 890.1, the largest is 990.7. x and plan tell the most about it."
+      ]
+     ]
+    ],
+    [
+     "main",
+     [
+      [
+       "mae, how far off a prediction of y is on average, because it reads in the unit of your column. The lowest wins."
+      ]
+     ]
+    ],
+    [
+     "important",
+     [
+      [
+       "No bar, because a number has no rare label to lose, so only the main score decides. To add one, type: group 1 must not get worse"
+      ]
+     ]
+    ],
+    [
+     "measured",
+     [
+      [
+       "rmse, mse, r2. They decide nothing."
+      ]
+     ]
+    ],
+    [
+     "groups",
+     [
+      [
+       "The base is further off on this one than on the rest. It decides nothing until you give it a bar."
+      ],
+      [
+       "off by, on average, beside other rows with about the same prediction"
+      ],
+      [
+       "  1  plan is year  48.2 (elsewhere 3.91)"
+      ]
+     ]
+    ]
+   ],
+   "with nobody asked": [
+    [
+     "your data",
+     [
+      "y is a number: half are at most 576, 95 of 100 at most 890.1, the largest is 990.7. x and plan tell the most about it."
+     ]
+    ],
+    [
+     "main",
+     [
+      "mae, how far off a prediction of y is on average, because it reads in the unit of your column. The lowest wins."
+     ]
+    ],
+    [
+     "important",
+     [
+      "No bar, because a number has no rare label to lose, so only the main score decides."
+     ]
+    ],
+    [
+     "measured",
+     [
+      "rmse, mse, r2. They decide nothing."
+     ]
+    ],
+    [
+     "groups",
+     [
+      "The base is further off on this one than on the rest. It decides nothing until you give it a bar.",
+      "off by, on average, beside other rows with about the same prediction",
+      "  1  plan is year  48.2 (elsewhere 3.91)"
+     ]
+    ]
+   ],
+   "for a model": "your data   y is a number: half are at most 580, 95 of 100 at most 890. x and plan tell the most about it.\nmain        mae, how far off a prediction of y is on average, because it reads in the unit of your column. The lowest wins.\nimportant   No bar, because a number has no rare label to lose, so only the main score decides. To add one, type: group 1 must not get worse\nmeasured    rmse, mse, r2. They decide nothing.\ngroups      The base is further off on this one than on the rest. It decides nothing until you give it a bar.\n            off by, on average, beside other rows with about the same prediction\n              1  plan is year  48.2 (elsewhere 3.91)",
+   "kept": {
+    "main": "mae",
+    "why": "because it reads in the unit of your column",
+    "bars": [],
+    "groups": [
+     {
+      "rule": "plan == \"year\"",
+      "label": "",
+      "words": "plan is year",
+      "name": "",
+      "by": "code"
+     }
+    ],
+    "by": "code",
+    "main_by": "code",
+    "worse_mistake": "",
+    "taken_off": []
+   }
+  },
+  "typed: the other mistake is worse": "'The worse mistake can set the main score only where there are two labels, each with 30 holdout rows or more. To set it, type: main is rmse'",
+  "cannot be read: the other mistake is worse": "I could not read that. I can read: yes, no, group 1 must not get worse, drop group 1, main is rmse, start over.",
+  "typed: both are as bad": "'The worse mistake can set the main score only where there are two labels, each with 30 holdout rows or more. To set it, type: main is rmse'",
+  "cannot be read: both are as bad": "I could not read that. I can read: yes, no, group 1 must not get worse, drop group 1, main is rmse, start over.",
+  "typed: main is accuracy": "\"That cannot be the main score: 'accuracy' is a classification metric but the target looks like regression. Some that can: mae, rmse, r2\"",
+  "cannot be read: main is accuracy": "I could not read that. I can read: yes, no, group 1 must not get worse, drop group 1, main is rmse, start over.",
+  "typed: main is precision": "\"That cannot be the main score: 'precision' is a classification metric but the target looks like regression. Some that can: mae, rmse, r2\"",
+  "cannot be read: main is precision": "I could not read that. I can read: yes, no, group 1 must not get worse, drop group 1, main is rmse, start over.",
+  "typed: group 1 must not get worse": [
+   [
+    "your data",
+    [
+     [
+      "y is a number: half are at most 576, 95 of 100 at most 890.1, the largest is 990.7. x and plan tell the most about it."
+     ]
+    ]
+   ],
+   [
+    "main",
+    [
+     [
+      "mae, how far off a prediction of y is on average, because it reads in the unit of your column. The lowest wins."
+     ]
+    ]
+   ],
+   [
+    "important",
+    [
+     [
+      "Group 1 has a bar, as you asked. A try that is clearly further off there than the base is thrown out."
+     ]
+    ]
+   ],
+   [
+    "measured",
+    [
+     [
+      "rmse, mse, r2. They decide nothing."
+     ]
+    ]
+   ],
+   [
+    "groups",
+    [
+     [
+      "The base is further off on this one than on the rest. Only one with a bar can throw a try out."
+     ],
+     [
+      "off by, on average, beside other rows with about the same prediction"
+     ],
+     [
+      "  1  plan is year  48.2 (elsewhere 3.91)  has a bar"
+     ]
+    ]
+   ]
+  ],
+  "cannot be read: group 1 must not get worse": "I could not read that. I can read: yes, no, group 1 must not get worse, drop group 1, main is rmse, start over.",
+  "typed: find at least 8 in 10 of group 1": "'That is for labels. For a number, type: group 1 must not get worse'",
+  "cannot be read: find at least 8 in 10 of group 1": "I could not read that. I can read: yes, no, group 1 must not get worse, drop group 1, main is rmse, start over.",
+  "typed: drop all bars": [
+   [
+    "your data",
+    [
+     [
+      "y is a number: half are at most 576, 95 of 100 at most 890.1, the largest is 990.7. x and plan tell the most about it."
+     ]
+    ]
+   ],
+   [
+    "main",
+    [
+     [
+      "mae, how far off a prediction of y is on average, because it reads in the unit of your column. The lowest wins."
+     ]
+    ]
+   ],
+   [
+    "important",
+    [
+     [
+      "No bar, because a number has no rare label to lose, so only the main score decides. To add one, type: group 1 must not get worse"
+     ]
+    ]
+   ],
+   [
+    "measured",
+    [
+     [
+      "rmse, mse, r2. They decide nothing."
+     ]
+    ]
+   ],
+   [
+    "groups",
+    [
+     [
+      "The base is further off on this one than on the rest. It decides nothing until you give it a bar."
+     ],
+     [
+      "off by, on average, beside other rows with about the same prediction"
+     ],
+     [
+      "  1  plan is year  48.2 (elsewhere 3.91)"
+     ]
+    ]
+   ]
+  ],
+  "cannot be read: drop all bars": "I could not read that. I can read: yes, no, group 1 must not get worse, drop group 1, main is rmse, start over.",
+  "typed: main is f1": "\"That cannot be the main score: 'f1' is a classification metric but the target looks like regression. Some that can: mae, rmse, r2\"",
+  "cannot be read: main is f1": "I could not read that. I can read: yes, no, group 1 must not get worse, drop group 1, main is rmse, start over.",
+  "typed: watch nothing at all": "None",
+  "cannot be read: watch nothing at all": "I could not read that: no column 'nothing'; the columns are x, plan, colour, z. I can read: yes, no, group 1 must not get worse, drop group 1, main is rmse, start over.",
+  "typed: main is roc_auc": "\"That cannot be the main score: 'roc_auc' is a classification metric but the target looks like regression. Some that can: mae, rmse, r2\"",
+  "cannot be read: main is roc_auc": "I could not read that. I can read: yes, no, group 1 must not get worse, drop group 1, main is rmse, start over.",
+  "typed: I use it to call them": "'The worse mistake can set the main score only where there are two labels, each with 30 holdout rows or more. To set it, type: main is rmse'",
+  "cannot be read: I use it to call them": "I could not read that. I can read: yes, no, group 1 must not get worse, drop group 1, main is rmse, start over.",
+  "typed: help": "'I can read: yes, no, group 1 must not get worse, drop group 1, main is rmse, start over.'",
+  "cannot be read: help": "I could not read that. I can read: yes, no, group 1 must not get worse, drop group 1, main is rmse, start over.",
+  "the agent": {
+   "shows": {
+    "lines": [
+     [
+      "your data",
+      [
+       [
+        "y is a number: half are at most 576, 95 of 100 at most 890.1, the largest is 990.7. x and plan tell the most about it."
+       ]
+      ]
+     ],
+     [
+      "main",
+      [
+       [
+        "mae, how far off a prediction of y is on average, because it reads in the unit of your column. The lowest wins."
+       ]
+      ]
+     ],
+     [
+      "important",
+      [
+       [
+        "No bar, because a number has no rare label to lose, so only the main score decides. To add one, type: group 1 must not get worse"
+       ]
+      ]
+     ],
+     [
+      "measured",
+      [
+       [
+        "rmse, mse, r2. They decide nothing."
+       ]
+      ]
+     ],
+     [
+      "groups",
+      [
+       [
+        "The base is further off on this one than on the rest. It decides nothing until you give it a bar."
+       ],
+       [
+        "off by, on average, beside other rows with about the same prediction"
+       ],
+       [
+        "  1  plan is year  48.2 (elsewhere 3.91)"
+       ]
+      ]
+     ]
+    ],
+    "with nobody asked": [
+     [
+      "your data",
+      [
+       "y is a number: half are at most 576, 95 of 100 at most 890.1, the largest is 990.7. x and plan tell the most about it."
+      ]
+     ],
+     [
+      "main",
+      [
+       "mae, how far off a prediction of y is on average, because it reads in the unit of your column. The lowest wins."
+      ]
+     ],
+     [
+      "important",
+      [
+       "No bar, because a number has no rare label to lose, so only the main score decides."
+      ]
+     ],
+     [
+      "measured",
+      [
+       "rmse, mse, r2. They decide nothing."
+      ]
+     ],
+     [
+      "groups",
+      [
+       "The base is further off on this one than on the rest. It decides nothing until you give it a bar.",
+       "off by, on average, beside other rows with about the same prediction",
+       "  1  plan is year  48.2 (elsewhere 3.91)"
+      ]
+     ]
+    ],
+    "for a model": "your data   y is a number: half are at most 580, 95 of 100 at most 890. x and plan tell the most about it.\nmain        mae, how far off a prediction of y is on average, because it reads in the unit of your column. The lowest wins.\nimportant   No bar, because a number has no rare label to lose, so only the main score decides. To add one, type: group 1 must not get worse\nmeasured    rmse, mse, r2. They decide nothing.\ngroups      The base is further off on this one than on the rest. It decides nothing until you give it a bar.\n            off by, on average, beside other rows with about the same prediction\n              1  plan is year  48.2 (elsewhere 3.91)",
+    "kept": {
+     "main": "mae",
+     "why": "because it reads in the unit of your column",
+     "bars": [],
+     "groups": [
+      {
+       "rule": "plan == \"year\"",
+       "label": "",
+       "words": "plan is year",
+       "name": "",
+       "by": "agent"
+      }
+     ],
+     "by": "agent",
+     "main_by": "code",
+     "worse_mistake": "",
+     "taken_off": [],
+     "eval_builder": {
+      "model": "gemma4:12b",
+      "use": "",
+      "use_by": "agent",
+      "labels": [],
+      "seen": [],
+      "said": ""
+     }
+    }
+   },
+   "is sent": [
+    {
+     "step": "look",
+     "after": 0,
+     "says": [
+      [
+       "system",
+       "You are the Eval Builder. Before any model is tried on this data, you decide how every model will be judged: which mistake costs the owner most, and the groups of rows every model is watched on. You do not build models. Code measures everything you name.\n\nA plain first model, the base, was asked about every training row. A WEAK GROUP is a kind of row where the base is wrong MORE often than elsewhere. Code found the weak groups on the list. It does not know what the columns mean. You do.\n\nFirst look: open a column that puzzles you, and test one or two ideas of your own that the list does not hold, such as two columns together that mean something. One tool call at a time, at most 12, and about one minute in all. Call write_evals when you have seen enough.",
+       []
+      ],
+      [
+       "user",
+       "THE DATA\ny is a number, mostly 340 to 940, half at most 580. x and plan tell the most about it.\n\nTHE COLUMNS (target: y)\nx: a number, mostly -1.6 to 4.4, half at most 0.76\nplan: \"month\", \"year\"\ncolour: \"green\", \"blue\", \"red\"\nz: a number, mostly -2.5 to 2.3, half at most -0.016\n\nTHE WEAK GROUPS CODE FOUND\n  group 1: plan == \"year\": off by 48, elsewhere 3.9. It holds 90 of 100 of the whole error",
+       []
+      ]
+     ],
+     "most": 500,
+     "tools": [
+      [
+       "look_at_column",
+       "How often the base is wrong in each part of one column.",
+       {
+        "type": "object",
+        "properties": {
+         "column": {
+          "type": "string",
+          "description": "its name"
+         }
+        },
+        "required": [
+         "column"
+        ]
+       }
+      ],
+      [
+       "test_group",
+       "Measure one group of rows: how often the base is wrong there and elsewhere.",
+       {
+        "type": "object",
+        "properties": {
+         "rule": {
+          "type": "string",
+          "description": "a test on the columns, such as: tenure > 10 and Contract == \"One year\""
+         }
+        },
+        "required": [
+         "rule"
+        ]
+       }
+      ],
+      [
+       "write_evals",
+       "You are done looking and want to write the evals.",
+       {
+        "type": "object",
+        "properties": {},
+        "required": []
+       }
+      ]
+     ]
+    },
+    {
+     "step": "look",
+     "after": 2,
+     "says": [
+      [
+       "assistant",
+       null,
+       [
+        [
+         "test_group",
+         {
+          "rule": "group 1"
+         }
+        ]
+       ]
+      ],
+      [
+       "tool",
+       "That rule cannot be read: no column 'group'; the columns are x, plan, colour, z",
+       []
+      ]
+     ],
+     "most": 500
+    },
+    {
+     "step": "look",
+     "after": 4,
+     "says": [
+      [
+       "assistant",
+       null,
+       [
+        [
+         "look_at_column",
+         {
+          "column": "z"
+         }
+        ]
+       ]
+      ],
+      [
+       "tool",
+       "z over 0.24, at most 0.81: 245 rows, off by 24\nz over -0.79, at most -0.22: 244 rows, off by 20\nz at most -0.79: 239 rows, off by 24\nz over -0.22, at most 0.24: 236 rows, off by 25\nz over 0.81: 236 rows, off by 23",
+       []
+      ]
+     ],
+     "most": 500
+    },
+    {
+     "step": "groups",
+     "after": 6,
+     "says": [
+      [
+       "user",
+       "Now pick the groups to watch.\n\nYour whole reply is lines like these, with your own words in place of the capitals:\nwatch: group 1\nwatch: COLUMN > 10 and COLUMN == \"VALUE\"\n\nWrite 2 to 4 watch lines, no names and no comments on them. `watch: group N` takes a group of the list. The other form is a rule of your own that a test called WEAK. Take groups that hold many of the mistakes and differ from each other.",
+       []
+      ]
+     ],
+     "most": 400,
+     "tools": []
+    },
+    {
+     "step": "names",
+     "after": 0,
+     "says": [
+      [
+       "system",
+       "You name kinds of rows in a table, for the person who owns the data. A name says WHO or WHAT these rows are, the way that person would say it at work, such as `flights that leave after 6 pm`, `orders above 50 euros` or `houses without a garden`. It says what the rule says and nothing else: no guess at why and no word about another column. A number in the rule stands in the name as it is (`orders above 50 euros`), never `above the limit`, and no other number comes in. A rule that lists several values holds every one of them, so the name has to fit them all. Three to nine words.",
+       []
+      ],
+      [
+       "user",
+       "THE DATA\ny is a number, mostly 340 to 940, half at most 580. x and plan tell the most about it.\n\nTHE COLUMNS (target: y)\nx: a number, mostly -1.6 to 4.4, half at most 0.76\nplan: \"month\", \"year\"\ncolour: \"green\", \"blue\", \"red\"\nz: a number, mostly -2.5 to 2.3, half at most -0.016\n\nTHE RULES\n1. plan is year (43 of 100 rows)\n\nYour whole reply is `one row is:` and what one row of this table is, in one or two everyday words, such as `a flight`, `an order` or `a house`. Then one line for each rule: its number, a colon, its name, which says that word.",
+       []
+      ]
+     ],
+     "most": 120
+    }
+   ]
+  },
+  "own words": {
+   "shows": {
+    "lines": [
+     [
+      "your data",
+      [
+       [
+        "y is a number: half are at most 576, 95 of 100 at most 890.1, the largest is 990.7. x and plan tell the most about it."
+       ]
+      ]
+     ],
+     [
+      "main",
+      [
+       [
+        "mae, how far off a prediction of y is on average, because it reads in the unit of your column. The lowest wins."
+       ]
+      ]
+     ],
+     [
+      "important",
+      [
+       [
+        "Group 1 has a bar, as you asked. A try that is clearly further off there than the base is thrown out."
+       ]
+      ]
+     ],
+     [
+      "measured",
+      [
+       [
+        "rmse, mse, r2. They decide nothing."
+       ]
+      ]
+     ],
+     [
+      "groups",
+      [
+       [
+        "The base is further off on this one than on the rest. Only one with a bar can throw a try out."
+       ],
+       [
+        "off by, on average, beside other rows with about the same prediction"
+       ],
+       [
+        "  1  plan is year  48.2 (elsewhere 3.91)  has a bar"
+       ]
+      ]
+     ]
+    ],
+    "with nobody asked": [
+     [
+      "your data",
+      [
+       "y is a number: half are at most 576, 95 of 100 at most 890.1, the largest is 990.7. x and plan tell the most about it."
+      ]
+     ],
+     [
+      "main",
+      [
+       "mae, how far off a prediction of y is on average, because it reads in the unit of your column. The lowest wins."
+      ]
+     ],
+     [
+      "important",
+      [
+       "Group 1 has a bar, as you asked. A try that is clearly further off there than the base is thrown out."
+      ]
+     ],
+     [
+      "measured",
+      [
+       "rmse, mse, r2. They decide nothing."
+      ]
+     ],
+     [
+      "groups",
+      [
+       "The base is further off on this one than on the rest. Only one with a bar can throw a try out.",
+       "off by, on average, beside other rows with about the same prediction",
+       "  1  plan is year  48.2 (elsewhere 3.91)  has a bar"
+      ]
+     ]
+    ],
+    "for a model": "your data   y is a number: half are at most 580, 95 of 100 at most 890. x and plan tell the most about it.\nmain        mae, how far off a prediction of y is on average, because it reads in the unit of your column. The lowest wins.\nimportant   Group 1 has a bar, as you asked. A try that is clearly further off there than the base is thrown out.\nmeasured    rmse, mse, r2. They decide nothing.\ngroups      The base is further off on this one than on the rest. Only one with a bar can throw a try out.\n            off by, on average, beside other rows with about the same prediction\n              1  plan is year  48.2 (elsewhere 3.91)  has a bar",
+    "kept": {
+     "main": "mae",
+     "why": "because it reads in the unit of your column",
+     "bars": [
+      {
+       "label": "",
+       "group": "plan == \"year\"",
+       "at_least": null,
+       "by": "you",
+       "words": "plan is year",
+       "lenient": false
+      }
+     ],
+     "groups": [
+      {
+       "rule": "plan == \"year\"",
+       "label": "",
+       "words": "plan is year",
+       "name": "",
+       "by": "agent"
+      }
+     ],
+     "by": "you",
+     "main_by": "code",
+     "worse_mistake": "",
+     "taken_off": [],
+     "eval_builder": {
+      "model": "gemma4:12b",
+      "use": "",
+      "use_by": "agent",
+      "labels": [],
+      "seen": [],
+      "said": ""
+     }
+    }
+   },
+   "is sent": [
+    {
+     "step": "look",
+     "after": 0,
+     "says": [
+      [
+       "system",
+       "You turn what a person typed into lines a program reads. The person is looking at a screen that says how every model will be judged on their data. They want to change it, or they ask something about it.\n\nTHE LINES\nWHO must not get worse    a bar: a model that is clearly further off on WHO than the base model is thrown out\nwatch WHO                 count WHO for every model and show it; it decides nothing\nonly watch WHO            the same, and take the other groups off the screen\ndrop group N              take that group off the screen\ndrop all groups           take all of them off\ndrop the bar on WHO       take that bar off\nmain is SCORE             another main score. SCORE is one of: mae (how far off on average), rmse (big misses count more) or r2\nsay: TEXT                 nothing changes, the person reads TEXT\n\nWHO is one of\n- group N, a group on the screen\n- RULE, the rows it holds for\nRULE is a test on the columns of the data: column == \"value\", column != \"value\", column in [\"a\", \"b\"], column > 10, column <= 10. Join tests with and / or. Use only columns and values from the list you get.\n\nHOW TO READ THEM\n- Write only what they asked for. One wish is one line. Never add a bar, a score or a group they did not ask for.\n- \"must not get worse\", \"as good as today\", \"do not lose more\", \"not more mistakes than now\" ask for a bar. \"watch\", \"also look at\", \"I care about\" do not: they ask to watch.\n- A percentage or \"8 in 10\" they want found is a \"find at least\" line.\n- \"the tenure one\" means the group on the screen that is about tenure. If the screen has no such group, say so with \"say:\".\n- A question is never a change: answer it with \"say:\" in one or two short sentences, from what is on the screen.\n- If the lines cannot do it, write \"say:\" and why in one sentence. They cannot choose a model, change the data, or make a rule on y itself, because no model sees that column.\n- Your whole reply is the lines, one under the other, and nothing else.\n\nEXAMPLES, from another table (target defaulted, 1 = did not pay back; group 2 is defaulted = 1 where purpose is Holiday)\nthe travel loans must not get worse -> group 2 must not get worse\nalso look at people under 25 with two loans -> watch age < 25 and loans == 2\ndont turn away more good payers than now -> defaulted = 0 must not get worse\ni want 3 of 4 bad loans caught -> find at least 75% of defaulted = 1\ni only want to see the self employed -> only watch job == \"Self-employed\"\nwhy is group 2 there? -> say: The base gets more of those rows wrong than elsewhere.\ntry a neural net -> say: This screen is only about how models are judged, not which model is tried.",
+       []
+      ],
+      [
+       "user",
+       "THE SCREEN\nyour data   y is a number: half are at most 580, 95 of 100 at most 890. x and plan tell the most about it.\nmain        mae, how far off a prediction of y is on average, because it reads in the unit of your column. The lowest wins.\nimportant   No bar, because a number has no rare label to lose, so only the main score decides. To add one, type: group 1 must not get worse\nmeasured    rmse, mse, r2. They decide nothing.\ngroups      The base is further off on this one than on the rest. It decides nothing until you give it a bar.\n            off by, on average, beside other rows with about the same prediction\n              1  plan is year  48.2 (elsewhere 3.91)\n\nTHE COLUMNS\nx: a number, mostly -1.6 to 4.4, half at most 0.76\nplan: \"month\", \"year\"\ncolour: \"green\", \"blue\", \"red\"\nz: a number, mostly -2.5 to 2.3, half at most -0.016\n\nTHE PERSON TYPED\nthe first group must stay as it is",
+       []
+      ]
+     ],
+     "most": 300
+    }
+   ]
+  },
+  "the pause": "looking at your 1,200 training rows to work out how every try will be judged\nasking the Eval Builder (gemma4:12b) how every try should be judged. This can take 3 minutes.\n  looked at z\n  picked 1 group\n\nHow every try will be judged      by the Eval Builder (gemma4:12b) in N s, 5 calls, no live price\n\nyour data   y is a number: half are at most 576, 95 of 100 at most 890.1, the largest is 990.7. x and plan tell the most about it.\nmain        mae, how far off a prediction of y is on average, because it reads in the unit of your column. The lowest wins.\nimportant   No bar, because a number has no rare label to lose, so only the main score decides. To add one, type: group 1 must not get worse\nmeasured    rmse, mse, r2. They decide nothing.\ngroups      The base is further off on this one than on the rest. It decides nothing until you give it a bar.\n            off by, on average, beside other rows with about the same prediction\n              1  plan is year  48.2 (elsewhere 3.91)\n\nyes to start, no to stop, or type a change (--yes skips this): help\nI can read: yes, no, group 1 must not get worse, drop group 1, main is rmse, start over.\nyes to start, no to stop, or type a change (--yes skips this): group 1 must not get worse\n\nHow every try will be judged      by the Eval Builder (gemma4:12b) in N s, 5 calls, no live price, with your changes\n\nyour data   y is a number: half are at most 576, 95 of 100 at most 890.1, the largest is 990.7. x and plan tell the most about it.\nmain        mae, how far off a prediction of y is on average, because it reads in the unit of your column. The lowest wins.\nimportant   Group 1 has a bar, as you asked. A try that is clearly further off there than the base is thrown out.\nmeasured    rmse, mse, r2. They decide nothing.\ngroups      The base is further off on this one than on the rest. Only one with a bar can throw a try out.\n            off by, on average, beside other rows with about the same prediction\n              1  plan is year  48.2 (elsewhere 3.91)  has a bar\n\nyes to start, no to stop, or type a change (--yes skips this): undo\n\nHow every try will be judged      by the Eval Builder (gemma4:12b) in N s, 5 calls, no live price\n\nyour data   y is a number: half are at most 576, 95 of 100 at most 890.1, the largest is 990.7. x and plan tell the most about it.\nmain        mae, how far off a prediction of y is on average, because it reads in the unit of your column. The lowest wins.\nimportant   No bar, because a number has no rare label to lose, so only the main score decides. To add one, type: group 1 must not get worse\nmeasured    rmse, mse, r2. They decide nothing.\ngroups      The base is further off on this one than on the rest. It decides nothing until you give it a bar.\n            off by, on average, beside other rows with about the same prediction\n              1  plan is year  48.2 (elsewhere 3.91)\n\nyes to start, no to stop, or type a change (--yes skips this): yes\n"
+ }
+}

@@ -27,10 +27,11 @@ from iterate.core.switch import prompt_of
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from iterate.core.prompting import Prompt
     from iterate.schemas.experiment import Experiment, ExperimentResult
 
 # The families whose Coder reads the lines, in place of the dead ends in its brief.
-ON = frozenset({"tabular"})
+ON = frozenset({"tabular", "prompt", "prompt_scoring"})
 ROOM = 800  # characters for all the lines
 TRIES = 10
 IDEAS = 3  # a try, at most
@@ -81,7 +82,9 @@ def earlier_tries(
             network, *ideas = _photo_try(exp)
             title = network or title
         elif family.startswith("prompt"):
-            ideas = _prompt(exp, _starting_prompt(history))
+            ideas = _prompt(exp, _starting_prompt(history), prompt_of(before))
+            lost = _measured(exp, helped=False)
+            ideas += [idea for idea in lost if not _on_a_part(exp, idea)][:IDEAS]
         else:
             ideas = _table_try(exp, best, run, told, led=led)
         ended = how_it_ended(exp, best, led=led, by_score=_by_score(exp, before, baseline))
@@ -400,18 +403,38 @@ def _board(exp: Experiment) -> list[dict[str, Any]]:
     ]
 
 
+def _on_a_part(exp: Experiment, idea: str) -> bool:
+    """Whether the last score of an idea is one of a prompt that the clock, the money or the
+    provider let ask only a part of the sample: no other score there can be held against it. A
+    few records without an answer make no part."""
+    ranked = [
+        row
+        for row in _board(exp)
+        if row.get("kind") == "rank" and isinstance(row.get("score"), float)
+    ]
+    whole = max((row["n"] for row in ranked), default=0)
+    last = _NUMBER.findall(idea)[-1:]
+    its = [row["n"] for row in ranked if last and _reads_as(row["score"], last[0])]
+    return bool(its) and max(its) < 0.9 * whole
+
+
 def _starting_prompt(history: Sequence[Experiment]) -> dict[str, Any] | None:
     rows = (row for exp in history for row in _board(exp))
     return next((row for row in rows if row.get("name") == "BASE"), None)
 
 
-def _prompt(exp: Experiment, start: dict[str, Any] | None) -> list[str]:
-    """The prompt a try handed in, by what it adds to the starting one, and its score on the
-    most training rows it was asked on."""
+def _prompt(
+    exp: Experiment, start: dict[str, Any] | None, best: Prompt | None = None
+) -> list[str]:
+    """The prompt a try handed in, by what it adds to the ``best`` before it where it is built on
+    that one, else to the starting one, and its score on the most training rows it was asked on."""
     if (prompt := prompt_of(exp)) is None or start is None:
         return []
     text, first = (prompt.system, prompt.user_template), (start["system"], start["user_template"])
-    added, said = _cut(text[0].removeprefix(first[0]), 150), []
+    if best is not None and _parts_at(text[0], best.system) > len(first[0]) + 40:
+        said, first, added = [_beside(text[0], best.system)], (text[0], best.user_template), ""
+    else:
+        added, said = _cut(text[0].removeprefix(first[0]), 150), []
     if added:
         said.append(f'added "{added}"' if text[0].startswith(first[0]) else f'reads "{added}"')
     if text[1] != first[1]:
@@ -423,24 +446,63 @@ def _prompt(exp: Experiment, start: dict[str, Any] | None) -> list[str]:
     return [f"its prompt {' and '.join(said)}{val}" if said else "it handed in the starting prompt"]
 
 
+def _parts_at(one: Sequence[str], other: Sequence[str]) -> int:
+    """How many letters, or words, two texts begin with alike."""
+    pairs = enumerate(zip(one, other, strict=False))
+    return next((n for n, (a, b) in pairs if a != b), min(len(one), len(other)))
+
+
+def _beside(new: str, best: str) -> str:
+    """What a prompt changed in the best one before it, by the words between those that both
+    begin and end with."""
+    old, now = best.split(), new.split()
+    at = _parts_at(old, now)
+    back = min(_parts_at(old[::-1], now[::-1]), len(old) - at, len(now) - at)
+    gone, came = (" ".join(words[at : len(words) - back]) for words in (old, now))
+    if gone and came:
+        return f'put "{_cut(came, 90)}" in place of "{_cut(gone, 60)}" in the best one before it'
+    if came or gone:
+        how = f'added to the best one before it "{_cut(came, 150)}"'
+        return how if came else f'cut from the best one before it "{_cut(gone, 150)}"'
+    return "is the best one before it"
+
+
 _FIELDS = (
     *("backbone", "model", "image_size", "unfreeze", "epochs", "batch_size", "lr", "augment"),
     *("optimizer", "schedule", "label_smoothing", "weight_decay", "layers", "head"),
+    *("head_init", "drop_stages", "seed"),
 )
+
+# What stands beside the settings in the line of an own network, and what its name says already.
+_NO_SETTING = frozenset({"val", "val_accuracy", "val_r2", "seconds", "epochs_run", "epochs_planned"})
+_IN_THE_NAME = frozenset({"model", "backbone", "image_size", "unfreeze", "epochs"})
 
 
 def _photo_try(exp: Experiment) -> list[str]:
     """The network a try handed in, the rest of its recipe, its other fits by what was
-    different, then a call that fit() refused."""
+    different, then a call that fit() refused. A setting two of its fits differ in is told of
+    both, and own code can have any."""
     cells, kept = _cells(exp), _as_run(vl.recipe_of(exp))
     fits = [(_as_run(t.recipe), t.val) for t in vl.tries(cells) if t.val is not None]
     if not kept and fits:
         kept = fits[-1][0]
+    own = [one for one in (kept, *(recipe for recipe, _ in fits)) if one.get("model")]
+    fields = dict.fromkeys((*_FIELDS, *(k for one in own for k in one if k not in _NO_SETTING)))
+
+    def moved(recipe: dict[str, Any]) -> list[str]:
+        gone = kept if bool(recipe.get("model")) == bool(kept.get("model")) else {}
+        other = (k for k in fields if (k in recipe or k in gone) and recipe.get(k) != kept.get(k))
+        return [_setting(k, recipe[k]) if k in recipe else f"no {k}" for k in other]
+
     network, _, rest = vl.describe(kept).partition(", ")
+    differ = {part.removeprefix("no ").partition(" ")[0] for one, _ in fits for part in moved(one)}
+    for k in fields:
+        named = k in _IN_THE_NAME or f", {k} " in f", {rest}"
+        if kept.get(k) and not named and (k in differ or kept.get("model")):
+            rest += f", {_setting(k, kept[k])}"
     told = [f"{rest}{_val(kept.get('val'))}"] if rest else []
     for recipe, val in fits:
-        moved = [f"{k} {recipe[k]}" for k in _FIELDS if k in recipe and recipe[k] != kept.get(k)]
-        if moved and (line := ", ".join(moved) + _val(val)) not in told:
+        if (other := moved(recipe)) and (line := ", ".join(other) + _val(val)) not in told:
             told.append(line)
     refused = []
     for cell in cells:
@@ -456,6 +518,10 @@ def _as_run(recipe: dict[str, Any]) -> dict[str, Any]:
     """A recipe with the epochs that ran: a fit cut by the time budget keeps the number asked."""
     ran = recipe.get("epochs_run")
     return {**recipe, "epochs": ran or "under 1"} if isinstance(ran, int) else recipe
+
+
+def _setting(name: str, value: object) -> str:
+    return f"{name} {_cut(str(value), 40)}"
 
 
 def _val(value: object) -> str:

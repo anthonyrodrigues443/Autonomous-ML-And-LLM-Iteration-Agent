@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -13,14 +14,13 @@ import pytest
 
 from iterate.adapters.data.tabular import dataset_from_frames, load_csv
 from iterate.core import codegen, evals, weak_spots
-from iterate.schemas.experiment import Candidate, Experiment
+from iterate.schemas.experiment import Candidate, Experiment, ExperimentResult, Metrics
 from iterate.targets.model import ModelTarget
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from iterate.adapters.data.tabular import TabularDataset
-    from iterate.schemas.experiment import ExperimentResult
 
 CHURN = Path(__file__).parents[2] / "examples/churn_tabular/data.clean.csv"
 
@@ -105,6 +105,76 @@ def sides(train: Sequence[Any], holdout: Sequence[Any], **columns: Any) -> Tabul
         for y in (train, holdout)
     ]
     return dataset_from_frames(*frames, "y")
+
+
+# Where the photos of a made-up run lie. No line, message or file may show any of it.
+PRIVATE = "/Users/ann/private/2026"
+
+
+def _of_one_column(
+    count: Mapping[Any, int], column: str, target: str, cell: Callable[[int], str]
+) -> pd.DataFrame:
+    answers = [label for label, many in count.items() for _ in range(many)]
+    return pd.DataFrame({column: [cell(n) for n in range(len(answers))], target: answers})
+
+
+def texts_of(train: Mapping[Any, int], held: Mapping[Any, int]) -> TabularDataset:
+    """The user's own two files of a prompt run: tweets with these labels, so many of each."""
+    each = (
+        _of_one_column(count, "tweet", "verdict", lambda n, side=side: f"{side} tweet {n}")
+        for side, count in (("a", train), ("another", held))
+    )
+    return dataset_from_frames(*each, "verdict")
+
+
+def photos_of(train: Mapping[Any, int], held: Mapping[Any, int]) -> TabularDataset:
+    """The two sides of a photo run, one path a row, with these classes and so many of each."""
+    each = (
+        _of_one_column(count, "image", "label", lambda n, side=side: f"{PRIVATE}/{side}/{n}.png")
+        for side, count in (("fit", train), ("held", held))
+    )
+    return dataset_from_frames(*each, "label")
+
+
+def asked(task: str, train: Mapping[Any, int], held: Mapping[Any, int] | None = None) -> evals.Look:
+    """What code sees of a prompt run before any model has answered. ``held``: half of the
+    training rows of each label where it is not given."""
+    held = {label: many // 2 for label, many in train.items()} if held is None else held
+    return evals.look_by_names(texts_of(train, held), asked=task)
+
+
+def album(
+    folder: str, train: Mapping[Any, int], held: Mapping[Any, int] | None = None
+) -> evals.Look:
+    """What code sees of a photo run before any network has seen a photo. ``held``: as there."""
+    held = {label: many // 2 for label, many in train.items()} if held is None else held
+    return evals.look_by_names(photos_of(train, held), photos=folder)
+
+
+def passed(
+    answers: Sequence[Any], score: float = 0.5, *, iteration: int = 1, metric: str = "f1_macro"
+) -> Experiment:
+    """A finished try with these answers kept as they are, some of them no answer at all."""
+    metrics = Metrics(values={metric: score}, primary=metric, direction="maximize")
+    kept = {codegen.ANSWERS_JSON: json.dumps([str(answer) for answer in answers])}
+    return Experiment(
+        candidate=Candidate(description="a try", changes={"code": "..."}, rationale="r"),
+        target="t",
+        hypothesis="h",
+        iteration=iteration,
+        status="completed",
+        result=ExperimentResult(experiment_id="a try", metrics=metrics, artifacts=kept),
+    )
+
+
+def with_no_evals(patched: pytest.MonkeyPatch) -> None:
+    """Prompt runs and photo runs whose evals cannot be worked out. They pick their score as
+    they did before they had any."""
+
+    def broken(*_: Any, **__: Any) -> evals.Look:
+        raise MemoryError("too many records")
+
+    patched.setattr(evals, "look_by_names", broken)
 
 
 def base(dataset: TabularDataset, metric: str) -> ExperimentResult:

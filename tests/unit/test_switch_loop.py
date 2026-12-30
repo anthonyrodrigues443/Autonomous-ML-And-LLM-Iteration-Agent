@@ -7,27 +7,30 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Any
 
+import pandas as pd
 import pytest
 
-from iterate.core import codegen
+from iterate.adapters.data.tabular import dataset_from_frames
+from iterate.core import codegen, evals
 from iterate.core.agent_loop import run_supervised
 from iterate.core.call_settings import CallSettings
 from iterate.core.coder import Cell, CodingResult
+from iterate.core.interactive import RunController
 from iterate.core.memory import InMemoryMemory
 from iterate.core.prompt_runtime import NO_REPLY
 from iterate.core.prompting import Prompt
 from iterate.core.serving import Priced, Wall
-from iterate.core.supervisor import SupervisorDecision
+from iterate.core.supervisor import SupervisorDecision, best_of_run
 from iterate.core.switch import Chunks, Pair, Switcher, make_switcher
 from iterate.core.terminator import Composite, MaxIterations, Patience
-from iterate.schemas.experiment import ExperimentResult, Metrics
+from iterate.schemas.experiment import Candidate, Experiment, ExperimentResult, Metrics
 from iterate.schemas.serving import ServingFacts
+from tests.unit import evals_fixtures as fx
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
     from iterate.core.orchestrator import RunResult
-    from iterate.schemas.experiment import Experiment
 
 pytestmark = pytest.mark.unit
 
@@ -268,6 +271,7 @@ def _loop(
     patience: int = 10,
     memory: InMemoryMemory | None = None,
     wall: Wall | None = None,
+    **more: Any,
 ) -> tuple[RunResult, _Supervisor, list[_Coder]]:
     built: list[_Coder] = []
     queue = list(coders)
@@ -287,6 +291,7 @@ def _loop(
         data_summary="d",
         wall=wall,
         switcher=switcher,
+        **more,
     )
     return result, supervisor, built
 
@@ -390,6 +395,21 @@ def test_a_switch_that_wins_both_passes_is_the_best_and_the_run_goes_on_at_its_p
         "1,024 tokens (the loop switched to it at iteration 2: 0.650 on the holdout against "
         "0.600 at effort high)"
     )
+
+
+def test_a_switch_asks_the_starting_prompt_nothing_again() -> None:
+    """What it gets wrong stays what it got wrong on the model the run began with."""
+    hooks = FakeHooks({B.name: 0.65}, {B.name: 6, A.name: 5})
+    asked: list[str] = []
+    result, *_ = _loop(
+        _switcher(hooks),
+        _sessions(0.60, 0.62),
+        iterations=3,
+        before_the_first_try=lambda: asked.append(f"after {len(hooks.asked)} calls"),
+    )
+    assert _kinds(result) == ["session", "switch", "session"]
+    assert result.best is result.history[1]
+    assert asked == ["after 0 calls"]
 
 
 def test_a_switch_that_loses_the_holdout_makes_no_second_pass() -> None:
@@ -1161,3 +1181,149 @@ def test_a_pair_whose_key_has_exactly_the_calls_the_switch_makes_left_is_asked()
     _loop(_switcher(hooks), _sessions(0.60), iterations=2)
     assert hooks.lines == []
     assert hooks.asked[0] == ("holdout", B.name, 30)
+
+
+# ─── a typed line moves the best ─────────────────────────────────────────────
+
+_ROWS = pd.DataFrame({"t": [f"row {n}" for n in range(60)], "y": ["bad", "good"] * 30})
+_SEEN = evals.look_by_names(dataset_from_frames(_ROWS, _ROWS.copy(), "y"), asked="sort these")
+
+
+def _finds(good: int, bad: int, prompt: Prompt | None = None) -> ExperimentResult:
+    """A pass with its answers kept, right on so many of the 30 rows of each label."""
+    left, said = {"good": good, "bad": bad}, []
+    for label in _SEEN.dataset.test_target:
+        left[label] -= 1
+        said.append(label if left[label] >= 0 else {"good": "bad", "bad": "good"}[label])
+    result = fx.passed(said, (good + bad) / 60, metric="accuracy").result
+    assert result is not None
+    kept = {} if prompt is None else {codegen.PROMPT_JSON: _prompt_json(prompt)}
+    return result.model_copy(update={"artifacts": result.artifacts | kept})
+
+
+def _typed_run(
+    typed: dict[int, str],
+    base: tuple[int, int],
+    sessions: list[tuple[int, int]],
+    switched: tuple[int, int],
+) -> tuple[Any, list[str]]:
+    """Four iterations with lines ``typed`` inside a session, by its number, and at which pair
+    each session stood. The rest is how many of the good and the bad ones each pass finds."""
+    chat = RunController(reply=lambda _: None)
+
+    class _Kept(_Target):
+        def baseline(self) -> ExperimentResult:
+            return _finds(*base)
+
+    class _Moves(FakeHooks):
+        def holdout(
+            self, pair: Pair, prompt: Prompt, *, call_usd: float | None, experiment_id: str
+        ) -> ExperimentResult:
+            return _finds(*switched, prompt)
+
+    class _Session(_Coder):
+        def run(self, **_: Any) -> CodingResult:
+            stood.append(switcher.at.name)
+            if len(stood) in typed:
+                chat.submit_line(typed[len(stood)])
+            cells = [Cell("submit()", "", "", None, "agent")]
+            result = _finds(*sessions[len(stood) - 1], self.prompt)
+            return CodingResult(result=result, cells=cells)
+
+    stood: list[str] = []
+    switcher = _switcher(_Moves(right={B.name: 9, A.name: 5}), (A, B), patience=10)
+    result = run_supervised(
+        target=_Kept(),  # type: ignore[arg-type]
+        dataset=object(),  # type: ignore[arg-type]
+        supervisor=_Supervisor(),  # type: ignore[arg-type]
+        make_coder=lambda: _Session(0.0, Prompt("p", "{input}")),  # type: ignore[arg-type,return-value]
+        terminator=MaxIterations(4),
+        memory=InMemoryMemory(),
+        data_summary="d",
+        switcher=switcher,
+        judge=evals.Judge(evals.Evals("accuracy"), _SEEN),
+        controller=chat,
+        family="prompt",
+    )
+    return result, stood
+
+
+def test_after_a_typed_bar_the_run_goes_on_at_the_pair_of_the_try_that_is_the_best_now() -> None:
+    """Try 1 ran at A, and the switch to B won by losing the good ones. The person bars that
+    while the next session is at work, so what they get must not stand at B's settings."""
+    sessions = [(30, 15), (18, 30), (30, 12)]
+    result, stood = _typed_run({2: "y = good must not get worse"}, (30, 10), sessions, (18, 30))
+
+    assert _kinds(result) == ["session", "switch", "session", "session"]
+    assert result.best is not None
+    assert result.best.iteration == 1
+    assert stood == [A.name, B.name, A.name]
+
+
+def test_a_best_that_a_typed_line_threw_out_asks_no_switch_until_it_counts_again() -> None:
+    """Try 1 wins by losing good ones, which the person bars at once and takes back later. The
+    starting prompt is not asked elsewhere in between, and try 1's is once it is the best again."""
+    typed = {1: "y = good must not get worse", 2: "undo"}
+    sessions = [(19, 30), (20, 10), (20, 10), (20, 10)]
+    result, stood = _typed_run(typed, (28, 8), sessions, (28, 12))
+
+    assert _kinds(result) == ["session", "session", "switch", "session"]
+    assert result.history[2].candidate.changes["switch"]["prompt_from"] == 1
+    assert result.best is not None
+    assert result.best.iteration == 1
+    assert set(stood) == {A.name}
+
+
+def test_a_switch_that_did_not_stay_does_not_count_again_when_its_bar_goes() -> None:
+    def tries(**changes: Any) -> list[Experiment]:
+        """A session, and a switch that a bar kept from its second pass."""
+        each = [{"code": "x = 1"}, {"switch": {"outcome": "stayed"}}]
+        return [
+            Experiment(
+                target="t",
+                hypothesis="h",
+                iteration=n,
+                candidate=Candidate(description="x", changes=one | changes, rationale="r"),
+                result=_result(0.8),
+            )
+            for n, one in enumerate(each, 1)
+        ]
+
+    barred, free = tries(failed_eval="finds clearly fewer"), tries()
+    now = evals.what_moves(barred, free, (None, free[0]), "the base")
+    assert now == "Try 1 counts again, and try 1 is the best now."
+
+
+@pytest.mark.parametrize(("switched", "best"), [(0.667, 1), (0.817, 2), (0.9, 2)])
+def test_a_switch_that_won_is_weighed_against_what_counts_now(switched: float, best: int) -> None:
+    """It won while a typed bar kept try 1 out. On a tie it stays, for it serves for less."""
+
+    def scored(number: int, score: float, **changes: Any) -> Experiment:
+        how = Candidate(description="x", changes={"code": "x = 1", **changes}, rationale="r")
+        done = _result(score)
+        return Experiment(target="t", hypothesis="h", iteration=number, candidate=how, result=done)
+
+    tries = [scored(1, 0.817), scored(2, switched, switch={"outcome": "switched"})]
+    found = best_of_run(tries, _result(0.6))
+    assert found is not None
+    assert found.iteration == best
+
+
+def test_a_switcher_follows_the_best_to_its_pair_and_says_why() -> None:
+    hooks = FakeHooks({B.name: 0.65}, {B.name: 6, A.name: 5})
+    switcher = _switcher(hooks)
+    result, *_ = _loop(switcher, _sessions(0.60), iterations=2)
+    first, switch = result.history
+    assert switcher.at == B
+    moves = len(hooks.moves)
+
+    switcher.follow(switch)
+    assert (switcher.at, len(hooks.moves)) == (B, moves)
+    switcher.follow(first)
+    assert (switcher.at, hooks.moves[-1][0]) == (A, A.name)
+    assert switcher.opening() is None
+    switcher.follow(switch)
+    assert switcher.at == B
+    assert "a typed line made iteration 2 the best again" in str(switcher.opening())
+    switcher.follow(None)
+    assert switcher.at == A

@@ -30,9 +30,15 @@ in seconds.
 
 ```bash
 iterate run --data data.csv --target label \
-  --task "decide whether this Wikipedia comment is toxic" \
-  --metric f1 --model gemma4:12b
+  --task "decide whether this Wikipedia comment is toxic" --model gemma4:12b
 ```
+
+It first shows how every try will be judged and waits for your yes (`--yes` skips that).
+
+With no `--metric` the run is judged by `f1_macro`, which counts both labels, for half of these
+comments are toxic. A prompt that finds clearly fewer of the toxic ones than the starting one is
+thrown out, because the task names that label. Where a false alarm is taken for the worse mistake,
+it stays in if it saves at least as many false alarms.
 
 Add `--prompt-file my_prompt.txt` to start from a prompt you already use.
 `--target-model` tunes a model other than the one driving the run (with
