@@ -3083,7 +3083,7 @@ def _format_history(
         desc = exp.candidate.description.strip()[:90]
         if isinstance(pair := exp.candidate.changes.get("pair"), dict) and pair.get("name"):
             desc += f" [at {pair['name']}]"
-        code = exp.candidate.changes.get("code")
+        code = dossier.code_that_ran(exp)
         used = ""
         # An image cell's components are 'AdamW' and 'Linear', which name no lever.
         if isinstance(code, str) and family != "vision":
@@ -3332,8 +3332,10 @@ def lever_markers_for_brief(
     lever = lever_class_for_brief(brief)
     if lever is None:
         return ()
-    marks: tuple[str | re.Pattern[str], ...] = (*_LEVER_MARKERS[lever], _BY_HAND[lever])
     move = _ordered(_move_text(brief).replace(lever, " "))
+    # The Coder is told the first few, so what the brief itself names goes first.
+    names = sorted(_LEVER_MARKERS[lever], key=lambda name: name not in _neutralize_hgb(move))
+    marks: tuple[str | re.Pattern[str], ...] = (*names, _BY_HAND[lever])
     if lever in _THRESHOLD_LEVERS and _SETS_WEIGHTS.search(move) and not _orders_a_cutoff(move):
         # The other half of that lever is another change: a cutoff weighs nothing.
         return ("class_weight", _WEIGHS)

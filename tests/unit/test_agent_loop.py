@@ -114,6 +114,27 @@ def _loop(supervisor: object, coders: list[_FakeCoder], terminator: object,
     )
 
 
+@pytest.mark.parametrize(
+    ("target", "told"), [("tabular-model", [0.50, 0.50, 0.60]), ("prompt", [None, None, 0.60])]
+)
+def test_while_a_table_has_no_best_a_try_is_held_against_the_base(
+    monkeypatch: pytest.MonkeyPatch, target: str, told: list[float | None]
+) -> None:
+    """The Critic called a first try a suspicious gain that had lost to the base."""
+    monkeypatch.setattr(_FakeTarget, "name", target)
+    held: list[float | None] = []
+
+    class _Holds:
+        def review(self, experiment: Experiment, *, previous_best: float | None) -> Verdict:
+            held.append(previous_best)
+            return Verdict()
+
+    sup = _FakeSupervisor([SupervisorDecision(False, t, f"try {t}") for t in "abc"])
+    coders = [_FakeCoder(_result(score)) for score in (0.40, 0.60, 0.61)]
+    _loop(sup, coders, MaxIterations(3), critic=_Holds())
+    assert held == told
+
+
 def test_loop_runs_experiments_and_tracks_best() -> None:
     sup = _FakeSupervisor(
         [SupervisorDecision(False, "a", "try a"), SupervisorDecision(False, "b", "try b")]

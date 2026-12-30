@@ -644,7 +644,9 @@ def build(experiment: Any) -> Dossier:
     agent_cells = [c for c in cells if c.get("source") == "agent"]
 
     code = experiment.candidate.changes.get("code")
-    techniques = codegen.components_used(code) if isinstance(code, str) else []
+    # Of the cells that ran: one that failed names what no answer has.
+    ran = codegen.components_used(code_that_ran(experiment) or "")
+    techniques = ran or (codegen.components_used(code) if isinstance(code, str) else [])
 
     failures: list[str] = []
     for cell in agent_cells:

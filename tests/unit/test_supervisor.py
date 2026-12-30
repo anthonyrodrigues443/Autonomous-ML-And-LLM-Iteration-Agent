@@ -4192,6 +4192,26 @@ def test_an_order_that_only_speaks_of_a_parse_is_not_done_by_one(order: str, cel
     assert not lever_executed([Cell(cell, "", "", None, "agent")], markers, None)
 
 
+def test_what_the_order_names_stands_first_among_the_markers() -> None:
+    order = "next: model-swap: replace HistGradientBoostingRegressor with XGBRegressor."
+    assert lever_markers_for_brief(order)[:2] == ("xgb", "randomforest")
+
+
+def test_the_history_names_no_model_that_only_crashed() -> None:
+    """A plan then said that XGBRegressor had beaten the default, and it had never run."""
+    from iterate.core.supervisor import _format_history
+
+    exp = _scored_experiment("Swap the model", 0.62, "")
+    cells = [
+        {"code": "m = XGBRegressor().fit(Xa, ya)", "error": "ValueError: names"},
+        {"code": "m = CatBoostRegressor(", "error": "SyntaxError: '(' was never closed"},
+        {"code": "m = HistGradientBoostingRegressor().fit(Xa, ya)", "error": None},
+    ]
+    exp.candidate.changes["code"] = "\n\n".join(str(c["code"]) for c in cells)
+    exp.candidate.changes["cells"] = [{**c, "source": "agent", "stdout": ""} for c in cells]
+    assert "[used: HistGradientBoostingRegressor]" in _format_history([exp], "f1")[0]
+
+
 def test_a_search_on_parsed_columns_is_not_done_by_parsing_them() -> None:
     from iterate.core.coder import Cell, lever_executed
 

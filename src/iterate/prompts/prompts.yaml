@@ -383,8 +383,9 @@ coder:
 
   # Where the server could not read the call the model wrote, asked for three times.
   unreadable_nudge: >-
-    Your last tool call could not be read, so nothing ran. Call run_cell again and put
-    the whole cell, as one string, in its `code` argument. Keep the cell short.
+    What you just wrote could not be read, so it did not run and is not shown above. The last
+    cell above is an earlier one, and the message under it says what became of it. Call run_cell
+    with your next cell, whole, as one string in its `code` argument, and keep it short.
 
   # Injected when the time budget is nearly spent. Placeholder: {predictions_csv}
   budget_nudge: >-
@@ -424,11 +425,13 @@ coder:
   # be made without them, so it says what was looked for. Placeholders: {lever}, {predictions_csv}
   lever_missing_nudge: >-
     Not seen yet: the briefed change. The check goes by names: it looked for markers like
-    {lever} on the lines you added, and found none. If you did make the change in another
-    way and measured it, that counts: call finish again. If not, a submission without the
-    brief's ONE change is not this experiment. Implement the briefed change now, measure it
-    like-for-like on your validation split (the SAME decision threshold on both sides), keep
-    the better version in '{predictions_csv}', then call finish again.
+    {lever} on the lines you added, in cells that ran to their end, and found none. If you did
+    make the change in another way and measured it, that counts: call finish again. If not, a
+    submission without the brief's ONE change is not this experiment. Implement the briefed
+    change now, measure it like-for-like on your validation split (the SAME decision threshold
+    on both sides), keep the better version in '{predictions_csv}', then call finish again.
+  # Behind it, where a cell with the change in it failed. Placeholder: {error}
+  lever_crashed: "The cell that held it stopped with: {error}"
 
   # Sent ONCE when finish arrives with predictions byte-identical to an EARLIER
   # experiment's submission (any prior iteration, not just the best).

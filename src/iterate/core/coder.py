@@ -9,12 +9,15 @@ host-side through `core.scoring`.
 from __future__ import annotations
 
 import ast
+import contextlib
 import difflib
 import hashlib
+import io
 import json
 import logging
 import re
 import time
+import tokenize
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
@@ -136,6 +139,14 @@ def lever_executed(
     executed agent cell — the post-session verdict on whether the commissioned lever
     was actually measured (an attempt that failed or was stopped does not count)."""
     return _markers_present(_that_ran(cells), markers, _carried_lines(starting_code))
+
+
+def _how_it_crashed(
+    cells: list[Cell], markers: tuple[str | re.Pattern[str], ...], carried: frozenset[str]
+) -> str:
+    """The error of the last cell that failed with the briefed change in it, or ""."""
+    held = (c for c in reversed(cells) if c.error and _markers_present([c], markers, carried))
+    return next((error_line(c.error or "") for c in held), "")
 
 
 def _markers_present(
@@ -968,30 +979,30 @@ class CodingAgent:
                             f"{codegen.PROBABILITIES_CSV} is required as well: {proba_reason}"
                         )
                 if reason is None:
-                    # Lever gate (once): the briefed change never reached a single
-                    # executed cell — a submission without it is not this experiment.
+                    # Lever gate (once): the briefed change is in no cell that ran — a
+                    # submission without it is not this experiment.
                     gate_open = (
                         not lever_gate(cells)
                         if lever_gate is not None
                         else bool(brief_markers)
-                        and not _markers_present(cells, brief_markers, carried)
+                        and not _markers_present(
+                            _that_ran(_what_counts(cells, self._family)), brief_markers, carried
+                        )
                     )
                     if gate_open and not lever_nudged:
                         lever_nudged = True
                         names = [m for m in brief_markers if isinstance(m, str)][:3]
                         log.info(
-                            "coder[%s]: lever gate fired — briefed change absent from all cells",
+                            "coder[%s]: lever gate fired — briefed change in no cell that ran",
                             experiment_id,
                         )
-                        messages.append(
-                            _tool_msg(
-                                call,
-                                self._nudge("lever_missing_nudge").format(
-                                    lever=lever_name or ", ".join(names),
-                                    predictions_csv=codegen.PREDICTIONS_CSV,
-                                ),
-                            )
+                        told = self._nudge("lever_missing_nudge").format(
+                            lever=lever_name or ", ".join(names),
+                            predictions_csv=codegen.PREDICTIONS_CSV,
                         )
+                        if crashed := _how_it_crashed(cells, brief_markers, carried):
+                            told += " " + _PROMPTS["lever_crashed"].format(error=crashed)
+                        messages.append(_tool_msg(call, told))
                         continue
                     # Identical gate (once): the submission is byte-identical to an
                     # earlier experiment's — zero information gained this iteration.
@@ -1160,7 +1171,9 @@ class CodingAgent:
                     budget_spent=work,
                     budget_total=self._deadline_seconds,
                 )
-            obs = _observation(cell_result)
+            obs = _observation(
+                cell_result, min(_OBSERVATION_TAIL, self._context_budget_chars // 5)
+            )
             if note:
                 obs = note + "\n\n" + obs
             if blocked := self._kernel.blocked(cell_result.error):
@@ -1572,7 +1585,9 @@ def _build_messages(
             val_call=val_call,
         )
     if starting_code and starting_code.strip():
-        score = f" (scored {equals(metric, starting_score)})" if starting_score is not None else ""
+        where = " on the sealed holdout" if family == "tabular" else ""
+        scored = "" if starting_score is None else equals(metric, starting_score)
+        score = f" (scored {scored}{where})" if scored else ""
         # Built by concatenation, not str.format — the code may contain braces.
         starting_point = (
             f"\nBEST APPROACH SO FAR{score} — start from this and apply the brief's "
@@ -1703,6 +1718,33 @@ def _fit_context(messages: list[Message], budget_chars: int) -> None:
         messages[i] = messages[i].model_copy(update={"content": _ELIDED})
         if size() <= budget_chars:
             return
+    # A long session's own code can fill the window. Its comments go, not the task.
+    for i in [i for i, m in enumerate(messages) if m.tool_calls][:-2]:
+        calls = [
+            c.model_copy(update={"arguments": {**c.arguments, "code": _bare(c.arguments["code"])}})
+            if isinstance(c.arguments.get("code"), str)
+            else c
+            for c in messages[i].tool_calls or []
+        ]
+        messages[i] = messages[i].model_copy(update={"tool_calls": calls})
+        if size() <= budget_chars:
+            return
+    # Then the old cells whose output is gone go whole. The task stays, and every score shown.
+    while _ELIDED in (said := [m.content for m in messages]):
+        del messages[said.index(_ELIDED) - 1 : said.index(_ELIDED) + 1]
+        if size() <= budget_chars:
+            return
+
+
+def _bare(code: str) -> str:
+    """A cell without its lines of comment. Read as Python, so a heading in a prompt's text stays."""
+    lines = code.split("\n")  # as the tokenizer counts them
+    found: set[int] = set()
+    with contextlib.suppress(tokenize.TokenError, SyntaxError):  # a cell cut off in the middle
+        for token in tokenize.generate_tokens(io.StringIO(code).readline):
+            if token.type == tokenize.COMMENT and not token.line[: token.start[1]].strip():
+                found.add(token.start[0] - 1)
+    return "\n".join(ln for n, ln in enumerate(lines) if n not in found) or code
 
 
 def _drop_old_list(messages: list[Message]) -> None:
@@ -1719,7 +1761,7 @@ def _tool_msg(call: Any, content: str) -> Message:
     return Message(role="tool", name=call.name, tool_call_id=call.id, content=content)
 
 
-def _observation(result: CellResult) -> str:
+def _observation(result: CellResult, limit: int = _OBSERVATION_TAIL) -> str:
     parts = []
     if result.stdout.strip():
         parts.append(result.stdout.strip())
@@ -1729,7 +1771,7 @@ def _observation(result: CellResult) -> str:
         parts.append(result.stderr.strip())
     if result.timed_out and not result.ended:
         parts.append("(cell timed out)")
-    return _tail("\n".join(parts)) or "(no output)"
+    return _tail("\n".join(parts), limit) or "(no output)"
 
 
 def _cell(code: str, result: CellResult, source: str, *, thinking: str | None = None) -> Cell:

@@ -19,6 +19,7 @@ import json
 import math
 import re
 import sys
+import warnings
 from collections import Counter
 from dataclasses import dataclass, field
 from types import CodeType
@@ -152,6 +153,10 @@ _IMPORT_TO_PACKAGE = {
     "open_clip": "open-clip-torch",
     "umap": "umap-learn",
 }
+
+# An agent's cell with "\d" in it warns when it is read here, and that would land on the user's
+# screen, under the results too.
+warnings.filterwarnings("ignore", category=SyntaxWarning, module="<unknown>|<cell>")
 
 
 def is_code_candidate(changes: dict[str, Any]) -> bool:

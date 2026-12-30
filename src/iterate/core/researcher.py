@@ -760,6 +760,7 @@ _SAY_NO_STEP = (
     " best performance classifier regressor specific based effect automatic default loss next"
     " between before after within without over under across against instead rather than such more"
     " most then when where which their each both only also while from into with that this"
+    " the and for all any are has one two new via"
 )
 
 
@@ -782,6 +783,7 @@ def _spaced(text: str) -> str:
     goes by three letters, or it reads as the older gradient boosting, and "a quantile (median)
     target encoder" is a quantile encoder, or it reads as one of target means."""
     words = re.sub(r"[_\-\s]+", " ", text.lower())
+    words = re.sub(r"feature engineering|(?<=interaction )terms?\b", " ", words)
     words = re.sub(r"quantile (?:based )?(?:\([^()]*\) )?target encod", "quantile encod", words)
     return re.sub(r"hist ?gradient ?boosting", "hgb", words)
 
@@ -805,8 +807,8 @@ def _idea_of(technique: str) -> str:
     return idea[old.end() :] if old is not None and _steps(old[0]) else idea
 
 
-def _telling(text: str) -> set[str]:
-    return {_stem(word) for word in re.findall(r"[a-z0-9]{4,}", text)} - _NO_STEP
+def _telling(text: str, least: int = 4) -> set[str]:
+    return {_stem(word) for word in re.findall(rf"[a-z0-9]{{{least},}}", text)} - _NO_STEP
 
 
 def _first_part(idea: str, steps: set[str]) -> tuple[str, str]:
@@ -868,10 +870,14 @@ def takes_up(
         return False
     if steps & _MODELS and not steps & _MODELS & there:
         return False
-    said = _telling(tried)
+    # "An interaction between 'Cpu' and 'Gpu'" is told by its short names alone.
+    least = 4 if len(_telling(idea)) > 2 else 3
+    said = _telling(tried, least)
     return any(
-        len(words) > 1 and len(words & said) >= max(min(3, len(words)), share * len(words))
-        for words, share in ((_telling(first), 2 / 3), (_telling(idea), 1 / 2))
+        len(words) > 1
+        and len(words & said)
+        >= (len(words) if least == 3 else max(min(3, len(words)), share * len(words)))
+        for words, share in ((_telling(first, least), 2 / 3), (_telling(idea, least), 1 / 2))
     )
 
 

@@ -489,6 +489,22 @@ def test_a_move_that_only_shares_words_with_an_idea_is_no_try_of_it(idea: str, m
     assert not takes_up(idea, move)
 
 
+def test_an_idea_told_by_short_column_names_alone_is_known_again() -> None:
+    """A live list said "not tried yet" of the one idea it held, which two tries had measured."""
+    pair = "create an interaction feature between 'Cpu' and 'Gpu'"
+    order = "add an interaction feature between 'Cpu' and 'Gpu' to the best pipeline"
+    assert takes_up(pair, order)
+    assert not takes_up(pair, "add an interaction feature between 'Cpu' and 'Ram'")
+    assert not takes_up(pair, "add an interaction feature between Inches and ScreenResolution")
+    assert takes_up("an interaction of the Cpu and the Gpu for all", "add Cpu x Gpu as interaction")
+    three = "feature engineering of interaction terms between Cpu, Ram, and Memory"
+    assert takes_up(three, "add the interaction of Cpu, Ram and Memory")
+    assert not takes_up(three, "add the interaction of Cpu and Ram")
+    assert not takes_up(three, "Interaction Feature: Inches_x_Memory")
+    assert not takes_up("log-transform the engine size", "log-transform the wheel size")
+    assert not takes_up("bin the loan term", "bin the loan amount")
+
+
 _MEANS = "target-encode Product and Cpu with regularized, smoothed out-of-fold target means"
 _QUANTILES = "try a quantile-based target encoder for the rare Cpu levels"
 

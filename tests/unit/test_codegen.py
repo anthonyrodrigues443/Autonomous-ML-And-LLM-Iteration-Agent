@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
+import sys
 from typing import TYPE_CHECKING, Any
 
 import pandas as pd
@@ -3617,3 +3619,15 @@ def test_a_line_that_holds_several_statements_stands_once_behind_the_answers() -
     first, *rest = code.splitlines()
     alone = [part for part in first.split("; ") if not part.startswith("Xb")]
     assert codegen.behind_the_answers(code).splitlines() == [*alone, *rest]
+
+
+def test_reading_an_agents_cell_puts_no_warning_of_python_on_the_users_screen() -> None:
+    """Fifteen of them stood in the output of a live run, one on its last page."""
+    read = (
+        "from iterate.core import codegen\n"
+        "cell = \"p = '\\\\d'\\nm = Ridge().fit(X, y)\\nif m is 5: pass\"\n"
+        "print(codegen.components_used(cell), codegen.changes(cell))"
+    )
+    ran = subprocess.run([sys.executable, "-c", read], capture_output=True, text=True, check=True)
+    assert "Ridge" in ran.stdout
+    assert "SyntaxWarning" not in ran.stderr

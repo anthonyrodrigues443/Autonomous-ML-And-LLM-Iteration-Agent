@@ -294,7 +294,7 @@ def test_context_budget_elides_oldest_observations(tmp_path: Path) -> None:
         predictions=b"0\n" * ds.n_test,
     )
     fake = _FakeLLM([_run("a=1"), _run("b=2"), _run("c=3"), _finish(), _finish()])
-    out = CodingAgent(fake, kernel, metric="f1", context_budget_chars=6000).run(  # type: ignore[arg-type]
+    out = CodingAgent(fake, kernel, metric="f1", context_budget_chars=16_000).run(  # type: ignore[arg-type]
         dataset=ds, brief="b", experiment_id="e11"
     )
     assert out.result.succeeded, out.result.error
@@ -305,6 +305,87 @@ def test_context_budget_elides_oldest_observations(tmp_path: Path) -> None:
     assert tool_msgs[0].content == _ELIDED  # oldest gave way...
     # ...newest cell observation stays intact (the last tool msg is the improve nudge)
     assert "XXX" in (tool_msgs[-2].content or "")
+
+
+def _long_session(cells: int, notes: int) -> list[Message]:
+    messages = [Message(role="system", content="rules"), Message(role="user", content="THE TASK")]
+    for n in range(cells):
+        code = "# why this step\n" * notes + f"x{n} = {n}\nprint(x{n})"
+        call = ToolCall(id=str(n), name="run_cell", arguments={"code": code})
+        messages.append(Message(role="assistant", tool_calls=[call]))
+        messages.append(Message(role="tool", name="run_cell", content=str(n)))
+    return messages
+
+
+def _cells_in(messages: list[Message]) -> list[str]:
+    return [m.tool_calls[0].arguments["code"] for m in messages if m.tool_calls]
+
+
+def test_in_a_full_window_the_notes_of_older_cells_go_and_the_task_stays() -> None:
+    """Ollama leaves out the oldest message, the task, where the prompt is over its window: 13 of
+    433 calls of a night, and one session then did something else."""
+    from iterate.core.coder import _fit_context
+
+    messages = _long_session(20, 100)
+    whole = _cells_in(messages)
+    _fit_context(messages, 400_000)
+    assert _cells_in(messages) == whole
+    _fit_context(messages, 20_000)
+    left = _cells_in(messages)
+    assert messages[1].content == "THE TASK"
+    assert len(left) == 20
+    assert left[0] == "x0 = 0\nprint(x0)"
+    assert left[-2:] == whole[-2:]
+    assert sum(map(len, left)) < 20_000
+    _fit_context(messages, 1_000)
+    assert _cells_in(messages)[-2:] == whole[-2:]
+
+
+def test_where_notes_are_not_enough_old_cells_go_whole_that_show_nothing() -> None:
+    """Four calls of a session lost the task with every output and every note taken out."""
+    from iterate.core.coder import _ELIDED, _fit_context
+
+    messages = _long_session(12, 0)
+    for n, m in enumerate(messages):
+        if m.role == "tool":
+            messages[n] = m.model_copy(update={"content": "row\n" * 300 if n < 20 else "val 0.6"})
+    for n, m in enumerate(messages):
+        if m.tool_calls:
+            code = f"x{n} = '{'a' * 900}'"
+            call = m.tool_calls[0].model_copy(update={"arguments": {"code": code}})
+            messages[n] = m.model_copy(update={"tool_calls": [call]})
+    _fit_context(messages, 7_000)
+    assert [m.content for m in messages[:2]] == ["rules", "THE TASK"]
+    assert [m.role for m in messages[2:]] == ["assistant", "tool"] * (len(messages) // 2 - 1)
+    assert [m.content for m in messages if m.role == "tool"][-3:] == ["val 0.6"] * 3
+    assert 3 <= len(_cells_in(messages)) < 12
+    assert sum(len(c) for c in _cells_in(messages)) < 7_000
+    assert _ELIDED not in str(messages[2].content)
+
+
+def test_a_heading_inside_a_text_is_no_note() -> None:
+    from iterate.core.coder import _bare
+
+    code = 'prompt = """\n# Task\nSay yes or no.\n"""\n# send it\nask(prompt)  # once'
+    assert _bare(code) == 'prompt = """\n# Task\nSay yes or no.\n"""\nask(prompt)  # once'
+    assert _bare("# only words") == "# only words"
+    assert _bare("# a cell cut off\nfit(x,\n# more\n  y") == "fit(x,\n  y"
+    assert _bare("s = 'a\u2028b'\n# c\ny = 2") == "s = 'a\u2028b'\ny = 2"
+
+
+def test_one_output_takes_at_most_a_fifth_of_the_window(tmp_path: Path) -> None:
+    ds = _dataset(tmp_path)
+    for budget, most in ((40_000, 8_100), (400_000, 20_100)):
+        kernel: Any = _FakeKernel(
+            [CellResult("loaded", ""), CellResult("X" * 30_000, "")],
+            predictions=b"0\n" * ds.n_test,
+        )
+        fake = _FakeLLM([_run("print(names)"), _finish(), _finish()])
+        CodingAgent(fake, kernel, metric="f1", context_budget_chars=budget).run(
+            dataset=ds, brief="b", experiment_id="w1"
+        )
+        shown = next(m.content or "" for m in fake.calls[-1] if "XXX" in (m.content or ""))
+        assert most - 200 < shown.count("X") < most
 
 
 _LIST = "\n\nVariables defined now (build on these; don't re-import or re-load):\n"
@@ -1076,8 +1157,33 @@ def test_the_gate_takes_a_change_written_by_hand(tmp_path: Path, cell: str, nudg
     )
     said = "\n".join(m.content or "" for m in fake.calls[-1])
     names = "votingclassifier, stackingclassifier, votingregressor"
-    looked = f"it looked for markers like {names} on the lines you added, and found none"
+    looked = (
+        f"it looked for markers like {names} on the lines you added, in cells that ran to their "
+        "end, and found none"
+    )
     assert said.count(looked) == said.count("in another way and measured it, that counts") == nudges
+
+
+def test_a_change_that_only_crashed_is_sent_back_with_its_error(tmp_path: Path) -> None:
+    """A live try never got back to the model it was sent for, and the next one met its error."""
+    from iterate.core.supervisor import lever_markers_for_brief
+
+    ds = _dataset(tmp_path)
+    names = "ValueError: feature_names must be string, and may not contain [, ] or <"
+    kernel: Any = _FakeKernel(
+        [CellResult("loaded", ""), CellResult("", "", error=names), CellResult("ok", "")],
+        predictions=b"0\n" * ds.n_test,
+    )
+    cells = [_run("m = XGBRegressor().fit(Xa, ya)"), _run("m = HGB().fit(Xa, ya)")]
+    fake = _FakeLLM([*cells, _finish(), _finish(), _finish()])
+    order = "next: model-swap: replace HistGradientBoostingRegressor with XGBRegressor."
+    CodingAgent(fake, kernel, metric="f1", max_cells=8).run(
+        dataset=ds, brief="b", experiment_id="g7", brief_markers=lever_markers_for_brief(order)
+    )
+    told = [m.content or "" for m in fake.calls[-1] if "Not seen yet" in (m.content or "")]
+    assert len(told) == 1
+    assert "it looked for markers like xgb, " in told[0]
+    assert told[0].endswith(f" The cell that held it stopped with: {names}")
 
 
 def test_gates_stay_quiet_when_the_lever_landed_and_predictions_differ(tmp_path: Path) -> None:
@@ -1310,6 +1416,8 @@ def test_a_model_whose_call_could_not_be_read_is_told_so_and_its_session_goes_on
     assert [c.source for c in out.cells] == ["preamble", "agent", "agent"]
     told = [[m.content for m in asked if m.role == "user"][1:] for asked in fake.calls]
     nudge = PROMPTS["coder"]["unreadable_nudge"]
+    # A live session took it for the cell above, which had run, and sent that one again.
+    assert "is not shown above. The last cell above is an earlier one" in nudge
     assert told[:4] == [[], [], [nudge], [nudge, nudge]]
 
 
@@ -4625,7 +4733,7 @@ def _opening(
                 "all the rest: a score that does not name that label is another number.",
                 "Cell F fits one model and prints validation 'f1 of 1'.",
                 "print('val', f1_score(yb, model.predict(Xb), pos_label=1))",
-                "BEST APPROACH SO FAR (scored f1 of 1 = 0.5676)",
+                "BEST APPROACH SO FAR (scored f1 of 1 = 0.5676 on the sealed holdout)",
             ],
         ),
         (
@@ -4664,7 +4772,8 @@ def _opening(
                 "'average_precision of 1' is scored from PROBABILITIES, not labels.",
                 "for two classes one probability of '1' per line, for more one comma-separated",
                 "Cell F fits one model and prints validation 'average_precision of 1'.",
-                "BEST APPROACH SO FAR (scored average_precision of 1 = 0.5676)",
+                "BEST APPROACH SO FAR (scored average_precision of 1 = 0.5676 on the sealed "
+                "holdout)",
             ],
         ),
     ],
@@ -4904,7 +5013,10 @@ def test_a_table_run_reads_the_words_it_read_before_but_for_the_ones_put_right(
     labels only two phrases of the rules moved, and the example not by a letter."""
     sent = "\n".join(_opening(_labelled(tmp_path, labels), metric, **best))
 
-    for now, before in (_NOW | (_NOW_ON_A_NUMBER if metric == "rmse" else {})).items():
+    put_right = _NOW | (_NOW_ON_A_NUMBER if metric == "rmse" else {})
+    if best:
+        put_right |= {" on the sealed holdout) — start from this": ") — start from this"}
+    for now, before in put_right.items():
         assert sent.count(now) == 1, now
         sent = sent.replace(now, before)
     assert hashlib.sha256(sent.encode()).hexdigest() == whole

@@ -163,7 +163,7 @@ _OPENING: dict[str, Any] = {
 @pytest.mark.parametrize(
     ("family", "best"),
     [
-        ("tabular", "BEST APPROACH SO FAR (scored f1=0.6100)"),
+        ("tabular", "BEST APPROACH SO FAR (scored f1=0.6100 on the sealed holdout)"),
         ("prompt", "BEST APPROACH SO FAR (scored f1=0.6100)"),
         ("vision", "BEST RECIPE SO FAR (holdout f1 0.6100)"),
     ],

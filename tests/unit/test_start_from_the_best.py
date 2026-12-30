@@ -414,6 +414,16 @@ def test_a_blend_that_was_measured_beside_the_winner_is_not_its_score() -> None:
     assert (line, "Forest" in str(code)) == ("val te 166.5629", False)
 
 
+def test_a_cell_that_only_saves_what_the_winner_says_does_not_give_its_score() -> None:
+    """It prints the score of another model, and the winner's stands beside the plain one's."""
+    beside = BETTER.replace("(Xb_te)))", "(Xb_te)), 'before', mae(yb, model.predict(Xb)))")
+    saved = f"{FOREST}\nother = Forest().fit(Xa_te, ya)\nprint('val', mae(yb, other.predict(Xb_te)))"
+    saved += "\npd.Series(best.predict(Xb_te)).to_csv('val_te.csv')"
+    line = "val te 166.5629 before 237.8142"
+    cells = [*NIGHT[:5], (beside, line), (saved, "val 160.1"), NIGHT[6]]
+    assert dossier.to_build_on(_try(cells))[1] == line
+
+
 def test_what_gives_only_a_threshold_is_not_told() -> None:
     best = _try([*NIGHT[:5], (BETTER, "val te 0.51"), NIGHT[6]], 0.8766, metric="f1")
     code, line = dossier.to_build_on(best)
@@ -732,7 +742,7 @@ def test_the_coder_reads_what_the_bests_scoring_cell_printed_below_its_code() ->
         )
         return str(said[1].content)
 
-    heading = "BEST APPROACH SO FAR (scored mae=172.3803) — start from this"
+    heading = "BEST APPROACH SO FAR (scored mae=172.3803 on the sealed holdout) — start from this"
     below = "\nx = 1\n```\nWhen that ran, the cell with its validation score printed:\n"
     then = "\nHold your own validation score against that, not against the one on the sealed holdout."
     assert heading in reads()

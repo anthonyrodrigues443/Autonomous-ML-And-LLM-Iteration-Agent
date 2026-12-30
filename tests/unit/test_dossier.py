@@ -78,6 +78,14 @@ def test_techniques_and_score_come_from_the_deterministic_sources() -> None:
     assert d.score == 0.61
 
 
+def test_a_cell_that_failed_names_no_technique_of_the_try() -> None:
+    kept = {"code": "m = HistGradientBoostingClassifier().fit(Xa, ya)", "source": "agent"}
+    lost = {"code": "m = XGBClassifier().fit(Xa, ya)", "source": "agent", "error": "ValueError: x"}
+    cut = {"code": "m = CatBoostClassifier(", "source": "agent", "error": "SyntaxError: x"}
+    d = dossier.build(_experiment([lost, cut, kept], score=0.61))
+    assert d.techniques == ["HistGradientBoostingClassifier"]
+
+
 def test_data_facts_are_quoted_verbatim_never_paraphrased() -> None:
     """The anti-hallucination contract: every fact must appear literally in stdout."""
     printed = "train shape (1000, 14)\nmissing values: 37\nchurn class balance 0.27"

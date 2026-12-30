@@ -684,8 +684,11 @@ def run_supervised(
                         evals.hold(judge, experiment)
                         # Before the others read it: a typed stop ends the run from this list.
                         current_run.append(experiment)
+                        # Before a table has a best, a try is held against the base.
+                        table = vision is None and not target.name.startswith("prompt")
+                        held = best.result if best is not None else baseline if table else None
                         experiment, stopped = _read_by_the_others(
-                            experiment, decision.brief, best, iteration, summarizer, critic
+                            experiment, decision.brief, held, iteration, summarizer, critic
                         )
                         current_run[-1] = experiment
                         last_experiment = experiment
@@ -1629,21 +1632,21 @@ def _sanitize_unmeasured_digest(experiment: Experiment, brief: str) -> Experimen
 def _read_by_the_others(
     experiment: Experiment,
     brief: str,
-    best: Experiment | None,
+    held: ExperimentResult | None,
     iteration: int,
     summarizer: Summarizer | None,
     critic: Critic | None,
 ) -> tuple[Experiment, bool]:
     """A finished try with the Summarizer's digest and the Critic's verdict, and whether the
     user stopped the run meanwhile. The try is scored by then, so such a stop costs what was
-    not read yet and never the try."""
+    not read yet and never the try. ``held``: the result it is held against."""
     stopped = False
     try:
         if summarizer is not None:
             experiment = _digest(summarizer, experiment, iteration)
         experiment = _sanitize_unmeasured_digest(experiment, brief)
         if critic is not None:
-            kept = best.result.metrics if best is not None and best.result is not None else None
+            kept = held.metrics if held is not None else None
             bar = kept.primary_value if kept is not None else None
             stamp_verdict(experiment, critic.review(experiment, previous_best=bar))
     except KeyboardInterrupt:
