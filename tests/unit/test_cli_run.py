@@ -1707,6 +1707,7 @@ def _prompt_run(
     rows: int = 30,
     label: Any = None,
     data: list[str] | None = None,
+    plain: bool = True,
     **stub: Any,
 ) -> tuple[Any, dict[str, Any]]:
     """A prompt run with no provider key in the environment but the ones given, in a
@@ -1775,7 +1776,8 @@ def _prompt_run(
                 *(data or ["--data", "eval.csv"]),
                 *["--target", "label", "--metric", "f1"],
                 *(["--task", task] if task is not None else []),
-                *["--no-research", "--plain", "--fresh", "--memory", str(tmp_path / "m.db")],
+                *["--no-research", "--fresh", "--memory", str(tmp_path / "m.db")],
+                *(["--plain"] if plain else []),
                 *extra,
             ],
         )
@@ -7514,23 +7516,22 @@ def test_a_label_picked_on_free_text_is_refused_and_no_answer_is_printed(
 
 @pytest.mark.parametrize("task", [None, "say whether it is toxic"], ids=["table", "prompt"])
 @pytest.mark.parametrize(
-    ("flags", "line", "main"),
+    ("flags", "metric", "main"),
     [
         (
             [],
-            "f1 of toxic: 2 of the 6 holdout rows have label = 'toxic', the label that sorts "
-            'last. For the other label: --metric "f1 of clean"',
+            "f1 of toxic",
             "f1 of label = toxic, the label that sorts last, because you typed f1 and no label. "
             'For the other, type: main is f1 of clean (in a script: --metric "f1 of clean").',
         ),
         (
             ["--metric", "f1 of clean"],
-            "f1 of clean: 4 of the 6 holdout rows have label = 'clean', from --metric",
+            "f1 of clean",
             "f1 of label = clean, as you asked.",
         ),
         (
             ["--average", "macro"],
-            'f1_macro: the macro average over the 2 labels. For one label: --metric "f1 of toxic"',
+            "f1_macro",
             "f1_macro, the average of f1 over both labels, as you asked.",
         ),
     ],
@@ -7540,11 +7541,11 @@ def test_a_run_says_whose_number_it_is_and_scores_that_one(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     flags: list[str],
-    line: str,
+    metric: str,
     main: str,
     task: str | None,
 ) -> None:
-    """A prompt run in a line of its own, a table run in the main line of its evals."""
+    """In the main line of its evals. A prompt run takes the label its task names."""
     under_test = [] if task is None else _QWEN
     result, built = _prompt_run(
         tmp_path, monkeypatch, [*under_test, *flags], env=_GROQ_KEY, task=task
@@ -7553,12 +7554,14 @@ def test_a_run_says_whose_number_it_is_and_scores_that_one(
     assert result.exit_code == 0, result.output
     assert built["harness"] is not None
     said = " ".join(_plain(result.output).split())
-    assert (line in said) is (task is not None)
-    assert (f" main {main} " in said) is (task is None)
+    if task is not None:
+        main = main.replace("the label that sorts last", "the label your task names")
+    assert f" main {main} " in said
+    assert "of the 6 holdout rows" not in said
     asked = "macro" if "macro" in flags else None
     for part in ("target", "coder"):
         scores_with = built["loop"][part]
-        assert (scores_with._metric, scores_with._average) == (line.partition(":")[0], asked)
+        assert (scores_with._metric, scores_with._average) == (metric, asked)
 
 
 @pytest.mark.filterwarnings("ignore::pandas.errors.DtypeWarning")
@@ -7892,7 +7895,7 @@ def test_a_prompt_or_a_notebook_that_cannot_be_written_never_costs_the_table(
     said = _said_and_failed(result)
     assert f"{what} {'was' if what == 'prompts.yaml' else 'were'} not written: {error}" in said
     assert said.count("not written") == 1
-    assert "1 try 1 ← best 0.6667 +0.6667" in said
+    assert "1 try 1 ← best 0.7333 +0.7333" in said
     assert ("prompts written to" in said) == (what != "prompts.yaml")
     assert (folder / "prompts.yaml").exists() == (what != "prompts.yaml")
     assert (folder / "best.ipynb").exists() == (what == "prompts.yaml")
@@ -7962,6 +7965,28 @@ def _first(monkeypatch: pytest.MonkeyPatch, home: Any, name: str, does: Any) -> 
         return real(*args, **kwargs)
 
     monkeypatch.setattr(home, name, called)
+
+
+def test_a_run_quit_while_its_baseline_is_asked_pays_for_no_more_calls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The full screen closes at once, with the loop's thread still inside the baseline."""
+    from iterate.core.spend import SpendLedger
+    from iterate.ui import tui
+
+    _keys(monkeypatch, screen=True)
+    monkeypatch.setattr(tui, "run_in_tui", lambda loop, chat, **_: setattr(chat, "quit_now", True))
+    stops: list[str] = []
+    stop = SpendLedger.stop
+    monkeypatch.setattr(
+        SpendLedger, "stop", lambda self, code, why, **at: (stops.append(why), stop(self, code, why, **at))
+    )
+
+    result, _ = _prompt_run(tmp_path, monkeypatch, ["--yes"], plain=False)
+
+    assert result.exit_code == 0, result.output
+    assert "the run ended before anything finished" in result.output
+    assert len(stops) == 1
 
 
 @pytest.mark.parametrize("presses", [1, 2])

@@ -52,6 +52,8 @@ if TYPE_CHECKING:
     import io
     from collections.abc import Callable, Iterator, Mapping, Sequence
 
+    from rich.table import Table
+
     from iterate.adapters.compute.kernel import StatefulKernel
     from iterate.adapters.data.images import OutsideDataError
     from iterate.adapters.data.linking import Inventory, LinkedFrames, LinkError
@@ -82,8 +84,8 @@ if TYPE_CHECKING:
     from iterate.core.prompting import Prompt
     from iterate.core.serving import Priced, ProbeTokens, Wall
     from iterate.core.spend import SpendLedger
+    from iterate.core.switch import Chunks, Switcher
     from iterate.core.switch import Pair as SwitchPair
-    from iterate.core.switch import Switcher
     from iterate.core.tuning import AnswerSize, TuningEstimate
     from iterate.deliver.int8 import Outcome as Int8Outcome
     from iterate.deliver.int8 import Step as Int8Step
@@ -95,6 +97,10 @@ if TYPE_CHECKING:
     from iterate.schemas.monitor import DataReport
     from iterate.schemas.serving import Host, Prices, ServingFacts, ServingProfile
     from iterate.targets.model import ModelTarget
+    from iterate.targets.prompt import PromptTarget
+
+    # The lines of a screen, under the heads they belong to.
+    _Rows = Sequence[tuple[str, Sequence[str | Row]]]
 
 app = typer.Typer(
     name="iterate",
@@ -1333,14 +1339,16 @@ def run(
         None,
         "--metric",
         help="Primary metric: f1 | accuracy | roc_auc | average_precision | rmse | r2 | … "
-        "Omit it and a table run works it out from your training rows and from which mistake "
-        "costs you more, and shows it with the reason before the first try; on other runs the "
-        "agent picks one from your data profile and the literature, then states why. What you "
-        "name here wins over both. Only what you type before your yes takes its place, also when "
-        "the same command runs again: another main score, which mistake is worse, or what you "
-        "use the answers for. f1, precision, recall, jaccard and average_precision can name the "
-        "label they score: "
-        '--metric "f1 of ironic".',
+        "Omit it and a table run works it out from your training rows, a prompt run from the "
+        "words of --task and the labels, and both from which mistake costs you more, and shows it "
+        "with the reason before the first try; on a photo run the agent picks one from your data "
+        "profile and the literature, then states why. What you name here wins over that. Only "
+        "what you type "
+        "before your yes takes its place, also when the same command runs again: another main "
+        "score, which mistake is worse, or what you use the answers for. f1, precision, recall, "
+        "jaccard and average_precision can name the label they score: "
+        '--metric "f1 of ironic". With two labels a plain f1 scores the one that --task names, '
+        "else the one that sorts last.",
     ),
     labels_as: str | None = typer.Option(
         None,
@@ -1576,7 +1584,8 @@ def run(
         None,
         "--tuning-budget",
         help="Dollars this run may spend calling the model under test: the probe, the "
-        "baseline, every rank, check and submit, and the winner's re-score with "
+        "baseline, the look at what the starting prompt gets wrong, every rank, check and "
+        "submit, and the winner's re-score with "
         "--loop-holdout, not the harness. When "
         "what is left cannot pay for another experiment, a run on a terminal waits for "
         '"tuning $N" to raise it, and one with no one to ask ends with its best so far. A '
@@ -1636,7 +1645,7 @@ def run(
     # don't pay the pandas + scikit-learn import cost.
     from iterate.adapters.compute.kernel import E2BKernel, LocalKernel
     from iterate.adapters.compute.local import LocalExecutor
-    from iterate.adapters.data.tabular import load_csv, load_split
+    from iterate.adapters.data.tabular import load_csv, load_split, with_smaller_holdout
     from iterate.core import codegen, operating
     from iterate.core.agent_loop import run_supervised
     from iterate.core.coder import CodingAgent
@@ -1987,8 +1996,13 @@ def run(
             # Code picks the score, so a table is refused only where none would work.
             run_setup_mod.check_labels(dataset)
         else:
+            by = metric or ("f1" if a_table else None)
+            if task is not None and metric is not None and not picked:
+                from iterate.core import evals as ev
+
+                by = ev.about_the_named(metric, ev.Look(dataset, average, asked=task)) or metric
             run_setup_mod.check_label(
-                metric or ("f1" if a_table else None),
+                by,
                 dataset,
                 average=average,
                 rows=scored_in_loop,
@@ -2232,20 +2246,22 @@ def run(
         *(p.resolve() for p in given),
         *((labels.resolve(),) if labels is not None else ()),
     )
-    if task is None and prepared is None:
-        if code and compute == "local":
-            _say_what_cells_open()
-        builder = _eval_builder(
-            client, tally, protected=protected if code and compute == "local" else None
-        )
+    # Python only on a table: elsewhere no model has answered a row the agent could look at.
+    with_python = a_table and code and compute == "local"
+    if with_python:
+        _say_what_cells_open()
+    if prepared is None:
+        builder = _eval_builder(client, tally, protected=protected if with_python else None)
         try:
             judge = _settle_evals(
-                dataset,
+                # The rows the loop scores its tries on.
+                with_smaller_holdout(dataset, scored_in_loop) if scored_in_loop else dataset,
                 metric=metric,
                 average=average,
                 yes=yes,
                 memory=None if fresh or source is not None else resolved_memory_path,
                 builder=builder,
+                task=task,
             )
         except (typer.Exit, typer.Abort, KeyboardInterrupt):
             # A key held down sends more of them, which would cut the way out.
@@ -2254,27 +2270,28 @@ def run(
             if builder is not None:
                 builder.no_run()
             raise
-        if judge is not None:
-            run_setup = run_setup_mod.resolve(dataset, explicit=judge.evals.main)
-        if judge is not None and code:
+    if judge is not None:
+        run_setup = run_setup_mod.resolve(dataset, explicit=judge.evals.main)
+        if a_table and code:
             data_summary = summarize_dataset(dataset, _study_told(judge.look))
     if task is not None:
-        run_setup = _resolve_setup(
-            dataset=dataset,
-            explicit=metric,
-            data_summary=data_summary,
-            client=operating.RoleClient(client, operating.SETUP, tally),
-            enabled=research and metric is None,
-            family="tabular",
-            prompt=True,
-            average=average,
-        )
-        if not free_text and (
-            said := run_setup_mod.whose_number(
-                run_setup.metric, dataset, picked=picked, rows=scored_in_loop
+        if run_setup is None:
+            run_setup = _resolve_setup(
+                dataset=dataset,
+                explicit=metric,
+                data_summary=data_summary,
+                client=operating.RoleClient(client, operating.SETUP, tally),
+                enabled=research and metric is None,
+                family="tabular",
+                prompt=True,
+                average=average,
             )
-        ):
-            console.print(said, style="dim", markup=False, highlight=False, soft_wrap=True)
+            if not free_text and (
+                said := run_setup_mod.whose_number(
+                    run_setup.metric, dataset, picked=picked, rows=scored_in_loop
+                )
+            ):
+                console.print(said, style="dim", markup=False, highlight=False, soft_wrap=True)
         _refuse_prompt_answers(dataset, metric=run_setup.metric, allow_free_text=allow_free_text)
 
     # ─── The probe: the one call made before the archive ───────────────────
@@ -2500,8 +2517,6 @@ def run(
     direction = metric_direction(metric)
     is_prompt_run = task is not None
     if is_prompt_run:
-        from iterate.adapters.data.tabular import with_smaller_holdout
-
         # --loop-holdout opts into a slice: every candidate is judged on the same records,
         # and the winner is re-scored on the whole holdout once the loop ends.
         full_dataset = dataset
@@ -2598,11 +2613,15 @@ def run(
         if notebooks == "none" or not result.run_id or not beat:
             return None
         folder = Path(settings.iterate_runs_dir) / result.run_id
+        inputs, best = _inputs_at(session_inputs, beat[0], switch_hooks), result.best
+        if best is not None and inputs != _inputs_at(session_inputs, best, switch_hooks):
+            # It asked another model than the best, whose files stand beside best.ipynb.
+            folder /= "thrown-out"
         of = result.baseline.metrics
         return _save_thrown_out(
             beat[0],
             folder / THROWN_OUT,
-            inputs=session_inputs,
+            inputs=inputs,
             baseline_score=of.primary_value if of is not None else None,
             metric=metric,
             data_path=_absolute(data or train),
@@ -2762,6 +2781,10 @@ def run(
                     _end_stopped_run(tally)
                     snap = ctrl.snapshot
                     result = snap() if callable(snap) else None
+                    if switcher is not None and result is not None:
+                        # A line typed since the last try can have moved the best to another pair.
+                        with contextlib.suppress(Exception):
+                            switcher.follow(cast("RunResult", result).best)
                     folder = Path(settings.iterate_runs_dir) / (tally.run_id or "run")
                     if result is not None:
                         with contextlib.suppress(Exception):
@@ -3036,9 +3059,38 @@ def run(
                 holdout_path=_absolute(holdout) or None,
                 target=target,
                 metric=metric,
-                inputs=session_inputs,
+                inputs=_inputs_at(session_inputs, best, switch_hooks),
                 data_task=dataset.task,
             )
+
+        def _show_in_the_run(title: str, rows: _Rows) -> None:
+            if use_tui and controller is not None:
+                # What is printed there now stands behind the full screen until the run ends.
+                parts = _screen_parts(rows, console.width - _AROUND_THE_LOG)
+                controller.emit("screen", parts=[Text(title, "bold"), "", *parts])
+            else:
+                _show_screen(title, rows)
+                console.print()
+
+        def _before_the_first_try() -> str | None:
+            """The reason to end the run here, where the provider takes no more calls."""
+            from iterate.core.prompt_runtime import ProviderSpendLimit
+
+            if judge is not None and ledger is not None and tuning_plan is not None:
+                _ask_the_start(
+                    judge,
+                    model_target,
+                    dataset,
+                    ledger=ledger,
+                    plan=tuning_plan,
+                    typing=controller is not None,
+                    show=_show_in_the_run,
+                )
+                if experiment_stop is not None:
+                    experiment_stop.leave_out()
+                if (stop := ledger.stopped()) is not None and stop[0] == ProviderSpendLimit.code:
+                    return stop[0]
+            return None
 
         def _run_loop() -> RunResult:
             # The Memory is born HERE so its sqlite connection lives on the
@@ -3070,6 +3122,7 @@ def run(
                 read_words=None if builder is None else builder.reader(judge),
                 look_again=None if builder is None else builder.looker(judge),
                 on_best_moved=on_best_moved,
+                before_the_first_try=_before_the_first_try if is_prompt_run else None,
             )
 
         loop_began = time.monotonic()
@@ -3090,11 +3143,17 @@ def run(
                 for last in controller.last_words:
                     console.print(f">> {last}", style="cyan", markup=False)
                 if result is None:
-                    # Hard stop before the loop recorded anything: nothing to show.
+                    # Hard stop before the loop recorded anything: nothing to show. Its
+                    # thread can still be asking the baseline's prompts, so the money stops.
+                    if ledger is not None:
+                        ledger.stop(_STOPPED_BY_HAND, _STOPPED_BY_HAND_WHY)
+                    _end_stopped_run(tally)
                     console.print("stopped — the run ended before anything finished.")
                     raise typer.Exit(0)
             else:
                 result = _run_loop()
+            if switcher is not None:
+                switcher.follow(result.best)
             hard_quit = controller is not None and controller.quit_now
             if hard_quit:
                 _end_stopped_run(tally)
@@ -3324,7 +3383,9 @@ def run(
                 notebook=notebooks != "none",
             )
     elif prepared is not None and result.baseline.metrics is not None:
-        console.print("\n[dim]no network was saved: no try beat the baseline[/dim]")
+        broke = any("failed_eval" in exp.candidate.changes for exp in result.history)
+        why = "no try won" if broke else "no try beat the baseline"
+        console.print(f"\n[dim]no network was saved: {why}[/dim]")
 
     # ─── Notebook deliverable (full record is already in Memory) ───────────
     if notebooks != "none":
@@ -9494,6 +9555,7 @@ def _refuse_prompt_answers(dataset: Any, *, metric: str | None, allow_free_text:
     """The answer columns and metrics a prompt run cannot honestly score, refused before
     anything runs."""
     from iterate.core.scoring import requires_proba
+    from iterate.core.setup import no_probabilities
     from iterate.targets.prompt import target_kind
 
     if target_kind(dataset) == "free_text" and not allow_free_text:
@@ -9514,10 +9576,7 @@ def _refuse_prompt_answers(dataset: Any, *, metric: str | None, allow_free_text:
         # Checked before anything runs, in the same spirit as validating a metric
         # against the target column: a text model returns a label, not a calibrated
         # probability, so this run could never score and should not start.
-        raise typer.BadParameter(
-            f"{metric!r} needs probabilities, which a prompt run cannot produce. "
-            "Pick a label metric such as f1, accuracy or f1_macro."
-        )
+        raise typer.BadParameter(no_probabilities(metric))
 
 
 def _home_tilde(path: Path | None) -> str:
@@ -10347,6 +10406,10 @@ class _ExperimentStop:
     def start(self) -> str | None:
         self._began = self._seen = self._requests()
         return self.ledger.stop_reason()
+
+    def leave_out(self) -> None:
+        """The calls made since `start` are no experiment's."""
+        self._began = self._seen = self._requests()
 
     def measured(self) -> int | None:
         """The calls this run's experiments averaged so far, or None before one made a
@@ -11493,17 +11556,26 @@ def _settle_evals(
     yes: bool,
     memory: Path | None,
     builder: _Builder | None = None,
+    task: str | None = None,
+    photos: str | None = None,
 ) -> Judge | None:
     """How every try will be judged, settled before the first one. On a terminal the user says
     yes, no or a change, as often as they like; a script reads the same screen and starts.
     ``memory``: where an earlier run on the same rows left its evals, None for a fresh start.
+    ``task``: what a prompt run asks for each row. ``photos``: the name of a photo run's folder.
     None where they cannot be worked out: the run then goes on by its main score alone."""
     from iterate.core import setup as run_setup_mod
 
     terminal = _stdin_owns_tty() and sys.stdout.isatty()
     try:
         pause = _first_evals(
-            dataset, metric=metric, average=average, memory=memory, builder=builder
+            dataset,
+            metric=metric,
+            average=average,
+            memory=memory,
+            builder=builder,
+            task=task,
+            photos=photos,
         )
         pause.show(asks=terminal and not yes, typing=terminal, yes=yes)
     except Exception as exc:
@@ -11512,6 +11584,8 @@ def _settle_evals(
             f"the evals could not be worked out ({type(exc).__name__}: {exc}), so only the main "
             "score decides in this run"
         )
+        if task is not None or photos is not None:
+            return None
         try:
             run_setup_mod.check_label(metric, dataset, average=average, table=True)
         except ValueError as refused:
@@ -11530,6 +11604,8 @@ def _first_evals(
     average: str | None,
     memory: Path | None,
     builder: _Builder | None,
+    task: str | None = None,
+    photos: str | None = None,
 ) -> _Pause:
     """What the first screen shows: the evals of an earlier run on these rows, else the Eval
     Builder's, else code's."""
@@ -11538,23 +11614,33 @@ def _first_evals(
     from iterate.core.memory import saved_evals
 
     rows = len(dataset.train_target)
-    _dim(f"looking at your {rows:,} training rows to work out how every try will be judged")
+    what = f"{rows:,} training {'rows' if photos is None else 'photos'}"
+    whose = "your" if photos is None else "the labels of your"
+    _dim(f"looking at {whose} {what} to work out how every try will be judged")
     slow = threading.Timer(_SLOW_LOOK, _dim, ("a big file can take a few minutes",))
     slow.daemon = True
     slow.start()
     began = time.monotonic()
     try:
-        look = ev.look_at(dataset, average)
+        if task is None and photos is None:
+            look = ev.look_at(dataset, average)
+        else:
+            look = ev.look_by_names(dataset, average, asked=task, photos=photos)
     finally:
         slow.cancel()
         slow.join()
     took = time.monotonic() - began
     asked = len(look.first.rows) if look.first is not None else rows
     some = f"a random {asked:,} of " if asked < rows else ""
-    by_code = f"worked out by code in {max(1, took):.0f} s from {some}{rows:,} training rows"
+    if look.by_names:
+        some = "the labels of " if task is None else "your task and "
+    by_code = f"worked out by code in {max(1, took):.0f} s from {some}{what}"
     code = _Shown(ev.by_code(look, metric), by_code, by_code)
+    # A table, a photo run and each task of a prompt run have evals of their own on the same rows.
+    kind = ["photos"] if photos is not None else []
+    kind += [] if task is None else ["prompt", str(look.asked)]
     kept_for = " | ".join(
-        (train_fingerprint(dataset), look.target, dataset.task, metric or "", average or "")
+        (train_fingerprint(dataset), look.target, dataset.task, metric or "", average or "", *kind)
     )
     saved: Evals | None = None
     now: _Shown | None = None
@@ -11563,17 +11649,20 @@ def _first_evals(
         when = kept[0].astimezone()
         day = f"{when:%b} {when.day}"
         try:
-            saved = ev.Evals.read(kept[1])
+            saved = ev.without_kinds(ev.Evals.read(kept[1]), look)
             now = _came_back(saved, code, look, day)
         except Exception as exc:
             saved = now = None
             _dim(f"the evals of your last run here could not be read ({exc}), so these are new")
-    if builder is not None and not builder.can_ask(look):
+    asks = builder is not None and builder.can_ask(look, code.evals)
+    if builder is not None and now is None and (why := builder.too_many_labels(look)):
+        _dim(why)
+    if builder is not None and not builder.can_read(look):
         builder = None
     fresh: _Shown | None = code
     if saved is not None and saved.writer:
         fresh = None
-    elif builder is not None:
+    elif builder is not None and asks:
         fresh = wrote = builder.write(look, code.evals, None if saved is None else saved.notes)
         if wrote is not None:
             now = None
@@ -11623,6 +11712,8 @@ class _Pause:
     code: _Shown
     builder: _Builder | None = None
     before: list[_Shown] = field(default_factory=list)
+    # What a label means, typed while the agent weighed another one. It is read next.
+    ahead: list[str] = field(default_factory=list)
 
     def show(self, *, asks: bool, typing: bool, yes: bool) -> None:
         """The first screen. ``asks``: a question follows. ``typing``: a line can be typed
@@ -11647,7 +11738,11 @@ class _Pause:
         _forget_typed_ahead()
         while True:
             try:
-                said = _a_line("yes to start, no to stop, or type a change (--yes skips this)")
+                if self.ahead:
+                    _say(f"Typed before: {self.ahead[0]}")
+                    said = self.ahead.pop(0)
+                else:
+                    said = _a_line("yes to start, no to stop, or type a change (--yes skips this)")
             except UnicodeError as exc:
                 _not_done(exc)
                 continue
@@ -11685,7 +11780,7 @@ class _Pause:
             return None
         told, by_a_model = "", answer is None or isinstance(answer, ev.Ask)
         if isinstance(answer, ev.Ask) and answer.kind == "afresh":
-            if self.builder is not None:
+            if self.builder is not None and self._can_ask():
                 self.fresh = self.builder.write(look, self.code.evals)
                 _forget_typed_ahead()
             self._show(self.fresh or self.code)
@@ -11694,7 +11789,13 @@ class _Pause:
             answer = self._weighed(self.now.evals, answer.words)
         elif answer is None:
             answer, told = self._own_words(said)
-        if isinstance(answer, ev.Evals) and ev.meaning_typed(self.now.evals, answer, look):
+        if (
+            isinstance(answer, ev.Evals)
+            # Of several typed in a row the last one has them all weighed.
+            and not self.ahead
+            and ev.meaning_typed(self.now.evals, answer, look)
+            and (look.pair is not None or self._can_ask())
+        ):
             again = self._weighed(answer)
             if isinstance(again, ev.Evals):
                 answer, by_a_model = again, True
@@ -11722,9 +11823,13 @@ class _Pause:
         self.before.append(self.now)
         self.now, self.judge.evals = new, new.evals
 
+    def _can_ask(self) -> bool:
+        return self.builder is not None and self.builder.can_ask(self.judge.look, self.code.evals)
+
     def _weighed(self, evals: Evals, use: str = "") -> Evals | str:
-        """The evals with the worse mistake weighed again, by what the user said they use the
-        answers for or by what a label means, or the line that says why it was not."""
+        """The evals with the worse mistake, or the label that must not be missed, weighed again,
+        by what the user said they use the answers for or by what a label means, or the line that
+        says why it was not."""
         from iterate.core import evals as ev
 
         if self.builder is None:
@@ -11733,9 +11838,19 @@ class _Pause:
             return self.builder.weigh(evals, self.judge.look, use)
         except Exception as exc:
             why = _stopped(exc)
-            return ev.unasked(self.judge.look, why) if use else f"{why} The main score stays."
+            stays = "The bars stay." if self.judge.look.pair is None else "The main score stays."
+            return ev.unasked(self.judge.look, why) if use else f"{why} {stays}"
         finally:
-            _forget_typed_ahead()
+            self.ahead += _forget_typed_ahead(self._is_a_meaning)
+
+    def _is_a_meaning(self, said: str) -> bool:
+        from iterate.core import evals as ev
+
+        now, look = self.now.evals, self.judge.look
+        with contextlib.suppress(Exception):
+            answer = ev.read_reply(said, now, look)
+            return isinstance(answer, ev.Evals) and ev.meaning_typed(now, answer, look)
+        return False
 
     def _own_words(self, said: str) -> tuple[Evals | str, str]:
         """What the Eval Builder reads in words code cannot read, with what it says to them."""
@@ -11800,9 +11915,10 @@ def _stopped(exc: Exception) -> str:
     return f"The Eval Builder stopped ({why})."
 
 
-def _forget_typed_ahead() -> None:
+def _forget_typed_ahead(counts: Callable[[str], bool] = lambda _: False) -> list[str]:
     """Drop what was typed before the question was there: an early yes answers nothing. A line
-    that was finished is named."""
+    that was finished is named, or given back where it ``counts`` all the same."""
+    kept: list[str] = []
     with contextlib.suppress(Exception):
         import select
         import termios
@@ -11815,8 +11931,13 @@ def _forget_typed_ahead() -> None:
             typed += more
         termios.tcflush(waits, termios.TCIFLUSH)
         for line in typed.decode(errors="replace").splitlines():
-            if early := "".join(filter(str.isprintable, line)).strip():
+            if not (early := "".join(filter(str.isprintable, line)).strip()):
+                continue
+            if counts(early):
+                kept.append(early)
+            else:
                 _say(f"Typed too early, so it does not count: {early}")
+    return kept
 
 
 class _Builder:
@@ -11833,10 +11954,25 @@ class _Builder:
         # What its Python ran, where its evals stand.
         self.cells: Cells | None = None
 
-    def can_ask(self, look: Look) -> bool:
+    def can_ask(self, look: Look, code: Evals) -> bool:
         from iterate.core import eval_builder
 
-        return eval_builder.can_ask(look)
+        return eval_builder.can_ask(look, code)
+
+    def can_read(self, look: Look) -> bool:
+        from iterate.core import eval_builder
+
+        return eval_builder.can_read(look)
+
+    def too_many_labels(self, look: Look) -> str:
+        """Why it is not asked about a run by names with this many labels, "" where they are not
+        too many."""
+        from iterate.core import eval_builder
+
+        if not (look.by_names and eval_builder.too_many_labels(look)):
+            return ""
+        most = f"{self.name} is asked about {eval_builder.MOST_ASKED} at most"
+        return f"there are {len(look.labels):,} labels, and {most}: these evals are code's"
 
     def write(self, look: Look, code: Evals, told: Notes | None = None) -> _Shown | None:
         """Its evals and the head over them, or None after a line on why code's stand."""
@@ -11903,7 +12039,7 @@ class _Builder:
             except Exception as exc:
                 return Reading(said=_stopped(exc), read=False)
 
-        return read if judge is not None and self.can_ask(judge.look) else None
+        return read if judge is not None and self.can_read(judge.look) else None
 
     def looker(self, judge: Judge | None) -> Callable[[str, Evals, Look], str] | None:
         """What answers the Supervisor about the data while the run goes, "" where it cannot.
@@ -11958,7 +12094,7 @@ class _Builder:
 def _eval_builder(
     client: Any, tally: OperatingTally, *, protected: tuple[Path, ...] | None
 ) -> _Builder | None:
-    """The agent that writes the evals of a table. ``protected``: what its Python may not open,
+    """The agent that writes the evals of a run. ``protected``: what its Python may not open,
     None for no Python."""
     from iterate.adapters.compute.confine import Confinement
     from iterate.adapters.compute.kernel import LocalKernel
@@ -12015,31 +12151,44 @@ def _not_done(exc: Exception) -> None:
     )
 
 
-def _show_evals(head: str, rows: Sequence[tuple[str, Sequence[str | Row]]]) -> None:
+# The columns that the margin and the scroll bar of the full screen's log take.
+_AROUND_THE_LOG = 4
+
+
+def _show_evals(head: str, rows: _Rows) -> None:
+    _show_screen(f"How every try will be judged      {head}", rows)
+
+
+def _show_screen(title: str, rows: _Rows) -> None:
+    console.print()
+    console.print(title, style="bold", highlight=False, markup=False)
+    console.print()
+    for part in _screen_parts(rows, console.width):
+        console.print(part)
+
+
+def _screen_parts(rows: _Rows, width: int) -> Iterator[Table]:
+    """Each line of a screen, beside its head where it is the first one under it."""
     from rich.cells import cell_len
     from rich.table import Table
 
     from iterate.core.evals import SEAMS, Row
 
     def fits(line: str) -> str:
-        if cell_len(line) > console.width - 12:
+        if cell_len(line) > width - 12:
             for seam in SEAMS:
                 line = line.replace(seam, f"\n{seam.lstrip()}")
         return line
 
-    console.print()
-    console.print(
-        f"How every try will be judged      {head}", style="bold", highlight=False, markup=False
-    )
-    console.print()
     for name, said in rows:
         lines = [
             Row(*map(_unbroken, x)) if isinstance(x, Row) else fits(_unbroken(x)) for x in said
         ]
         groups = [line for line in lines if isinstance(line, Row)]
         words = max((cell_len(group.words) for group in groups), default=0)
-        beside = max((cell_len(group.number + group.counts) for group in groups), default=0)
-        words = min(words, max(console.width - 12 - beside, 12))
+        # A column takes one place even where nothing stands in it.
+        beside = max((cell_len(x.number) + (cell_len(x.counts) or 1) for x in groups), default=0)
+        words = min(words, max(width - 12 - beside, 12))
         for number, line in enumerate(lines):
             table = Table.grid(padding=0)
             table.add_column(width=12)
@@ -12051,7 +12200,111 @@ def _show_evals(head: str, rows: Sequence[tuple[str, Sequence[str | Row]]]) -> N
                 table.add_column(ratio=1, overflow="fold")
             cells = line if isinstance(line, Row) else (line,)
             table.add_row(name if not number else "", *map(Text, cells))
-            console.print(table)
+            yield table
+
+
+def _ask_the_start(
+    judge: Judge,
+    target: PromptTarget,
+    dataset: Any,
+    *,
+    ledger: SpendLedger,
+    plan: _TuningPlan,
+    typing: bool,
+    show: Callable[[str, _Rows], None],
+) -> None:
+    """Ask the starting prompt about the training records that every try ranks its prompts on,
+    before the first of them, show what it gets wrong, and watch the kinds of text it fails on.
+    Nobody is asked anything. A failure costs the run nothing but the line that says so."""
+    from iterate.core import kinds
+    from iterate.core.prompt_runtime import TuningBudgetSpent
+
+    say = logging.getLogger(__name__).info
+    try:
+        chunks = target.training_chunks()
+        # Of free text every answer is a label of its own, and there is nothing to count by.
+        if judge.look.free_text or chunks.check < kinds.LEAST:
+            return
+        if (said := _answers_of_the_start(target, chunks, ledger, plan)) is None:
+            return
+        # The look has no row without a label.
+        known = dataset.train_target.notna().to_numpy()
+        before = known.cumsum() - 1
+        places = [int(before[at]) if known[at] else -1 for at in chunks.places[: len(said)]]
+        look = kinds.answered(judge.look, places, said)
+        evals = kinds.watched(judge.evals, look)
+        rows = kinds.lines(evals, look, typing=typing)
+    except Exception as exc:
+        # A stop that still stands here ends the run: the user's own, or the provider's.
+        if (stop := ledger.stopped()) is not None and stop[0] == _STOPPED_BY_HAND:
+            return
+        logging.getLogger(__name__).debug("the starting prompt", exc_info=True)
+        told = isinstance(exc, ValueError | TuningBudgetSpent)
+        why = str(exc) if told else f"{type(exc).__name__}: {exc}"
+        goes_on = ". The run goes on" if stop is None else ""
+        say("evals: what the starting prompt gets wrong is not known (%s)%s", why, goes_on)
+        return
+    judge.look, judge.evals = look, evals
+    many = len(look.first.rows) if look.first is not None else 0
+    head = f"{target.model_under_test}, {many:,} training records"
+    try:
+        show(f"What the starting prompt gets wrong      {head}", rows)
+    except Exception:  # a screen that cannot be drawn must not cost the run
+        logging.getLogger(__name__).debug("the starting prompt", exc_info=True)
+
+
+def _answers_of_the_start(
+    target: PromptTarget, chunks: Chunks, ledger: SpendLedger, plan: _TuningPlan
+) -> list[str] | None:
+    """The starting prompt's answers on the base sample and the check rows, on the base sample
+    alone where --tuning-budget does not carry both beside the first try, None where it carries
+    neither. An answer the cache holds is free, and what is paid for here the tries find there."""
+    from iterate.core.prompt_runtime import PassTooBig
+    from iterate.core.tuning import pass_fits, small_money
+
+    say = logging.getLogger(__name__).info
+    prompt, cap = target.baseline_prompt, ledger.cap()
+    each = ledger.average_call_usd()
+    # The first try asks the base sample too, so that part is only asked earlier.
+    first = plan.estimate.first_experiment_calls if plan.estimate is not None else 0
+    first -= target.uncached_for(prompt, chunks.rows[: chunks.base])
+    hold = max(first, 0) * (each or 0.0)
+    for size in dict.fromkeys((chunks.check, chunks.base)):
+        rows = chunks.rows[:size]
+        calls = target.uncached_for(prompt, rows)
+        room = ledger.reserve()
+        if (
+            calls
+            and cap is not None
+            and not pass_fits(ledger.spent(), room, calls, each or 0.0, cap - hold)
+        ):
+            continue
+        if calls:
+            money = f"about {small_money(calls * each)}" if each is not None else "no live price"
+            left = chunks.check - size
+            say(
+                "evals: asking %s the starting prompt on %s training records, to see what it gets "
+                "wrong: %s call%s, %s%s",
+                *(target.model_under_test, f"{size:,}", f"{calls:,}", "" if calls == 1 else "s"),
+                "no API fees" if plan.free else money,
+                f". The tuning budget does not carry the next {left:,}" if left else "",
+            )
+        try:
+            if cap is not None:
+                ledger.set_cap(cap - hold, held_for="the first experiment")
+            return target.chunk_answers(prompt, rows)
+        except PassTooBig:
+            continue
+        finally:
+            # Also lifts a stop that this pass alone met.
+            if cap is not None:
+                ledger.set_cap(cap)
+    say(
+        "evals: the tuning budget does not carry %s more training records beside the first try, so "
+        "what the starting prompt gets wrong is not known",
+        f"{chunks.base:,}",
+    )
+    return None
 
 
 def _resolve_setup(
@@ -13167,8 +13420,9 @@ def _why_not_the_highest(
         )
     if judge is None or not result.history or not (asked := judge.missed_by_the_base()):
         return lines
-    finds = judge.asked_for(asked)
-    if not _kept_out(result.history[-1]) and _reached(judge, result.history[-1]):
+    finds, last = judge.asked_for(asked), result.history[-1]
+    weighed = _kept_out(last) or "switch" in last.candidate.changes
+    if not weighed and _reached(judge, last):
         return lines  # a stop came before anybody checked it, which _unchecked says
     if found := [e for e in result.history if e not in above and _reached(judge, e)]:
         # One that is only too dear is a real result, and a leak is none.
@@ -13176,6 +13430,8 @@ def _why_not_the_highest(
         but = "it costs more to serve than your budget"
         if leaks(top):
             but = "the Critic found a leak in it"
+        elif switch := top.candidate.changes.get("switch"):
+            but = f"the switch did not stay: {switch.get('why') or 'it did not beat the best'}"
         head = "" if above else "no try was kept. "
         lines.append(f"{head}Try {top.iteration} finds {finds}, but {but}.")
     elif not above:

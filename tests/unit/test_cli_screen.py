@@ -15,6 +15,7 @@ import pytest
 
 from iterate import cli as cli_module
 from tests.unit import screen_fixtures as fx
+from tests.unit.evals_fixtures import with_no_evals
 from tests.unit.test_cli_run import _plain, _ProbeClient, _prompt_run, _refused
 
 if TYPE_CHECKING:
@@ -1316,8 +1317,10 @@ def test_a_pinned_ollama_name_with_no_tag_keeps_its_history_under_latest(
 def test_a_metric_the_researcher_picks_is_refused_before_anything_is_written(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """The Researcher picks one where the run's evals cannot be worked out."""
     from types import SimpleNamespace
 
+    with_no_evals(monkeypatch)
     picked: list[str] = []
 
     def researcher(**kwargs: Any) -> Any:
@@ -1408,6 +1411,7 @@ def test_a_pinned_run_prints_what_it_printed_before_but_its_memory_name(
     text = _plain(result.output).replace(str(tmp_path), "<tmp>")
     text = re.sub(r"\d{8}-\d{6}", "<stamp>", text)
     text = re.sub(r"runs/[0-9a-z_-]+", "runs/<id>", text)
+    text = re.sub(r"by code in \d+ s", "by code in <n> s", text)
     now = f"exit {result.exit_code}\n{text}"
     before = (fx.SCREEN / f"pinned-{name}.txt").read_text()
     hint = (

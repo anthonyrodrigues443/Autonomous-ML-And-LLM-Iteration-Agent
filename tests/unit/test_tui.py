@@ -11,9 +11,12 @@ import threading
 import time
 
 import pytest
+from rich.text import Text
 from textual import events
 from textual.widgets import Input, RichLog
 
+from iterate import cli
+from iterate.core import evals
 from iterate.core.interactive import RunController
 from iterate.ui.tui import IterateTUI, _WidgetLogHandler
 
@@ -55,6 +58,37 @@ async def test_a_line_wraps_at_the_edge_of_a_narrow_screen() -> None:
         release.set()
     assert " ".join(shown).endswith(line)
     assert max(map(len, shown)) <= 48
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wide", [100, 48])
+async def test_a_screen_drawn_for_the_log_stands_in_it_whole(wide: int) -> None:
+    """Each line as the plain console has it at that width, and none cut at the scroll bar."""
+    group = "verdict = ironic, short texts, under 52 characters: 16 of 27 wrong, the others 20"
+    rows = [
+        ("labels", ["verdict = ironic: 65 of 101 right", "verdict = not ironic: 80 of 99 right"]),
+        ("groups", ["Every try is counted on this one:", evals.Row("  1  ", group, "")]),
+    ]
+    parts = [*cli._screen_parts(rows, wide - cli._AROUND_THE_LOG)]
+    release = threading.Event()
+    app = IterateTUI(lambda: release.wait(timeout=10), RunController(), title="t")
+    async with app.run_test(size=(wide, 40)) as pilot:
+        await pilot.pause()
+        app.render_event("screen", {"parts": [Text("What it gets wrong", "bold"), "", *parts]})
+        await pilot.pause()
+        log = app.query_one(RichLog)
+        shown = [strip.text.rstrip() for strip in log.lines]
+        assert log.scrollable_content_region.width == wide - cli._AROUND_THE_LOG
+        release.set()
+    assert shown[:3] == ["", "What it gets wrong", ""]
+    assert max(map(len, shown)) <= wide - cli._AROUND_THE_LOG
+    # A group that takes more than one line keeps the room beside its number.
+    assert [line[:24] for line in shown if "1  " in line] == ["              1  verdict"]
+    whole = " ".join(" ".join(shown).split())
+    assert whole.endswith(
+        "labels verdict = ironic: 65 of 101 right verdict = not ironic: 80 of 99 right groups"
+        f" Every try is counted on this one: 1 {group}"
+    )
 
 
 @pytest.mark.asyncio

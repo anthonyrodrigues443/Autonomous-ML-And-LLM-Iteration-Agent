@@ -19,7 +19,14 @@ from iterate.adapters.research.papers import Paper
 from iterate.core import evals
 from iterate.core.agent_loop import run_supervised
 from iterate.core.coder import Cell, CodingResult
-from iterate.core.eval_builder import EvalBuilder, Stopped, bars_told, study_told, told
+from iterate.core.eval_builder import (
+    EvalBuilder,
+    Stopped,
+    bars_told,
+    study_told,
+    told,
+    told_by_names,
+)
 from iterate.core.evals import STAMP, Evals, Group, Judge, Look, Meaning, Notes
 from iterate.core.interactive import RunController
 from iterate.core.memory import InMemoryMemory, SqliteMemory
@@ -154,6 +161,10 @@ def _try(number: int, move: str, score: float | None = 0.6, **changes: Any) -> E
 # ─── the ideas of the papers stay in view ────────────────────────────────────
 
 _IDEAS = "Ideas from the papers this run searched, and what became of each."
+_FROM_PAPERS = (
+    "Ideas from the papers this run searched. The experiments above show which of them a session "
+    "has tried already, under whatever name."
+)
 _PAPERS_NOW = "Literature findings for this dataset"
 _SPLINES, _BANDS = "add restricted cubic splines of x", "cut z into bands"
 _BENDS = _plan("next: x bends, so add restricted cubic splines of x.")
@@ -194,10 +205,28 @@ def test_a_list_with_no_idea_left_is_gone() -> None:
     assert [_IDEAS in brief for brief in model.told("plan_next")] == [False, True, False]
 
 
-@pytest.mark.parametrize("family", ["prompt", "prompt_scoring", "vision"])
-def test_only_a_table_run_keeps_its_ideas_in_view(family: str) -> None:
+@pytest.mark.parametrize("family", ["prompt", "prompt_scoring"])
+def test_a_prompt_run_keeps_its_ideas_in_view_too(family: str) -> None:
+    contrast = "add examples that contrast sarcasm with sincere praise"
+    scale = "describe what the lowest and the highest score mean"
+    brief = "next: few-shot: add 4 examples that contrast sarcasm with sincere praise."
+    model = _Model(plan_next=[_BASELINE, _plan(brief), _plan("next: role-framing: be a critic.")])
+    papers = _Papers([contrast, scale])
+    _run(model, _Coder(0.6, 0.65, 0.61), researcher=papers, family=family)
+
+    first, second, third = model.told("plan_next")
+    assert _FROM_PAPERS not in first
+    # Both stand there to the end, and no code says which of them a session has tried.
+    for later in (second, third):
+        assert _FROM_PAPERS in later
+        assert later.count(f"clear:\n- {contrast}\n- {scale}") == 1
+        assert "tried in try" not in later
+        assert "not tried yet" not in later
+
+
+def test_a_photo_run_keeps_its_findings_as_it_did() -> None:
     model = _Model(plan_next=[_BASELINE, _RATIO])
-    _run(model, _Coder(0.6), tries=2, researcher=_Papers([_SPLINES]), family=family)
+    _run(model, _Coder(0.6), tries=2, researcher=_Papers([_SPLINES]), family="vision")
 
     assert not any(_IDEAS in brief for brief in model.told("plan_next"))
 
@@ -1266,6 +1295,29 @@ def test_the_coder_is_told_from_the_first_try_what_throws_one_out() -> None:
         assert "Thrown out" not in exp.hypothesis + exp.candidate.rationale
 
 
+@pytest.mark.parametrize("family", ["prompt", "vision"])
+def test_a_prompt_and_a_photo_run_tell_the_supervisor_what_throws_a_try_out(family: str) -> None:
+    """And what the owner says a label means, but no question goes to the Researcher: none of
+    its rows was answered when the run began."""
+    many = {"crack": 120, "sound": 880}
+    seen = fx.asked("find the cracks", many) if family == "prompt" else fx.album("walls", many)
+    label = seen.judged[0]
+    meant = Notes(means=(Meaning(label, "a line of 2 mm", "you"),))
+    judge = Judge(dataclasses.replace(evals.by_code(seen), notes=meant), seen)
+    model = _Model(plan_next=[_BASELINE, _RATIO])
+
+    _run(model, _Coder(0.6), tries=2, researcher=_Papers([_SPLINES]), family=family, judge=judge)
+
+    said = told_by_names(judge.evals, seen)
+    assert f"The owner says what {seen.target} = {label} means: a line of 2 mm" in said
+    plans = [texts for tool, texts in model.sent if tool == "plan_next"]
+    assert len(plans) >= 2
+    for texts in plans:
+        (told_so,) = (text for text in texts if "Thrown out, whatever its score" in text)
+        assert told_so == f"How the tries are judged. {_DATA}\n{said}"
+    assert {tool for tool, _ in model.sent} == {"plan_next"}
+
+
 def test_a_run_with_no_bar_sends_the_coder_the_brief_alone() -> None:
     coder = _Answering(20)
     _run_judged(_asked(), coder, _judge("drop all bars"), tries=1)
@@ -1284,6 +1336,12 @@ def test_a_bar_typed_while_the_run_goes_is_in_the_next_try() -> None:
     more = "or finds clearly fewer of the rows that really have y = no than the plain first model."
     assert [more in brief for brief in coder.briefs] == [False, True]
     assert [more in brief for brief in model.told("plan_next")] == [False, True]
+
+
+def test_a_table_is_never_told_the_way_a_prompt_run_is() -> None:
+    from iterate.core.agent_loop import _judged_by_names
+
+    assert _judged_by_names(_judge()) == ""
 
 
 def test_findings_that_cannot_be_written_cost_no_try(

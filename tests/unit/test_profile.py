@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import dataclasses
 import functools
-import re
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -417,7 +416,7 @@ def test_the_first_line_says_what_is_predicted(y: Sequence[Any], said: str) -> N
 def test_one_label_is_studied() -> None:
     found = study(_rows(["a"] * ROWS, x=X))
     assert (found.labels, found.tells) == ((("a", 1.0),), ())
-    assert re.match(r"y has 1 label\b", lines(found)[0])
+    assert lines(found)[0].startswith("Every row has y = a.")
 
 
 def test_free_text_names_no_answer() -> None:

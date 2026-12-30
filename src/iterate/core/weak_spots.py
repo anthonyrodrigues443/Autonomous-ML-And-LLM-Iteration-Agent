@@ -68,12 +68,14 @@ _BLOCK = 256
 
 @dataclass(frozen=True)
 class First:
-    """What the first model says of each training row. ``odds``: a column a label."""
+    """What the first model says of each training row. ``odds``: a column a label. ``unusable``:
+    how many of its numbers stand in for an answer that was none."""
 
     said: np.ndarray
     truth: np.ndarray
     odds: pd.DataFrame | None
     rows: np.ndarray
+    unusable: int = 0
 
     def missed(self) -> np.ndarray:
         """1 a wrong answer, or how far off a number is."""

@@ -40,7 +40,7 @@ from iterate.schemas.llm import Message, ToolSpec
 from iterate.schemas.serving import money
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterable, Mapping, Sequence
+    from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 
     from iterate.core.memory import EarlierRun, RunRecord
     from iterate.core.researcher import Findings
@@ -214,6 +214,7 @@ class Supervisor:
         user_guidance: str | None = None,
         standing_rules: Sequence[str] = (),
         found: str = "",
+        judged: str = "",
         research: str = "",
         ideas: str = "",
         inspection: str = "",
@@ -245,7 +246,8 @@ class Supervisor:
         ``found`` is how a table run's tries are judged and where its base fails, as the Eval
         Builder left it. With it an ask for a search or for a look at the data counts at every
         decision. Without it one counts only while no try is on record, but for the search of
-        an image run.
+        an image run. ``judged`` is what throws a try out on a prompt or an image run, and what
+        the person typed of the labels.
 
         ``research`` is what a search just found, ``ideas`` the ones of every search of this
         run with what became of each (``ideas_so_far``). ``inspection`` is what a look at the
@@ -335,6 +337,8 @@ class Supervisor:
         )
         if found:
             messages.append(Message(role="user", content=_PROMPTS["found_prefix"] + found))
+        if judged:
+            messages.append(Message(role="user", content=_PROMPTS["judged_prefix"] + judged))
         guidance = _guidance_message(user_guidance, standing_rules)
         if guidance is not None:
             messages.append(Message(role="user", content=guidance))
@@ -350,7 +354,9 @@ class Supervisor:
                 )
             )
         if ideas:
-            messages.append(Message(role="user", content=_PROMPTS["ideas_prefix"] + ideas))
+            on_a_prompt = self._family.startswith("prompt")
+            prefix = _PROMPTS["prompt_ideas_prefix" if on_a_prompt else "ideas_prefix"]
+            messages.append(Message(role="user", content=prefix + ideas))
         if inspection.strip():
             messages.append(
                 Message(
@@ -400,7 +406,7 @@ class Supervisor:
             call = next((c for c in response.tool_calls if c.name == PLAN_NEXT.name), None)
             planned = call.arguments if call is not None else {}
             cut = response.finish_reason in ("length", "max_tokens")
-            if call is None and self._family == "tabular" and not cut:
+            if call is None and not cut:
                 planned = _written_out(response.content or "", read_runs=offers_reads)
             if call is not None or planned:
                 decision = _to_decision(planned, read_runs=offers_reads)
@@ -508,7 +514,7 @@ class Supervisor:
                     decision.brief,
                     baseline_score=baseline.metrics.primary_value,
                     carried=carried_best,
-                    told=f"{found}\n{ideas}\n{looked}",
+                    told=f"{found}\n{judged}\n{ideas}\n{looked}",
                 ):
                     violation = (
                         f"ill-formed move — {lint_reason}",
@@ -871,6 +877,12 @@ def ideas_so_far(
     return _in_lines(rows) if left else ""
 
 
+def ideas_in_view(findings: Findings) -> str:
+    """The ideas of a prompt run's search, whole where there is room, with no word on what became
+    of them: no rule on words tells which ones a prompt took up."""
+    return _in_lines([(idea, "") for idea in _whole(s.technique for s in findings.suggestions)])
+
+
 def every_idea(
     findings: Findings,
     tries: Sequence[Experiment],
@@ -990,7 +1002,8 @@ def _in_lines(rows: Sequence[tuple[str, str]]) -> str:
     leaves the others their place. The last ones go where even that does not fit."""
 
     def line(idea: str, end: str, most: int) -> str:
-        return f"- {_dotted(idea, min(most, _IDEA_TRIED) if end.startswith(_DONE) else most)}: {end}"
+        said = _dotted(idea, min(most, _IDEA_TRIED) if end.startswith(_DONE) else most)
+        return f"- {said}: {end}" if end else f"- {said}"
 
     for many in range(len(rows), 0, -1):
         for most in range(_IDEAS_CHARS, _IDEA_LEAST - 1, -1):
@@ -3048,7 +3061,7 @@ def _switch_line(switch: dict[str, Any], metric: str) -> str:
         where = where_read(str(switch.get("rows") or "the training rows"))
         line += f"; {chunk[0]:.4f} against {chunk[1]:.4f} on {where}"
     if switch.get("outcome") == "switched":
-        return line + " -> switched, the run goes on there"
+        return line + " -> switched, the run went on there"
     return line + f" -> stayed ({switch.get('why') or 'it did not beat the best'})"
 
 
@@ -3078,7 +3091,8 @@ def _format_history(
     lines = []
     for exp in history:
         if isinstance(switch := exp.candidate.changes.get("switch"), dict):
-            lines.append(_switch_line(switch, metric))
+            out = _thrown_out(exp, earlier=earlier) if switch.get("outcome") == "switched" else ""
+            lines.append(_switch_line(switch, metric) + out)
             continue
         desc = exp.candidate.description.strip()[:90]
         if isinstance(pair := exp.candidate.changes.get("pair"), dict) and pair.get("name"):
@@ -3422,7 +3436,10 @@ _DIGEST_LINES = ("    data:", "    helped:", "    hurt:", "    fit:")
 
 
 def best_of_run(
-    experiments: Sequence[Experiment], baseline: ExperimentResult | None = None
+    experiments: Sequence[Experiment],
+    baseline: ExperimentResult | None = None,
+    paired: Callable[[ExperimentResult, ExperimentResult], tuple[float, float] | None]
+    | None = None,
 ) -> Experiment | None:
     """The best of ONE run, on that run's own metric and data, replayed in order as its
     loop chose it: a switch the run took, or a scored try it could keep (never one the
@@ -3438,22 +3455,26 @@ def best_of_run(
             continue
         if STAMP in changes or prompt_floor(exp):
             continue
-        if isinstance(switch := changes.get("switch"), dict):
-            if switch.get("outcome") == "switched":
-                best = exp
+        switch = changes.get("switch")
+        if isinstance(switch, dict) and switch.get("outcome") != "switched":
             continue
         against = best.result if best is not None else baseline
         if against is None or against.metrics is None:
             best = exp
             continue
         bar = against.metrics.primary_value
-        if isinstance(pair := changes.get(COMPARED_ON_COMMON), list) and len(pair) == 2:
-            new, bar = pair
         assert exp.result is not None
+        if paired is not None:
+            # The best it was stamped against may be out by now.
+            new, bar = paired(exp.result, against) or (new, bar)
+        elif isinstance(pair := changes.get(COMPARED_ON_COMMON), list) and len(pair) == 2:
+            new, bar = pair
         assert exp.result.metrics is not None
         lower = exp.result.metrics.direction == "minimize"
         won = new == new and bar == bar and (new < bar if lower else new > bar)
-        if won or (best is None and REACHED in changes):
+        # A switch the run took can have tied, for it serves for less then. A try that a typed
+        # line let in again can stand above it.
+        if won or (switch and new == bar) or (best is None and REACHED in changes):
             best = exp
     return best
 

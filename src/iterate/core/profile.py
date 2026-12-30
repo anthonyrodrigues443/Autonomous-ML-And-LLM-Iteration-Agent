@@ -183,12 +183,14 @@ def lines(found: Study) -> list[str]:
     if found.free_text:
         said = f"{target} reads as free text: {found.free_text:,} different answers in "
         said += f"{found.rows:,} rows."
+    elif len(found.labels) == 1:
+        said = f"Every row has {target} = {found.labels[0][0]}."
     elif len(found.labels) == 2:
         rare, least = found.labels[-1]
         said = f"{of_100(least).capitalize()} rows have {target} = {rare}."
     elif found.labels:
         (often, share), (rare, least) = found.labels[0], found.labels[-1]
-        said = f"{target} has {len(found.labels)} label{'s' * (len(found.labels) > 1)}"
+        said = f"{target} has {len(found.labels)} labels"
         said += (
             ", each about as common."
             if least > 0.8 * share

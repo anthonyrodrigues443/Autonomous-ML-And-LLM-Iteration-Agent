@@ -522,7 +522,8 @@ def test_a_start_over_after_a_failure_asks_it_again(
     agent = hire(fails, _writes if again else fails)
     # The jobs done when what was typed ahead was dropped.
     dropped: list[int] = []
-    monkeypatch.setattr(cli_module, "_forget_typed_ahead", lambda: dropped.append(len(agent.jobs)))
+    forgets = lambda *_: dropped.append(len(agent.jobs)) or []  # noqa: E731
+    monkeypatch.setattr(cli_module, "_forget_typed_ahead", forgets)
     paused = _pause(leavers(), "drop group 1", "start over", "yes", builder=agent.builder)
 
     assert agent.jobs == [("write", None)] * 2
@@ -617,7 +618,8 @@ def test_a_yes_typed_before_its_answer_starts_nothing(
         return said
 
     monkeypatch.setattr(typer, "prompt", asks)
-    monkeypatch.setattr(cli_module, "_forget_typed_ahead", lambda: dropped.append(len(asked)))
+    forgets = lambda *_: dropped.append(len(asked)) or []  # noqa: E731
+    monkeypatch.setattr(cli_module, "_forget_typed_ahead", forgets)
     agent = hire(_writes, _visits, Reading(said="No."), _alarms)
     typed = (_USE, "drop group 1", "is that so?", "undo", "1 means left", "watch tenure over 60")
     _pause(leavers(), *typed, "group 9 must not get worse", "yes", builder=agent.builder)
@@ -642,6 +644,20 @@ def test_the_lines_typed_too_early_are_gone_and_named(
         "Typed too early, so it does not count: group 1 must not get worse",
         "Typed too early, so it does not count: [A yes",
     ]
+
+
+def test_a_line_that_counts_all_the_same_is_given_back(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pty = pytest.importorskip("pty")
+    ours, theirs = pty.openpty()
+    with os.fdopen(ours, "wb", 0) as keys, os.fdopen(theirs) as stdin:
+        monkeypatch.setattr(sys, "stdin", stdin)
+        keys.write(b"1 means asleep\nyes\n2 means he can die\n")
+        assert select.select([stdin], [], [], 5)[0]
+        kept = cli_module._forget_typed_ahead(lambda line: " means " in line)
+    assert kept == ["1 means asleep", "2 means he can die"]
+    assert capsys.readouterr().out.splitlines() == ["Typed too early, so it does not count: yes"]
 
 
 def test_where_nothing_can_be_dropped_nothing_happens(monkeypatch: pytest.MonkeyPatch) -> None:

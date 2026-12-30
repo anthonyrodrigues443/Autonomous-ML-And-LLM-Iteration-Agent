@@ -81,6 +81,7 @@ ASKS = {
     "groups": "Now pick the groups to watch.",
     "means": "\nTHE VALUES OF ",
     "question": "\nTHE TWO MISTAKES ",
+    "danger": "\nmost dangerous to overlook: LABEL OR none, ",
     "names": "\nTHE RULES\n",
 }
 ABOUT = "Reply with one word: wish, question, mistake, both or label."
@@ -89,6 +90,7 @@ ANSWERS: dict[str, Any] = {
     "means": "A: they left\nB: they stayed",
     "look": ("write_evals", {}),
     "question": "they use it to: call them\nworse mistake: neither, because both cost the same",
+    "danger": "most dangerous to overlook: none, because nobody is hurt",
     "groups": one_of_each,
     "names": "",
 }

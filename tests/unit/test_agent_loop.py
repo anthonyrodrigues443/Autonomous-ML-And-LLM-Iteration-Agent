@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import functools
 import io
 import json
@@ -2811,3 +2812,77 @@ def test_a_version_that_broke_a_bar_is_known_again() -> None:
     del version["user_template"]
 
     assert cli._earlier_versions([version]) == [version]
+
+
+# ─── what is asked between the baseline and the first try (v0.8) ─────────────
+
+
+class _Elapsed:
+    """Ends the run after its first try and keeps the working time it was told."""
+
+    def __init__(self) -> None:
+        self.seconds: list[float] = []
+
+    def update_and_check(self, state: Any) -> str:
+        self.seconds.append(state.elapsed_seconds)
+        return "told"
+
+
+def test_what_is_asked_before_the_first_try_is_kept_and_is_no_working_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It takes ten minutes, and --until counts none of them, as it counts none of the baseline."""
+    judge, now, order = _one_bar(), [100.0], list[str]()
+    monkeypatch.setattr("iterate.core.agent_loop.perf_counter", lambda: now[0])
+
+    def asks() -> None:
+        order.append("asked")
+        now[0] += 600
+        judge.evals = dataclasses.replace(judge.evals, why="found since")
+
+    class _Plans(_FakeSupervisor):
+        def decide(self, **given: Any) -> SupervisorDecision:
+            order.append("planned")
+            now[0] += 7
+            return super().decide(**given)
+
+    clock = _Elapsed()
+    with contextlib.closing(SqliteMemory(tmp_path / "memory.db")) as memory:
+        more = {"memory": memory, "terminator": clock, "before_the_first_try": asks}
+        result, *_ = _judged_loop(judge, (60, 40), supervisor=_Plans, **more)
+        (kept,) = memory._conn.execute("SELECT evals_json FROM run_evals").fetchone()
+    assert order == ["asked", "planned"]
+    assert clock.seconds == [7.0]
+    assert json.loads(kept)["why"] == "found since"
+    assert len(result.history) == 1
+
+
+def test_a_provider_that_takes_no_more_calls_before_the_first_try_ends_the_run() -> None:
+    """Every call of a try would be turned away, and the agents' calls before it are paid for."""
+    stop = "provider_spend_limit"
+    result, supervisor, coders = _judged_loop(
+        _one_bar(), (60, 40), before_the_first_try=lambda: stop
+    )
+    assert (result.stopped_because, result.history, result.best) == (stop, [], None)
+    assert supervisor.seen_carried == []
+    assert [coder.started_from for coder in coders] == [None]
+
+
+def test_nothing_is_asked_where_the_user_has_asked_for_the_end() -> None:
+    from iterate.core.interactive import RunController
+
+    chat = RunController()
+    chat.request_graceful_stop()
+    asked: list[str] = []
+    more = {"controller": chat, "before_the_first_try": lambda: asked.append("asked")}
+    result, *_ = _judged_loop(_one_bar(), (60, 40), **more)
+    assert (asked, result.stopped_because) == ([], "stopped-by-user")
+
+
+def test_a_ctrl_c_while_it_is_asked_ends_the_run_as_one_in_a_try_does() -> None:
+    def pressed() -> None:
+        raise KeyboardInterrupt
+
+    result, supervisor, _ = _judged_loop(_one_bar(), (60, 40), before_the_first_try=pressed)
+    assert (result.stopped_because, result.history) == ("interrupted", [])
+    assert supervisor.seen_carried == []

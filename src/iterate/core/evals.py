@@ -20,6 +20,7 @@ import numpy as np
 import pandas as pd
 
 from iterate.core import codegen, groups, profile, weak_spots
+from iterate.core.prompt_runtime import NO_REPLY, UNPARSEABLE
 from iterate.core.scoring import (
     PANEL,
     PROBA_METRICS,
@@ -35,6 +36,8 @@ from iterate.core.setup import (
     check_label,
     is_free_text,
     no_label_to_pick,
+    no_probabilities,
+    refuse_labels,
     to_pick,
     to_type,
     validate,
@@ -78,10 +81,22 @@ EASY, EASY_ROWS = 0.5, 10_000
 AS_GOOD = 0.05
 AS_ASKED = "as you asked"
 AS_SAID = "as you said"
+# How the line begins that tells what every holdout record is, which no model may read.
+ONE_LABEL_HELD = "Careful: every holdout"
+# A label that does not speak for itself, unlike `clay` or `malignant`.
+A_CODE = re.compile(r"-?\d+(\.\d+)?|yes|no|true|false|.{1,2}", re.I)
+# A label for what fits no other. No task is about it, but `like any other` can stand in one.
+_THE_REST = re.compile(r"others?|none|neither|nothing|unknown|rest", re.I)
+# A label of two signs that is a name, such as AI, HR or P1, where it is written so.
+_SHORT = re.compile(r"(?!NO|OK)[A-Z][A-Z0-9]")
+# Scripts that write no space between two words, or join a small one to the word before.
+_UNSPACED = re.compile(
+    r"[\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]"
+)
 
 By = Literal["code", "agent", "you"]
-# Of two labels, the mistake that costs the owner more: a row of the rarer one is missed, or
-# another row is called by its name. "" where nobody named one.
+# Of two labels, the mistake that costs the owner more: a row of the first of ``Look.pair`` is
+# missed, or another row is called by its name. "" where nobody named one.
 Mistake = Literal["missed", "false alarm", "neither", ""]
 # A rule and a label. The rule is empty for every row of the label, the label where a
 # number is predicted.
@@ -94,9 +109,8 @@ On = tuple[str, str]
 @dataclass(frozen=True)
 class Bar:
     """The share of a label's records a try must find, on all rows or in one group: not
-    clearly smaller than the base's, or at least ``floor``. One of them weighs false alarms
-    too: see ``Evals.weighs_alarms``. Of a number, whose ``label`` is empty: how far off a
-    group is, not clearly further than the base."""
+    clearly smaller than the base's, or at least ``floor``. Of a number, whose ``label`` is
+    empty: how far off a group is, not clearly further than the base."""
 
     label: str
     group: str = ""
@@ -104,6 +118,9 @@ class Bar:
     by: By = "code"
     # The group as a person reads it.
     words: str = ""
+    # Whether a try that finds clearly fewer stays in where it saves at least as many false
+    # alarms, so that it makes no more mistakes in all than the base.
+    lenient: bool = False
 
     @property
     def on(self) -> On:
@@ -158,6 +175,14 @@ class Meaning:
     by: By = "agent"
 
 
+class Danger(NamedTuple):
+    """The label of three or more that must not be missed, for somebody is in danger then, and
+    why. No label: the Eval Builder sees none."""
+
+    label: str
+    why: str
+
+
 @dataclass(frozen=True)
 class Notes:
     """What the Eval Builder goes by: what it takes the data for, what the user told it and
@@ -169,7 +194,8 @@ class Notes:
     use: str = ""
     use_by: By = "agent"
     means: tuple[Meaning, ...] = ()
-    # In numbers of the training rows, never one of the holdout.
+    # In numbers of the training rows, never one of the holdout. On a run by names: what happens
+    # when a label is overlooked.
     seen: tuple[str, ...] = ()
     # The user's words on the two mistakes, beside that line.
     said: str = ""
@@ -217,6 +243,8 @@ class Evals:
     # The worse mistake, where the main score was made from it.
     mistake: Mistake = ""
     notes: Notes | None = None
+    # None where nobody was asked.
+    danger: Danger | None = None
 
     @property
     def writer(self) -> str:
@@ -231,14 +259,6 @@ class Evals:
         number = self.number(bar.on) if bar.group else 0
         return f"group {number}" if number else bar.who(target)
 
-    def weighs_alarms(self, bar: Bar) -> bool:
-        """Whether a try that finds clearly fewer stays in where it saves at least as many false
-        alarms: at code's own bar on the label whose precision is the main score, or would be if
-        it were not won too easily."""
-        precise = split_name(self.main) == ("precision", bar.label)
-        both_count = self.main == "f1_macro" and self.mistake == "false alarm"
-        return (precise or both_count) and bar.by == "code" and not bar.group
-
     def kept(self) -> dict[str, Any]:
         out: dict[str, Any] = {
             "main": self.main,
@@ -250,7 +270,7 @@ class Evals:
                     "at_least": bar.floor,
                     "by": bar.by,
                     "words": bar.words,
-                    "lenient": self.weighs_alarms(bar),
+                    "lenient": bar.lenient,
                 }
                 for bar in self.bars
             ],
@@ -265,6 +285,8 @@ class Evals:
         }
         if self.notes is not None:
             out["eval_builder"] = self.notes.kept()
+        if self.danger is not None:
+            out["must_not_be_missed"] = self.danger._asdict()
         if self.aside is not None:
             left = self.aside.kept()
             parts = ("main", "why", "main_by", "worse_mistake", "bars", "groups")
@@ -277,11 +299,20 @@ class Evals:
         before the Eval Builder kept no name, no mistake and no notes."""
         left = kept.get("left_out") or {"main": "", "bars": [], "groups": []}
         scored = left if left["main"] else kept
-        notes = kept.get("eval_builder")
+        notes, danger = kept.get("eval_builder"), kept.get("must_not_be_missed")
+
+        def weighs(bar: dict[str, Any]) -> bool:
+            worse = scored.get("worse_mistake") or ""
+            return _weighs_alarms(scored["main"], worse, bar["label"])
+
         return cls(
             scored["main"],
             tuple(
-                Bar(b["label"], b["group"], b["at_least"], b["by"], b["words"])
+                Bar(
+                    *(b["label"], b["group"], b["at_least"], b["by"], b["words"]),
+                    # An earlier run kept its evals without this mark.
+                    lenient=b.get("lenient", b["by"] == "code" and not b["group"] and weighs(b)),
+                )
                 for b in (*kept["bars"], *left["bars"])
             ),
             tuple(
@@ -294,6 +325,7 @@ class Evals:
             off=tuple((each["group"], each["label"]) for each in kept["taken_off"]),
             mistake=scored.get("worse_mistake", ""),
             notes=None if notes is None else Notes.read(notes),
+            danger=None if danger is None else Danger(**danger),
         )
 
     def write(self, folder: Path) -> Path:
@@ -315,6 +347,10 @@ class Look:
     dataset: TabularDataset
     # --average, where it was typed.
     average: str | None = None
+    # What a prompt run asks for each row, as the user typed it. None on any other run.
+    asked: str | None = None
+    # The name of a photo run's folder, never the path to it. None on any other run.
+    photos: str | None = None
     study: profile.Study | None = None
     first: First | None = None
     spots: tuple[Spot, ...] = ()
@@ -328,6 +364,22 @@ class Look:
     @property
     def target(self) -> str:
         return str(self.dataset.target)
+
+    @property
+    def by_names(self) -> bool:
+        """Whether the evals go by the task or the folder and by the names of the labels, for a
+        prompt run and a photo run have no first model to ask."""
+        return self.asked is not None or self.photos is not None
+
+    @property
+    def rows(self) -> str:
+        """What the user calls the records."""
+        return "rows" if self.photos is None else "photos"
+
+    @property
+    def row(self) -> str:
+        """One of them."""
+        return self.rows.removesuffix("s")
 
     @property
     def numbers(self) -> bool:
@@ -369,6 +421,12 @@ class Look:
         return tuple(str(x) for x in self.shares.index if self.held.get(str(x), 0) < FEWEST)
 
     @cached_property
+    def untold(self) -> tuple[str, ...]:
+        """The labels no model is told of: too few training rows have one, and it is not judged."""
+        least = max(FEW, len(self.truth) / 100)
+        return tuple(x for x in self.few if self.shares[x] * len(self.truth) < least)
+
+    @cached_property
     def rare(self) -> str | None:
         """The least common label a bar can count, where it holds well under an even share of
         the labels that are no rarer."""
@@ -386,14 +444,36 @@ class Look:
 
     @cached_property
     def pair(self) -> tuple[str, str] | None:
-        """The two labels of a column that has no more, the rarer one first, where a try can
-        be judged on both. Only then does a mistake have a side."""
+        """The two labels of a column that has no more, the one the task names first, else the
+        rarer one, where a try can be judged on both. Only then does a mistake have a side."""
         two = [x for x in reversed(self.judged) if x in self.shares.index]
         if len(two) != 2 or len(self.shares) != 2:
             return None
+        if self.named in two:
+            return self.named, next(x for x in two if x != self.named)
         # As common as each other: the one that sorts last, as plain f1 takes it.
         rarer = min(two, key=self.shares.__getitem__)
         return rarer, next(x for x in two if x != rarer)
+
+    @cached_property
+    def named(self) -> str:
+        """The one label that the task of a prompt run names, "" where it names none or two of
+        them. Of `ironic or not ironic` it is the plain one. Whole words count, in any capitals,
+        and `not ironic` is no `ironic`. A mere code and `other` are never the one, but they
+        count beside it, as in `yes, no or maybe`."""
+        left, found = self.asked or "", list[str]()
+        for label in sorted(self.labels, key=len, reverse=True):
+            flags = re.NOFLAG if _SHORT.fullmatch(label) else re.I
+            left, many = re.subn(_in_a_task(label, len(self.labels)), "|", left, flags=flags)
+            found += [label] if many else []
+        if len(found) == 2 and _is_the_no_of(*found):
+            del found[0]
+        if len(found) != 1:
+            return ""
+        # A file's `ai` is the one where the task writes it as a name, AI.
+        name = found[0].upper()
+        written = _SHORT.fullmatch(name) and re.search(_in_a_task(name, 2), self.asked or "")
+        return found[0] if written or _can_be_asked_for(found[0]) else ""
 
     @cached_property
     def labels(self) -> tuple[str, ...]:
@@ -418,10 +498,13 @@ class Look:
         """A group with its numbers, measured now where the search did not name it. None where
         the base could not be asked, or where it holds none of the label's rows or all."""
         if on not in self._known and on[0] and self.first is not None:
-            rule = self.rule(on[0])
-            words = weak_spots.said(rule, self.dataset.train_features)
+            rule, words = self.rule(on[0]), self.words(on[0])
             self._known[on] = weak_spots.measure(self.dataset, self.first, rule, on[1], words)
         return self._known.get(on)
+
+    def words(self, text: str) -> str:
+        """The rule a bar or a group is kept as, as every screen has it."""
+        return weak_spots.said(self.rule(text), self.dataset.train_features)
 
     def rule(self, text: str) -> Rule:
         """The rule a bar or a group is kept as."""
@@ -445,6 +528,10 @@ class Look:
     def records(self, on: On) -> int:
         """How many holdout records a bar there would count."""
         rule, label = on
+        if rule and self.by_names:
+            # Counted before the base has answered, and of its answers there are few.
+            inside, its = self.rule(rule).mask(self.dataset.test_features), self.dataset.test_target
+            return int((inside & (its.astype(str).eq(label) if label else True)).sum())
         if rule:
             spot = self.spot(on)
             return 0 if spot is None else spot.holdout
@@ -459,12 +546,7 @@ class Look:
 def look_at(dataset: TabularDataset, average: str | None = None) -> Look:
     """Study the training rows and ask the base about each of them. A part that fails is left
     out, and the rest still stands."""
-    look = Look(dataset, average)
-    try:
-        look = replace(look, study=profile.study(dataset))
-    except Exception as exc:
-        log.debug("evals: the training rows were not studied", exc_info=True)
-        look = replace(look, unstudied=f"{type(exc).__name__}: {exc}")
+    look = _studied(Look(dataset, average))
     if look.free_text:
         return look
     try:
@@ -476,8 +558,65 @@ def look_at(dataset: TabularDataset, average: str | None = None) -> Look:
         return replace(look, trouble=f"{type(exc).__name__}: {exc}")
 
 
+def look_by_names(
+    dataset: TabularDataset,
+    average: str | None = None,
+    *,
+    asked: str | None = None,
+    photos: str | None = None,
+) -> Look:
+    """What code sees before any model has answered: the task of a prompt run and its training
+    rows, or the folder of a photo run and its labels."""
+    known = dataset.train_target.notna().to_numpy()
+    if not known.all():
+        # An example with no answer has no label.
+        x, y = dataset.train_features[known], dataset.train_target[known]
+        dataset = replace(dataset, train_features=x, train_target=y)
+    if photos is None:
+        return _studied(Look(dataset, average, asked=" ".join((asked or "").split())))
+    # Its one column holds paths, which no line, message or file may show.
+    x, held = dataset.train_features[[]], dataset.test_features[[]]
+    dataset = replace(dataset, train_features=x, test_features=held, features=[])
+    return Look(dataset, average, photos=photos)
+
+
+def _studied(look: Look) -> Look:
+    try:
+        return replace(look, study=profile.study(look.dataset))
+    except Exception as exc:
+        log.debug("evals: the training rows were not studied", exc_info=True)
+        return replace(look, unstudied=f"{type(exc).__name__}: {exc}")
+
+
 def _on(spot: Spot) -> On:
     return str(spot.rule), spot.label
+
+
+def _in_a_task(label: str, of: int) -> str:
+    """The pattern of a label in the words of a task. ``of``: how many labels there are. Among
+    three or more, `how soon` asks for any of them and names none."""
+    its = r"[\s_-]+".join(re.escape(word) for word in re.split(r"[\s_-]+", label) if word)
+    if _UNSPACED.search(its):
+        return its
+    how = r"(?<!\bhow )" if of > 2 else ""
+    return rf"{how}(?<![\w-]){its}(?!\w)" if its else r"(?!)"
+
+
+# What a label begins with that says it is not the other one.
+_A_NO = re.compile(r"(?:(?:not|non|no|nicht|kein|keine|\u043d\u0435)[\s_-]+|\u4e0d|\u975e|\u65e0)", re.I)
+
+
+def _is_the_no_of(longer: str, plain: str) -> bool:
+    """Whether the longer of two labels is the plain one behind a word such as "not"."""
+    no = _A_NO.match(longer)
+    return no is not None and longer[no.end() :].casefold() == plain.casefold()
+
+
+def _can_be_asked_for(label: str) -> bool:
+    """Whether a task can be about a label with this name."""
+    if _UNSPACED.search(label):
+        return len(label) > 1
+    return not (A_CODE.fullmatch(label) or _THE_REST.fullmatch(label))
 
 
 def _rare(shares: pd.Series) -> str | None:
@@ -507,23 +646,50 @@ def main_score(metric: str, look: Look, *, typed: str = "") -> tuple[str, str]:
     """The full name of a main score the user typed, and why it reads so. A ValueError says
     why this file cannot be scored on it. ``typed``: what they typed, where it was no name."""
     name, picked = split_name(metric)
+    if look.asked is not None and not look.numbers and name in PROBA_METRICS:
+        raise ValueError(no_probabilities(metric))
     if (no := validate(name, look.dataset)) is not None:
         raise ValueError(no)
     if picked is not None and look.free_text:
         raise ValueError(no_label_to_pick(look.dataset))
     metric = with_label(metric, look.dataset)
-    check_label(metric, look.dataset, average=look.average, table=True)
+    of_the_named = "" if picked is not None else about_the_named(metric, look)
+    _refuse_a_score(of_the_named or metric, look)
     if picked is not None:
         return metric, AS_ASKED
-    main = full_name(metric, look.dataset.test_target, look.average, free_text=look.free_text)
+    main = of_the_named or full_name(
+        metric, look.dataset.test_target, look.average, free_text=look.free_text
+    )
     taken = split_name(main)[1]
     if taken is None:
         return main, AS_ASKED
-    why = f"the label that sorts last, because you typed {typed or metric} and no label"
+    whose = "your task names" if of_the_named else "that sorts last"
+    why = f"the label {whose}, because you typed {typed or metric} and no label"
     if other := next((label for label in to_pick(look.dataset) if label != taken), ""):
         one = f"{name} of {other}"
         why += f". For the other, type: main is {one} (in a script: {to_type(one)})"
     return main, why
+
+
+def about_the_named(metric: str, look: Look) -> str:
+    """A plain score that takes one label, with the label that the task of a prompt run names.
+    "" where the task names none, or where the score is about no one label."""
+    if not look.named:
+        return ""
+    takes = split_name(full_name(metric, look.dataset.test_target, look.average))[1]
+    return "" if takes is None else f"{metric} of {look.named}"
+
+
+def _refuse_a_score(metric: str, look: Look) -> None:
+    """A ValueError where this kind of run cannot be scored on it."""
+    data, average = look.dataset, look.average
+    if look.photos is None:
+        table = look.asked is None
+        check_label(metric, data, average=average, table=table, prompt=not table)
+        return
+    if (no := refuse_labels(data, metric=metric, average=average)) is not None:
+        raise ValueError(no.removeprefix("--metric "))
+    check_label(metric, data, average=average)
 
 
 def _pick(look: Look) -> tuple[str, str]:
@@ -534,14 +700,15 @@ def _pick(look: Look) -> tuple[str, str]:
     shares, few = look.shares, look.few
     counted = shares.drop(list(few))
     rare = _rare(counted)
-    if len(counted) == 2 and rare is not None and shares[rare] < A_THIRD:
+    others_count = look.by_names and len(shares) > 2
+    if len(counted) == 2 and rare is not None and shares[rare] < A_THIRD and not others_count:
         if one_answer_wins(f"f1 of {rare}", look):
             return "f1_macro", f"because on f1 of {rare} {_as_good(rare)}"
         why = "because that label is rare: a try that finds none of them is still right"
         return f"f1 of {rare}", f"{why} {profile.of_100(shares.iloc[0])} times"
     if len(shares) == 2 and few:
         # No count: the reason is kept, and no agent may read one of the holdout.
-        so = "has too few holdout rows for an f1 of its own"
+        so = f"has too few holdout {look.rows} for an f1 of its own"
         return "f1_macro", f"because {look.target} = {few[-1]} {so}"
     if few or (rare is not None and len(shares) > 2):
         return "f1_macro", "so a rare label counts as much as a common one"
@@ -551,9 +718,10 @@ def _pick(look: Look) -> tuple[str, str]:
 
 
 def main_for(mistake: Mistake, look: Look) -> str:
-    """The main score that counts the worse of two mistakes: a miss counts in f1 of the rarer
-    label, a false alarm in its precision, and both labels count where neither is worse or
-    where that score is won too easily. A ValueError where there are no two labels."""
+    """The main score that counts the worse of two mistakes: a miss counts in f1 of the first
+    of the two labels, the rarer or the named one, a false alarm in its precision, and both
+    labels count where neither is worse or where that score is won too easily. A ValueError where
+    there are no two labels."""
     if look.pair is None:
         raise ValueError(f"{look.target} has no two labels a try can be judged on")
     main = _alone(mistake, look)
@@ -569,12 +737,21 @@ def _alone(mistake: Mistake, look: Look) -> str:
 def one_answer_wins(main: str, look: Look) -> bool:
     """Whether a try that gives every row one label would do about as well as the base on this
     score, f1 or precision of that label. Precision of a label the base hardly ever says is
-    such a score too: a try that says it three times could win."""
+    such a score too: a try that says it three times could win. Where no model has answered,
+    each is won too easily on a label that a third of the rows have."""
     return bool(_won_easily(main, look))
 
 
 def _won_easily(main: str, look: Look) -> str:
     name, label = split_name(main)
+    if label is not None and look.by_names:
+        share = float(look.shares.get(label, 0.0))
+        if share < A_THIRD or name not in ("f1", "precision"):
+            return ""
+        if name == "precision":
+            return f"a try could win by saying {label} on a few sure {look.rows} only"
+        gets = f"{2 * share / (1 + share):.2f}"
+        return f"a try that says {label} for every {look.row} gets {gets}"
     if look.first is None or label is None:
         return ""
     its, said = look.first.truth == label, look.first.said == label
@@ -602,21 +779,70 @@ def _why_mae(target: Any) -> str:
     return "because it reads in the unit of your column"
 
 
-def _own_bars(main: str, look: Look, off: Iterable[On] = ()) -> tuple[Bar, ...]:
+def _own_bars(
+    main: str,
+    look: Look,
+    off: Iterable[On] = (),
+    mistake: Mistake = "",
+    danger: Danger | None = None,
+) -> tuple[Bar, ...]:
     """Code's bar on the rare label and on one whose precision decides, unless the user took
     it off. A main score that is this very share already picks by it, and one that reads
     probabilities has no cut between yes and no for a bar to count at."""
     name, about = split_name(main)
     off = {*off}
-    if name in PROBA_METRICS or ("", "") in off:
+    if ("", "") in off:
         return ()
     # On precision alone a try that says the label three times, all of them right, wins.
-    held = dict.fromkeys((look.rare, about if name == "precision" else None))
+    precise = about if name == "precision" else None
+    held = (label for label in (look.rare, precise) if label is not None)
+    bars = [Bar(label, lenient=_weighs_alarms(main, mistake, label)) for label in held]
+    if look.by_names:
+        bars = _bars_by_names(look, precise, mistake)
+    if name in PROBA_METRICS:
+        bars = []
+    if danger is not None and danger.label in look.judged:
+        # Never beside the one on the rare label, which code only guesses to matter.
+        asked_for = [bar for bar in bars if bar.label in (look.named, precise)]
+        bars = [Bar(danger.label, by="agent"), *asked_for]
+    first = {bar.label: bar for bar in reversed(bars)}
     return tuple(
-        Bar(label)
-        for label in held
+        first[label]
+        for label in dict.fromkeys(bar.label for bar in bars)
         if label in look.judged and main != f"recall of {label}" and ("", label) not in off
     )
+
+
+def _weighs_alarms(main: str, mistake: str, label: str) -> bool:
+    """Whether code's own bar on a label lets a try find clearly fewer that saves at least as many
+    false alarms: where the label's precision is the main score, or would be if it were not won
+    too easily."""
+    return split_name(main) == ("precision", label) or (
+        main == "f1_macro" and mistake == "false alarm"
+    )
+
+
+def _bars_by_names(look: Look, precise: str | None, mistake: Mistake) -> list[Bar]:
+    """The bars of a run whose base is not known yet: on the label the task names and on the one
+    that the worse of two mistakes loses, else on the rare one. ``precise``: the label whose
+    precision decides. Where a false alarm of a label is worse, the bar on it is lenient."""
+    lost = lost_by(mistake, look)
+    alarm = look.pair[0] if look.pair is not None and mistake == "false alarm" else None
+    bars = [Bar(x, lenient=x in (precise, alarm)) for x in (look.named, precise) if x]
+    bars += [Bar(lost)] if lost else []
+    # Of two labels `none` is an answer like the other one, and no rest.
+    rest = look.pair is None and look.rare is not None and _THE_REST.fullmatch(look.rare)
+    guessed = look.rare is not None and not rest
+    if guessed and not (look.pair is not None and (look.named or lost)):
+        bars.append(Bar(str(look.rare)))
+    return bars
+
+
+def lost_by(mistake: Mistake, look: Look) -> str:
+    """The label whose rows the worse of two mistakes loses, "" where neither is worse."""
+    if look.pair is None or mistake not in ("missed", "false alarm"):
+        return ""
+    return look.pair[0 if mistake == "missed" else 1]
 
 
 def _to_watch(look: Look, spots: Sequence[Spot]) -> tuple[Group, ...]:
@@ -647,16 +873,18 @@ def by_agent(
     *,
     mistake: Mistake = "",
     why: str = "",
+    danger: Danger | None = None,
 ) -> Evals:
     """The evals of the Eval Builder: its groups, and the main score its worse mistake gives.
-    With no ``mistake`` the score stays as ``code`` has it."""
+    With no ``mistake`` the score stays as ``code`` has it. ``danger``: of three labels or more
+    on a prompt run or a photo run."""
     main, main_by = code.main, code.main_by
     if mistake:
         main, main_by = main_for(mistake, look), "agent"
     else:
         why = code.why
-    bars = _own_bars(main, look)
-    return Evals(main, bars, (*watched,), "agent", why, None, main_by, (), mistake, notes)
+    bars = _own_bars(main, look, mistake=mistake, danger=danger)
+    return Evals(main, bars, (*watched,), "agent", why, None, main_by, (), mistake, notes, danger)
 
 
 def again(saved: Evals, fresh: Evals, look: Look) -> Evals:
@@ -692,7 +920,7 @@ def again(saved: Evals, fresh: Evals, look: Look) -> Evals:
         now = {group.on: group for group in fresh.groups if group.on not in saved.off}
         added = {group.on: group for group in watched if group.on in barred} | typed
         each = (now | added | now | typed).values()
-        watched = tuple(group for group in each if look.spot(group.on) is not None)
+        watched = tuple(g for g in each if look.by_names or look.spot(g.on) is not None)
     elif look.labels:
         # One that was left out goes back to the others of its label, the typed ones stay last.
         typed_last = len(look.labels)
@@ -711,9 +939,11 @@ def again(saved: Evals, fresh: Evals, look: Look) -> Evals:
         mistake=saved.mistake if cannot else "",
     )
     notes = _with_what_you_said(fresh.notes, saved.notes)
+    danger = fresh.danger if saved.danger is None else saved.danger
+    own = _own_bars(main, look, saved.off, mistake, danger)
     return Evals(
         main,
-        (*(b for b in _own_bars(main, look, saved.off) if b.on not in barred), *yours),
+        (*(b for b in own if b.on not in barred), *yours),
         watched,
         saved.by,
         why,
@@ -722,7 +952,18 @@ def again(saved: Evals, fresh: Evals, look: Look) -> Evals:
         saved.off,
         mistake,
         _without_the_guess(notes) if mistake and main_by == "you" else notes,
+        danger,
     )
+
+
+def without_kinds(saved: Evals, look: Look) -> Evals:
+    """The evals an earlier prompt run kept, without the groups code found in the answers of its
+    starting prompt: they are of the model that was asked then, and each run looks for its own.
+    One that the user gave a bar stays."""
+    if look.asked is None:
+        return saved
+    held = {bar.on for bar in saved.bars if bar.by == "you"}
+    return replace(saved, groups=tuple(g for g in saved.groups if g.by != "code" or g.on in held))
 
 
 def _with_what_you_said(fresh: Notes | None, saved: Notes | None) -> Notes | None:
@@ -807,6 +1048,26 @@ def answers_of(result: ExperimentResult) -> np.ndarray | None:
     if not kept:
         return None
     return np.array([str(a) for a in json.loads(kept)], dtype=object)
+
+
+def answered(*passes: np.ndarray) -> np.ndarray:
+    """The records with an answer in each of these passes. A provider can leave some out, and
+    those count for no side."""
+    out = np.ones(len(passes[0]), dtype=bool)
+    for one in passes:
+        out &= one != NO_REPLY
+    return out
+
+
+def numbers_of(answers: np.ndarray, dataset: TabularDataset) -> np.ndarray:
+    """Kept answers of a run that predicts a number, one that names none as the training
+    median, as the score has it."""
+    from iterate.targets.prompt import median_answer
+
+    unusable = answers == UNPARSEABLE
+    if not unusable.any():
+        return answers.astype(float)
+    return np.where(unusable, median_answer(dataset), answers).astype(float)
 
 
 @dataclass
@@ -948,7 +1209,9 @@ class Judge:
             for number, g in enumerate(self.evals.groups, 1)
         ]
         held, whole = self.dataset.test_features, self.dataset.train_features
-        return weak_spots.who_paid(held, self._truth, list(old), list(new), watched, whole)
+        rows = answered(old, new)
+        held, truth, old, new = held[rows], self._truth[rows], old[rows], new[rows]
+        return weak_spots.who_paid(held, truth, list(old), list(new), watched, whole)
 
     def to_drop(self, experiment_id: str, *, now: bool = False) -> str:
         """What to type at the next pause so that a try like this one can win. ``now``: while
@@ -974,8 +1237,7 @@ class Judge:
         group = self.evals.groups[most.number - 1] if most.number else whole
         if said is not None and self._broken(Bar(most.label, group.rule), said) is None:
             group = whole
-        strict = (bar for bar in self.evals.bars if not self.evals.weighs_alarms(bar))
-        if any(bar.on == group.on for bar in strict):
+        if any(bar.on == group.on and not bar.lenient for bar in self.evals.bars):
             return None
         who = f"group {most.number}" if now and group.rule else group.who(self.look.target)
         return _ask_for(who) if self.look.at_the_floor(group.on) else f"{who} must not get worse"
@@ -994,11 +1256,12 @@ class Judge:
                 return self.before[-1] if self.before else "There is nothing to undo."
             named = split_name(_main_named(text, look) or "")[0] in REGISTRY
             use = look.pair is not None and _USE.fullmatch(text) is not None
+            use = use and look.asked is None
             worse = _mistake_named(text, evals, look)
             if isinstance(worse, str) and _NO_MISTAKE in worse:
                 return worse.partition(" Type: ")[0]
             if worse is not None and look.pair is None:
-                return _ONLY_TWO
+                return _only_two(look)
             if named or use or worse is not None or text.lower() == "start over":
                 return _MAIN_STAYS
             now: Evals | str | None = None
@@ -1010,20 +1273,23 @@ class Judge:
                 return self.stays(now) if isinstance(now, Evals) else now
         return None
 
-    def stays(self, now: Evals) -> Evals | str:
+    def stays(self, now: Evals) -> Evals | str | None:
         """These evals, or why they cannot be the ones of a run that has begun."""
         old = self.evals
         if (now.main, now.mistake) != (old.main, old.mistake):
             return _MAIN_STAYS
         if now.groups[: len(old.groups)] != old.groups:
-            return _NUMBERS_STAY
+            return _NUMBERS_STAY + (_FOUND_ANEW if self.look.by_names else _TAKEN_OFF_LATER)
         if {*now.bars} == {*old.bars} and now.groups == old.groups:
             told, known = (() if one.notes is None else one.notes.means for one in (now, old))
             return CHANGES_NOTHING if told == known else self._of_a_meaning()
         return now
 
-    def _of_a_meaning(self) -> str:
-        """What is said to somebody who types what a label means while the run goes."""
+    def _of_a_meaning(self) -> str | None:
+        """What is said to somebody who types what a label means while the run goes. None on a
+        prompt run, where the prompt can say it: the line goes on as a hint."""
+        if self.look.asked is not None:
+            return None
         if self.look.pair is None or self.evals.main_by != "agent":
             return f"What a label means changes nothing while a run goes. {_LATER}"
         return f"What a label means helps to pick the main score. {_MAIN_STAYS}"
@@ -1078,7 +1344,8 @@ class Judge:
         assert self._base is not None
         if not bar.label:
             return self._further_off(bar, said)
-        rows = self._rows(bar.group) & (self._truth == bar.label)
+        both = answered(self._base, said)
+        rows = self._rows(bar.group) & (self._truth == bar.label) & both
         records = int(rows.sum())
         if not records:
             return None
@@ -1100,22 +1367,23 @@ class Judge:
         spread = math.sqrt(max(1.0, won + lost - (won - lost) ** 2 / records))
         if (lost - won) / spread <= SURE:
             return None
-        if not self.evals.weighs_alarms(bar):
+        if not bar.lenient:
             return verdict
-        others = self._truth != bar.label
+        others = (self._truth != bar.label) & both
         saved = int((start[others] == bar.label).sum() - (said[others] == bar.label).sum())
         # As many as it loses: its misses and false alarms are then no more than the base's.
         return None if saved >= lost - won else replace(verdict, saved=saved)
 
     def _further_off(self, bar: Bar, said: np.ndarray) -> Verdict | None:
-        rows = self._rows(bar.group)
+        assert self._base is not None
+        rows = self._rows(bar.group) & answered(self._base, said)
         records = int(rows.sum())
         if records < 2:
             return None
         truth = self._truth[rows].astype(float)
 
         def off(answers: np.ndarray) -> np.ndarray:
-            size: np.ndarray = np.abs(answers[rows].astype(float) - truth)
+            size: np.ndarray = np.abs(numbers_of(answers[rows], self.dataset) - truth)
             return size
 
         against, whose = self._base, self.base
@@ -1136,10 +1404,12 @@ class Judge:
 CHANGES_NOTHING = "That changes nothing."
 _LATER = "At your next run, type that before you say yes."
 _MAIN_STAYS = f"The main score stays while a run goes, for every try was picked by it. {_LATER}"
-_NUMBERS_STAY = (
-    "The groups keep their numbers while a run goes. Take them off at your next run, before you"
-    " say yes, by the numbers they have there."
+_NUMBERS_STAY = "The groups keep their numbers while a run goes. "
+_TAKEN_OFF_LATER = (
+    "Take them off at your next run, before you say yes, by the numbers they have there."
 )
+# A prompt run looks for its own once it has begun, so none of them is there before a yes.
+_FOUND_ANEW = "One with no bar decides nothing."
 
 
 def begin(judge: Judge | None, baseline: ExperimentResult, memory: Any, run_id: str) -> None:
@@ -1245,7 +1515,11 @@ def what_moves(
         was, now = one.candidate.changes, other.candidate.changes
         if "critic_rejected" in was or "over_budget" in was or (STAMP in was) == (STAMP in now):
             continue
-        (out if STAMP in now else back).append(one.iteration)
+        if STAMP in now:
+            out.append(one.iteration)
+        elif (was.get("switch") or {}).get("outcome") != "stayed":
+            # A switch the run did not make can never win.
+            back.append(one.iteration)
     said = []
     if out:
         are = "would be" if would else "is" if len(out) == 1 else "are"
@@ -1293,10 +1567,11 @@ def lines(evals: Evals, look: Look) -> list[tuple[str, Sequence[str | Row]]]:
     if look.few:
         some = ", ".join(f"{look.target} = {x} ({look.held.get(x, 0):,})" for x in look.few[-5:])
         more = f" and {len(look.few) - 5} more" if len(look.few) > 5 else ""
-        main.append(
-            f"Too few holdout rows for a bar or a group: {some}{more}. {FEWEST} are needed."
-        )
+        what = "a bar or a group" if look.photos is None else "a bar"
+        main.append(f"Too few holdout {look.rows} for {what}: {some}{more}. {FEWEST} are needed.")
     important = [_bar(bar, evals, look) for bar in evals.bars] or [_no_bar(evals, look)]
+    if look.by_names:
+        important += _beside_the_bars(evals, look)
     data = [] if look.study is None else profile.lines(look.study)
     if look.unstudied:
         data = [f"No summary of it could be made: {look.unstudied}"]
@@ -1308,7 +1583,7 @@ def lines(evals: Evals, look: Look) -> list[tuple[str, Sequence[str | Row]]]:
         ("main", main),
         ("important", important),
         ("measured", measured),
-        ("groups", _groups(evals, look)),
+        *([("groups", _groups(evals, look))] if look.photos is None else _classes(look)),
         *([("left out", left)] if left else []),
     ]
 
@@ -1364,13 +1639,15 @@ def _main(evals: Evals, look: Look) -> list[str]:
     if label is not None:
         what = f"{name} of {look.target} = {label}"
     elif name == "f1_macro":
-        both = "both labels" if len(look.shares) == 2 else "the labels"
+        # The holdout can hold one more. A table's line has always gone by the training rows.
+        each = look.labels if look.by_names else look.shares
+        both = "both labels" if len(each) == 2 else "the labels"
         what = f"f1_macro, the average of f1 over {both}"
     elif name == "mae":
         what = f"mae, how far off a prediction of {look.target} is on average"
     if evals.mistake and look.pair is not None:
         if name == "precision":
-            what += f": of 100 rows a try calls {label}, how many are"
+            what += f": of 100 {look.rows} a try calls {label}, how many are"
         return [what, *_worse(evals, look)]
     ends = " The lowest wins." if direction(evals.main) == "minimize" else ""
     return [f"{what}, {evals.why}.{ends}"]
@@ -1435,11 +1712,26 @@ def _careful(evals: Evals, look: Look) -> list[str]:
     """A line for each way to do well on the main score with an answer nobody wants."""
     main = evals.main
     name, about = split_name(main)
-    if look.nameless or name in PROBA_METRICS:
+    if look.nameless:
         return []
-    out = []
+    out, held = list[str](), look.dataset.test_target.astype(str).unique()
+    if look.by_names and len(held) == 1 and held[0] in look.shares.index:
+        # A table with such a holdout is refused.
+        so = "so no score can tell a good try from one that always says it"
+        its = f"{look.target} = {held[0]}"
+        out.append(f"{ONE_LABEL_HELD} {look.row} a try is scored on has {its}, {so}.")
+    if name in PROBA_METRICS:
+        return out
     if name == "precision" and about and _few_rows_win(about, evals, look):
-        out.append(f"Careful: a try that says {about} on a few sure rows only can win on it.")
+        sure = f"on a few sure {look.rows} only"
+        out.append(f"Careful: a try that says {about} {sure} can win on it.")
+    barred = next((bar for bar in evals.bars if bar.on == ("", about)), None)
+    if name == "precision" and look.by_names and look.first is None and barred and barred.lenient:
+        # What the base does is not known yet.
+        out.append(
+            f"Careful: where the base calls about as many {look.rows} {about} by mistake as it"
+            f" finds, a try that says {about} on a few sure {look.rows} only can win on it."
+        )
     # No other label can do better: a score about one label is won by saying it, any other by
     # saying the most common one.
     every = {str(look.shares.index[0]), split_name(main)[1]} & set(look.shares.index)
@@ -1452,7 +1744,8 @@ def _careful(evals: Evals, look: Look) -> list[str]:
         best = max(best, named(got, main, truth).get(main, 0.0))
     if best > EASY:
         gets = "over 0.99" if 0.995 <= best < 1 else f"{best:.2f}"
-        out.append(f"Careful: a model that gives every row the same answer gets {gets} on it.")
+        alike = f"gives every {look.row} the same answer"
+        out.append(f"Careful: a model that {alike} gets {gets} on it.")
     elif not out and (why := _won_easily(main, look)):
         out.append(f"Careful: {why}.")
     return out
@@ -1463,7 +1756,7 @@ def _few_rows_win(label: str, evals: Evals, look: Look) -> bool:
     bar is on it, or the base makes about as many false alarms as it finds, and saving them
     makes up for finding nearly nobody."""
     bar = next((bar for bar in evals.bars if bar.on == ("", label)), None)
-    if bar is None or look.first is None or not evals.weighs_alarms(bar):
+    if bar is None or look.first is None or not bar.lenient:
         return bar is None
     said = look.first.said == label
     # Nine false alarms for ten finds: a tenth of the finds is then enough.
@@ -1481,8 +1774,10 @@ def _measured(main: str, look: Look) -> str:
 
 
 def _by_odds(evals: Evals, look: Look) -> list[str]:
-    """The scores that read probabilities, where the tries can have them."""
-    if look.nameless or not look.dataset.same_labels:
+    """The scores that read probabilities, where the tries can have them. A prompt answers in
+    words and has none."""
+    prompt = look.by_names and look.photos is None
+    if look.nameless or prompt or not look.dataset.same_labels:
         return []
     main = split_name(evals.main)[0]
     two_only = ("brier",) if len(look.shares) == 2 else ()
@@ -1513,13 +1808,19 @@ def _bar(bar: Bar, evals: Evals, look: Look) -> str:
         least = f"at least {_in_100(bar.floor)}{there}"
         return f"{head}, {AS_ASKED}: a try must find {least}.{base}"
     line = f"{head}, {AS_ASKED}."
+    if bar.by == "agent" and evals.danger is not None:
+        line = _dangerous(evals.danger, look)
     if bar.by == "code":
         name, about = split_name(evals.main)
         why = f"because a better {name} can hide a loss there"
         if name == "precision" and about == bar.label:
-            why = f"because a try could win by saying {about} on a few sure rows only"
+            why = f"because a try could win by saying {about} on a few sure {look.rows} only"
+        if look.by_names and bar.label == look.named:
+            why = "because your task names it"
+        elif look.by_names and bar.label == lost_by(evals.mistake, look):
+            why = "because that is what the worse mistake loses"
         line = f"Code put a bar on {who}, {why}."
-    unless = ", unless it saves at least as many false alarms" if evals.weighs_alarms(bar) else ""
+    unless = ", unless it saves at least as many false alarms" if bar.lenient else ""
     line += f" A try that finds clearly fewer{there} than the base is thrown out{unless}."
     if look.at_the_floor(bar.on):
         line += (
@@ -1527,6 +1828,37 @@ def _bar(bar: Bar, evals: Evals, look: Look) -> str:
             f" number, such as: {_ask_for(who)}"
         )
     return line
+
+
+def _dangerous(danger: Danger, look: Look) -> str:
+    because = f": {danger.why}" if danger.why else ""
+    if not danger.label:
+        said = _ended(f"I name no one label that must not be missed{because}")
+        if look.untold:
+            each = ", ".join(f"{look.target} = {x}" for x in look.untold[-5:])
+            each += f" and {len(look.untold) - 5} more" if len(look.untold) > 5 else ""
+            said += f" I was not told of {each}: too few training {look.rows} have it."
+        return said
+    return _ended(f"{look.target} = {danger.label} must not be missed{because}")
+
+
+def _beside_the_bars(evals: Evals, look: Look) -> list[str]:
+    """On a run by names: what the Eval Builder says of the labels where no bar comes of it, and
+    what the base is that the others hold a try against."""
+    out, danger = list[str](), evals.danger
+    if danger is not None:
+        why = dict.fromkeys(look.few, f" It has too few holdout {look.rows} for a bar.") | {"": ""}
+        if evals.main == f"recall of {danger.label}":
+            why[danger.label] = " The main score counts how many of them are found."
+        if danger.label in why:
+            # With no bar at all the line before says why.
+            out.append(f"{_dangerous(danger, look)}{why[danger.label] if evals.bars else ''}")
+    if evals.bars:
+        starts = "the prompt this run starts from"
+        if look.photos is not None:
+            starts = "the small network this run starts with"
+        out.append(f"The base is {starts}.")
+    return out
 
 
 def _ask_for(who: str) -> str:
@@ -1544,22 +1876,39 @@ def _no_bar(evals: Evals, look: Look) -> str:
     end = ", so only the main score decides." + (f" To add one, type: {line}" if line else "")
     if look.numbers:
         return f"No bar, because a number has no rare label to lose{end}"
-    if look.rare is None:
+    whom = look.rare
+    if look.by_names:
+        must = "" if evals.danger is None else evals.danger.label
+        whom = look.named or must or lost_by(evals.mistake, look) or look.rare
+        rest = look.pair is None and whom and _THE_REST.fullmatch(whom)
+        if rest and not {("", ""), ("", whom)} & {*evals.off}:
+            its = f"{look.target} = {whom}"
+            return f"No bar, because the rarest label, {its}, is for what fits no other{end}"
+    if whom is None:
         if (least := _rare(look.shares)) is not None:
-            return f"No bar, because {look.target} = {least} has too few holdout rows{end}"
-        return f"No bar, because no label is rare{end}"
+            return f"No bar, because {look.target} = {least} has too few holdout {look.rows}{end}"
+        why = "no label is rare"
+        if look.by_names and not look.judged:
+            why = f"no label has {FEWEST} holdout {look.rows}"
+        elif look.asked is not None:
+            why = "your task names no single label and none is rare"
+        return f"No bar, because {why}{end}"
+    if whom in look.few:
+        return f"No bar, because {look.target} = {whom} has too few holdout {look.rows}{end}"
+    if whom not in look.shares.index:
+        return f"No bar, because no training {look.row} has {look.target} = {whom}{end}"
     name = split_name(evals.main)[0]
     if name in PROBA_METRICS:
         ranks = name.startswith(("roc_auc", "average_precision"))
-        does = "ranks the rows" if ranks else "scores the probabilities"
-        rare = f"{look.target} = {look.rare}"
-        low = look.at_the_floor(("", look.rare))
+        does = f"ranks the {look.rows}" if ranks else "scores the probabilities"
+        rare = f"{look.target} = {whom}"
+        low = look.at_the_floor(("", whom))
         return (
             f"No bar, because {name} {does} and does not count who is found: a try that finds no"
             f" {rare} at all can win. To stop that, type:"
             f" {_ask_for(rare) if low else f'{rare} must not get worse'}"
         )
-    if evals.main == f"recall of {look.rare}":
+    if evals.main == f"recall of {whom}":
         return f"No bar, because the main score already counts how many of them are found{end}"
     return f"No bar, {AS_ASKED}{end}"
 
@@ -1569,6 +1918,17 @@ def _groups(evals: Evals, look: Look) -> list[str | Row]:
     numbers them."""
     if look.free_text:
         return ["None, for the same reason."]
+    if look.by_names and look.numbers and not evals.groups:
+        return ["None: where a number is predicted the run looks for none."]
+    most = look.dataset.n_test if look.numbers else max(look.held.values(), default=0)
+    same = "" if look.numbers else " with the same label"
+    needs = f"A group needs {FEWEST} holdout rows{same}."
+    too_small = f"None: this file is too small to measure one. {needs}"
+    if look.by_names and look.first is None and not evals.groups:
+        if most < 2 * FEWEST:
+            return [too_small]
+        looks = "Once the starting prompt has, the run looks for some."
+        return [f"None yet, because no model has answered your rows. {looks}"]
     if not evals.groups:
         if look.trouble and look.first is None:
             so = "the base could not be asked"
@@ -1579,13 +1939,8 @@ def _groups(evals: Evals, look: Look) -> list[str | Row]:
             return [f"None, {AS_ASKED}."]
         if evals.aside is not None and evals.aside.groups:
             return ["None: this holdout has too few rows for those of your earlier run."]
-        most = look.dataset.n_test if look.numbers else max(look.held.values(), default=0)
         if most < 2 * FEWEST:
-            same = "" if look.numbers else " with the same label"
-            return [
-                f"None: this file is too small to measure one. A group needs {FEWEST} holdout"
-                f" rows{same}."
-            ]
+            return [too_small]
         return ["None: the base is not clearly worse on any kind of row it could check."]
     one = len(evals.groups) == 1
     barred = {bar.on for bar in evals.bars if bar.group}
@@ -1594,37 +1949,54 @@ def _groups(evals: Evals, look: Look) -> list[str | Row]:
         so = "Only one with a bar can throw a try out."
     elif one:
         so = "It decides nothing until you give it a bar."
-    spots = [spot for group in evals.groups if (spot := look.spot(group.on)) is not None]
+    # On a prompt run a group can stand there before any answer, and then it has no number.
+    unasked = look.by_names and look.first is None
+    spots = [look.spot(group.on) for group in evals.groups]
+    few = [spot is None or spot.records < look.least for spot in spots]
     these = "this one" if one else "these"
     head = f"The base gets {these} wrong more often than the rest."
     if look.numbers:
         head = f"The base is further off on {these} than on the rest."
-    if any(spot.records < look.least or spot.here <= spot.elsewhere for spot in spots):
+    if any(few) or any(spot.here <= spot.elsewhere for spot in spots if spot is not None):
         head = f"Every try is counted on {these}."
     out: list[str | Row] = [f"{head} {so}"]
     said = [
-        (_near(spot.here), _near(spot.elsewhere))
+        ("", "")
+        if spot is None
+        else (_near(spot.here), _near(spot.elsewhere))
         if look.numbers
         else (f"{100 * spot.here:.0f}", f"{100 * spot.elsewhere:.0f}")
         for spot in spots
     ]
     far = max((len(here) for here, _ in said), default=0)
     under = None
-    each = zip(evals.groups, spots, said, strict=True)
-    for number, (group, spot, (here, elsewhere)) in enumerate(each, 1):
+    each = zip(evals.groups, few, said, strict=True)
+    for number, (group, too_few, (here, elsewhere)) in enumerate(each, 1):
         if group.label != under:
             under = group.label
-            out.append(
-                "off by, on average, beside other rows with about the same prediction"
-                if look.numbers
-                else f"of 100 with {look.target} = {under} it gets wrong"
-            )
+            if unasked:
+                out += [f"with {look.target} = {under}"] if under else []
+            else:
+                out.append(
+                    "off by, on average, beside other rows with about the same prediction"
+                    if look.numbers
+                    else f"of 100 with {look.target} = {under} it gets wrong"
+                )
         counts = f"  {here:>{far}} (elsewhere {elsewhere})"
-        if spot.records < look.least:
+        if too_few:
             counts = "  (too few training rows to say)"
+        if unasked:
+            counts = "  (no number yet)"
         bar = "  has a bar" if group.on in barred else ""
         out.append(Row(f"  {number}  ", group.shown, f"{counts}{bar}"))
     return out
+
+
+def _classes(look: Look) -> list[tuple[str, list[str]]]:
+    """What stands in the place of the groups on a photo run, nothing where it has no classes."""
+    if look.nameless:
+        return []
+    return [("classes", ["Which ones are hard is not known yet: no network has seen your photos."])]
 
 
 def _left_out(aside: Evals, main: str, look: Look) -> list[str]:
@@ -1632,17 +2004,18 @@ def _left_out(aside: Evals, main: str, look: Look) -> list[str]:
     if aside.main not in ("", main):
         why = "this file cannot be scored on it"
         if aside.mistake:
-            why = f"a mistake sets it only where each label has {FEWEST} holdout rows"
+            why = f"a mistake sets it only where each label has {FEWEST} holdout {look.rows}"
         out.append(f"{aside.main} as the main score: {why}.")
     what = {group.on: f"The group {group.who(look.target)}" for group in aside.groups}
     what |= {bar.on: f"The bar on {bar.who(look.target)}" for bar in aside.bars}
     for on, words in what.items():
         many = look.records(on)
-        why = f"this holdout has {many:,} such row{'s' * (many != 1)} and {FEWEST} are needed"
+        such = look.row if many == 1 else look.rows
+        why = f"this holdout has {many:,} such {such} and {FEWEST} are needed"
         if on[0] and look.trouble and look.first is None:
             why = f"the base could not be asked about them ({look.trouble})"
         out.append(f"{words}: {why}.")
-    return [*out, "Kept for your next run on these training rows."] if out else []
+    return [*out, f"Kept for your next run on these training {look.rows}."] if out else []
 
 
 # ─── What a person types at the pause ──────────────────────────────────────
@@ -1867,7 +2240,8 @@ def _changes(old: Evals, new: Evals, look: Look, named: Callable[[Group], str]) 
     means = () if new.notes is None else new.notes.means
     known = () if old.notes is None else old.notes.means
     said = [f"{look.target} = {m.label} means {m.words}" for m in means if m not in known]
-    if (old.main, old.mistake) != (new.main, new.mistake):
+    judged_as_before = (old.main, old.mistake) == (new.main, new.mistake)
+    if not judged_as_before:
         name, label = split_name(new.main)
         main = f"main is {name if label is None else f'{name} of {look.target} = {label}'}"
         why = "" if new.why in ("", AS_SAID) else f": {new.why}"
@@ -1888,13 +2262,13 @@ def _changes(old: Evals, new: Evals, look: Look, named: Callable[[Group], str]) 
         if not old.number(group.on) and group.on not in barred
     ]
     for bar in new.bars:
-        # The bar of code comes and goes with the main score.
-        if bar in old.bars or (bar.by == "code" and old.main != new.main):
+        # The bar of code comes and goes with the main score and the worse mistake.
+        if bar in old.bars or (bar.by == "code" and not judged_as_before):
             continue
         held = f"{who(bar.on, bar.words)} must not get worse"
         if bar.floor is not None:
             held = f"find at least {100 * bar.floor:.3g} in 100 of {who(bar.on, bar.words)}"
-        elif new.weighs_alarms(bar):
+        elif bar.lenient:
             held = f"code's own bar on {who(bar.on, bar.words)} is back, and a try may find fewer"
             held += " there if it saves at least as many false alarms"
         said.append(held)
@@ -1904,7 +2278,7 @@ def _changes(old: Evals, new: Evals, look: Look, named: Callable[[Group], str]) 
         f"drop the bar on {who(bar.on, bar.words)}"
         for bar in old.bars
         if bar.on not in barred | gone
-        and (bar.by == "you" or old.main == new.main or {bar.on, ("", "")} & asked)
+        and (bar.by == "you" or judged_as_before or {bar.on, ("", "")} & asked)
     ]
     said += [
         f"drop the bar on {who(bar.on, bar.words)}"
@@ -1927,13 +2301,18 @@ def read_back(old: Evals, new: Evals, look: Look) -> str:
 
 
 def meaning_typed(old: Evals, new: Evals, look: Look) -> bool:
-    """Whether the user has now said what one of two labels stands for, so that the worse
-    mistake is to be weighed again. A main score they picked themselves stays."""
-    if look.pair is None or new.notes is None or new.main_by in ("you", "command"):
+    """Whether the user has now said what a label stands for, so that the agent is to weigh
+    again: the worse of two mistakes, where a main score they picked themselves stays, or, on a
+    run by names with more labels, which one must not be missed."""
+    if new.notes is None or (look.pair is None and not look.by_names):
+        return False
+    if look.pair is not None and new.main_by in ("you", "command"):
         return False
     known = () if old.notes is None else old.notes.means
     new_ones = (m for m in new.notes.means if m.by == "you" and m not in known)
-    return any(m.label in look.pair for m in new_ones)
+    # No question names a label that no model may read, so nothing would be weighed.
+    asked = look.pair or {*look.labels} - {*look.untold}
+    return any(m.label in asked for m in new_ones)
 
 
 def _that_can(metric: str, look: Look) -> str:
@@ -2121,9 +2500,16 @@ def _watching(whom: Sequence[On], only: bool, evals: Evals, look: Look) -> Evals
 
 def _watched_too(evals: Evals, new: Iterable[On], look: Look) -> Evals:
     new = list(new)
-    more = (Group(*on, spot.words, by="you") for on in new if (spot := look.spot(on)) is not None)
+    known = (on for on in new if look.by_names or look.spot(on) is not None)
+    more = (Group(*on, _words(on, look), by="you") for on in known)
     off = tuple(on for on in evals.off if on not in new)
     return replace(evals, groups=(*evals.groups, *more), off=off)
+
+
+def _words(on: On, look: Look) -> str:
+    """The words of a group's rule, also where no answer of the base is there to measure it."""
+    spot = look.spot(on)
+    return groups.on_one_line(look.words(on[0])) if spot is None else spot.words
 
 
 def _too_small(on: On, look: Look, what: str) -> str | None:
@@ -2133,8 +2519,8 @@ def _too_small(on: On, look: Look, what: str) -> str | None:
     words = weak_spots.said(look.rule(rule), look.dataset.train_features) if rule else ""
     who = _who(look.target, on, words)
     if label and label not in look.shares.index:
-        return f"No training row has {who}, so no try can learn it."
-    if rule and spot is None:
+        return f"No training {look.row} has {who}, so no try can learn it."
+    if rule and spot is None and not look.by_names:
         if look.first is None:
             return f"The base could not be asked, so {what} on some of the rows has no number."
         return (
@@ -2143,7 +2529,7 @@ def _too_small(on: On, look: Look, what: str) -> str | None:
             " tells nothing."
         )
     if (records := look.records(on)) < FEWEST:
-        rows = "row" if records == 1 else "rows"
+        rows = look.row if records == 1 else look.rows
         those = f"with {who}" if label else who.removeprefix("the rows ")
         return f"The holdout has {records:,} {rows} {those}, and {what} needs {FEWEST}."
     return None
@@ -2153,16 +2539,15 @@ def without_counts(said: str) -> str:
     """A line back with no count of the holdout in it, for a model to read."""
     said = re.sub(r" Then a try needs [\d,]+ of the [\d,]+\.", "", said)
     # A label, a value or the head of a column can hold a line break.
-    few = r"(?s)The holdout has [\d,]+ rows? ((?:with|where) .+?), and (a \w+) needs \d+\."
-    return re.sub(few, r"There are too few rows \1 for \2.", said)
+    few = r"(?s)The holdout has [\d,]+ (row|photo)s? ((?:with|where) .+?), and (a \w+) needs \d+\."
+    return re.sub(few, r"There are too few \1s \2 for \3.", said)
 
 
 def _with_bar(on: On, floor: float | None, evals: Evals, look: Look, screen: Evals) -> Evals | str:
     rule, label = on
     if (why := _too_small(on, look, "a bar")) is not None:
         return why
-    number, spot = screen.number(on), look.spot(on) if rule else None
-    words = "" if spot is None else spot.words
+    number, words = screen.number(on), _words(on, look) if rule else ""
     if number:
         words = screen.groups[number - 1].words
     who = f"group {number}" if number else _who(look.target, on, words)
@@ -2188,8 +2573,15 @@ def _with_bar(on: On, floor: float | None, evals: Evals, look: Look, screen: Eva
 
 def with_mistake(evals: Evals, look: Look, mistake: Mistake, why: str, by: By) -> Evals:
     """The evals with another worse mistake, and with the main score that counts it."""
-    now = _with_main(evals, main_for(mistake, look), why, look)
-    return replace(now, mistake=mistake, main_by=by)
+    now = _with_main(evals, main_for(mistake, look), why, look, mistake)
+    return replace(now, main_by=by)
+
+
+def with_danger(evals: Evals, look: Look, danger: Danger) -> Evals:
+    """The evals with another label that must not be missed, and with its bar. The main score
+    stays."""
+    now = _with_main(replace(evals, danger=danger), evals.main, evals.why, look, evals.mistake)
+    return replace(now, main_by=evals.main_by, aside=evals.aside)
 
 
 def mistake_as_said(mistake: Mistake, evals: Evals, look: Look) -> Evals:
@@ -2222,15 +2614,16 @@ def _mistake_named(typed: str, evals: Evals, look: Look) -> tuple[Mistake] | str
     return f"To say {label} where {look.target} = {label} {_NO_MISTAKE} Type: {_OR_TYPE.join(both)}"
 
 
-# With no label in it: a model gets to read this too.
-_ONLY_TWO = (
-    "The worse mistake can set the main score only where there are two labels, each with"
-    f" {FEWEST} holdout rows or more."
-)
+def _only_two(look: Look) -> str:
+    """With no label in it: a model gets to read this too."""
+    return (
+        "The worse mistake can set the main score only where there are two labels, each with"
+        f" {FEWEST} holdout {look.rows} or more."
+    )
 
 
 def _no_mistakes(evals: Evals, look: Look) -> str:
-    return f"{_ONLY_TWO} To set it, type: {_another_main(evals, look)}"
+    return f"{_only_two(look)} To set it, type: {_another_main(evals, look)}"
 
 
 def _another_main(evals: Evals, look: Look) -> str:
@@ -2272,21 +2665,23 @@ def _told(evals: Evals, label: str, words: str) -> Evals:
     return replace(evals, notes=notes, by="you")
 
 
-def _with_main(evals: Evals, main: str, why: str, look: Look) -> Evals:
-    """Another main score, with the bar code sets beside that one."""
+def _with_main(evals: Evals, main: str, why: str, look: Look, mistake: Mistake = "") -> Evals:
+    """Another main score, with the bar code sets beside that one. ``mistake``: the worse one it
+    was made from."""
 
     def typed(bars: tuple[Bar, ...]) -> tuple[Bar, ...]:
         return tuple(bar for bar in bars if bar.by == "you")
 
     yours = typed(evals.bars)
     theirs = {bar.on for bar in yours}
-    code = (bar for bar in _own_bars(main, look, evals.off) if bar.on not in theirs)
+    own = _own_bars(main, look, evals.off, mistake, evals.danger)
+    code = (bar for bar in own if bar.on not in theirs)
     aside = evals.aside and _some(
         replace(evals.aside, main="", why="", mistake="", bars=typed(evals.aside.bars))
     )
     bars = (*code, *yours)
     return replace(
-        evals, main=main, bars=bars, by="you", why=why, aside=aside, main_by="you", mistake=""
+        evals, main=main, bars=bars, by="you", why=why, aside=aside, main_by="you", mistake=mistake
     )
 
 
@@ -2330,6 +2725,11 @@ def _whom(said: str, screen: Evals, look: Look, form: str = "") -> tuple[On, ...
         return (("", label),)
     if look.free_text:
         raise groups.RuleError(f"{look.target} reads as free text, so no rows of it are named")
+    if look.photos is not None:
+        why = _no_columns(screen, look)
+        if _A_RULE.search(said) is not None:
+            return f"{why[0].upper()}{why[1:]}"
+        raise groups.RuleError(why)
     frame = look.dataset.train_features
 
     def on(rule: Rule, label: str) -> On:
@@ -2357,6 +2757,21 @@ def _whom(said: str, screen: Evals, look: Look, form: str = "") -> tuple[On, ...
     ways = (whole.format(_who(look.target, one, words)) for one in big)
     way = next((line for line in ways if _works(line, screen, look)), None)
     return "Of which label?" + (f" Type, for example: {way}" if way else "")
+
+
+# Signs and words of a condition on a column.
+_A_RULE = re.compile(
+    r"[<>]|[=!]=|\b(?:where|contains|has\s+(?:the\s+)?word|is\s+(?:not\s+)?empty)\b", re.I
+)
+
+
+def _no_columns(evals: Evals, look: Look) -> str:
+    """Why a photo run takes no rule, with a line it does take."""
+    if look.numbers:
+        return "a photo run has no columns, so no line can name some of the photos"
+    line = example(evals, look, only="label")
+    such = f", such as: {line}" if line else ""
+    return f"a photo run has no columns, so a bar can stand on a class only{such}"
 
 
 def _label_named(said: str, look: Look) -> str | None:

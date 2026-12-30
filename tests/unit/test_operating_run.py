@@ -47,6 +47,7 @@ from iterate.core.terminator import Composite, MaxIterations, Patience
 from iterate.core.tuning import per_call_usd, small_money
 from iterate.schemas.experiment import Candidate, ExperimentDigest, ExperimentResult, Metrics
 from iterate.schemas.llm import ChatResponse, Message, ToolCall, Usage
+from tests.unit.evals_fixtures import with_no_evals
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -1253,9 +1254,10 @@ def test_the_model_under_test_is_never_counted_as_the_harness(
 def test_a_prompt_runs_setup_researcher_and_its_tuning_run_are_kept_with_the_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The metric is picked before the probe, so its calls wait for the run's id; the
-    run's row names its tuning run and answer cache, where `iterate cost` reads the
-    tuning spend."""
+    """Where the run's evals cannot be worked out, the metric is picked before the probe, so
+    its calls wait for the run's id; the run's row names its tuning run and answer cache, where
+    `iterate cost` reads the tuning spend."""
+    with_no_evals(monkeypatch)
     _researched(monkeypatch)
     result, _ = _prompt_run(tmp_path, monkeypatch, [])
     assert result.exit_code == 0, result.output

@@ -10,9 +10,10 @@ import pytest
 
 from iterate.core import earlier_tries as module
 from iterate.core.coder import CodingAgent, _build_messages
-from iterate.core.earlier_tries import earlier_tries, how_it_ended, never_ran
+from iterate.core.earlier_tries import ON, earlier_tries, how_it_ended, never_ran
 from iterate.core.memory import SqliteMemory
 from iterate.core.supervisor import Supervisor, best_of_run
+from iterate.prompts import PROMPTS
 from iterate.schemas.experiment import (
     Candidate,
     Experiment,
@@ -32,12 +33,26 @@ if TYPE_CHECKING:
 
 pytestmark = pytest.mark.unit
 
-_HEADING = (
-    "EARLIER TRIES of this run, each under the change it was asked for: the best holdout score "
-    "before it -> that of all it handed in, which can hold more changes or leave that one out. "
-    "Then what it measured on its own validation rows. A record, not a ban: do not repeat one as "
-    "it stands, but an idea that lost can win beside another change."
+_ASKED = (
+    "under the change it was asked for: the best holdout score before it -> that of all it handed "
+    "in, which can hold more changes or leave that one out. Then "
 )
+_TELL = {
+    "tabular": f"{_ASKED}what it measured on its own validation rows",
+    "prompt": (
+        f"{_ASKED}what its prompt added, with its score on the training rows it was asked on"
+    ),
+}
+
+
+def _heading(family: str = "tabular") -> str:
+    return (
+        f"EARLIER TRIES of this run, each {_TELL[family]}. A record, not a ban: do not repeat one "
+        "as it stands, but an idea that lost can win beside another change."
+    )
+
+
+_HEADING = _heading()
 _BAR = "finds clearly fewer with y = yes than the base"
 
 
@@ -139,8 +154,8 @@ def test_a_family_that_is_not_on_reads_its_dead_ends_and_no_lines(
     assert decision.earlier_tries == ""
 
 
-def test_only_table_runs_have_the_lines_yet() -> None:
-    assert frozenset({"tabular"}) == module.ON
+def test_table_and_prompt_runs_have_the_lines() -> None:
+    assert frozenset({"tabular", "prompt", "prompt_scoring"}) == module.ON
 
 
 def test_before_the_first_try_there_is_no_line() -> None:
@@ -165,7 +180,6 @@ _OPENING: dict[str, Any] = {
     [
         ("tabular", "BEST APPROACH SO FAR (scored f1=0.6100 on the sealed holdout)"),
         ("prompt", "BEST APPROACH SO FAR (scored f1=0.6100)"),
-        ("vision", "BEST RECIPE SO FAR (holdout f1 0.6100)"),
     ],
 )
 def test_the_lines_stand_in_front_of_the_best_so_far(family: str, best: str) -> None:
@@ -176,7 +190,7 @@ def test_the_lines_stand_in_front_of_the_best_so_far(family: str, best: str) -> 
     assert told[0] == plain[0]
     before, found, after = str(plain[1].content).partition(f"\n{best}")
     assert found
-    assert told[1].content == f"{before}\n{_HEADING}\n{lines}\n{found}{after}"
+    assert told[1].content == f"{before}\n{_heading(family)}\n{lines}\n{found}{after}"
 
 
 def test_with_no_best_yet_the_lines_stand_behind_the_brief() -> None:
@@ -839,6 +853,88 @@ def test_a_prompt_try_is_told_by_what_its_prompt_adds(
     ]
 
 
+_RULES = "Is it ironic? " + "Praise for something bad is ironic. " * 3
+
+
+@pytest.mark.parametrize(
+    ("system", "told"),
+    [
+        (
+            _RULES + "\nA hashtag decides nothing.",
+            'added to the best one before it "A hashtag decides nothing"',
+        ),
+        (_RULES[:-36], 'cut from the best one before it "Praise for something bad is ironic"'),
+        (_RULES, "is the best one before it"),
+        (
+            _RULES[:-2] + ", or of a delay.",
+            'put "ironic, or of a delay" in place of "ironic" in the best one before it',
+        ),
+        ("Judge the tone.", 'reads "Judge the tone"'),
+    ],
+    ids=["more", "less", "the same", "from inside a line", "another one"],
+)
+def test_a_prompt_built_on_the_best_one_is_told_by_what_is_new_in_it(
+    system: str, told: str, every_family: None
+) -> None:
+    """Two live tries built on each other read alike, by the words they had in common."""
+    best, later = _prompt_try(1, 0.60, _RULES), _prompt_try(2, 0.58, system, (0.7, 200))
+
+    assert _lines(best, later, family="prompt")[1] == (
+        f"- try 2 (Few-shot): 0.6000 -> 0.5800, not better. its prompt {told}, 0.7000 on 200"
+        " training rows."
+    )
+
+
+_HEAD = (
+    "Is it ironic? Rules:\n1. Praise for something bad is ironic.\n2. A plain complaint is not.\n"
+)
+_TAIL = "3. Hashtags decide nothing.\n4. When in doubt, say no."
+
+
+@pytest.mark.parametrize(
+    ("system", "template", "told"),
+    [
+        (
+            _HEAD.partition("2.")[0] + _TAIL,
+            "Tweet: {input}",
+            'cut from the best one before it "2. A plain complaint is not"',
+        ),
+        (
+            _HEAD + "A question can be ironic too.\n" + _TAIL,
+            "Tweet: {input}",
+            'added to the best one before it "A question can be ironic too"',
+        ),
+        (_HEAD + _TAIL, "{input}", "is the best one before it and changed the user template"),
+    ],
+    ids=["a rule less", "a rule in the middle", "the starting template again"],
+)
+def test_what_the_best_prompt_has_already_is_not_told_as_new(
+    system: str, template: str, told: str, every_family: None
+) -> None:
+    best = _prompt_try(1, 0.60, _HEAD + _TAIL, template="Tweet: {input}")
+    later = _prompt_try(2, 0.58, system, (0.7, 200), template=template)
+
+    assert _lines(best, later, family="prompt")[1] == (
+        f"- try 2 (Few-shot): 0.6000 -> 0.5800, not better. its prompt {told}, 0.7000 on 200"
+        " training rows."
+    )
+
+
+@pytest.mark.parametrize(("asked", "told"), [(100, True), (97, True), (47, False)])
+def test_a_variant_that_was_asked_only_a_part_of_the_rows_is_not_told_as_lost(
+    asked: int, told: bool, every_family: None
+) -> None:
+    """The clock can stop a rank half way. A few records that got no answer change nothing."""
+    ranked = _cell("rank(base)\nrank(rules)", "sample score 0.7999\nsample score 0.7600")
+    lost = _prompt_try(
+        *(1, 0.60, "Is it ironic? A", (0.83, 100), (0.76, asked)),
+        cells=[ranked],
+        hurt=("rules: 0.7999 -> 0.7600",),
+    )
+    (line,) = _lines(lost, family="prompt")
+    assert ("; rules: 0.7999 -> 0.7600." in line) is told
+
+
 @pytest.mark.parametrize("files", [{}, {"prompt.json": json.dumps(_ASK)}])
 def test_a_prompt_try_that_ranked_nothing_keeps_its_result(
     files: dict[str, str], every_family: None
@@ -915,7 +1011,66 @@ def test_a_photo_try_that_handed_nothing_in_is_told_by_its_last_fit(every_family
     ]
 
 
+def _own(val: float, **settings: Any) -> dict[str, Any]:
+    recipe = {"model": "vit_b", "image_size": 224, "epochs": 2.45, **settings, "val": val}
+    return _cell("evaluate(p, model='vit_b')", f"MODEL {json.dumps(recipe)}")
+
+
+def test_a_photo_try_of_own_code_is_told_by_every_setting_that_was_different(
+    every_family: None,
+) -> None:
+    """A recorded run: its line said that 0.06 of an epoch less cost a point. Drop path did."""
+    kept = {"model": "vit_b", "image_size": 224, "epochs": 2.45, "tta": "hflip"}
+    kept |= {"label_smoothing": 0.05, "drop_path_rate": 0.05, "val": 0.9684}
+    more = _own(0.9579, epochs=2.39, label_smoothing=0.05, drop_path_rate=0.1)
+    seen = _try(1, 0.9684, "Drop path 0.1", cells=[more], recipe=kept)
+
+    assert _lines(seen, start=0.95, family="vision") == [
+        "- try 1 (own code: vit_b): 0.9500 -> 0.9684, the best so far. 224px, 2.45 epochs, "
+        "label_smoothing 0.05, tta hflip, drop_path_rate 0.05: val 0.9684; epochs 2.39, no tta, "
+        "drop_path_rate 0.1: val 0.9579."
+    ]
+
+
+def test_a_photo_try_names_its_own_side_of_a_setting_two_fits_differ_in(every_family: None) -> None:
+    kept = {**_RECIPE, "epochs_run": 6, "batch_size": 32, "val": 0.9710}
+    cells = [_fit(0.9630, batch_size=64)]
+
+    assert _lines(_try(1, 0.97, cells=cells, recipe=kept), family="vision") == [
+        "- try 1 (resnet18 128px all layers): 0.5500 -> 0.9700, the best so far. 6 epochs, augment "
+        "flip, lr 0.001, batch_size 32: val 0.9710; batch_size 64: val 0.9630."
+    ]
+
+
+@pytest.mark.parametrize(
+    ("family", "system"),
+    [("tabular", "system")],
+)
+def test_a_supervisor_is_told_that_its_coder_reads_the_lines(family: str, system: str) -> None:
+    assert family in ON
+    assert "one line on each earlier try" in PROMPTS["supervisor"][system]
+
+
 def test_a_photo_try_with_no_fit_keeps_its_title(every_family: None) -> None:
     dead = _try(1, ExperimentResult(experiment_id="r", error="the kernel died"), "Own ViT")
 
     assert _lines(dead, family="vision") == ["- try 1 (Own ViT): no score, the kernel died."]
+
+
+@pytest.mark.parametrize(
+    ("kept", "other", "told"),
+    [
+        ({"head": "linear(512)"}, {"lr": 0.0005}, "lr 0.0005, no head: val 0.9630"),
+        ({"drop_stages": 1}, {}, "no drop_stages: val 0.9630"),
+        ({"head_init": "probe"}, {"head_init": "random"}, "head_init random: val 0.9630"),
+    ],
+)
+def test_a_photo_try_says_what_a_fit_did_not_have(
+    every_family: None, kept: dict[str, Any], other: dict[str, Any], told: str
+) -> None:
+    handed = {**_RECIPE, "epochs_run": 6, "val": 0.9710, **kept}
+    (line,) = _lines(
+        _try(1, _scored(0.97), "a head", cells=[_fit(0.9630, **other)], recipe=handed),
+        family="vision",
+    )
+    assert told in line

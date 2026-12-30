@@ -325,6 +325,7 @@ class PromptTarget:
             check=slices.check_size(base, len(frame)),
             score=scorer_for(self._metric, self._task_kind, median=median),
             sign=1.0 if direction(self._metric) == "maximize" else -1.0,
+            places=order,
         )
 
     def uncached_for(self, prompt: Prompt, rows: Sequence[Mapping[str, Any]] | None = None) -> int:

@@ -10,12 +10,14 @@ the record it is asked, and answers better when the system prompt says TUNED."""
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import re
 import sqlite3
 import sys
 import threading
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -544,6 +546,131 @@ def test_a_switch_winners_best_notebook_runs_all_from_the_cache_with_no_call(
     assert len(namespace["answers"]) == 12
 
 
+def _asks_with(folder: Path) -> str | None:
+    """The effort the files beside a notebook ask their model at."""
+    meta = json.loads((folder / codegen.META_JSON).read_text())
+    effort: str | None = meta["target_settings"].get("effort")
+    return effort
+
+
+def test_a_try_a_bar_threw_out_at_another_pair_leaves_the_winners_files_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Try 1 ran with thinking off and the winner at effort low. Beside best.ipynb stands the
+    meta.json of the winner, so the other notebook gets a folder of its own."""
+    monkeypatch.setattr(cli_module, "_thrown_out", lambda result, judge: result.history[:1])
+    _won_on_haiku(tmp_path, monkeypatch, "--notebooks", "best")
+    run_dir = _run_dir(tmp_path)
+    assert (run_dir / "best.ipynb").exists()
+    assert not (run_dir / "thrown-out.ipynb").exists()
+    assert (run_dir / "thrown-out" / "thrown-out.ipynb").exists()
+    assert (_asks_with(run_dir), _asks_with(run_dir / "thrown-out")) == ("low", None)
+
+
+def test_a_try_a_bar_threw_out_at_the_winners_own_pair_stands_beside_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both ran at effort low, and the run began with thinking off."""
+    monkeypatch.setattr(cli_module, "_thrown_out", lambda result, judge: result.history[-1:])
+    _won_on_haiku(tmp_path, monkeypatch, "--notebooks", "best")
+    run_dir = _run_dir(tmp_path)
+    assert (run_dir / "best.ipynb").exists()
+    assert (run_dir / "thrown-out.ipynb").exists()
+    assert not (run_dir / "thrown-out").exists()
+    assert _asks_with(run_dir) == "low"
+
+
+def test_a_try_that_a_typed_line_makes_the_best_gets_the_files_of_its_own_pair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import iterate.core.agent_loop as loop_module
+
+    real, moves = loop_module.run_supervised, list[Any]()
+
+    def run_supervised(**given: Any) -> Any:
+        moves.append(given["on_best_moved"])
+        return real(**given)
+
+    monkeypatch.setattr(loop_module, "run_supervised", run_supervised)
+    _, loop, _, _ = _won_on_haiku(tmp_path, monkeypatch)
+    run_dir, result = _run_dir(tmp_path), loop["result"]
+    assert _asks_with(run_dir) == "low"
+    moves[0](best=result.history[0], baseline=result.baseline, run_id=result.run_id)
+    assert _asks_with(run_dir) is None
+    moves[0](best=result.history[-1], baseline=result.baseline, run_id=result.run_id)
+    assert _asks_with(run_dir) == "low"
+
+
+def test_a_try_that_a_typed_line_makes_the_best_is_delivered_at_its_own_pair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The line is read as the run ends, behind a switch that won. What the bar refused was the
+    switch's pair, so the prompt is not scored or handed over there."""
+    import iterate.core.agent_loop as loop_module
+
+    real = loop_module.run_supervised
+
+    def run_supervised(**given: Any) -> Any:
+        result = real(**given)
+        return dataclasses.replace(result, best=result.history[0])
+
+    monkeypatch.setattr(loop_module, "run_supervised", run_supervised)
+    _, loop, text, models = _won_on_haiku(tmp_path, monkeypatch, "--loop-holdout", "6")
+    kept, off = _yaml(tmp_path), "anthropic claude-haiku-5-5 (thinking off)"
+    assert loop["result"].history[1].candidate.changes["pair"]["name"].endswith("(effort low)")
+    assert [v["pair"] for v in kept["versions"] if v.get("best")] == [off]
+    assert kept["switches"]["ended_at"] == off
+    assert kept["call"].get("effort") is None
+    assert f"the run ended at {off}" in text
+    # The re-score over all 12 records misses the quarter that this pair gets wrong.
+    assert kept["best_score_on_full_holdout"] < 1
+    assert any("comment" in r["user"] for r in models.clients[_OFF].requests)
+
+
+def test_a_typed_stop_behind_a_typed_bar_names_the_pair_of_the_try_that_is_the_best_now(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The switch to effort low won and lost a few clean ones. Inside the next session the
+    person bars that and types stop."""
+    import iterate.core.agent_loop as loop_module
+
+    test_cli_run._keys(monkeypatch)
+    monkeypatch.setattr(cli_module, "_eval_builder", lambda *_, **__: None)
+    real, submits, chats = loop_module.run_supervised, _Submits.run, list[Any]()
+
+    def run_supervised(**given: Any) -> Any:
+        chats.append(given["controller"])
+        return real(**given)
+
+    def types(self: _Submits, **given: Any) -> Any:
+        if self.system.endswith("two"):
+            chats[0].submit_line("label = clean must not get worse")
+            chats[0].checkpoint(SimpleNamespace(keepalive=lambda: None))
+            chats[0].submit_line("stop")
+        return submits(self, **given)
+
+    monkeypatch.setattr(loop_module, "run_supervised", run_supervised)
+    monkeypatch.setattr(_Submits, "run", types)
+    toxic = frozenset(range(0, 2000, 3))
+    a_quarter = frozenset(i for i in range(2000) if i % 3 and (i // 3) % 4 == 1)
+    models = _Pairs(
+        **{
+            _OFF: _Reads(
+                "claude-haiku-5-5", wrong=toxic, tuned=frozenset(i for i in toxic if (i // 3) % 5)
+            ),
+            _LOW: _Reads("claude-haiku-5-5", wrong=toxic, tuned=a_quarter),
+        }
+    )
+    flags = [*_HAIKU_SONNET, "--metric", "accuracy", "--max-iterations", "4"]
+    sessions = [f"{TUNED} one", f"{TUNED} two"]
+    _, _, text = _looped(
+        tmp_path, monkeypatch, flags, models=models, env=_CLAUDE, sessions=sessions, rows=600
+    )
+    assert "stopped before prompts.yaml was written" in text
+    assert "Try 2 is thrown out, and try 1 is the best now." in text
+    assert "the run ended at anthropic claude-haiku-5-5 (thinking off)" in text
+
+
 def test_a_cross_provider_switch_hands_the_next_kernel_its_own_providers_key_only(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -818,8 +945,6 @@ def test_after_no_search_a_model_joins_the_pool_once_at_its_best_entrant_money_c
 ) -> None:
     """Haiku 5.5 screened twice, thinking off and at effort low: it joins once, at the first
     of its entrants in the screen's order the money fallback did not pass over."""
-    from types import SimpleNamespace
-
     haiku, gemma = SimpleNamespace(name="haiku"), SimpleNamespace(name="gemma")
     free = SimpleNamespace(
         seats=[haiku, gemma],

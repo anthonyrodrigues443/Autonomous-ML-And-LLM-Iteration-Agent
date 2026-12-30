@@ -34,6 +34,8 @@ iterate run --data data.csv --target intent \
   --metric f1_macro
 ```
 
+It first shows how every try will be judged and waits for your yes (`--yes` skips that).
+
 `f1_macro` rather than accuracy: the set is balanced across intents, and macro
 averaging means a prompt cannot win by being good at the easy intents alone.
 

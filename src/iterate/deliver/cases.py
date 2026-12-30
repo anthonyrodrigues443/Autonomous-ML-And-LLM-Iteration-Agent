@@ -16,7 +16,7 @@ from rich.table import Table
 from rich.text import Text
 
 from iterate.core import weak_spots
-from iterate.core.evals import answers_of
+from iterate.core.evals import answered, answers_of, numbers_of
 from iterate.core.weak_spots import FEWEST, Paid
 
 if TYPE_CHECKING:
@@ -60,6 +60,8 @@ class Cases:
     lines: tuple[Line, ...]
     # What the winner made better and worse, in words.
     changed: tuple[str, ...] = ()
+    # What the user calls the records.
+    rows: str = "rows"
 
 
 def build(result: RunResult, judge: Judge) -> Cases | None:
@@ -74,10 +76,23 @@ def build(result: RunResult, judge: Judge) -> Cases | None:
     held, truth = dataset.test_features, np.asarray(dataset.test_target.astype(str), dtype=object)
     barred = {bar.on for bar in evals.bars}
 
+    def off(said: np.ndarray, rows: np.ndarray) -> float:
+        """How far off it is on average, on the records it has an answer for."""
+        its = rows & answered(said)
+        away = np.abs(numbers_of(said[its], dataset) - truth[its].astype(float))
+        return float(away.mean()) if its.any() else math.nan
+
+    # A record that the provider left out of the base's pass or the winner's is no mistake of it.
+    # One that another try lacks changes nothing of what is said of these two.
+    won = None if result.best is None else str(result.best.iteration)
+    whole = answered(*(said for name, said in tries if name in ("base", won)))
+    gaps = [(name, int((whole & ~answered(said)).sum())) for name, said in tries]
+    left = [f"{n:,} {judge.look.rows} in try {name}" for name, n in gaps if n]
+
     def line(rows: np.ndarray, label: str, number: int = 0) -> Line:
+        rows = rows & whole
         if numbers:
-            true = truth[rows].astype(float)
-            counts = [float(np.abs(said[rows].astype(float) - true).mean()) for _, said in tries]
+            counts = [off(said, rows) for _, said in tries]
         else:
             counts = [float((said == truth)[rows].sum()) for _, said in tries]
         group = evals.groups[number - 1] if number else None
@@ -88,7 +103,7 @@ def build(result: RunResult, judge: Judge) -> Cases | None:
     out, inside = [], {}
     for label in [""] if numbers else judge.look.labels:
         part = np.ones(len(held), dtype=bool) if numbers else truth == label
-        if not part.any():
+        if not (part & whole).any():
             continue
         out.append(line(part, label))
         for number, group in enumerate(evals.groups, 1):
@@ -102,7 +117,11 @@ def build(result: RunResult, judge: Judge) -> Cases | None:
         old, new = tries[0][1], tries[names.index(best)][1]
         paid = judge.paid(old, new)
         fell = {p.label for p in paid if p.fell}
-        each = [_paid(n, evals.groups[n - 1].label, old[i], new[i]) for n, i in inside.items()]
+        both = answered(old, new)
+        each = [
+            _paid(n, evals.groups[n - 1].label, old[i & both], new[i & both])
+            for n, i in inside.items()
+        ]
         # A group can lose what the rest of its label makes up for.
         alone = [p for p in each if p.fell and p.label not in fell]
         called = _told_apart(p.label for p in paid)
@@ -118,7 +137,11 @@ def build(result: RunResult, judge: Judge) -> Cases | None:
         stop = judge.to_stop([*paid, *alone], new)
         if stop is not None and judge.stops(stop, result.best):
             changed.append(f"{_OFFER}{stop}")
-    return Cases(judge.look.target, numbers, names, best, tuple(out), tuple(changed))
+    if left:
+        there = "the average there leaves them out" if numbers else "there they count as not right"
+        changed.insert(0, f"No answer came for {', '.join(left)}: {there}.")
+    look = judge.look
+    return Cases(look.target, numbers, names, best, tuple(out), tuple(changed), look.rows)
 
 
 def _paid(number: int, label: str, old: np.ndarray, new: np.ndarray) -> Paid:
@@ -155,7 +178,7 @@ def render(cases: Cases, width: int) -> list[Any]:
     lines, called = _shown(cases), _told_apart(line.label for line in cases.lines)
     short = [_short(cases, line, called[line.label]) for line in lines]
     names = [_name(line, name) for line, name in zip(lines, short, strict=True)]
-    head = "off by, on average" if cases.numbers else "rows each try got right"
+    head = "off by, on average" if cases.numbers else f"{cases.rows} each try got right"
     columns = _columns(cases, lines)
     # The names wrap before a try goes to the next table, and wrap more before the winner does.
     longest = max(map(cell_len, [head, *("".join(name) for name in names)]))
@@ -196,7 +219,7 @@ def _columns(cases: Cases, lines: Sequence[Line]) -> list[_Column]:
         _Column(i, f"try {name}" if i else name, [_count(cases, x.counts[i]) for x in lines])
         for i, name in enumerate(cases.tries)
     ]
-    first = [_Column(-1, "rows", [f"{line.records:,}" for line in lines]), tries.pop(0)]
+    first = [_Column(-1, cases.rows, [f"{line.records:,}" for line in lines]), tries.pop(0)]
     if cases.best in cases.tries:
         at = cases.tries.index(cases.best)
         best = tries.pop(at - 1)
@@ -235,7 +258,7 @@ def _name(line: Line, short: str) -> tuple[str, str]:
 def _short(cases: Cases, line: Line, label: str) -> str:
     if line.group:
         return f"  group {line.group}"
-    return "all rows" if cases.numbers else f"{cases.target} = {label}"
+    return f"all {cases.rows}" if cases.numbers else f"{cases.target} = {label}"
 
 
 def _count(cases: Cases, count: float) -> str:

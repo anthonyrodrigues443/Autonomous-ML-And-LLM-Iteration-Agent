@@ -32,6 +32,7 @@ from iterate.core.setup import (
     whose_number,
     with_label,
 )
+from tests.unit.evals_fixtures import with_no_evals
 from tests.unit.image_fixtures import png
 
 if TYPE_CHECKING:
@@ -535,12 +536,9 @@ def test_a_picked_label_the_one_label_holdout_lacks_is_the_reason(
 
 def test_a_label_written_as_an_emoji_code_is_printed_as_it_is(start: Callable[..., Any]) -> None:
     labels = [":heart:", ":joy:"]
-    for flags, line in (
-        (_PROMPT, "have y = ':joy:', the label that sorts last"),
-        (["--metric", "f1"], "main f1 of y = :joy:, the label that sorts last"),
-    ):
+    for flags in ([*_PROMPT, "--metric", "f1"], ["--metric", "f1"]):
         said = _said(start(labels * 9, labels * 3, *flags).output)
-        assert line in said
+        assert "main f1 of y = :joy:, the label that sorts last" in said
         assert '--metric "f1 of :heart:"' in said
 
 
@@ -870,6 +868,7 @@ _PROMPT = ["--task", "read it"]
 )
 def test_the_line_that_says_whose_number_it_is(
     start: Callable[..., Any],
+    monkeypatch: pytest.MonkeyPatch,
     train: list[Any],
     holdout: list[Any],
     target: str,
@@ -877,8 +876,9 @@ def test_the_line_that_says_whose_number_it_is(
     lines: list[str],
 ) -> None:
     """On a screen of 40 columns, which folds every other line of this length. The command
-    at the end of the line is run as well. On a table the main line of the evals says it, in
-    place of a line of its own."""
+    at the end of the line is run as well. The main line of the evals says it, and a line of its
+    own where a prompt run has none, for they could not be worked out."""
+    with_no_evals(monkeypatch)
     begun = start(train, holdout, *flags, target=target, columns=40)
     assert begun.exit_code == _STARTED, begun.output
     about = re.compile(r"holdout rows?.* (have|has) |average over")
@@ -895,6 +895,83 @@ def test_the_line_that_says_whose_number_it_is(
             assert _main_line(pasted.output) == f"{score} of {target} = {label}, as you asked."
         else:
             assert re.search(f"^{name}: .*, from --metric$", pasted.output, re.MULTILINE)
+
+
+_NONE_RARE = "because no label is rare and each counts the same"
+_FEW = "because verdict = {} has too few holdout rows for an f1 of its own"
+
+
+@pytest.mark.parametrize(
+    ("train", "holdout", "flags", "main", "only"),
+    [
+        (
+            ["ironic", "not ironic"] * 20,
+            ["ironic"] * 121 + ["not ironic"] * 119,
+            [],
+            f"f1_macro, the average of f1 over both labels, {_NONE_RARE}.",
+            "",
+        ),
+        (
+            ["ironic", "not ironic"] * 20,
+            ["ironic"] * 121 + ["not ironic"] * 119,
+            ["--metric", "f1 of ironic"],
+            "f1 of verdict = ironic, as you asked.",
+            "",
+        ),
+        (
+            ["clean", "toxic"] * 20,
+            _in_loop_order(["toxic"] * 20 + ["clean"] * 9),
+            ["--loop-holdout", "20"],
+            f"f1_macro, the average of f1 over both labels, {_FEW.format('clean')}.",
+            "toxic",
+        ),
+        (
+            ["ham", "spam"] * 20,
+            ["ham"] * 9,
+            ["--metric", "accuracy"],
+            "accuracy, as you asked.",
+            "ham",
+        ),
+        (
+            ["a", "b"] * 20,
+            ["d"] * 9,
+            ["--metric", "accuracy"],
+            "accuracy, as you asked.",
+            "",
+        ),
+        (
+            ["a", "b", "c"] * 20,
+            ["b"] * 5 + ["d"] * 4,
+            [],
+            "f1_macro, the average of f1 over the labels, so a rare label counts as much as a "
+            "common one.",
+            "",
+        ),
+    ],
+    ids=[
+        *("two labels", "picked", "one label in the loop's rows", "one label held out"),
+        *("a label no training row has", "one of three and a new one"),
+    ],
+)
+def test_the_main_line_of_a_prompt_run_whose_files_are_odd(
+    start: Callable[..., Any],
+    train: list[str],
+    holdout: list[str],
+    flags: list[str],
+    main: str,
+    only: str,
+) -> None:
+    """A prompt run starts on files a table run refuses. Where every row it is scored on has one
+    label, the screen says what that means."""
+    begun = start(train, holdout, *_PROMPT, *flags, target="verdict")
+    assert begun.exit_code == _STARTED, begun.output
+    assert _main_line(begun.output) == main
+    careful = [line.strip() for line in begun.output.splitlines() if "every holdout row" in line]
+    says = (
+        f"Careful: every holdout row a try is scored on has verdict = {only}, so no score can tell "
+        "a good try from one that always says it."
+    )
+    assert careful == ([says] if only else [])
 
 
 def test_a_picked_label_leaves_one_cut_off_to_tune(

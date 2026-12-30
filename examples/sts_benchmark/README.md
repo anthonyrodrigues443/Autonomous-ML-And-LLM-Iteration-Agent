@@ -10,6 +10,8 @@ iterate run --data data.csv --target similarity \
   --metric pearson
 ```
 
+It first shows how every try will be judged and waits for your yes (`--yes` skips that).
+
 ## Why this dataset
 
 It is not a contrived example of a scoring task — it **is** the standard one, and
@@ -26,13 +28,13 @@ sentence_b: A woman is cutting through an onion.
 
 ## Which metric
 
-`pearson` by default, and the choice is not cosmetic. A prompt that rates everything
+The command above names `pearson`, and the choice is not cosmetic. A prompt that rates everything
 three points too high but in exactly the right order scores **pearson 1.000 and rmse
 3.000**. For a rating task the first verdict is usually the useful one, because a
 constant offset can be calibrated away and the ordering cannot.
 
 `rmse` and `mae` are there when absolute accuracy is what you need. `spearman` and
-`kendall` when only rank matters. The Researcher picks when you omit `--metric`.
+`kendall` when only rank matters. With no `--metric` a run takes `mae`, so name it.
 
 One guard worth knowing: a prompt that answers the same number to everything is the
 likeliest failure of a rating task, and scipy calls the correlation undefined there.

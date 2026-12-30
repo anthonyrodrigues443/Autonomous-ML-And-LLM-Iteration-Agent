@@ -443,7 +443,7 @@
      },
      {
       "role": "user",
-      "content": "Literature findings for this dataset (each with the paper that supports it) — you may brief one of these, or ignore them if a better move is already clear: - frequency-encode the 41-level plan column — one-hot on high cardinality overfits small data <doi:10.1000/plan>",
+      "content": "Ideas from the papers this run searched. The experiments above show which of them a session has tried already, under whatever name. You may brief one that none has, or ignore them if a better move is already clear:\n- frequency-encode the 41-level plan column",
       "name": null,
       "tool_calls": [],
       "tool_call_id": null
@@ -500,7 +500,7 @@
      },
      {
       "role": "user",
-      "content": "Literature findings for this dataset (each with the paper that supports it) — you may brief one of these, or ignore them if a better move is already clear: - frequency-encode the 41-level plan column — one-hot on high cardinality overfits small data <doi:10.1000/plan>",
+      "content": "Ideas from the papers this run searched. The experiments above show which of them a session has tried already, under whatever name. You may brief one that none has, or ignore them if a better move is already clear:\n- frequency-encode the 41-level plan column",
       "name": null,
       "tool_calls": [],
       "tool_call_id": null
@@ -558,6 +558,13 @@
      {
       "role": "user",
       "content": "Eval set:\nEval set: 240 rows, input column 'comment', answer column 'toxic' (yes 31%, no 69%).\nFew-shot pool: EXAMPLES, 180 training rows that are never measured.\n\nBaseline prompt to beat (our own eval, sealed holdout): f1 = 0.5000 (maximize).\n\nExperiments so far:\n- read the mistakes -> f1=0.5500\n    hurt: quoted insults read as toxic\n    next-idea: define the quoted-insult case\n- quoted insults -> f1=0.5500\n\nTechnique scoreboard (best f1 when each appeared): baseline prompt 0.5500 (x2)\n\nWalk the ladder top to bottom honoring the PIVOT rule, act on the first rung whose trigger fires, and brief that one change. On experiment 1 this is the read-the-mistakes rung. Call plan_next.",
+      "name": null,
+      "tool_calls": [],
+      "tool_call_id": null
+     },
+     {
+      "role": "user",
+      "content": "Ideas from the papers this run searched. The experiments above show which of them a session has tried already, under whatever name. You may brief one that none has, or ignore them if a better move is already clear:\n- frequency-encode the 41-level plan column",
       "name": null,
       "tool_calls": [],
       "tool_call_id": null
