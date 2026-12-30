@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 import re
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from iterate.adapters.research import ArxivClient, OpenAlexClient, search_all
@@ -21,7 +21,7 @@ from iterate.schemas.llm import Message, ToolSpec
 from iterate.targets import layers as arch
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Sequence
+    from collections.abc import Collection, Iterable, Sequence
 
     from iterate.adapters.research import Paper, PaperSource
     from iterate.llm.base import LLMClient
@@ -83,6 +83,10 @@ class Findings:
         return "\n".join(
             f"- {s.technique} — {s.rationale} <{s.citation}>" for s in self.suggestions
         )
+
+    def kept(self) -> dict[str, Any]:
+        """The searches and the ideas, as memory keeps them."""
+        return {"searches": self.queries, "ideas": [asdict(s) for s in self.suggestions]}
 
     def merge(self, other: Findings) -> Findings:
         """This pass and a later one as one: what was found first keeps its place, and a
@@ -261,6 +265,10 @@ class Researcher:
         ruled_out: Sequence[str] = (),
         round: int = 1,
         tried_models: Collection[str] = (),
+        asked: str = "",
+        known: str = "",
+        searched: Sequence[str] = (),
+        ideas: str = "",
     ) -> Findings:
         """One research pass. Never raises; empty findings mean the run proceeds
         without literature grounding, exactly like a failed digest.
@@ -271,8 +279,18 @@ class Researcher:
         showed first; on an image run whose papers then name no network a library loads,
         it names up to three from the catalog the package ships. ``tried_models`` are the
         models this run already spent an experiment on, a failed one included, which a
-        later round tells the model and never keeps."""
+        later round tells the model and never keeps.
+
+        ``asked`` is the Supervisor's question on a table run. Both calls start from it, with
+        ``known``, what the Eval Builder found, copied beside it word for word. ``searched``
+        are the queries of this run's earlier passes, ``ideas`` what became of their ideas."""
         tried_text = ", ".join(tried) or "nothing yet"
+        if asked:
+            profile = profile.strip() + _PROMPTS["asked"].format(found=known, asked=asked)
+        if searched:
+            tried_text += _PROMPTS["searched_before"].format(searches="; ".join(searched))
+        if ideas:
+            tried_text += _PROMPTS["ideas_before"].format(ideas=ideas)
         # Only a network a library loads is worth naming here: a stack fit() builds from
         # zero is the harness's own, and anything else is not a model at all.
         named_out = [name for name in ruled_out if _is_network(_bare(name))]
@@ -292,6 +310,7 @@ class Researcher:
             allow_without_papers=allow_without_papers,
             limit=_PAPERS_PER_QUERY * max(round, 1),
             unseen_first=later,
+            asked=bool(asked),
         )
         if not (later and suggest and self._family == "vision"):
             return found
@@ -325,9 +344,10 @@ class Researcher:
         allow_without_papers: bool,
         limit: int,
         unseen_first: bool,
+        asked: bool,
     ) -> Findings:
         try:
-            queries = self._plan_queries(profile, tried_text)
+            queries = self._plan_queries(profile, tried_text, asked=asked)
         except Exception as exc:
             # INFO, not DEBUG: research silently producing nothing looks identical
             # to research finding nothing, and only one of those is a problem.
@@ -372,7 +392,7 @@ class Researcher:
         if suggest and shortlist:
             self._shown.update(p.identifier for p in shortlist)
             try:
-                suggestions = self._suggest(profile, tried_text, shortlist)
+                suggestions = self._suggest(profile, tried_text, shortlist, asked=asked)
             except Exception as exc:
                 log.info("researcher: suggestion failed (%s: %s)", type(exc).__name__, exc)
         return Findings(
@@ -382,12 +402,12 @@ class Researcher:
             setup=setup,
         )
 
-    def _plan_queries(self, profile: str, tried: str) -> list[str]:
+    def _plan_queries(self, profile: str, tried: str, *, asked: bool = False) -> list[str]:
         # An image run with no metric yet is searching for how a problem like this one
         # is measured; every other pass is searching for what improves a metric it has.
         setup_pass = self._family == "vision" and not self._metric
         system = {"prompt": "prompt_queries_system", "vision": "vision_queries_system"}.get(
-            self._family, "queries_system"
+            self._family, "asked_queries_system" if asked else "queries_system"
         )
         messages = [
             Message(
@@ -410,9 +430,12 @@ class Researcher:
         queries = [q.strip() for q in raw if isinstance(q, str) and q.strip()]
         return queries[:_MAX_QUERIES]
 
-    def _suggest(self, profile: str, tried: str, papers: list[Paper]) -> list[Suggestion]:
+    def _suggest(
+        self, profile: str, tried: str, papers: list[Paper], *, asked: bool = False
+    ) -> list[Suggestion]:
         listing = "\n".join(f"{i + 1}. {p.brief()}\n   {p.abstract}" for i, p in enumerate(papers))
-        system, tool = _SUGGEST_BY_FAMILY.get(self._family, ("suggest_system", SUGGEST_TECHNIQUES))
+        own = "asked_suggest_system" if asked else "suggest_system"
+        system, tool = _SUGGEST_BY_FAMILY.get(self._family, (own, SUGGEST_TECHNIQUES))
         messages = [
             Message(
                 role="system",
@@ -682,49 +705,255 @@ def _resolve(index: Any, papers: list[Paper]) -> Paper | None:
     return None
 
 
-__all__ = ["CATALOG_CITATION", "Findings", "Researcher", "Setup", "Suggestion", "credited"]
-
-
-_STOPWORDS = frozenset(
-    {"the", "and", "for", "with", "into", "from", "that", "this", "using", "use", "data"}
+# The steps of a table run that papers, models and code each call by a name of their own.
+_STEPS = {
+    "class weights": r"class ?weight|scale ?pos ?weight|cost sensitive",
+    "threshold": r"threshold|cut ?off",
+    "target encoding": r"(?:target|mean) ?encod|target ?(?:means?|averages?|rates?|statistics?)\b",
+    "quantile encoding": r"quantile ?(?:\w+ ){0,2}encod",
+    "frequency encoding": r"(?:frequency|count) ?encod",
+    "smote": r"smote",
+    "random forest": r"random ?forest",
+    "extra trees": r"extra ?trees",
+    "xgboost": r"xgb",
+    "lightgbm": r"lgbm|light ?gbm",
+    "catboost": r"cat ?boost",
+    "logistic regression": r"logistic ?regression",
+    # A "tree ensemble" is one model.
+    "ensemble": r"(?<!tree )(?<!tree based )(?<!boosting )(?<!boosted )ensembl|voting|stacking"
+    r"|bagging",
+    "calibration": r"calibrat|isotonic",
+}
+# The lever classes a move can stand under where it takes a step up. A move on another lever only
+# speaks of the step.
+_BY_LEVER = {
+    "class weights": "imbalance-or-threshold",
+    "threshold": "imbalance-or-threshold",
+    "smote": "imbalance-or-threshold",
+    "target encoding": "categorical-encoding",
+    "quantile encoding": "categorical-encoding",
+    "frequency encoding": "categorical-encoding",
+}
+# Not behind a word that says what a move goes without.
+_WITH = "".join(
+    rf"(?<!\b{word} )" for word in ("no", "not", "without", "instead of", "rather than")
+)
+_MODELS = {"random forest", "extra trees", "xgboost", "lightgbm", "catboost", "logistic regression"}
+# The model every run starts with is one, so no move is a try of a suggestion that names it.
+_BOOSTED = "boosted trees"
+# Those with a name of their own are not that one.
+_OWN_NAME = {"xgboost", "lightgbm", "catboost"}
+_BOOSTS = r"gradient ?boost|boosted (?:decision )?tree|hgb|xgb|lgbm|catboost"
+# These two are kinds of steps: they name one only beside another.
+_KINDS = {"ensemble", "calibration"}
+# Where the first part of a suggestion ends.
+_PART = re.compile(r"[,;:(]|\b(?:to|so|then|instead|rather than|on|for|before)\b")
+_SUFFIX = re.compile(r"(?:ings?|ers?|ed|es|e|(?<!s)s)$")
+# Words that say no step: what is done to any model, and what the data is like. They stand in
+# every move on such a column, whatever it does there.
+_SAY_NO_STEP = (
+    "apply implement create build train fit try compare evaluate perform introduce replace keep"
+    " improve handle address reduce capture generate add make take use run test"
+    " high low cardinality categorical numeric numerical number feature column variable value"
+    " level class label minority majority positive negative balance imbalance dataset data row"
+    " validation model method approach technique framework score metric baseline pipeline current"
+    " best performance classifier regressor specific based effect automatic default loss next"
+    " between before after within without over under across against instead rather than such more"
+    " most then when where which their each both only also while from into with that this"
+    " the and for all any are has one two new via"
 )
 
 
-def _content_words(text: str) -> set[str]:
-    cleaned = "".join(c if c.isalnum() or c.isspace() else " " for c in text.lower())
-    return {w for w in cleaned.split() if len(w) > 3 and w not in _STOPWORDS}
+def _stem(word: str) -> str:
+    return _SUFFIX.sub("", word)[:5]
 
 
-def credited(findings: Findings | None, brief: str, *, networks: bool = False) -> list[str]:
-    """Citations for the suggestions this brief actually took up.
+_NO_STEP = {_stem(word) for word in _SAY_NO_STEP.split()}
+# What stands in code and takes no step: a comment, a printed text, a weight that is none, an
+# import. One under another name stays, but for its module: it alone says what the name stands for.
+_SAYS_NOTHING = re.compile(
+    r"#.*|\bprint\(.*|class_weight['\"]?\s*[=:]\s*none\b"
+    r"|^\s*from\s+\S+\s+import\b(?:(?!.*\bas\b)[^\n(]*(?:\([^)]*\))?)?",
+    re.IGNORECASE | re.MULTILINE,
+)
 
-    Deliberately conservative. Stamping every citation from the pass onto every
-    later candidate would claim a paper informed work it never touched, and an
-    unearned citation is no better than an invented one — the whole point of this
-    specialist is that its provenance can be trusted. So a suggestion is credited
-    only when the brief and the technique share at least two content words, or the
-    technique phrase appears outright. A technique that names a network a library
-    loads is credited only to a brief naming that same network, because "fine-tune
-    ... with pretrained weights on all layers" shares its words with every such brief.
-    That rule is for image runs (``networks``); a table or prompt technique names no
-    network, and its credit is read as it always was. Under-attribution is the safe
-    failure.
-    """
-    if findings is None or not brief.strip():
+
+def _spaced(text: str) -> str:
+    """The text in small letters, a space between the words of a name. The default estimator
+    goes by three letters, or it reads as the older gradient boosting, and "a quantile (median)
+    target encoder" is a quantile encoder, or it reads as one of target means."""
+    words = re.sub(r"[_\-\s]+", " ", text.lower())
+    words = re.sub(r"feature engineering|(?<=interaction )terms?\b", " ", words)
+    words = re.sub(r"quantile (?:based )?(?:\([^()]*\) )?target encod", "quantile encod", words)
+    return re.sub(r"hist ?gradient ?boosting", "hgb", words)
+
+
+def _steps(text: str) -> set[str]:
+    """The steps a text names, but none it says it goes without: "no class weighting"."""
+    return {step for step, spelled in _STEPS.items() if re.search(f"{_WITH}(?:{spelled})", text)}
+
+
+# "Replace mean target encoding of Cpu with a quantile encoder", up to what is new in it.
+_IN_PLACE_OF = re.compile(
+    r"^(?:(?:replace|exchange)\b(?:[^()]|\([^()]*\))*?\b(?:with|by)"
+    r"|swap\b(?! in\b)(?:[^()]|\([^()]*\))*?\bfor)\b "
+)
+
+
+def _idea_of(technique: str) -> str:
+    """A suggestion for a table in small letters, without the step that it does away with."""
+    idea = _spaced(technique).strip(" .")
+    old = _IN_PLACE_OF.match(idea)
+    return idea[old.end() :] if old is not None and _steps(old[0]) else idea
+
+
+def _telling(text: str, least: int = 4) -> set[str]:
+    return {_stem(word) for word in re.findall(rf"[a-z0-9]{{{least},}}", text)} - _NO_STEP
+
+
+def _first_part(idea: str, steps: set[str]) -> tuple[str, str]:
+    """The first part of a suggestion that says what it is, and the same with what stands in
+    brackets right behind it, which calls it by another name."""
+    cuts = [idea[: match.start()] for match in _PART.finditer(idea)]
+    # No cut inside a bracket: "regularized (smoothed, cross-fitted) target encoding".
+    parts = [*(cut for cut in cuts if cut.count("(") == cut.count(")")), idea]
+    first = next((p for p in parts if len(_telling(p)) > 1 or steps & _steps(p) - _KINDS), idea)
+    also = re.match(r"\(.*?\)|", idea[len(first) :])
+    return first, first + (also[0] if also else "")
+
+
+def _what_it_is(technique: str) -> str:
+    """The part of a suggestion for a table that says what it is."""
+    idea = _idea_of(technique)
+    return _first_part(idea, _steps(idea))[1]
+
+
+def _named(technique: str, *, boosted: bool = False) -> set[str]:
+    """The steps that a suggestion for a table names where it says what it is. ``boosted``: with
+    boosted trees among its models, though every run starts with one."""
+    whole = _what_it_is(technique)
+    steps = _steps(whole)
+    usual = boosted and not steps & _OWN_NAME and re.search(_BOOSTS, whole)
+    return steps | ({_BOOSTED} if usual else set())
+
+
+def _all_there(named: set[str], there: set[str]) -> bool:
+    """Whether every step named is there, of the models one."""
+    models = named & {*_MODELS, _BOOSTED}
+    return named - models <= there and (not models or bool(models & there))
+
+
+def takes_up(
+    technique: str, move: str, *, networks: bool = False, lever: str | None = None
+) -> bool:
+    """Whether a move is a try of a suggestion. ``lever``: the lever class the move names, None
+    where it names none.
+
+    It is where the suggestion stands in it whole, and where it names every step that the
+    suggestion's first part names, of the models one. Any other suggestion goes by its telling
+    words: the move has two thirds of the first part's or half of all, and never fewer than
+    three where there are as many. A suggestion that names a model is never tried by a move
+    that names none of its models; on an image run (``networks``) that holds for the networks a
+    library loads, because "fine-tune ... with pretrained weights on all layers" shares its
+    words with every such move."""
+    idea = _spaced(technique).strip(" .") if networks else _idea_of(technique)
+    tried = _spaced(move)
+    # A name in code is written as one word.
+    if idea.replace(" ", "") in tried.replace(" ", ""):
+        return bool(idea)
+    steps, there = set() if networks else _steps(idea), _steps(tried)
+    first, whole = _first_part(idea, steps)
+    if (named := steps & _steps(whole)) - _KINDS:
+        elsewhere = lever and all(_BY_LEVER.get(s, lever) != lever for s in named - _KINDS)
+        return not elsewhere and _all_there(named, there)
+    if networks and (loads := _loadable(technique)) and not loads & _loadable(move):
+        return False
+    if steps & _MODELS and not steps & _MODELS & there:
+        return False
+    # "An interaction between 'Cpu' and 'Gpu'" is told by its short names alone.
+    least = 4 if len(_telling(idea)) > 2 else 3
+    said = _telling(tried, least)
+    return any(
+        len(words) > 1
+        and len(words & said)
+        >= (len(words) if least == 3 else max(min(3, len(words)), share * len(words)))
+        for words, share in ((_telling(first, least), 2 / 3), (_telling(idea, least), 1 / 2))
+    )
+
+
+def taken_up(
+    techniques: Iterable[str], move: str, *, networks: bool = False, lever: str | None = None
+) -> list[str]:
+    """The suggestions that a move is a try of. Of several on one step it is a try of the nearest
+    alone, by the part of the telling words that the move has, of those that say what it is and
+    of all: smoothed target means are no try of an encoder for the rare values."""
+    ideas = dict.fromkeys(techniques)
+    took = [t for t in ideas if takes_up(t, move, networks=networks, lever=lever)]
+    if networks:
+        return took
+    steps = {t: _named(t) - _KINDS - _MODELS for t in took}
+    if any("quantile encoding" in named for named in steps.values()):
+        # Such a move can name the target means too, as what the quantiles take the place of.
+        took = [t for t in took if steps[t] != {"target encoding"}]
+    said, near = _telling(_spaced(move)), {}
+    for idea in took:
+        parts = (_first_part(text := _idea_of(idea), _steps(text))[0], text)
+        near[idea] = sum(len(_telling(p) & said) / max(1, len(_telling(p))) for p in parts)
+    return [t for t in took if all(near[t] >= near[o] for o in took if steps[t] & steps[o])]
+
+
+def standing_in(techniques: Iterable[str], code: str, *, tuned: bool) -> list[str]:
+    """The suggestions whose every named step code takes, of the models one where they are
+    joined by "or". None of several that name the same steps, for nothing tells which of them it
+    is, and none that names boosted trees alone: every run starts with them. ``tuned``: whether
+    the code cuts at a threshold of its own, which no name in it tells."""
+    named = {t: _named(t, boosted=True) for t in dict.fromkeys(techniques)}
+    text = _spaced(_SAYS_NOTHING.sub("", code))
+    there = _steps(text) - {"threshold"} | ({"threshold"} if tuned else set())
+    there |= {_BOOSTED} if re.search(_BOOSTS, text) else set()
+
+    def takes(technique: str, steps: set[str]) -> bool:
+        models = steps & {*_MODELS, _BOOSTED}
+        if not models or not re.search(r"\bor\b", _what_it_is(technique)):
+            return steps <= there
+        # "class weights with a boosted model or a forest": the usual one will do beside a step.
+        wanted = models if steps - models - _KINDS else models - {_BOOSTED}
+        return steps - models <= there and bool(wanted & there)
+
+    return [
+        t
+        for t, steps in named.items()
+        if steps - _KINDS - {_BOOSTED} and takes(t, steps) and [*named.values()].count(steps) == 1
+    ]
+
+
+def cited(findings: Findings, took: Collection[str]) -> list[str]:
+    """The papers behind these suggestions."""
+    return list(dict.fromkeys(s.citation for s in findings.suggestions if s.technique in took))
+
+
+def credited(findings: Findings | None, move: str, *, networks: bool = False) -> list[str]:
+    """Citations for the suggestions this move actually took up.
+
+    Stamping every citation from the pass onto every later candidate would claim a paper
+    informed work it never touched, and an unearned citation is no better than an invented
+    one: the whole point of this specialist is that its provenance can be trusted.
+    Under-attribution is the safe failure. ``networks``: an image run."""
+    if findings is None or not move.strip():
         return []
-    brief_words = _content_words(brief)
-    brief_models = _loadable(brief) if networks else set()
-    lowered = brief.lower()
-    out: list[str] = []
-    for suggestion in findings.suggestions:
-        technique = suggestion.technique.strip()
-        if not technique:
-            continue
-        named = _loadable(technique) if networks else set()
-        if named and not named & brief_models:
-            continue
-        overlap = _content_words(technique) & brief_words
-        matched = technique.lower() in lowered or len(overlap) >= 2
-        if matched and suggestion.citation not in out:
-            out.append(suggestion.citation)
-    return out
+    ideas = [s.technique for s in findings.suggestions]
+    return cited(findings, taken_up(ideas, move, networks=networks))
+
+
+__all__ = [
+    "CATALOG_CITATION",
+    "Findings",
+    "Researcher",
+    "Setup",
+    "Suggestion",
+    "cited",
+    "credited",
+    "standing_in",
+    "taken_up",
+    "takes_up",
+]

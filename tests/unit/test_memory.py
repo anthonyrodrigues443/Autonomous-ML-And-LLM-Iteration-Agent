@@ -467,7 +467,8 @@ def _dump(db: Path) -> list[str]:
 
 
 def test_a_0_7_1_database_opens_and_keeps_its_names(tmp_path: Path) -> None:
-    """A run that starts adds the table of the evals, and changes nothing that stood there."""
+    """A run that starts adds the tables of its evals and of its paper searches, and changes
+    nothing that stood there."""
     db = tmp_path / "memory.db"
     baseline = {"accuracy": 0.7935, "precision": 0.6388, "recall": 0.5107, "f1": 0.5676}
     tried = {"accuracy": 0.7559, "precision": 0.5286, "recall": 0.7406, "f1": 0.6169}
@@ -482,9 +483,12 @@ def test_a_0_7_1_database_opens_and_keeps_its_names(tmp_path: Path) -> None:
     (experiment,) = memory.history("tabular-model")
     (run,) = memory.earlier_runs("tabular-model")
     opened = _dump(db)
-    (added,) = [line for line in opened if line not in written]
-    assert added.startswith("CREATE TABLE run_evals (")
-    assert [line for line in opened if line != added] == written
+    added = [line for line in opened if line not in written]
+    assert [line.partition(" (")[0] for line in added] == [
+        "CREATE TABLE run_evals",
+        "CREATE TABLE run_research",
+    ]
+    assert [line for line in opened if line not in added] == written
 
     assert run.experiments == (experiment,)
     assert run.record is not None

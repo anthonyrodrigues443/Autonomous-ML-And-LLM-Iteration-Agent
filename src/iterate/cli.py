@@ -2256,6 +2256,8 @@ def run(
             raise
         if judge is not None:
             run_setup = run_setup_mod.resolve(dataset, explicit=judge.evals.main)
+        if judge is not None and code:
+            data_summary = summarize_dataset(dataset, _study_told(judge.look))
     if task is not None:
         run_setup = _resolve_setup(
             dataset=dataset,
@@ -2684,7 +2686,9 @@ def run(
         )
         # Ollama's window holds the coder's prompt and its reply: 1,500 tokens of it, or all the
         # coder may ask for where it thinks. The prompt counts as 2.9 characters a token.
-        context_budget = 400_000
+        # On a table the coder may ask for no more than that: a cell is never as long, and a reply
+        # that repeats itself runs on for as long as it may.
+        context_budget, reply = 400_000, 4_096
         if backend == "ollama":
             reply = 4_096 if think else 1_500
             context_budget = int((settings.ollama_num_ctx - reply) * 2.9)
@@ -2930,7 +2934,7 @@ def run(
                 if compute == "e2b"
                 else LocalKernel(confinement=confinement, target_key=session_key, env=kernel_env)
             )
-            family: dict[str, Any] = {}
+            family: dict[str, Any] = {"data_summary": data_summary, "max_tokens": reply}
             if is_prompt_run:
                 # The four things that differ: what the session opens with, what
                 # else is in its working directory, which floor catches it, and
@@ -3064,6 +3068,7 @@ def run(
                 run_record=run_record,
                 judge=judge,
                 read_words=None if builder is None else builder.reader(judge),
+                look_again=None if builder is None else builder.looker(judge),
                 on_best_moved=on_best_moved,
             )
 
@@ -11900,6 +11905,26 @@ class _Builder:
 
         return read if judge is not None and self.can_ask(judge.look) else None
 
+    def looker(self, judge: Judge | None) -> Callable[[str, Evals, Look], str] | None:
+        """What answers the Supervisor about the data while the run goes, "" where it cannot.
+        None where the table has too few rows to test a group on."""
+        from iterate.core import eval_builder
+
+        say, before = logging.getLogger("iterate.core.eval_builder").info, list[str]()
+
+        def look_again(question: str, evals: Evals, look: Look) -> str:
+            say("%s looks at the data again. This can take 3 minutes.", self.name)
+            try:
+                agent = self._agent(say=lambda line: say("the Eval Builder %s", line))
+                measured = agent.look_again(question, evals, look, before=before)
+            except Exception as exc:
+                say("%s", _stopped(exc))
+                return ""
+            before.extend(agent.tested)
+            return measured
+
+        return look_again if judge is not None and eval_builder.can_look(judge.look) else None
+
     def no_run(self) -> None:
         """What its calls came to, where no run starts that would keep the count. One that was
         cut off is counted too, for a provider may charge for it."""
@@ -11945,6 +11970,17 @@ def _eval_builder(
     return _Builder(
         counted, tally, lambda: LocalKernel(confinement=Confinement(protected=protected))
     )
+
+
+def _study_told(look: Look) -> str:
+    """What code's study of the training rows adds to the data summary of the agents."""
+    from iterate.core.eval_builder import study_told
+
+    try:
+        return study_told(look)
+    except Exception:  # the summary stands without it
+        logging.getLogger(__name__).debug("the study is not told", exc_info=True)
+        return ""
 
 
 def _say_what_cells_open(*, cache: bool = False, images: Path | None = None) -> None:
@@ -12395,8 +12431,8 @@ def _render_experiment(
             )
         elif exp.candidate.changes.get("lever_unmeasured"):
             note = (
-                "the briefed change never executed successfully — "
-                "the score belongs to the carried pipeline, not the briefed idea"
+                "the briefed change was not seen in the cells that ran, "
+                "so the score may say nothing of the briefed idea"
             )
         else:
             note = None
@@ -12654,6 +12690,8 @@ def _tried(exp: Experiment, best: Experiment | None) -> tuple[str, str]:
         marks.append("thrown out")
     if prompt_floor(exp):
         marks.append("fallback: no prompt was submitted")
+    elif exp.candidate.changes.get("duplicate_submission"):
+        marks.append("an earlier try's answers again")
     return title, ", ".join(marks)
 
 

@@ -29,6 +29,9 @@ from iterate.core.researcher import (
     Suggestion,
     _catalog_listing,
     credited,
+    standing_in,
+    taken_up,
+    takes_up,
 )
 from iterate.core.scoring import direction
 from iterate.prompts import PROMPTS
@@ -360,6 +363,279 @@ def test_a_brief_that_ignores_the_research_is_not_credited() -> None:
 def test_crediting_needs_more_than_one_shared_word() -> None:
     findings = Findings(suggestions=[Suggestion("gradient boosting ensembles", "r", "doi:1")])
     assert credited(findings, "next: use gradient descent tuning.") == []
+
+
+# A move, and an idea it is a try of. The moves are ones the Supervisor wrote in recorded runs.
+_CLASS_WEIGHTS = (
+    "class balance 73/27, metric f1, keep the best pipeline and train with class_weight=balanced "
+    "to address the minority class."
+)
+_THRESHOLD = (
+    "class balance 73/27, metric f1, keep the best pipeline and tune the decision threshold on "
+    "validation to improve the f1 score on the minority class."
+)
+_TARGET_ENCODING = (
+    "product has 535 unique values, replace onehotencoder with targetencoder to reduce "
+    "dimensionality and capture information from high-cardinality features."
+)
+_XGBOOST = "replace histgradientboostingclassifier with xgbclassifier, same preprocessing"
+_SAMPLING = (
+    "implement Weighted-Hybrid-Sampling (WHS) to balance the 'Churn' classes before training."
+)
+
+
+@pytest.mark.parametrize(
+    ("idea", "move"),
+    [
+        (
+            "Train with class-weighted loss (or equivalent weighting) inside each fold",
+            _CLASS_WEIGHTS,
+        ),
+        ("apply cost-sensitive learning, so a missed leaver costs more", _CLASS_WEIGHTS),
+        ("SMOTE oversampling of the minority class", "apply smote to the training split alone"),
+        (
+            "Tune the positive-class decision threshold on out-of-fold validation predictions to "
+            "maximize F1 for Churn=1, rather than relying on the default 0.5 threshold.",
+            _THRESHOLD,
+        ),
+        (
+            "apply regularized target encoding to the high-cardinality categorical features",
+            _TARGET_ENCODING,
+        ),
+        (
+            "Implement tree-boosting (XGBoost) with specific handling for imbalanced classes",
+            _XGBOOST,
+        ),
+        ("Train a gradient-boosted tree model (such as LightGBM, XGBoost, or CatBoost)", _XGBOOST),
+        (
+            "create interaction features between tenure and contract type",
+            "tenure and contract both tell a lot, add an interaction feature of tenure and "
+            "contract type so long contracts stand out",
+        ),
+        (
+            _SAMPLING,
+            "apply weighted-hybrid-sampling (whs), since the minority class is 27%",
+        ),
+        (
+            "quantile-encode the high-cardinality categorical features with additive smoothing",
+            "quantile-encode product and cpu with additive smoothing",
+        ),
+        ("bands of tenure", "cut tenure into bands of tenure of one year each"),
+        ("polynomial features", "add polynomialfeatures of degree 2 on the numeric columns"),
+        (
+            "Target-encode the high-cardinality columns with smoothed out-of-fold target means",
+            "replace those three one-hot columns with smoothed out-of-fold target means",
+        ),
+        (
+            "Rebalance with a class-weighted scheme and fit a tree ensemble (gradient boosting "
+            "or random forest)",
+            "average the best with one class_weight=balanced randomforest",
+        ),
+    ],
+)
+def test_a_move_that_does_what_an_idea_says_is_a_try_of_it(idea: str, move: str) -> None:
+    assert takes_up(idea, move)
+
+
+@pytest.mark.parametrize(
+    ("idea", "move"),
+    [
+        # A false paper in a recorded run: two shared words, and another technique.
+        (
+            _SAMPLING,
+            _THRESHOLD,
+        ),
+        # What the column is like is no technique.
+        (
+            "quantile-encode the high-cardinality categorical features with additive smoothing",
+            _TARGET_ENCODING,
+        ),
+        (
+            "apply regularized target encoding to the high-cardinality categorical features",
+            "high-cardinality categorical variables (e.g., product, cpu, gpu) are numerous, keep "
+            "the best pipeline and remove 'laptop_id' to reduce noise",
+        ),
+        (
+            "apply regularized target encoding to the high-cardinality categorical features",
+            "frequency-encode the high-cardinality categorical features to capture target signal",
+        ),
+        (
+            "Train a CatBoost classifier on the categorical features directly",
+            "one-hot encode categoricals, median-impute, fit histgradientboostingclassifier; "
+            "nothing else",
+        ),
+        ("Train a CatBoost classifier on the categorical features directly", _XGBOOST),
+        ("tune a boosted tree on more rounds, as CatBoost does", "tune the boosted tree's rounds"),
+        ("Try a gradient-boosted tree model", "fit histgradientboostingclassifier"),
+        ("create interaction features between tenure and contract type", "tenure over charges"),
+        ("add an interaction of tenure and Contract", "add an interaction of tenure and charges"),
+        ("Compare class-imbalance-aware ensembles and tune the decision threshold", _THRESHOLD),
+        ("Apply automatic feature crossing for the categorical features.", _TARGET_ENCODING),
+        # Three words of nine.
+        (
+            "group customers who share payment contract tenure and internet service habits, then "
+            "fit every segment alone",
+            "add the ratio of tenure and monthlycharges by contract and payment",
+        ),
+        # One word that tells something is not enough.
+        ("bin the numeric columns into quantiles", "quantile-transform the most skewed column"),
+        ("", _THRESHOLD),
+        # What a move goes without is no step of it.
+        ("train with class weights", "fit the default model with no class weighting"),
+        ("tune the decision threshold", "answer by predict(), without threshold tuning"),
+    ],
+)
+def test_a_move_that_only_shares_words_with_an_idea_is_no_try_of_it(idea: str, move: str) -> None:
+    assert not takes_up(idea, move)
+
+
+def test_an_idea_told_by_short_column_names_alone_is_known_again() -> None:
+    """A live list said "not tried yet" of the one idea it held, which two tries had measured."""
+    pair = "create an interaction feature between 'Cpu' and 'Gpu'"
+    order = "add an interaction feature between 'Cpu' and 'Gpu' to the best pipeline"
+    assert takes_up(pair, order)
+    assert not takes_up(pair, "add an interaction feature between 'Cpu' and 'Ram'")
+    assert not takes_up(pair, "add an interaction feature between Inches and ScreenResolution")
+    assert takes_up("an interaction of the Cpu and the Gpu for all", "add Cpu x Gpu as interaction")
+    three = "feature engineering of interaction terms between Cpu, Ram, and Memory"
+    assert takes_up(three, "add the interaction of Cpu, Ram and Memory")
+    assert not takes_up(three, "add the interaction of Cpu and Ram")
+    assert not takes_up(three, "Interaction Feature: Inches_x_Memory")
+    assert not takes_up("log-transform the engine size", "log-transform the wheel size")
+    assert not takes_up("bin the loan term", "bin the loan amount")
+
+
+_MEANS = "target-encode Product and Cpu with regularized, smoothed out-of-fold target means"
+_QUANTILES = "try a quantile-based target encoder for the rare Cpu levels"
+
+
+def test_a_move_is_a_try_of_the_nearest_of_two_ideas_for_one_step() -> None:
+    """A live run said the encoder by quantiles was tried, where the plain means had been."""
+    ideas = [_MEANS, _QUANTILES, "train with class weights"]
+    plain = "replace the one-hot columns of product with smoothed out-of-fold target means"
+    assert taken_up(ideas, plain) == [_MEANS]
+    assert taken_up(ideas, "encode cpu by a quantile-based target encoder") == [_QUANTILES]
+    assert taken_up(ideas, "use target encoding") == [_MEANS]
+    # Nothing in the words tells which of the two it is.
+    both = ["target-encode the city", "target-encode the town"]
+    assert taken_up(both, "use target encoding") == both
+    assert taken_up(both, "use target encoding of the town") == both[1:]
+    # Alike in what they are, and not in how it is done.
+    how = ["target-encode the city, smoothed by counts", "target-encode the city, out of folds"]
+    assert taken_up(how, "target-encode the city with means out of the folds") == how[1:]
+    # A live try of the first was told as one of the second, whose opening words are few.
+    shrunk = (
+        "Regularized (shrinkage) out-of-fold target encoding of Cpu, Gpu, Product and Weight, "
+        "blending each level's mean price toward the global mean by its count"
+    )
+    for_trees = (
+        "Use a target encoder designed for tree-based regressors (e.g. a gradient-boosted model "
+        "fed with target-encoded Cpu, Gpu, Memory and ScreenResolution instead of one-hot columns)"
+    )
+    move = "out-of-fold, count-shrunk target encoding of Cpu, Gpu, Product and Weight"
+    assert taken_up([for_trees, shrunk], move) == [shrunk]
+    findings = Findings([Suggestion(idea, "r", f"doi:{idea[:3]}") for idea in ideas])
+    assert credited(findings, plain) == ["doi:tar"]
+
+
+_WEIGHTED = "Rebalance with a class-weighted scheme and fit a tree ensemble (gradient boosting"
+
+
+@pytest.mark.parametrize(
+    ("idea", "code", "stands"),
+    [
+        (f"{_WEIGHTED} or random forest)", "m = HGBClassifier(class_weight='balanced')", True),
+        (f"{_WEIGHTED} or random forest)", "m = LogisticRegression(class_weight=w)", False),
+        ("train with class weights", "m = HGBClassifier(class_weight='balanced')", True),
+        ("train with class weights", "m = HGBClassifier(class_weight=None)", False),
+        ("train with class weights", "m = fit(x)  # no class_weight yet", False),
+        ("train with class weights", "print('class_weight next')", False),
+        ("SMOTE oversampling of the rare label", "Xa, ya = SMOTE().fit_resample(Xa, ya)", True),
+        ("target-encode the city", "enc = TargetEncoder(smooth='auto')", True),
+        ("add splines of the age", "enc = SplineTransformer()", False),
+        ("combine several models in an ensemble", "m = VotingClassifier(models)", False),
+        ("fit gradient boosting, and read its SHAP values", "m = HGBClassifier().fit(X, y)", False),
+    ],
+)
+def test_a_session_can_take_a_suggestion_up_that_nobody_ordered(
+    idea: str, code: str, stands: bool
+) -> None:
+    assert standing_in([idea], code, tuned=False) == ([idea] if stands else [])
+
+
+def test_a_threshold_stands_in_code_only_where_the_answers_are_cut_by_one() -> None:
+    idea, code = "tune the decision threshold", "threshold = 0.5\nm = HGBClassifier().fit(Xa, ya)"
+    assert standing_in([idea], code, tuned=False) == []
+    assert standing_in([idea], "m = HGBClassifier()", tuned=True) == [idea]
+
+
+def test_code_does_not_tell_which_of_two_ideas_for_one_step_it_is() -> None:
+    code = "enc = TargetEncoder().fit(Xa, ya)"
+    assert standing_in([_MEANS, "add splines"], code, tuned=False) == [_MEANS]
+    assert standing_in([_MEANS, _QUANTILES], code, tuned=False) == [_MEANS]
+    assert standing_in([_MEANS, "target-encode the city"], code, tuned=False) == []
+
+
+def test_a_move_on_another_lever_only_speaks_of_a_step() -> None:
+    weights, forest = "train with class weights", "random forest with class weights"
+    move = "average the best with a class_weight balanced randomforest"
+    assert takes_up(weights, move, lever="imbalance-or-threshold")
+    assert takes_up(weights, move)
+    assert not takes_up(weights, move, lever="ensembling")
+    # A model can come under any lever.
+    assert takes_up(forest, move, lever="ensembling")
+    assert taken_up([weights, forest], move, lever="ensembling") == [forest]
+
+
+def test_an_idea_to_replace_a_step_is_no_try_of_the_step_it_does_away_with() -> None:
+    """A live run was told that its try of target means had tried this one, and that nobody had
+    tried target means."""
+    quantiles = (
+        "Replace mean target encoding of the high-cardinality columns (Cpu, Gpu) with a "
+        "quantile-based target encoder"
+    )
+    move = "smoothed out-of-fold target encoding of cpu and gpu"
+    assert not takes_up(quantiles, move)
+    assert takes_up(quantiles, "a quantile target encoder for cpu and gpu")
+    assert taken_up([quantiles, _MEANS], move) == [_MEANS]
+    assert takes_up("Swap the target encoding for a frequency encoding", "frequency-encode cpu")
+    assert not takes_up("Replace the target encoding with a min-hash encoder", move)
+    # What it does away with is no step here, so the whole of it says what it is.
+    assert not takes_up("Replace missing charges with tenure", "drop tenure")
+    sizes = "Replace the raw Memory text with its size in GB"
+    assert not takes_up(sizes, "parse Ram to its size in GB")
+    assert takes_up(sizes, "parse the Memory text into its size in GB")
+    # "Swap in" names the new one first.
+    assert takes_up("Swap in CatBoost for the random forest", "a CatBoostClassifier")
+    assert not takes_up("Swap in CatBoost for the random forest", "a RandomForestClassifier")
+
+
+@pytest.mark.parametrize(
+    "quantiles",
+    [
+        "Replace the mean target encoder with a quantile encoder (median-oriented, with additive "
+        "smoothing toward the global quantile) on the high-cardinality categoricals",
+        "Replace mean target encoding of Cpu, Gpu, Product and Weight with a quantile "
+        "(median-leaning) target encoder using additive smoothing toward the global median",
+        "quantile encoding with additive smoothing for high-cardinality features",
+    ],
+)
+def test_a_quantile_encoder_is_no_try_of_target_means(quantiles: str) -> None:
+    """The ideas of three live runs. The list told the means as tried, and no try had them."""
+    ideas = [quantiles, "Regularized target encoding for high-cardinality features"]
+    for move in (
+        "a quantile target encoder for Cpu and Gpu",
+        "quantile-encode Cpu and Gpu by the median price",
+        "replace the smoothed target encoding of Cpu and Gpu with a quantile-based target encoder",
+    ):
+        assert taken_up(ideas, move) == ideas[:1]
+    assert taken_up(ideas, "smoothed target encoding of Cpu and Gpu") == ideas[1:]
+
+
+def test_an_idea_is_not_cut_inside_a_bracket() -> None:
+    idea = "Regularized (smoothed, cross-fitted) target encoding of the product"
+    assert takes_up(idea, "target-encode product, cpu and gpu")
+    assert not takes_up(idea, "product and cpu by smoothed, cross-fitted frequencies")
 
 
 def test_no_findings_credits_nothing() -> None:
@@ -868,7 +1144,7 @@ def test_a_network_finding_is_not_credited_to_a_brief_that_names_another_or_none
 
 def test_a_table_or_prompt_technique_keeps_the_credit_it_had_before_day_4() -> None:
     """The network rule is for image runs. A slash in a table or prompt technique is not a
-    model id, and its credit is read by the words as it always was."""
+    model id, and its credit is read by its steps and its words."""
     for technique, brief in [
         (
             "k-fold/out-of-fold target encoding for high-cardinality categoricals",
@@ -1062,3 +1338,70 @@ def test_no_researcher_prompt_writes_a_direction_of_its_own() -> None:
         "minimize": "lower",
         "no_metric": "improve",
     }
+
+
+def test_an_idea_to_use_a_model_of_its_own_does_not_stand_in_the_code_of_the_usual_one() -> None:
+    usual = (
+        "from sklearn.ensemble import (\n    HistGradientBoostingClassifier,\n"
+        "    RandomForestClassifier,\n)\n"
+        "model = HistGradientBoostingClassifier(random_state=42).fit(Xa, ya)"
+    )
+    catboost = "Use CatBoost, which encodes the categories natively with ordered target statistics"
+    for idea in (
+        catboost,
+        "Tune XGBoost, random forest and logistic regression, then combine them in a soft vote",
+        "Average the gradient boosting model with a logistic regression",
+        "Average the boosted model with a random forest",
+    ):
+        assert standing_in([idea], usual, tuned=False) == [], idea
+
+    code = f"{usual}\nother = CatBoostClassifier().fit(Xa, ya)"
+    assert standing_in([catboost], code, tuned=False) == [catboost]
+    # One of two is enough where the idea leaves the choice.
+    either = "Swap in XGBoost or CatBoost"
+    assert standing_in([either], code, tuned=False) == [either]
+
+
+_USUAL = "model = HistGradientBoostingClassifier(random_state=42).fit(Xa, ya)"
+_FOREST = (
+    "from sklearn.ensemble import RandomForestClassifier\n"
+    "model = RandomForestClassifier().fit(Xa, ya)"
+)
+
+
+@pytest.mark.parametrize(
+    ("idea", "code", "stands"),
+    [
+        ("Soft-voting ensemble of random forest and gradient boosting", _FOREST, False),
+        ("Gradient boosted trees (XGBoost or LightGBM) with early stopping", _USUAL, False),
+        (
+            "Gradient boosted trees (XGBoost or LightGBM)",
+            "model = LGBMClassifier().fit(Xa, ya)",
+            True,
+        ),
+        ("Replace gradient boosting with a random forest or extra trees", _USUAL, False),
+        ("Use a gradient-boosted tree model such as LightGBM or CatBoost", _USUAL, False),
+        ("Target encoding with XGBoost or CatBoost", f"enc = TargetEncoder()\n{_USUAL}", False),
+        # A live idea of claude-haiku-5-5, and a try that weighed the classes by itself.
+        (
+            "Rebalance the training set with a class-weighted scheme and fit a tree ensemble "
+            "(gradient boosting or random forest), then compare recall",
+            _USUAL.replace("random_state=42", "class_weight='balanced'"),
+            True,
+        ),
+        (
+            "Use LightGBM",
+            "import lightgbm as lgb\nmodel = lgb.train(params, lgb.Dataset(Xa, ya))",
+            True,
+        ),
+        (
+            "Use a random forest",
+            "from sklearn.ensemble import RandomForestClassifier as RF\nmodel = RF().fit(Xa, ya)",
+            True,
+        ),
+    ],
+)
+def test_an_idea_stands_where_the_code_has_what_it_names(
+    idea: str, code: str, stands: bool
+) -> None:
+    assert standing_in([idea], code, tuned=False) == [idea] * stands

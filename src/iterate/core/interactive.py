@@ -227,8 +227,9 @@ class RunController:
     def rules(self) -> tuple[str, ...]:
         return tuple(self._rules)
 
-    def add_session_note(self, text: str) -> None:
-        self._session_notes.append(_clip(text))
+    def add_session_note(self, text: str, *, whole: bool = False) -> None:
+        """``whole``: not cut, for a line of the harness's own."""
+        self._session_notes.append(text if whole else _clip(text))
 
     def add_brief_note(self, text: str) -> None:
         mark, said = self._read_note(text)

@@ -21,7 +21,7 @@ import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from iterate.core import codegen, tuning
+from iterate.core import codegen, dossier, tuning
 from iterate.schemas.serving import (
     CpuReference,
     Host,
@@ -754,6 +754,23 @@ def estimator_family(class_name: str) -> str | None:
 
 
 def _winning_components(cells: list[Mapping[str, Any]] | None, code: str | None) -> list[str]:
+    """The classes to price a table's winner by: those on its last working cell, or where that
+    cell holds another kind of model than the answers were made with, as it does of a blend, the
+    models that made them."""
+    last = _last_named(cells, code)
+    counted = [dossier.as_it_ran(dict(cell)) for cell in cells or []]
+    ran = [cell for cell in counted if not (cell.get("error") or cell.get("timed_out"))]
+    made = codegen.final_model("\n\n".join(str(cell.get("code") or "") for cell in ran)) or ""
+    models = [name for name in re.findall(r"[A-Z]\w+", made) if estimator_family(name)]
+    return models if models and _heaviest(models) != _heaviest(last) else last
+
+
+def _heaviest(names: Sequence[str]) -> str | None:
+    families = {family for name in names if (family := estimator_family(name))}
+    return min(families, key=_family_rank) if families else None
+
+
+def _last_named(cells: list[Mapping[str, Any]] | None, code: str | None) -> list[str]:
     """The classes on the last cell that ran without error and named an estimator, up to
     the last cell that wrote the predictions, since `code` joins every cell the session
     wrote, losers, dead ends and the exploring it did after submitting included."""

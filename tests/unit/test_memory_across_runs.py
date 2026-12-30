@@ -151,9 +151,10 @@ class _Session:
         self._score = score
         self._code = code
         self.brief = ""
+        self.earlier_tries = ""
 
-    def run(self, *, brief: str, **kwargs: Any) -> CodingResult:
-        self.brief = brief
+    def run(self, *, brief: str, earlier_tries: str = "", **kwargs: Any) -> CodingResult:
+        self.brief, self.earlier_tries = brief, earlier_tries
         cells = [Cell(self._code, "", "", None, "agent")]
         return CodingResult(
             result=_scored(self._score), cells=cells, predictions_sha256=str(id(self))
@@ -604,7 +605,13 @@ def test_the_lost_try_guard_never_refuses_a_technique_an_earlier_run_measured(
     assert len(llm.sent) == 2
 
 
-def test_the_dead_ends_never_carry_an_earlier_runs_failure(memory: Memory) -> None:
+@pytest.mark.parametrize("lines", [True, False], ids=["lines on earlier tries", "dead ends"])
+def test_what_a_coder_reads_of_earlier_tries_never_comes_from_an_earlier_run(
+    memory: Memory, lines: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "iterate.core.earlier_tries.ON", frozenset({"tabular"} if lines else ())
+    )
     _earlier(
         memory,
         [
@@ -619,6 +626,9 @@ def test_the_dead_ends_never_carry_an_earlier_runs_failure(memory: Memory) -> No
     _run(memory, _LLM(_plan(CLASS_WEIGHT), _plan(RATIO)), sessions)
     assert "PolynomialFeatures" not in sessions[1].brief
     assert "Known dead ends" not in sessions[1].brief
+    # The session's one cell holds no class weights.
+    line = "- try 1 (t): 0.5000 -> 0.7000, the best so far, the change asked for was not seen."
+    assert sessions[1].earlier_tries == (line if lines else "")
 
 
 def test_the_scoreboard_never_shows_an_earlier_runs_techniques(memory: Memory) -> None:
@@ -647,7 +657,10 @@ def test_the_scoreboard_never_shows_an_earlier_runs_techniques(memory: Memory) -
     assert "CatBoostClassifier" not in llm.everything()
 
 
-def test_the_settled_best_in_the_dead_ends_is_this_runs_own(memory: Memory) -> None:
+def test_the_settled_best_in_the_dead_ends_is_this_runs_own(
+    memory: Memory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("iterate.core.earlier_tries.ON", frozenset())
     _earlier(memory, [_experiment("earlier peak", 0.95)])
     sessions = [_Session(0.45), _Session(0.55)]
     digests = _Digests(

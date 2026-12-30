@@ -222,12 +222,13 @@ def test_a_cell_that_never_finished_is_told_as_one(marks: dict[str, Any], told: 
 def test_the_summarizer_is_told_when_the_harness_handed_the_score_in() -> None:
     lost = {"code": "boom()", "stdout": "", "error": "NameError: boom", "source": "agent"}
     floor = {"code": "x", "stdout": "banked", "error": None, "source": "fallback"}
+    score = "Final score (f1) on the sealed holdout, other rows than the validation scores below:"
 
     assert (
-        "Final score (f1): 0.6100 (the harness's fallback, not this session's own)\nComponents"
+        f"{score} 0.6100 (the harness's fallback, not this session's own)\nComponents"
     ) in _heard([lost, floor])
-    assert "Final score (f1): 0.6100\nComponents" in _heard([lost])
-    assert "Final score (f1): FAILED (no valid predictions)\nComponents" in _heard(
+    assert f"{score} 0.6100\nComponents" in _heard([lost])
+    assert f"{score} FAILED (no valid predictions)\nComponents" in _heard(
         [lost, floor], score=None
     )
 

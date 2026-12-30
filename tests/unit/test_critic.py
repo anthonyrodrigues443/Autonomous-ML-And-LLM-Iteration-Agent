@@ -148,6 +148,35 @@ def test_a_leak_stamp_marks_the_candidate_rejected() -> None:
     assert REJECTED in exp.candidate.changes
 
 
+@pytest.mark.parametrize(
+    ("family", "best", "flagged"),
+    [
+        ("tabular", 0.66, True),
+        ("tabular", None, True),
+        ("tabular", 0.68, False),
+        ("tabular", 0.70, False),
+        ("prompt", 0.70, True),
+    ],
+    ids=["a gain", "the first try", "the same answers", "a try that lost", "a prompt run"],
+)
+def test_a_table_try_that_gained_nothing_has_no_suspicious_gain(
+    family: str, best: float | None, flagged: bool
+) -> None:
+    """Of ten flags in 16 live runs five stood on a file that was handed in again."""
+    llm = _FakeLLM([{"leak": False, "mirage": True, "reason": "0.68 against 0.55"}])
+    critic = Critic(llm, metric="f1", direction="maximize", family=family)
+
+    assert critic.review(_experiment(score=0.68), previous_best=best).mirage is flagged
+
+
+def test_a_lower_error_than_the_best_is_a_gain() -> None:
+    for best, flagged in ((180.0, True), (160.0, False)):
+        llm = _FakeLLM([{"leak": False, "mirage": True, "reason": "far below validation"}])
+        critic = Critic(llm, metric="mae", direction="minimize")
+        exp = _experiment(score=170.0, metric="mae")
+        assert critic.review(exp, previous_best=best).mirage is flagged
+
+
 def test_a_mirage_stamp_annotates_without_rejecting() -> None:
     exp = _experiment()
     stamp(exp, Verdict(mirage=True, reason="val far below holdout"))
@@ -422,6 +451,53 @@ def test_the_comparison_applies_direction_so_the_model_does_not_have_to() -> Non
     # maximize: a HIGHER holdout is the suspicious one
     assert "BETTER than" in _compare(0.68, [0.55, 0.54], "f1")
     assert "worse than" in _compare(0.51, [0.55, 0.54], "f1")
+
+
+_IN_PARTS = """\
+scaler = StandardScaler().fit(pd.concat([X_train, X_holdout]))
+Xt = scaler.transform(X_train)
+other = Ridge().fit(Xt, y_train)
+model = HistGradientBoostingClassifier(
+    max_depth=4,
+)
+model.fit(Xt, y_train)
+preds = model.predict(scaler.transform(X_holdout))
+pd.Series(preds).to_csv('predictions.csv', index=False, header=False)
+"""
+
+
+@pytest.mark.parametrize(
+    "ends",
+    [
+        "print('predictions.csv updated')",
+        "chk = pd.read_csv('predictions.csv', header=None)\nprint(chk.shape)",
+        "",
+    ],
+    ids=["a closing print", "a check of the file", "nothing more"],
+)
+def test_the_critic_reads_the_model_behind_the_answers_whatever_ends_the_session(
+    ends: str,
+) -> None:
+    """In 76 of 262 recorded tries it was shown a print or a check alone, and called it clean."""
+    llm = _FakeLLM([{"leak": False, "mirage": False, "reason": ""}])
+    cells = [
+        {"code": code, "stdout": "", "error": error, "source": "agent"}
+        for code, error in ((_IN_PARTS, None), ("Xh = X_holdout[", "SyntaxError"), (ends, None))
+    ]
+    code = "\n\n".join(str(cell["code"]) for cell in cells)
+
+    _critic(llm).review(_experiment(code, cells=cells))
+
+    shown = llm.seen[0].split("---\n")[1]
+    assert shown.strip() == _IN_PARTS.replace("other = Ridge().fit(Xt, y_train)\n", "").strip()
+
+
+def test_code_that_cannot_be_read_is_shown_by_its_lines() -> None:
+    llm = _FakeLLM([{"leak": False, "mirage": False, "reason": ""}])
+    _critic(llm).review(_experiment(f"{_CLEAN_CODE}\nprint('predictions.csv updated'"))
+
+    assert "predictions = model.predict(Xh)" in llm.seen[0]
+    assert "updated" not in llm.seen[0]
 
 
 def test_no_validation_trail_means_no_comparison_rather_than_a_guess() -> None:

@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 import time
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -184,6 +186,18 @@ def test_the_run_never_waits_for_the_child_which_runs_at_the_lowest_priority_and
     finally:
         child.kill()
         child.wait(timeout=10)
+
+
+def test_the_child_goes_on_where_the_run_has_the_lowest_priority_already() -> None:
+    lowered = prices._LOWEST_PRIORITY
+    asked = subprocess.run(
+        [sys.executable, "-c", f"{lowered}{lowered}print('it goes on')"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert asked.stdout == "it goes on\n"
 
 
 # ─── what the child does ─────────────────────────────────────────────────

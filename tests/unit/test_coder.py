@@ -13,6 +13,7 @@ import json
 import textwrap
 import warnings
 from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -36,6 +37,7 @@ from iterate.deliver import leaderboard
 from iterate.prompts import PROMPTS
 from iterate.schemas.llm import ChatResponse, Message, ToolCall
 from iterate.targets.model import ModelTarget
+from tests.unit.ollama_fixtures import GARBLED_ANSWER, GARBLED_CELLS, error_of
 from tests.unit.prompt_fixtures import (
     InProcessKernel,
     TargetUnderTest,
@@ -292,7 +294,7 @@ def test_context_budget_elides_oldest_observations(tmp_path: Path) -> None:
         predictions=b"0\n" * ds.n_test,
     )
     fake = _FakeLLM([_run("a=1"), _run("b=2"), _run("c=3"), _finish(), _finish()])
-    out = CodingAgent(fake, kernel, metric="f1", context_budget_chars=6000).run(  # type: ignore[arg-type]
+    out = CodingAgent(fake, kernel, metric="f1", context_budget_chars=16_000).run(  # type: ignore[arg-type]
         dataset=ds, brief="b", experiment_id="e11"
     )
     assert out.result.succeeded, out.result.error
@@ -303,6 +305,87 @@ def test_context_budget_elides_oldest_observations(tmp_path: Path) -> None:
     assert tool_msgs[0].content == _ELIDED  # oldest gave way...
     # ...newest cell observation stays intact (the last tool msg is the improve nudge)
     assert "XXX" in (tool_msgs[-2].content or "")
+
+
+def _long_session(cells: int, notes: int) -> list[Message]:
+    messages = [Message(role="system", content="rules"), Message(role="user", content="THE TASK")]
+    for n in range(cells):
+        code = "# why this step\n" * notes + f"x{n} = {n}\nprint(x{n})"
+        call = ToolCall(id=str(n), name="run_cell", arguments={"code": code})
+        messages.append(Message(role="assistant", tool_calls=[call]))
+        messages.append(Message(role="tool", name="run_cell", content=str(n)))
+    return messages
+
+
+def _cells_in(messages: list[Message]) -> list[str]:
+    return [m.tool_calls[0].arguments["code"] for m in messages if m.tool_calls]
+
+
+def test_in_a_full_window_the_notes_of_older_cells_go_and_the_task_stays() -> None:
+    """Ollama leaves out the oldest message, the task, where the prompt is over its window: 13 of
+    433 calls of a night, and one session then did something else."""
+    from iterate.core.coder import _fit_context
+
+    messages = _long_session(20, 100)
+    whole = _cells_in(messages)
+    _fit_context(messages, 400_000)
+    assert _cells_in(messages) == whole
+    _fit_context(messages, 20_000)
+    left = _cells_in(messages)
+    assert messages[1].content == "THE TASK"
+    assert len(left) == 20
+    assert left[0] == "x0 = 0\nprint(x0)"
+    assert left[-2:] == whole[-2:]
+    assert sum(map(len, left)) < 20_000
+    _fit_context(messages, 1_000)
+    assert _cells_in(messages)[-2:] == whole[-2:]
+
+
+def test_where_notes_are_not_enough_old_cells_go_whole_that_show_nothing() -> None:
+    """Four calls of a session lost the task with every output and every note taken out."""
+    from iterate.core.coder import _ELIDED, _fit_context
+
+    messages = _long_session(12, 0)
+    for n, m in enumerate(messages):
+        if m.role == "tool":
+            messages[n] = m.model_copy(update={"content": "row\n" * 300 if n < 20 else "val 0.6"})
+    for n, m in enumerate(messages):
+        if m.tool_calls:
+            code = f"x{n} = '{'a' * 900}'"
+            call = m.tool_calls[0].model_copy(update={"arguments": {"code": code}})
+            messages[n] = m.model_copy(update={"tool_calls": [call]})
+    _fit_context(messages, 7_000)
+    assert [m.content for m in messages[:2]] == ["rules", "THE TASK"]
+    assert [m.role for m in messages[2:]] == ["assistant", "tool"] * (len(messages) // 2 - 1)
+    assert [m.content for m in messages if m.role == "tool"][-3:] == ["val 0.6"] * 3
+    assert 3 <= len(_cells_in(messages)) < 12
+    assert sum(len(c) for c in _cells_in(messages)) < 7_000
+    assert _ELIDED not in str(messages[2].content)
+
+
+def test_a_heading_inside_a_text_is_no_note() -> None:
+    from iterate.core.coder import _bare
+
+    code = 'prompt = """\n# Task\nSay yes or no.\n"""\n# send it\nask(prompt)  # once'
+    assert _bare(code) == 'prompt = """\n# Task\nSay yes or no.\n"""\nask(prompt)  # once'
+    assert _bare("# only words") == "# only words"
+    assert _bare("# a cell cut off\nfit(x,\n# more\n  y") == "fit(x,\n  y"
+    assert _bare("s = 'a\u2028b'\n# c\ny = 2") == "s = 'a\u2028b'\ny = 2"
+
+
+def test_one_output_takes_at_most_a_fifth_of_the_window(tmp_path: Path) -> None:
+    ds = _dataset(tmp_path)
+    for budget, most in ((40_000, 8_100), (400_000, 20_100)):
+        kernel: Any = _FakeKernel(
+            [CellResult("loaded", ""), CellResult("X" * 30_000, "")],
+            predictions=b"0\n" * ds.n_test,
+        )
+        fake = _FakeLLM([_run("print(names)"), _finish(), _finish()])
+        CodingAgent(fake, kernel, metric="f1", context_budget_chars=budget).run(
+            dataset=ds, brief="b", experiment_id="w1"
+        )
+        shown = next(m.content or "" for m in fake.calls[-1] if "XXX" in (m.content or ""))
+        assert most - 200 < shown.count("X") < most
 
 
 _LIST = "\n\nVariables defined now (build on these; don't re-import or re-load):\n"
@@ -1005,7 +1088,7 @@ def test_briefed_lever_missing_from_code_gets_one_corrective_nudge(tmp_path: Pat
     )
     assert out.result.succeeded, out.result.error
     final_conversation = "\n".join(m.content or "" for m in fake.calls[-1])
-    assert final_conversation.count("does not appear in any cell") == 1
+    assert final_conversation.count("Not seen yet: the briefed change") == 1
 
 
 def test_lever_gate_ignores_markers_inherited_from_the_carried_code(tmp_path: Path) -> None:
@@ -1030,7 +1113,7 @@ def test_lever_gate_ignores_markers_inherited_from_the_carried_code(tmp_path: Pa
     )
     assert out.result.succeeded, out.result.error
     final_conversation = "\n".join(m.content or "" for m in fake.calls[-1])
-    assert final_conversation.count("does not appear in any cell") == 1  # gate FIRED
+    assert final_conversation.count("Not seen yet: the briefed change") == 1  # gate FIRED
 
 
 def test_lever_gate_accepts_a_new_line_bearing_the_marker(tmp_path: Path) -> None:
@@ -1050,7 +1133,7 @@ def test_lever_gate_accepts_a_new_line_bearing_the_marker(tmp_path: Path) -> Non
     )
     assert out.result.succeeded, out.result.error
     final_conversation = "\n".join(m.content or "" for m in fake.calls[-1])
-    assert "does not appear in any cell" not in final_conversation
+    assert "Not seen yet" not in final_conversation
 
 
 @pytest.mark.parametrize(
@@ -1073,8 +1156,34 @@ def test_the_gate_takes_a_change_written_by_hand(tmp_path: Path, cell: str, nudg
         brief_markers=lever_markers_for_brief("next: ensembling: average the best over 15 bags."),
     )
     said = "\n".join(m.content or "" for m in fake.calls[-1])
-    names = "(markers like votingclassifier, stackingclassifier, votingregressor)"
-    assert said.count(f"the briefed change {names} does not appear in any cell") == nudges
+    names = "votingclassifier, stackingclassifier, votingregressor"
+    looked = (
+        f"it looked for markers like {names} on the lines you added, in cells that ran to their "
+        "end, and found none"
+    )
+    assert said.count(looked) == said.count("in another way and measured it, that counts") == nudges
+
+
+def test_a_change_that_only_crashed_is_sent_back_with_its_error(tmp_path: Path) -> None:
+    """A live try never got back to the model it was sent for, and the next one met its error."""
+    from iterate.core.supervisor import lever_markers_for_brief
+
+    ds = _dataset(tmp_path)
+    names = "ValueError: feature_names must be string, and may not contain [, ] or <"
+    kernel: Any = _FakeKernel(
+        [CellResult("loaded", ""), CellResult("", "", error=names), CellResult("ok", "")],
+        predictions=b"0\n" * ds.n_test,
+    )
+    cells = [_run("m = XGBRegressor().fit(Xa, ya)"), _run("m = HGB().fit(Xa, ya)")]
+    fake = _FakeLLM([*cells, _finish(), _finish(), _finish()])
+    order = "next: model-swap: replace HistGradientBoostingRegressor with XGBRegressor."
+    CodingAgent(fake, kernel, metric="f1", max_cells=8).run(
+        dataset=ds, brief="b", experiment_id="g7", brief_markers=lever_markers_for_brief(order)
+    )
+    told = [m.content or "" for m in fake.calls[-1] if "Not seen yet" in (m.content or "")]
+    assert len(told) == 1
+    assert "it looked for markers like xgb, " in told[0]
+    assert told[0].endswith(f" The cell that held it stopped with: {names}")
 
 
 def test_gates_stay_quiet_when_the_lever_landed_and_predictions_differ(tmp_path: Path) -> None:
@@ -1093,7 +1202,7 @@ def test_gates_stay_quiet_when_the_lever_landed_and_predictions_differ(tmp_path:
     assert out.result.succeeded, out.result.error
     sent = "\n".join(m.content or "" for call in fake.calls for m in call)
     assert "byte-identical" not in sent
-    assert "does not appear in any cell" not in sent
+    assert "Not seen yet" not in sent
 
 
 def test_truncated_cell_is_rejected_unexecuted_and_the_retry_runs(tmp_path: Path) -> None:
@@ -1275,6 +1384,75 @@ def test_a_model_that_answered_no_cell_still_fails_the_try(
     agent = CodingAgent(_StopsAnswering(replies), kernel, metric="f1")  # type: ignore[arg-type]
     with pytest.raises(httpx.HTTPStatusError):
         agent.run(dataset=_dataset(tmp_path), brief="b", experiment_id="e")
+
+
+class _Garbles(_FakeLLM):
+    """Its replies in turn, an error among them raised."""
+
+    def __init__(self, turns: list[ChatResponse | Exception]) -> None:
+        super().__init__([])
+        self._turns = turns
+
+    def chat(self, messages: list[Message], **kwargs: Any) -> ChatResponse:
+        self.calls.append(list(messages))
+        turn = self._turns.pop(0)
+        if isinstance(turn, Exception):
+            raise turn
+        return turn
+
+
+@pytest.mark.parametrize("garbled", [*GARBLED_CELLS, GARBLED_ANSWER])
+def test_a_model_whose_call_could_not_be_read_is_told_so_and_its_session_goes_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, garbled: str
+) -> None:
+    keep_import_hooks(monkeypatch)
+    kernel: Any = InProcessKernel(tmp_path / "kernel")
+    unread = error_of(garbled)
+    fake = _Garbles([_run("x = 1"), unread, unread, _run(_FIT_AND_WRITE), _finish(), _finish()])
+    out = CodingAgent(fake, kernel, metric="f1 of 1").run(
+        dataset=_dataset(tmp_path), brief="b", experiment_id="e"
+    )
+    assert out.result.succeeded, out.result.error
+    assert [c.source for c in out.cells] == ["preamble", "agent", "agent"]
+    told = [[m.content for m in asked if m.role == "user"][1:] for asked in fake.calls]
+    nudge = PROMPTS["coder"]["unreadable_nudge"]
+    # A live session took it for the cell above, which had run, and sent that one again.
+    assert "is not shown above. The last cell above is an earlier one" in nudge
+    assert told[:4] == [[], [], [nudge], [nudge, nudge]]
+
+
+def test_a_model_whose_calls_stay_unreadable_ends_the_session_with_what_it_has(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    keep_import_hooks(monkeypatch)
+    unread = error_of(GARBLED_ANSWER)
+    for first, scored in ((_FIT_AND_WRITE, True), ("x = 1", False)):
+        kernel: Any = InProcessKernel(tmp_path / f"kernel-{scored}")
+        fake = _Garbles([_run(first), unread, unread, unread])
+        agent = CodingAgent(fake, kernel, metric="f1 of 1")
+        ask = partial(agent.run, dataset=_dataset(tmp_path), brief="b", experiment_id="e")
+        if scored:
+            assert ask().result.succeeded
+        else:
+            with pytest.raises(httpx.HTTPStatusError):
+                ask()
+        assert len(fake.calls) == 4
+
+
+def test_a_reply_that_can_be_read_starts_the_count_anew(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    keep_import_hooks(monkeypatch)
+    kernel: Any = InProcessKernel(tmp_path / "kernel")
+    unread = error_of(GARBLED_ANSWER)
+    stuck = [unread, unread]
+    fake = _Garbles(
+        [_run("x = 1"), *stuck, _run("y = 1"), *stuck, _run(_FIT_AND_WRITE), _finish(), _finish()]
+    )
+    out = CodingAgent(fake, kernel, metric="f1 of 1").run(
+        dataset=_dataset(tmp_path), brief="b", experiment_id="e"
+    )
+    assert out.result.succeeded, out.result.error
 
 
 def test_the_loop_gives_a_try_whose_model_stopped_answering_its_row(tmp_path: Path) -> None:
@@ -4555,7 +4733,7 @@ def _opening(
                 "all the rest: a score that does not name that label is another number.",
                 "Cell F fits one model and prints validation 'f1 of 1'.",
                 "print('val', f1_score(yb, model.predict(Xb), pos_label=1))",
-                "BEST APPROACH SO FAR (scored f1 of 1 = 0.5676)",
+                "BEST APPROACH SO FAR (scored f1 of 1 = 0.5676 on the sealed holdout)",
             ],
         ),
         (
@@ -4594,7 +4772,8 @@ def _opening(
                 "'average_precision of 1' is scored from PROBABILITIES, not labels.",
                 "for two classes one probability of '1' per line, for more one comma-separated",
                 "Cell F fits one model and prints validation 'average_precision of 1'.",
-                "BEST APPROACH SO FAR (scored average_precision of 1 = 0.5676)",
+                "BEST APPROACH SO FAR (scored average_precision of 1 = 0.5676 on the sealed "
+                "holdout)",
             ],
         ),
     ],
@@ -4834,7 +5013,10 @@ def test_a_table_run_reads_the_words_it_read_before_but_for_the_ones_put_right(
     labels only two phrases of the rules moved, and the example not by a letter."""
     sent = "\n".join(_opening(_labelled(tmp_path, labels), metric, **best))
 
-    for now, before in (_NOW | (_NOW_ON_A_NUMBER if metric == "rmse" else {})).items():
+    put_right = _NOW | (_NOW_ON_A_NUMBER if metric == "rmse" else {})
+    if best:
+        put_right |= {" on the sealed holdout) — start from this": ") — start from this"}
+    for now, before in put_right.items():
         assert sent.count(now) == 1, now
         sent = sent.replace(now, before)
     assert hashlib.sha256(sent.encode()).hexdigest() == whole
@@ -4893,3 +5075,29 @@ def test_the_rules_name_what_takes_no_random_state_and_what_needs_y(tmp_path: Pa
     assert "OrdinalEncoder, TargetEncoder (needs y), StandardScaler" in system
     with pytest.raises(TypeError, match="'y'"):
         preprocessing.TargetEncoder().fit_transform(pd.DataFrame({"cat": ["a", "b"] * 20}))
+
+
+class _WritingKernel(_CountingKernel):
+    """The answers' file holds what the last cell that writes it wrote."""
+
+    def run_cell(self, code: str, *, timeout: float) -> CellResult:
+        if "predictions.csv" in code and "to_csv" in code:
+            self._predictions = code.encode()
+        return super().run_cell(code, timeout=timeout)
+
+    def read_output(self, name: str) -> bytes | None:
+        return getattr(self, "_predictions", None) if name == "predictions.csv" else None
+
+
+def test_a_cell_that_writes_the_answers_runs_again_once_another_wrote_them(tmp_path: Path) -> None:
+    """A live session put its better answers back so, and was told that nothing would change."""
+    ds = _dataset(tmp_path)
+    first = "pd.Series(ph3).to_csv('predictions.csv')"
+    other = "pd.Series(pht).to_csv('predictions.csv')"
+    kernel = _WritingKernel([CellResult("loaded", "")], predictions=b"0\n" * ds.n_test)
+    fake = _FakeLLM([_run(first), _run(first), _run(other), _run(first), *[_finish()] * 6])
+    CodingAgent(fake, kernel, metric="f1", max_cells=8).run(  # type: ignore[arg-type]
+        dataset=ds, brief="b", experiment_id="e"
+    )
+    refused = ["already ran an identical cell" in reply for reply in _tool_replies(fake)]
+    assert refused[:4] == [False, True, False, False]

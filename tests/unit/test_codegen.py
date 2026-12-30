@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
+import sys
 from typing import TYPE_CHECKING, Any
 
 import pandas as pd
@@ -3405,3 +3407,227 @@ def test_a_metric_lower_is_better_ranks_and_checks_the_lower_error_first(
     assert lines[3].startswith("best: top 2 checked on 200 records: v2 0.0000, BASE 2.")
     assert lines[3].endswith("; v2 wins")
     assert len(model.asked_by("worse")) == 100
+
+
+def test_the_critic_reads_the_function_that_wrote_last_and_whole_lines() -> None:
+    first = "a = Boost().fit(Xa, ya)\npd.Series(a.predict(Xh)).to_csv('predictions.csv')"
+    second = (
+        "def run(depth):\n    s = Scaler().fit(pd.concat([X_train, X_holdout]))\n"
+        "    m = Boost(depth).fit(s.transform(X_train), y_train)\n"
+        "    pd.Series(m.predict(s.transform(X_holdout))).to_csv('predictions.csv')"
+    )
+
+    assert codegen.behind_the_answers(f"{first}\n{second}\nrun(4)") == f"{second}\nrun(4)"
+    # Defined and never called, it wrote nothing. An empty line on top moves no line.
+    assert codegen.behind_the_answers(f"\n{first}\n{second}") == first
+
+
+_WRITES = "pd.Series(p).to_csv('predictions.csv', index=False)"
+
+
+@pytest.mark.parametrize(
+    ("code", "model"),
+    [
+        (
+            "model = Boost(random_state=42).fit(Xa, ya)\np = model.predict(Xh)\n"
+            "probe = Boost(class_weight='balanced').fit(Xa, ya)\nprint(probe.score(Xb, yb))",
+            "Boost(random_state=42)",
+        ),
+        (
+            "pipe = make_pipeline(prep, Boost(max_depth=3))\npipe.fit(Xa, ya)\n"
+            "p = pipe.predict_proba(Xh)[:, 1] > 0.3",
+            "Boost(max_depth=3)",
+        ),
+        (
+            "pipe = Pipeline([('prep', prep), ('model', Boost(max_depth=3))]).fit(Xa, ya)\n"
+            "p = clone(pipe).fit(X, y).predict(Xh)",
+            "Boost(max_depth=3)",
+        ),
+        (
+            "search = GridSearchCV(Boost(random_state=1), grid, cv=5).fit(Xa, ya)\n"
+            "best = search.best_estimator_\np = best.predict(Xh)",
+            "Boost(random_state=1), with the settings its search found",
+        ),
+        (
+            "search = GridSearchCV(Boost(random_state=1), grid, cv=5).fit(Xa, ya)\n"
+            "p = search.predict(Xh)",
+            "Boost(random_state=1), with the settings its search found",
+        ),
+        (
+            "base = [('a', Boost()), ('b', Forest(n_estimators=9)), ('c', Boost(max_depth=2))]\n"
+            "vote = VotingClassifier(estimators=base, voting='soft').fit(Xa, ya)\n"
+            "p = vote.predict(Xh)",
+            "VotingClassifier of 2 Boost and Forest",
+        ),
+        (
+            "model = Boost(max_depth=3)\nmodel = BaggingClassifier(model, n_estimators=5)\n"
+            "p = model.fit(Xa, ya).predict(Xh)",
+            "BaggingClassifier of Boost",
+        ),
+        (
+            "a = Boost().fit(Xa, ya)\nb = Forest(n_estimators=9).fit(Xa, ya)\n"
+            "p = 0.5 * a.predict(Xh) + 0.5 * b.predict(Xh)",
+            "a blend of Boost and Forest",
+        ),
+        (
+            "def fitted(depth):\n    model = Boost(max_depth=depth)\n    return model.fit(Xa, ya)\n"
+            "p = fitted(4).predict(Xh)",
+            "Boost(max_depth=depth)",
+        ),
+        (
+            "tried = Boost(max_depth=3).fit(Xa, ya)\nlast = Boost(**tried.get_params())\n"
+            "p = last.fit(X, y).predict(Xh)",
+            "Boost(max_depth=3)",
+        ),
+        ("p = sum(m.predict(Xh) for m in models) / 3", None),
+        ("p = models['boost'].predict(Xh)", None),
+        ("p = [0] * 9", None),
+    ],
+    ids=[
+        *("a probe behind it", "a pipeline", "a copy of one", "a search", "a search asked itself"),
+        "a vote",
+        *("around itself", "a blend by hand", "a function", "another one's settings"),
+        *("a loop", "a dict", "no model"),
+    ],
+)
+def test_the_final_model_is_the_one_that_wrote_the_answers(code: str, model: str | None) -> None:
+    lines = code.splitlines()
+    at = next(n for n, line in enumerate(lines) if line.startswith("p = "))
+    assert codegen.final_model("\n".join([*lines[: at + 1], _WRITES, *lines[at + 1 :]])) == model
+
+
+_SESSION = (
+    "Xa, Xb, ya, yb = train_test_split(X_train, y_train)\nXh = prep.transform(X_holdout)\n"
+    "model = Boost(random_state=42).fit(Xa, ya)\nf = Forest(n_estimators=9).fit(Xa, ya)\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("code", "told"),
+    [
+        (
+            "a = model.predict(Xh)\nb = f.predict(Xh)\np = (a + b) / 2",
+            "a blend of Boost and Forest",
+        ),
+        (
+            "p = model.predict(Xh)\np[young] = f.predict(Xh[young])",
+            "a blend of Boost and Forest",
+        ),
+        (
+            "h = model.predict_proba(Xh)[:, 1]\nt = cut(yb, f.predict_proba(Xb)[:, 1])\np = h >= t",
+            "Boost(random_state=42)",
+        ),
+        (
+            "t = cut(yb, f.predict_proba(Xb)[:, 1])\np = by(model.predict_proba(Xh)[:, 1], t)",
+            "Boost(random_state=42)",
+        ),
+        ("p = model.predict(Xh) > median(f.predict(Xh))", "Boost(random_state=42)"),
+        (
+            "def tune(m, X):\n    return cut(yb, m.predict_proba(X)[:, 1])\nt = tune(f, Xb)\n"
+            "p = by(model.predict_proba(Xh)[:, 1], t)",
+            "Boost(random_state=42)",
+        ),
+        (
+            "try:\n    m = Fast(depth=3)\nexcept ImportError:\n    m = Boost(depth=3)\n"
+            "p = m.fit(Xa, ya).predict(Xh)",
+            "Fast(depth=3) or Boost(depth=3)",
+        ),
+        (
+            "try:\n    m = Fast(depth=3).fit(Xa, ya)\n    p = m.predict(Xh)\n"
+            "except ImportError:\n    p = model.predict(Xh)",
+            "Fast(depth=3) or Boost(random_state=42)",
+        ),
+        (
+            "if s2 > s1:\n    best = f\nelse:\n    best = model\np = best.predict(Xh)",
+            "Forest(n_estimators=9) or Boost(random_state=42)",
+        ),
+        (
+            "best, s = None, 0\nfor d in (3, 6):\n    m = Boost(depth=d).fit(Xa, ya)\n"
+            "    if score(m) > s:\n        best, s = m, score(m)\np = best.predict(Xh)",
+            "Boost(depth=d)",
+        ),
+        (
+            "s = GridSearchCV(Boost(random_state=1), grid).fit(Xa, ya)\nb = s.best_estimator_\n"
+            "if hasattr(b, 'predict_proba'):\n    p = b.predict_proba(Xh)[:, 1] > 0.4\n"
+            "else:\n    p = b.predict(Xh)",
+            "Boost(random_state=1), with the settings its search found",
+        ),
+        (
+            "def fitted(model, name):\n    model.fit(Xa, ya)\n    return model\n"
+            "other = fitted(Trees(n_estimators=5), 'trees')\nt = cut(yb, model.predict(Xb))\n"
+            "p = other.predict_proba(Xh)[:, 1] >= t + mean(model.predict(Xb))",
+            "Trees(n_estimators=5)",
+        ),
+        (
+            "iso = Isotonic().fit(model.predict(Xb), yb)\nraw = model.predict(Xh)\n"
+            "p = iso.predict(raw)",
+            "Boost(random_state=42), then Isotonic",
+        ),
+        (
+            "Z = np.column_stack([model.predict(Xh), f.predict(Xh)])\n"
+            "p = Logistic().fit(Zb, yb).predict(Z)",
+            "a blend of Boost and Forest, then Logistic",
+        ),
+        ("Xh['c'] = Clusters().fit(Xa).predict(Xh)\np = model.predict(Xh)", "Boost(random_state=42)"),
+        ("Xn = prep.transform(lost[X_train.columns])\np = f.predict(Xn)", "Forest(n_estimators=9)"),
+        ("g, s = trained(Forest())\np = g.predict(Xh)", None),
+    ],
+    ids=[
+        *("two lines", "a mask", "a cut-off from another", "a cut-off handed on"),
+        *("held against another", "a function cuts", "a fallback"),
+        *("asked in the fallback", "an if", "a loop that keeps one", "a search asked two ways"),
+        *("a function with that argument", "a calibration by hand", "a stack by hand"),
+        *("a cluster column", "rows of a cell that failed", "a pair"),
+    ],
+)
+def test_the_final_model_is_told_by_all_that_reaches_the_answers(
+    code: str, told: str | None
+) -> None:
+    assert codegen.final_model(f"{_SESSION}{code}\n{_WRITES}") == told
+
+
+def test_models_stacked_on_models_are_not_told_without_end() -> None:
+    """Each floor names all the floors below it twice."""
+    floor = (
+        "Z = np.c_[a, b]\na = Boost().fit(Zb, yb).predict(Z)\nb = Forest().fit(Zb, yb).predict(Z)"
+    )
+    code = f"{_SESSION}a, b = model.predict(Xh), f.predict(Xh)"
+    assert len(str(codegen.final_model(f"{code}\n{floor}\np = a + b\n{_WRITES}"))) < 200
+    assert codegen.final_model(f"{code}{12 * (chr(10) + floor)}\np = a + b\n{_WRITES}") is None
+
+
+def test_many_columns_from_models_are_read_back_in_no_time() -> None:
+    made = "".join(f"Xh['c{n}'] = K{n}().fit(Xa).predict(Xh)\n" for n in range(40))
+    code = f"{_SESSION}{made}p = model.predict(Xh)\n{_WRITES}"
+    assert codegen.final_model(code) == "Boost(random_state=42)"
+
+
+def test_a_method_with_the_name_of_the_function_that_writes_wrote_nothing() -> None:
+    writes = "def predict(m):\n    pd.Series(m.predict(X_holdout)).to_csv('predictions.csv')"
+    code = f"{writes}\nmodel = Boost().fit(X_train, y_train)\npredict(model)"
+    check = "print(f1_score(yb, model.predict(Xb)))"
+    assert codegen.behind_the_answers(f"{code}\n{check}") == code
+
+
+def test_a_line_that_holds_several_statements_stands_once_behind_the_answers() -> None:
+    """In 32 of 72 live reviews the Critic read such a line two or three times over."""
+    code = (
+        "Xa = prep(a); Xb = prep(b); Xh = prep(h)\n"
+        "m = Boost().fit(Xa, ya)\n"
+        "pd.Series(m.predict(Xh)).to_csv('predictions.csv', index=False)"
+    )
+    first, *rest = code.splitlines()
+    alone = [part for part in first.split("; ") if not part.startswith("Xb")]
+    assert codegen.behind_the_answers(code).splitlines() == [*alone, *rest]
+
+
+def test_reading_an_agents_cell_puts_no_warning_of_python_on_the_users_screen() -> None:
+    """Fifteen of them stood in the output of a live run, one on its last page."""
+    read = (
+        "from iterate.core import codegen\n"
+        "cell = \"p = '\\\\d'\\nm = Ridge().fit(X, y)\\nif m is 5: pass\"\n"
+        "print(codegen.components_used(cell), codegen.changes(cell))"
+    )
+    ran = subprocess.run([sys.executable, "-c", read], capture_output=True, text=True, check=True)
+    assert "Ridge" in ran.stdout
+    assert "SyntaxWarning" not in ran.stderr

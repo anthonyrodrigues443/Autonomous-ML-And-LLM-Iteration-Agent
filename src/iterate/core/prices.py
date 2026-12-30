@@ -993,8 +993,12 @@ def check_gcp_key(key: str, *, client: httpx.Client | None = None) -> KeyCheck:
 
 _DOWNLOAD = {"gcp": "about 45 MB", "aws": "about 300 MB"}
 # Lowered in the child before it imports anything: a preexec_fn is not safe in a process
-# that runs threads, as a run does.
-_LOWEST_PRIORITY = "import os\nif hasattr(os, 'nice'):\n    os.nice(19)\n"
+# that runs threads, as a run does. A Mac refuses to lower what is at the lowest already.
+_LOWEST_PRIORITY = (
+    "import contextlib, os\n"
+    "with contextlib.suppress(AttributeError, PermissionError):\n"
+    "    os.nice(19)\n"
+)
 _REFRESH = "import sys\nfrom iterate.core import prices\nprices._refresh_in_child(sys.argv[1:])\n"
 
 

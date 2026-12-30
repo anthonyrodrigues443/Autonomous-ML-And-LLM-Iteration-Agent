@@ -74,14 +74,15 @@ def _build_tool() -> ToolSpec:
 PROPOSE_CANDIDATE = _build_tool()
 
 
-def summarize_dataset(dataset: TabularDataset) -> str:
+def summarize_dataset(dataset: TabularDataset, study: str = "") -> str:
     """A compact, LLM-facing brief of a tabular dataset, including a host-computed
     PROFILE (cardinalities, missingness, skew, class balance, target signal).
 
     Computed once from the TRAINING split only, and reaching both the supervisor and
     every coder session via the `data_summary` placeholder — the first leg of
     cross-experiment knowledge transfer: established dataset facts no session should
-    re-derive (and the supervisor should never have to guess at)."""
+    re-derive (and the supervisor should never have to guess at). ``study``: which columns
+    tell the most about the target, in place of the ranking of the numeric ones."""
     import pandas as pd
 
     feats = dataset.train_features
@@ -124,7 +125,9 @@ def summarize_dataset(dataset: TabularDataset) -> str:
             f"min={target.min():.4g}, max={target.max():.4g}."
         )
         codes = target
-    if numeric:
+    if study:
+        lines.append(study)
+    elif numeric:
         corr = feats[numeric].corrwith(codes).abs().sort_values(ascending=False).dropna().head(5)
         if not corr.empty:
             lines.append(

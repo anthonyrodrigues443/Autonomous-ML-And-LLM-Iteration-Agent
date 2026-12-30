@@ -31,11 +31,13 @@ from iterate.core.evals import (
     Notes,
     by_agent,
     mistake_as_said,
+    to_say,
     too_many,
     with_mistake,
 )
 from iterate.core.groups import NoValueError, Rule, RuleError, Test, on_one_line
 from iterate.core.prompt_runtime import _TURNED_DOWN, _said
+from iterate.core.scoring import direction, split_name
 from iterate.core.weak_spots import FEWEST, LARGEST, SMALLEST
 from iterate.llm.ollama_client import unreadable_tool_call
 from iterate.prompts import PROMPTS
@@ -47,6 +49,7 @@ if TYPE_CHECKING:
     import pandas as pd
 
     from iterate.core.evals import By, Evals, Look, Mistake
+    from iterate.core.profile import Study
     from iterate.core.weak_spots import First, Spot
     from iterate.llm.base import LLMClient
 
@@ -67,6 +70,9 @@ TALK, ANSWER, LINE, STEP = 40_000, 3_000, 400, 90
 # The letters of a text the model writes for the screen, the words of a name, and how many
 # refused lines it is told of.
 SAID, NAME, REFUSED = 200, 15, 5
+# The letters of what a look brings back while the run goes, and of the study in the data
+# summary, how many columns and pairs that names, and how many values of a column a line spells.
+ANSWERED, TOLD, SPELLED = 700, 8, 3
 COLUMNS = 40
 # The weak groups on the list, each with its worst part behind it.
 LISTED = 7
@@ -133,6 +139,12 @@ def can_ask(look: Look) -> bool:
     return look.pair is not None or _can_watch(look)
 
 
+def can_look(look: Look) -> bool:
+    """Whether the agent can test a group of rows here, so that it can look at the data again
+    while the run goes."""
+    return not look.free_text and look.first is not None and _can_watch(look)
+
+
 def _can_watch(look: Look) -> bool:
     """Whether the rows of some label are enough for a group and for as many outside it."""
     assert look.first is not None
@@ -143,8 +155,9 @@ def _can_watch(look: Look) -> bool:
 
 
 class EvalBuilder:
-    """Three jobs, each with limits of its own: write the evals, weigh the two mistakes again,
-    read words typed at the pause. A job ends with an answer or with ``Stopped``."""
+    """Four jobs, each with limits of its own: write the evals, weigh the two mistakes again,
+    read words typed at the pause, look again while the run goes. A job ends with an answer or
+    with ``Stopped``."""
 
     def __init__(
         self,
@@ -163,6 +176,8 @@ class EvalBuilder:
         # Its calls, failed ones too, and how long it worked, over all jobs.
         self.calls = 0
         self.seconds = 0.0
+        # The groups its look while the run goes tested, those too that are too small to judge.
+        self.tested: tuple[str, ...] = ()
 
     def write(self, look: Look, code: Evals, told: Notes | None = None) -> Evals:
         """The evals of a run, on top of what ``code`` writes. ``told``: what the owner of the
@@ -192,7 +207,8 @@ class EvalBuilder:
             ]
             use = told.use if yours else "" if typed else use
             by: By = "you" if yours else "agent"
-            notes = Notes(self._client.model, use, by, means, tuple(seen), told.said)
+            lines = tuple(line for _, line in seen)
+            notes = Notes(self._client.model, use, by, means, lines, told.said)
             return by_agent(code, look, watched, notes, mistake=mistake, why=why)
 
     def decide(self, evals: Evals, look: Look, use: str = "") -> Evals:
@@ -219,6 +235,27 @@ class EvalBuilder:
         if notes.use_by != "you":
             notes = replace(notes, use="" if typed else guess)
         return replace(with_mistake(evals, look, mistake, why, "agent"), notes=notes)
+
+    def look_again(
+        self, question: str, evals: Evals, look: Look, *, before: Sequence[str] = ()
+    ) -> str:
+        """What code measured for a question of the Supervisor: a line for each group of rows
+        the agent named, the weak ones first. It starts from the notes of the first look and
+        from ``before``, what the looks since have ``tested``, and no word or number of its
+        answer is a model's."""
+        with self._job():
+            table, notes = _Table(look), evals.notes or Notes()
+            own = [spot for group in evals.groups if (spot := look.spot(group.on)) is not None]
+            asked = {"question": question, "before": "\n".join((*notes.seen, *before))}
+            seen: list[tuple[Spot, str]] = []
+            try:
+                self._look(table, table.weak_groups(own), _tools(table, None), asked, seen)
+            except Stopped as why:
+                if not seen:
+                    raise
+                self._say(f"stopped ({why}), and what it measured stands")
+            self.tested = tuple(line for _, line in seen)
+            return table.answer([spot for spot, _ in seen])
 
     def read(self, typed: str, evals: Evals, look: Look) -> eval_words.Reading:
         """What words typed at the pause come to. Those on the worse mistake are weighed like
@@ -385,15 +422,25 @@ class EvalBuilder:
     # ─── The look, with tools ──────────────────────────────────────────────
 
     def _look(
-        self, table: _Table, listed: list[Spot], tools: Sequence[ToolSpec]
-    ) -> tuple[list[Message], list[str]]:
-        """The talk of the look, and a line for each idea it tested."""
-        ask = _WORDS["look"]
-        user = ask["user"].format(seen=table.seen, groups=table.said_of(listed) or ask["no_groups"])
-        talk = _talk(ask["system"].format(calls=CALLS), user)
+        self,
+        table: _Table,
+        listed: list[Spot],
+        tools: Sequence[ToolSpec],
+        asked: Mapping[str, str] | None = None,
+        seen: list[tuple[Spot, str]] | None = None,
+    ) -> tuple[list[Message], list[tuple[Spot, str]]]:
+        """The talk of the look, and each group it tested with a line on it. ``asked``: the
+        question of a look while the run goes, and what the first one tested. ``seen`` gets the
+        groups as they come, for a look that breaks off."""
+        ask, none = _WORDS["look_again" if asked else "look"], _WORDS["look"]["no_groups"]
+        shown = {"seen": table.seen, "groups": table.said_of(listed) or none}
+        if asked:
+            shown |= {name: text or none for name, text in asked.items()}
+        talk = _talk(ask["system"].format(calls=CALLS), ask["user"].format(**shown))
         # Each call it made, and whether it was refused.
         made: dict[str, bool] = {}
-        repeats, seen = 0, list[str]()
+        seen = [] if seen is None else seen
+        repeats = 0
         while (
             self.calls - self._before < CALLS
             and self._clock() - self._began < LOOK_SECONDS
@@ -418,6 +465,13 @@ class EvalBuilder:
                     told, made[key] = self._answer(call, table, listed, seen, tools), False
                 except _No as no:
                     told, made[key] = str(no), True
+            if others := reply.tool_calls[1:]:
+                # The talk keeps the first call alone, so the reply no longer shows them.
+                left = "; ".join(
+                    f"{other.name} with {json.dumps(other.arguments, default=str)}"
+                    for other in others
+                )
+                told = f"{_WORDS['first_only'].format(left=_short(left, LINE))}\n{told}"
             talk += [
                 Message(role="assistant", content=reply.content or None, tool_calls=[call]),
                 Message(role="tool", content=_cut(told), name=call.name, tool_call_id=call.id),
@@ -429,10 +483,10 @@ class EvalBuilder:
         call: ToolCall,
         table: _Table,
         listed: list[Spot],
-        seen: list[str],
+        seen: list[tuple[Spot, str]],
         tools: Sequence[ToolSpec],
     ) -> str:
-        """What a tool answers. ``seen`` gets a line for each group that was measured."""
+        """What a tool answers. ``seen`` gets each group that was measured, and a line on it."""
         given, say = call.arguments, _WORDS["answers"]
         if call.name == "look_at_column":
             column = table.column(given.get("column", ""))
@@ -469,7 +523,7 @@ class EvalBuilder:
         self._say(_step("tested ", table.who(spots[0]), f": {table.counts(spots[0])}"))
         for spot in sorted(spots[:MOST_LABELS], key=table.place):
             out.append(table.measured(spot))
-            seen.append(f"{table.rule(rule)}: {out[-1]}")
+            seen.append((spot, f"{table.rule(rule)}: {out[-1]}"))
         if (many := len(spots) - MOST_LABELS) > 0:
             out.append(say["other_labels"].format(many=many))
         return "\n".join(out)
@@ -607,6 +661,137 @@ class EvalBuilder:
             talk += _back(text, ask["again"].format(lines="\n".join(refused.values())))
 
 
+# ─── What the other agents are told ────────────────────────────────────────
+
+
+def _handed_on(lines: Iterable[str]) -> str:
+    """What code found, as the other agents get it: each line that says something, on one line
+    whatever a name holds."""
+    return "\n".join(on_one_line(line) for line in lines if line)
+
+
+def told(evals: Evals, look: Look, *, typed: bool = True) -> str:
+    """What the Supervisor is told and hands on: how a try is judged, the worse mistake, what
+    throws a try out and where the base fails. A group goes by its rule in code's words, for a
+    model's name can say the opposite. In numbers of the training rows, and with no text that
+    few of them share. ``typed``: with what the owner typed of the labels and the use in their
+    own words, which no paper search needs."""
+    say, notes, safe = _WORDS["told"], evals.notes or Notes(), eval_words.as_told(evals, look)
+    if not typed and any(meaning.by == "you" for meaning in notes.means):
+        # What the agent made of the data after it had read the owner's words can repeat them.
+        notes = replace(notes, means=(), use="" if notes.use_by == "agent" else notes.use)
+    name, label = split_name(evals.main)
+    main = evals.main
+    if label is not None:
+        main = f"{name} of {look.target} = {label}"
+        meant = next((m for m in notes.means if m.label == label and m.words), None)
+        if meant is not None and (typed or meant.by != "you"):
+            form = say["said_to_mean" if meant.by == "you" else "read_as"]
+            main += form.format(words=meant.words)
+    lowest = say["lowest"] if direction(evals.main) == "minimize" else ""
+    mistake = _mistake_told(evals, look, notes, typed=typed)
+    judged = (say["main"].format(main=main) + lowest, mistake)
+    form, figure = ("off_by", _off) if look.numbers else ("wrong", _of_100)
+    weak = [
+        say[form].format(
+            target=look.target,
+            label=group.label,
+            rule=group.words,
+            here=figure(spot.here),
+            elsewhere=figure(spot.elsewhere),
+        )
+        for group, own in zip(safe.groups, evals.groups, strict=True)
+        if (spot := look.spot(own.on)) is not None
+        and spot.records >= FEWEST
+        and _is_worse(spot, look)
+    ]
+    # A rule without its end is another rule, so no line that holds one is cut. A bar stays,
+    # for one that nobody hears of still throws a try out.
+    weak = [line for line in weak if len(line) <= LINE][:LISTED]
+    lines = [_short(line, LINE) for line in judged] + [bars_told(evals, look)]
+    return _handed_on([*lines, say["weak"] if weak else "", *weak])
+
+
+def _is_worse(spot: Spot, look: Look) -> bool:
+    """Whether the base is clearly worse on a group. One that somebody typed can be any rows."""
+    return spot.here - spot.elsewhere >= _lift(spot, look) and spot.clear >= weak_spots.CLEAR
+
+
+def _lift(spot: Spot, look: Look) -> float:
+    """How much worse the base has to be on a group that is called weak."""
+    return weak_spots.RATIO * spot.elsewhere if look.numbers else weak_spots.GAP
+
+
+def study_told(look: Look) -> str:
+    """What the study of the training rows adds to the data summary, in place of its ranking of
+    the number columns: which columns tell the most about the target by themselves, texts too,
+    which it could not measure and which put the rows in nearly the same order. How rare a label
+    is and the empty cells stand there already. "" where there is no study to go by."""
+    say, study = _WORDS["told"], look.study
+    if study is None or study.free_text:
+        return ""
+    # Whole numbers: a brief that quotes one with a point can read as a made-up score.
+    tells = [f"{column} {_of_100(share)}" for column, share in study.tells[:TOLD]]
+    copies = [f"{one} and {other}" for one, other in study.copies[:TOLD]]
+    names, known = _unmeasured(look, study)[:TOLD], "tells_one" if len(study.labels) > 2 else "tells"
+    while True:
+        form = say[known if tells else "tells_nothing"]
+        most = form.format(target=look.target, columns=", ".join(tells))
+        left = say["not_measured"].format(columns=", ".join(names)) if names else ""
+        alike = say["copies"].format(pairs=", ".join(copies)) if copies else ""
+        note = _handed_on([most, left, alike])
+        if len(note) <= ANSWERED or not (tells or names or copies):
+            return note[:ANSWERED]
+        # Names can be long. The columns that tell the most stay the longest.
+        (copies or names or tells).pop()
+
+
+def _unmeasured(look: Look, study: Study) -> list[str]:
+    """The columns whose strength says nothing, for most rows have a value of their own there."""
+    known, x = {*study.names, *study.single, *(c for c, _ in study.tells)}, look.dataset.train_features
+    words = [c for c in x.columns if str(c) not in known and not is_numeric_dtype(x[c])]
+    own = [str(c) for c in words if x[c].astype(str).duplicated(keep=False).mean() < 0.5]
+    return [*study.names, *own]
+
+
+def _mistake_told(evals: Evals, look: Look, notes: Notes, *, typed: bool = True) -> str:
+    """What the answers are for and which mistake is worse, each as the guess or as the word of
+    the owner it is, "" where nothing is known of either. What the agent makes of the owner's
+    words on the use is no word of theirs. ``typed``: with the owner's own words."""
+    say, words, theirs = _WORDS["told"], notes.typed, evals.main_by == "you"
+    mistake = "" if evals.mistake in ("", "neither") else to_say(evals.mistake, look)
+    if theirs and evals.mistake == "neither" and not (words and typed):
+        return str(say["either"])
+    if theirs or words:
+        worse = say["worse" if theirs else "then_worse"].format(mistake=mistake) if mistake else ""
+        if not typed:
+            return str(say["worse"].format(mistake=mistake)) if mistake else ""
+        cut = _short(words, SAID)
+        cut += "" if cut.endswith((".", "!", "?")) else "."
+        said = say["owner_says"].format(words=cut) if words else say["owner"]
+        if theirs and evals.mistake == "neither":
+            worse = say["as_bad"]
+        return f"{said} {worse}".strip() if words or worse else ""
+    used = say["we_assume"].format(use=notes.use.rstrip(" .")) if notes.use else ""
+    worse = say["then_worse" if used else "assume_worse"].format(mistake=mistake) if mistake else ""
+    return f"{used} {worse}".strip()
+
+
+def bars_told(evals: Evals, look: Look) -> str:
+    """What throws a try out, in one line with no number the user did not type, "" where
+    nothing does."""
+    say, safe, ways = _WORDS["told"], eval_words.as_told(evals, look), []
+    for bar, own in zip(safe.bars, evals.bars, strict=True):
+        form = "further_off" if not bar.label else "fewer" if bar.floor is None else "under"
+        least = "" if bar.floor is None else f"{100 * bar.floor:.3g} of 100"
+        way = say[form].format(who=bar.who(look.target), least=least)
+        ways.append(way + (say["alarms"] if evals.weighs_alarms(own) else ""))
+    out = say["bars"].format(ways=say["or"].join(ways)) if ways else ""
+    # One line: the Coder reads it behind its brief.
+    out += f" {say['reaches']}" if any(bar.floor is not None for bar in evals.bars) else ""
+    return _handed_on([out])
+
+
 class _No(Exception):  # noqa: N818
     """Why something the model wrote is not taken, in words for the model."""
 
@@ -714,14 +899,24 @@ class _Table:
 
     def _test(self, test: Test, words: Callable[[Test], str]) -> str:
         rare = {v for v in test.values if not eval_words.shared(test, v, self.frame)}
-        many = len(test.values)
         if not rare:
             return words(test)
-        if many > 1 and {*test.values} == {*groups.by_count(self.frame[test.column])[:many]}:
-            which = "most_common" if test.op == "in" else "not_most_common"
-            return f"{_named(test)} {_WORDS[which].format(many=many)}"
+        if common := self._most_common(test):
+            return common
         told = dict.fromkeys(_WORDS["rare_value"] if v in rare else v for v in test.values)
         return words(replace(test, values=tuple(told)))  # type: ignore[arg-type]
+
+    def _most_common(self, test: Test) -> str:
+        """The words for the most common values of a column, "" where a condition has others."""
+        many = len(test.values)
+        if many < 2 or {*test.values} != {*groups.by_count(self.frame[test.column])[:many]}:
+            return ""
+        which = "most_common" if test.op == "in" else "not_most_common"
+        return f"{_named(test)} {_WORDS[which].format(many=many)}"
+
+    def _plainly(self, test: Test) -> str:
+        """A condition for the other agents, in the words code has for a long list of values."""
+        return (len(test.values) > SPELLED and self._most_common(test)) or _in_words(test)
 
     # ─── What it wrote ─────────────────────────────────────────────────────
 
@@ -791,7 +986,9 @@ class _Table:
             return "better"
         if spot.records > LARGEST * everyone:
             return "too_big"
-        return "weak" if self.is_weak(spot) else "unclear"
+        if self.is_weak(spot):
+            return "weak"
+        return "unsure" if spot.here - spot.elsewhere >= _lift(spot, self.look) else "unclear"
 
     def measured(self, spot: Spot) -> str:
         """What a test of a group is answered with."""
@@ -808,6 +1005,29 @@ class _Table:
                 verdict=say["verdicts"].get(verdict),
             )
         )
+
+    def answer(self, spots: Iterable[Spot]) -> str:
+        """The groups that a look tested, for the Supervisor, in the words the findings have:
+        the weak ones first, whole lines only, and none on a group too small to judge."""
+        say, form = _WORDS["told"], "off_by" if self.look.numbers else "wrong"
+        figure, lines = _off if self.look.numbers else _of_100, dict[str, bool]()
+        for spot in spots:
+            if (verdict := self.verdict(spot)) == "too_few":
+                continue
+            line = say[form].format(
+                target=self.target,
+                label=spot.label,
+                rule=self.rule(spot.rule, self._plainly),
+                here=figure(spot.here),
+                elsewhere=figure(spot.elsewhere),
+            )
+            if len(line) <= LINE:
+                lines[line + say["verdicts"].get(verdict, "")] = verdict == "weak"
+        out: list[str] = []
+        for line in sorted(lines, key=lines.__getitem__, reverse=True):
+            if len(_handed_on([*out, line])) <= ANSWERED:
+                out.append(line)
+        return _handed_on(out)
 
     def who(self, spot: Spot) -> str:
         """The rows of a group, for the person who waits."""

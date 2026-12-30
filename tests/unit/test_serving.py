@@ -584,6 +584,34 @@ def test_cells_after_the_one_that_wrote_the_predictions_do_not_price_the_winner(
     assert facts.estimator_family == "boosting"
 
 
+def test_a_blend_is_priced_by_all_the_models_that_make_its_answers() -> None:
+    """Three live winners averaged a booster with a logistic regression, which stood alone on
+    the last cell: the last page called them a linear pipeline."""
+    fit = "m = HistGradientBoostingClassifier().fit(Xa, ya)\nph = m.predict_proba(Xh)[:, 1]"
+    blend = (
+        "lr = make_pipeline(StandardScaler(), LogisticRegression()).fit(Xa, ya)\n"
+        "both = (ph + lr.predict_proba(Xh)[:, 1]) / 2\n"
+        "pd.Series((both >= 0.5).astype(int)).to_csv('predictions.csv', index=False)"
+    )
+    cells = [{"code": fit, "error": None}, {"code": blend, "error": None}]
+
+    facts = serving.facts_from_code(cells, "", n_features=19)
+
+    assert facts.estimator_family == "boosting"
+    assert facts.components == ["HistGradientBoostingClassifier", "LogisticRegression"]
+
+
+def test_a_cell_that_wrote_the_answers_and_then_failed_is_priced_by_its_model() -> None:
+    write = "pd.Series({}.predict(Xh)).to_csv('predictions.csv', index=False)"
+    cells = [
+        {"code": f"m = HistGradientBoostingClassifier().fit(Xa, ya)\n{write.format('m')}"},
+        {"code": "rf = RandomForestClassifier().fit(Xa, ya)"},
+        {"code": f"{write.format('rf')}\nprint(rf.x)", "error": "AttributeError: x", "counts": 1},
+    ]
+
+    assert serving.facts_from_code(cells, "", n_features=3).estimator_family == "tree_ensemble"
+
+
 @pytest.mark.parametrize("name", ["QuantileTransformer", "KNeighborsTransformer", "SGDOneClassSVM"])
 def test_a_preprocessor_that_shares_a_prefix_with_an_estimator_is_not_one(name: str) -> None:
     assert serving.estimator_family(name) is None

@@ -1597,15 +1597,16 @@ def test_a_prompt_kernel_gets_the_answer_cache_and_the_key_from_the_project_env(
 
 
 @pytest.mark.parametrize(
-    ("flags", "window", "cap"),
+    ("flags", "window", "cap", "reply"),
     [
-        ([], None, 43_163),
-        (["--think"], None, 35_635),
-        ([], "32768", 90_677),
+        ([], None, 43_163, 1_500),
+        (["--think"], None, 35_635, 4_096),
+        ([], "32768", 90_677, 1_500),
         (
             ["--backend", "openai-compatible", "--base-url", "http://127.0.0.1:9/v1"],
             "32768",
             400_000,
+            4_096,
         ),
     ],
     ids=["as installed", "thinking", "a bigger window", "another backend"],
@@ -1616,6 +1617,7 @@ def test_on_ollama_the_coders_prompt_leaves_its_reply_room_in_the_window(
     flags: list[str],
     window: str | None,
     cap: int,
+    reply: int,
 ) -> None:
     _write_tiny_csv(tmp_path / "d.csv")
     monkeypatch.setenv("ITERATE_BACKEND_API_KEY", "k")
@@ -1632,8 +1634,7 @@ def test_on_ollama_the_coders_prompt_leaves_its_reply_room_in_the_window(
         ],
     )
     assert captured["coder"]._context_budget_chars == cap
-    if "--think" in flags:
-        assert cap == int((16_384 - captured["coder"]._max_tokens) * 2.9)
+    assert captured["coder"]._max_tokens == reply
 
 
 def test_a_table_run_and_a_prompt_run_hand_the_coder_no_network_slot(
@@ -5625,11 +5626,19 @@ def test_the_typed_task_leads_what_the_supervisor_and_the_researcher_read_on_a_p
 def test_a_table_run_reads_the_profile_of_its_rows_and_no_task(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from iterate.core.eval_builder import study_told
+    from iterate.core.evals import look_at
     from iterate.core.proposer import summarize_dataset
 
     result, built = _prompt_run(tmp_path, monkeypatch, [], task=None)
     assert result.exit_code == 0, result.output
-    assert built["loop"]["data_summary"] == summarize_dataset(built["loop"]["dataset"])
+    dataset = built["loop"]["dataset"]
+    note = study_told(look_at(dataset))
+    assert note == (
+        "No column that could be measured tells much about 'label' alone.\n"
+        "Not measured, for most rows have a value of their own there: text."
+    )
+    assert built["loop"]["data_summary"] == summarize_dataset(dataset, note)
 
 
 def test_the_probe_measures_a_call_that_sizes_the_estimate_and_the_runs_spend(

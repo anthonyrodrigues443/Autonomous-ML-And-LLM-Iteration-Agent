@@ -292,6 +292,12 @@ CREATE TABLE IF NOT EXISTS run_evals (
     created_at      TEXT NOT NULL,
     FOREIGN KEY (run_id) REFERENCES runs(id)
 );
+CREATE TABLE IF NOT EXISTS run_research (
+    run_id          TEXT PRIMARY KEY,
+    research_json   TEXT NOT NULL,
+    created_at      TEXT NOT NULL,
+    FOREIGN KEY (run_id) REFERENCES runs(id)
+);
 """
 
 
@@ -379,6 +385,15 @@ class SqliteMemory:
             "INSERT OR REPLACE INTO run_evals (run_id, kept_for, evals_json, created_at) "
             "VALUES (?, ?, ?, ?)",
             (run_id, kept_for, json.dumps(evals), _now().isoformat()),
+        )
+        self._conn.commit()
+
+    def keep_research(self, run_id: str, research: dict[str, object]) -> None:
+        """What the run searched for and the ideas that brought, over what it kept before."""
+        self._conn.execute(
+            "INSERT OR REPLACE INTO run_research (run_id, research_json, created_at) "
+            "VALUES (?, ?, ?)",
+            (run_id, json.dumps(research), _now().isoformat()),
         )
         self._conn.commit()
 

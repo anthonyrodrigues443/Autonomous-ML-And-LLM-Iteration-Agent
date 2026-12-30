@@ -8,6 +8,7 @@ rendered into the supervisor's planning prompt.
 
 from __future__ import annotations
 
+import functools
 import re
 from dataclasses import dataclass, field
 from itertools import groupby
@@ -29,7 +30,7 @@ _FITTED = re.compile(r'^(?:FIT|MODEL) \{".*\nval .+? = (-?\d+\.\d+)', re.MULTILI
 _THOUSANDS = re.compile(r"(?<![\d.,])\d{1,3}(?:,\d{3})+(?=\.\d)")
 _PERCENT = re.compile(r"(-?\d+\.\d+)\s?%")
 # The patterns below read a printed line in lower case.
-_SAYS = re.compile(r"val|score")
+_SAYS = re.compile(r"val(?!ues?(?![a-z]))|score|best[ _](?:\w+ )?value\W{1,3}(?=-?\d)")
 # A score and right behind it the threshold it was reached at: "f1 0.65 (threshold = 0.58)".
 # One whose threshold stands in front has it already, and what follows is a second score:
 # "at 0.5: 0.56, at best threshold: 0.64".
@@ -131,6 +132,9 @@ _RESULT_WORD = re.compile(r"(?<![a-z])(?:val|validation|scores?)(?![a-z])")
 _TRAIL = 8
 # An error this many times under the holdout's is in another unit, as on the log of a price.
 _ANOTHER_UNIT = 20
+# A number this many times a best's holdout score, or that many times under it, is not what its
+# model scored on the validation rows.
+_UNLIKE = 1.5
 _DATA_LINE = 1000  # a longer printed line is data, not a score
 _MAX_FACTS = 12
 _MAX_FAILURES = 6
@@ -224,6 +228,36 @@ def code_that_ran(experiment: Any) -> str | None:
     return "\n\n".join(ran) or (code if isinstance(code, str) else None)
 
 
+def to_build_on(experiment: Any) -> tuple[str | None, str | None]:
+    """A best's code for the next try to start from, without the models that lost on the way to
+    it, and all that the cell which scored it on the validation rows printed. The whole code where
+    the cells do not show for sure which of it counts, and None where a new score could not be
+    held against what was printed."""
+    whole = code_that_ran(experiment)
+    metrics = experiment.result.metrics if experiment.result is not None else None
+    if whole is None or metrics is None:
+        return whole, None
+    ran = [c for c in cells_that_ran(experiment) if c.get("source") in ("agent", "fallback")]
+    holdout = metrics.primary_value
+    trails = [_val_trail([cell], metrics.primary, holdout) for cell in ran]
+    printed = {n: str(ran[n]["stdout"]) for n, scores in enumerate(trails) if scores}
+    own, codes = _naming(metrics.primary), [str(cell.get("code") or "") for cell in ran]
+    read = {n: _as_scored(said, metrics.primary).lower() for n, said in printed.items()}
+    # The cells that name the run's own score go first: "val accuracy" can stand before "val f1".
+    by_name = {n: said for n, said in printed.items() if own.search(read[n])}
+    cuts = [codegen.cut_to_the_answers(codes, each) for each in (by_name, printed)]
+    cut = next((each for each in cuts if each and each[2]), cuts[0] or cuts[1])
+    if cut is None:
+        return whole, None
+    code, at, comparable = cut
+    another = None if at in by_name else _ANOTHER_SCORE.search(read[at])
+    if another and not _FLOAT.search(read[at][: another.start()]):
+        comparable = False  # "val f1: 0.71" where a run is judged by its average precision
+    # 0.51 beside a holdout score of 0.88 is a threshold.
+    alike = any(holdout > 0 and 1 / _UNLIKE < x / holdout < _UNLIKE for x in trails[at])
+    return code, printed[at].strip() if comparable and alike else None
+
+
 def error_line(error: str) -> str:
     """What went wrong, in one line: the last error's type and its message to the end, or
     the last line when none opens with a type.
@@ -279,6 +313,31 @@ def _a_column_too(metric: str, cells: list[dict[str, Any]]) -> bool:
     return any(others.search((cell.get("stdout") or "").lower()) for cell in cells)
 
 
+# Not the area under precision and recall: "PR-AUC", "AUC (PR)".
+_ROC = r"(?<!pr[ _-])(?<!recall[ _-])auc(?![ _-]?\(?pr(?![a-z]))|auroc"
+# What a session calls a score for short, where its name here is another. Not by one letter alone:
+# "p-value 0.31", "r = 0.45".
+_FOR_SHORT = {
+    "accuracy": "acc",
+    "average_precision": r"ap|auprc|(?:pr|precision[ -]recall)[ _-]?auc|auc[ _-]?\(?pr",
+    "balanced_accuracy": "bal(?:anced)?[ _-]acc",
+    "matthews_corrcoef": "mcc",
+    "mean_absolute_error": "mae",
+    "mean_absolute_percentage_error": "mape",
+    "mean_squared_error": "mse",
+    "precision": "prec",
+    "recall": "rec",
+    "roc_auc": _ROC,
+    "roc_auc_ovo": _ROC,
+    "roc_auc_ovr": _ROC,
+    "root_mean_squared_error": "rmse",
+}
+
+
+# Columns are called so too: acc_x, ap_hi, prec_mm, rec_count.
+_OPENS_A_COLUMN = frozenset({"acc", "ap", "mcc", "prec", "rec"})
+
+
 def _naming(metric: str) -> re.Pattern[str]:
     """The run's own score as a session writes it, in lower case: f1 for f1_macro and for
     "f1 of 1", and "average precision" for average_precision. Not where the word is part of
@@ -295,9 +354,10 @@ def _naming(metric: str) -> re.Pattern[str]:
 
     # "F1 (weighted)" beside "F1 (macro)", but on two labels the f1 of a model with weights.
     opens = r"[ _-]?[(\[]?" if name != short else "[ _-]"
+    also = _FOR_SHORT.get(short.removeprefix("neg_"), "(?!)")
     return re.compile(
         "".join(f"(?<!{spelled(word)})" for word in sorted(ahead))
-        + rf"(?<![a-z0-9]){spelled(short, '[ _-]?')}(?![a-z0-9])"
+        + rf"(?<![a-z0-9])(?:{spelled(short, '[ _-]?')}|{also})(?![a-z0-9])"
         + "".join(f"(?!{spelled(word, opens)})" for word in sorted(behind))
     )
 
@@ -306,6 +366,8 @@ def _named_score(part: str, own: re.Pattern[str]) -> str | None:
     """The first number behind the name of the run's own score that is the score, not a setting
     or a threshold in between. A line that names it twice gives the last."""
     for name in reversed(list(own.finditer(part))):
+        if name.group() in _OPENS_A_COLUMN and part[name.end() :].startswith("_"):
+            continue
         ahead = re.split(r"[,;]|\d\.\d", part[: name.start()])[-1]
         behind = _NOT_YET.sub(lambda m: re.sub(r"\d", "n", m.group()), part[name.end() :])
         number = _FLOAT.search(behind)
@@ -314,12 +376,20 @@ def _named_score(part: str, own: re.Pattern[str]) -> str | None:
     return None
 
 
+def _without_others(part: str, own: re.Pattern[str] | None) -> str:
+    """A part of a line without its training scores and those named as another score, where a
+    number is left."""
+    rest = _TRAINED.sub("", part)
+    part = rest if _FLOAT.search(rest) else part
+    rest = _named_scores(own).sub(lambda m: "" if m["other"] else m.group(), part) if own else part
+    return rest if _FLOAT.search(rest) else part
+
+
 def _score_in(part: str, own: re.Pattern[str] | None) -> str | None:
     """The score a part of a line gives: its last number where it says "val" or "score", else
     the one behind the name of the run's own. An older number behind it is passed over, and a
-    training score where there is another."""
-    rest = _TRAINED.sub("", part)
-    part = rest if _FLOAT.search(rest) else part
+    training score where there is another, and so is one that is named as another score."""
+    part = _without_others(part, own)
     part = re.sub(_WAS.replace("NAME", own.pattern if own else "(?!)"), r"\1", part)
     if not _SAYS.search(part):
         return _named_score(part, own) if own else None
@@ -338,8 +408,50 @@ def _alike(first: str, second: str) -> bool:
     return decimals and abs(float(first)) / 2 <= abs(float(second)) <= abs(float(first)) * 2
 
 
-_ANOTHER = r"\w*auc|auroc|acc\w*|precision|recall|rmse|mae|r2|f1"
+# Not by its first letters: "accommodates", "account_age".
+_ANOTHER = r"\w*auc|auroc|acc(?:uracy)?(?![a-z])\w*|precision|recall|rmse|mae|r2|f1"
 _ANOTHER_SCORE = re.compile(rf"(?<![a-z])(?:{_ANOTHER})(?![a-z])")
+_FOR_SHORT_TOO = rf"{_ANOTHER}|ap|auprc|log[ _-]?loss|mape|mcc|mse|prec|rec"
+_BY_ITS_LETTER = {"p": "precision", "r": "recall, pearson"}
+
+
+@functools.lru_cache(maxsize=64)
+def _named_scores(own: re.Pattern[str]) -> re.Pattern[str]:
+    """The name of the run's own score up to the number behind it, whatever stands between, as in
+    "f1 / roc auc: 0.62 / 0.84". Or ``other``: the number right behind another one's, as in
+    "recall 0.76", "R2: 0.87" and "precision (class 1) = 0.56"."""
+    letters = [x for x, names in _BY_ITS_LETTER.items() if not own.search(names)]
+    return re.compile(
+        rf"(?:{own.pattern})(?:(?!\d+\.\d).)*(?:\d+\.\d+)?"
+        rf"|(?<![a-z0-9])(?:{'|'.join([_FOR_SHORT_TOO, *letters])})"
+        r"(?:[ _](?:macro|micro|score|weighted))?(?: ?\([^().]*\))?"
+        r"\W{1,3}(?P<other>-?\d+\.\d+)"
+    )
+
+
+@functools.lru_cache(maxsize=64)
+def _listed(own: re.Pattern[str]) -> tuple[re.Pattern[str], re.Pattern[str]]:
+    """A score's name, and several in a row with numbers in a row behind them."""
+    # (?>: with two ways to read each name, a line of thirty takes minutes.
+    name = rf"(?>{own.pattern}|(?<![a-z0-9])(?:{_FOR_SHORT_TOO}|p|r)(?![a-z0-9]))"
+    next_one, number = r"(?:\s*[/,|&+]\s*|\s+and\s+|\s+)", r"-?\d+\.\d+"
+    names, numbers = (rf"({one}(?:{next_one}{one})+)" for one in (name, number))
+    return re.compile(name), re.compile(rf"{names}[^\w.-]*{numbers}")
+
+
+def _each_with_its_number(line: str, own: re.Pattern[str]) -> str:
+    """"f1/recall: 0.62 0.68" as "f1 0.62 recall 0.68"."""
+    name, rows = _listed(own)
+
+    def pairs(m: re.Match[str]) -> str:
+        names, numbers = name.findall(m[1]), _FLOAT.findall(m[2])
+        if len(names) != len(numbers):
+            return m.group()
+        return " ".join(f"{one} {number}" for one, number in zip(names, numbers, strict=True))
+
+    return rows.sub(pairs, line)
+
+
 # "boosting 0.6327": a model of the try and its score. No setting and no other score.
 _A_MODEL = re.compile(
     rf"\s*(?!.*(?<![a-z])(?:best|was|train(?:ing)?|test|thr\w*|loss|{_ANOTHER}|std|delta|change|gain"
@@ -372,6 +484,7 @@ def _score_on(
     where the rest gives a number that can be the newer. ``best``: the better of two, which a row
     of the try's own models gives, the first named with a model of its own."""
     line = _ITS_THRESHOLD.sub(r"\1\2", line.lower())
+    line = _each_with_its_number(line, own) if own else line
     parts = _BESIDE.split(line)
     scores = [(n, score) for n, part in enumerate(parts) if (score := _score_in(part, own))]
     if not scores:
@@ -396,17 +509,51 @@ def _unnamed(part: str, own: re.Pattern[str] | None) -> str:
     return own.sub("", part) if own else part
 
 
+# In front of a number that is a setting and no score: "@ 0.3412", "threshold 0.3512".
+_SETS = re.compile(r"(?:[@=]|\b(?:at|t|th|thr(?:esh(?:old)?)?|cut-?off))\W*$")
+_FIGURES = 4  # a number with fewer can come up twice by chance
+
+
+def _figures(number: str) -> int:
+    return len(re.sub(r"\D", "", number).lstrip("0"))
+
+
+def _the_new_one(score: str, line: str, own: re.Pattern[str] | None, had: set[str]) -> str:
+    """For a score read off a line that the session ``had`` before, the new one in front of it:
+    "with ratio 190.05 baseline 186.44". The same one again where it is the run's own score that
+    names it, or it alone is called a validation score, as in "alpha 0.4512 val 0.6275", or where
+    no number in front of it can be such a score."""
+    if _figures(score) < _FIGURES:
+        return score
+    line = _without_others(line.lower(), own)
+    at = max(line.rfind(score), 0)
+    for number in reversed([*_FLOAT.finditer(line[:at])]):
+        said = number.group()
+        front, between = line[: number.start()], line[number.end() : at]
+        named = own and own.search(between)
+        if named or (_SAYS.search(between) and not _SAYS.search(front)):
+            break
+        fits = abs(float(score)) / 2 <= abs(float(said)) <= abs(float(score)) * 2
+        new = said not in had and _figures(said) >= _FIGURES
+        if new and fits and not _SETS.search(front):
+            return said
+    return score
+
+
 def _best_of(metric: str) -> Callable[[list[float]], float] | None:
     """max or min, whichever finds the best score, or None where the metric is not known."""
     spec = REGISTRY.get(split_name(metric)[0])
     return None if spec is None else max if spec.direction == "maximize" else min
 
 
+_R2 = re.compile(r"(?i)(?<![a-z0-9])r(?:\u00b2|\^2|[ -]squared)")
+
+
 def _as_scored(line: str, metric: str) -> str:
     """A line with its numbers as the run's score counts them: no comma in 58,493.81, and
     where the best there is is 1, 61.2% as 0.612 and no number above 1. Where lower is better
     a percentage is a change or a share of something, never the score."""
-    line = _THOUSANDS.sub(lambda m: m.group().replace(",", ""), line)
+    line = _R2.sub("R2", _THOUSANDS.sub(lambda m: m.group().replace(",", ""), line))
     if (best := _best_of(metric)) is None:
         return line
     if best is min and "percentage" not in metric:
@@ -434,6 +581,9 @@ def _val_trail(
     score on those rows is the trail: the sample scores before it are a screen of many
     prompts, and their best is the one most flattered by luck.
 
+    A number that the session printed before, or that stands written in the cell itself, is an
+    older one beside the new: "val with ratio 190.05 baseline 186.44" gives the one in front.
+
     Of more than eight the last are kept, and the best where it is known which way is better:
     the Critic holds the holdout score against it. ``holdout``: that score, where there is one.
     """
@@ -446,8 +596,10 @@ def _val_trail(
     called = _BY_THE_LIBRARY.get(split_name(metric)[0], "\n")  # which stands in no line
     trail: list[float] = []
     checked: list[float] = []
+    printed: set[str] = set()
     for cell in cells:
         own = None if named is None or _a_column_too(metric, [cell]) else named
+        written = set(_FLOAT.findall(str(cell.get("code") or "")))
         for raw in (cell.get("stdout") or "").splitlines():
             if raw.startswith(("FIT ", "MODEL ", "SUBMITTED ")):
                 continue  # an image session's own payloads; the val line beside them scores
@@ -468,7 +620,11 @@ def _val_trail(
             if raw.startswith("sample score"):
                 score = next(iter(_FLOAT.findall(raw)), None)
             else:
-                score = _score_on(_as_scored(raw, metric), own, best)
+                line = _as_scored(raw, metric)
+                score = _score_on(line, own, best)
+                if score is not None and (score in printed or score in written):
+                    score = _the_new_one(score, line, own, printed | written)
+                printed.update(_FLOAT.findall(line))
             if score is None or float(score) < least:
                 continue
             value = float(score)
@@ -488,7 +644,9 @@ def build(experiment: Any) -> Dossier:
     agent_cells = [c for c in cells if c.get("source") == "agent"]
 
     code = experiment.candidate.changes.get("code")
-    techniques = codegen.components_used(code) if isinstance(code, str) else []
+    # Of the cells that ran: one that failed names what no answer has.
+    ran = codegen.components_used(code_that_ran(experiment) or "")
+    techniques = ran or (codegen.components_used(code) if isinstance(code, str) else [])
 
     failures: list[str] = []
     for cell in agent_cells:

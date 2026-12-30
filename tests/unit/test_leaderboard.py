@@ -1410,6 +1410,27 @@ def test_a_thrown_out_try_says_why(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     ]
 
 
+def test_a_try_that_handed_in_earlier_answers_says_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its row has the score of the best, and reads as if its own idea had come as far."""
+    truth, metric = ["no", "yes"] * 40, "f1 of yes"
+    dataset = _dataset(truth)
+    answers = (_noisy(truth, 1), truth, truth)
+    result = _run(
+        *(_scored(dataset, said, metric) for said in answers),
+        best=1,
+        titles=["More trees", "A blend"],
+    )
+    result.history[1].candidate.changes["duplicate_submission"] = True
+
+    board = cli_module._leaderboard(result, dataset, metric, tmp_path, prompt=False)
+
+    assert "A blend  an earlier try's answers again " in _screen(monkeypatch, result, board)
+    marks = [row["mark"] for row in _csv(tmp_path / "leaderboard.csv")]
+    assert marks == ["", "best", "an earlier try's answers again"]
+
+
 @pytest.mark.parametrize("kind", ["a table", "a table with no judge", "a prompt"])
 def test_a_leak_says_it_was_not_kept(
     kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

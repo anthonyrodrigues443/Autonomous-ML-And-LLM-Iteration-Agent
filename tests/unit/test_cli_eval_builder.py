@@ -31,7 +31,7 @@ from tests.unit.test_cli_run_evals import _run as _whole
 from tests.unit.test_evals_pause import _heads, _pause, _run, _three, db
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
     from pathlib import Path
 
 __all__ = ["db"]
@@ -109,6 +109,13 @@ class _Hired:
     def read(self, typed: str, now: evals.Evals, seen: evals.Look) -> Reading:
         play = self._job("read", typed)
         return play(now, seen) if callable(play) else play
+
+    def look_again(
+        self, question: str, now: evals.Evals, seen: evals.Look, *, before: Sequence[str]
+    ) -> str:
+        answer = str(self._job("look again", question, *before))
+        self.tested = (*answer.replace("- ", "").splitlines(), f"asked {question}: too few rows")
+        return answer
 
 
 @pytest.fixture
@@ -975,3 +982,65 @@ def test_without_an_eval_builder_no_line_is_sorted_as_a_change(tmp_path: Path) -
     sorts = [sent for tool, sent in ran.asked if tool == "route_message"]
     assert len(sorts) == 1
     assert "how the tries are JUDGED" not in sorts[0]
+
+
+# ─── its look while the run goes ─────────────────────────────────────────────
+
+
+def test_its_look_while_the_run_goes_says_what_it_does_and_counts_under_its_name(
+    hire: Callable[..., _Agent], caplog: pytest.LogCaptureFixture
+) -> None:
+    agent = hire("- a fact")
+    judge = evals.Judge(evals.by_code(leavers()), leavers())
+    look = agent.builder.looker(judge)
+    assert look is not None
+
+    with caplog.at_level("INFO"):
+        assert look("what sets them apart?", judge.evals, judge.look) == "- a fact"
+
+    assert agent.jobs == [("look again", "what sets them apart?")]
+    assert caplog.messages == [
+        "the Eval Builder (gpt-6-luna) looks at the data again. This can take 3 minutes.",
+        "the Eval Builder looked at Contract",
+        "the Eval Builder picked 4 groups",
+    ]
+    assert agent.tally.by_role()[operating.EVAL_BUILDER].calls == 2
+
+
+def test_a_second_look_is_told_all_that_the_first_one_tested(hire: Callable[..., _Agent]) -> None:
+    """Also a group that was too small to judge, which the Supervisor does not hear of."""
+    agent = hire("- a fact\n- another", eval_builder.Stopped("down"), "- a third")
+    judge = evals.Judge(evals.by_code(leavers()), leavers())
+    look = agent.builder.looker(judge)
+    assert look is not None
+
+    for question in ("one?", "two?", "three?"):
+        look(question, judge.evals, judge.look)
+
+    assert agent.jobs == [
+        ("look again", "one?"),
+        ("look again", "two?", "a fact", "another", "asked one?: too few rows"),
+        ("look again", "three?", "a fact", "another", "asked one?: too few rows"),
+    ]
+
+
+def test_a_look_that_stops_says_why_and_brings_nothing(
+    hire: Callable[..., _Agent], caplog: pytest.LogCaptureFixture
+) -> None:
+    agent = hire(eval_builder.Stopped("it took over 3 minutes"))
+    judge = evals.Judge(evals.by_code(leavers()), leavers())
+    look = agent.builder.looker(judge)
+    assert look is not None
+
+    with caplog.at_level("INFO"):
+        assert look("what?", judge.evals, judge.look) == ""
+
+    assert caplog.messages[-1] == "The Eval Builder stopped (it took over 3 minutes)."
+
+
+def test_nothing_looks_again_with_no_evals_or_too_few_rows(hire: Callable[..., _Agent]) -> None:
+    few = evals.look_at(sides(["yes", "no"] * 25, ["yes", "no"] * 35, b=range))
+    assert eval_builder.can_ask(few)
+
+    assert hire().builder.looker(None) is None
+    assert hire().builder.looker(evals.Judge(evals.by_code(few), few)) is None
