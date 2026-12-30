@@ -64,6 +64,7 @@ def _no_key_is_checked_over_the_network(monkeypatch: pytest.MonkeyPatch) -> None
         raise OSError(f"no test reads {host}/api/show")
 
     monkeypatch.setattr("iterate.llm.factory._ollama_show", no_show)
+    monkeypatch.delenv("OLLAMA_HOST", raising=False)
 
     import httpx
     from openai import OpenAI

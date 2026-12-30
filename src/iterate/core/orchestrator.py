@@ -26,6 +26,8 @@ from iterate.core.terminator import AttemptOutcome, LoopState
 from iterate.schemas.experiment import Experiment
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from iterate.adapters.compute.base import ComputeBackend
     from iterate.core.evals import Judge
     from iterate.core.memory import Memory, RunRecord
@@ -57,6 +59,10 @@ class RunResult:
 
 def _now() -> datetime:
     return datetime.now(UTC)
+
+
+# How a run ends whose harness answered none of its calls.
+NO_ANSWER = "no_answer"
 
 
 def _improves(
@@ -99,6 +105,8 @@ class Orchestrator:
         # The run's harness calls, as on the code path: told the run id and each
         # iteration, and read for each experiment's cost_usd. Reported only.
         operating: OperatingTally | None = None,
+        # Whether the harness answers nothing at all, so that no later try can be made.
+        silent: Callable[[], bool] | None = None,
         # What this run ran on, kept in memory for the runs after it to read.
         run_record: RunRecord | None = None,
         # Holds every try to the run's bars, as on the code path.
@@ -114,6 +122,7 @@ class Orchestrator:
         self._baseline_candidate = baseline_candidate
         self._wall = wall
         self._operating = operating
+        self._silent = silent
         self._run_record = run_record
         self._judge = judge
 
@@ -164,6 +173,9 @@ class Orchestrator:
             except Exception as exc:  # a server that is gone costs this try, never the run
                 log.warning("orchestrator: iteration %d proposer failed: %s", iteration, exc)
                 self._memory.record_proposer_failure(run_id, iteration, current_model, str(exc))
+                if self._silent is not None and self._silent():
+                    stopped_because = NO_ANSWER
+                    break
                 outcome = "proposer_error"
             else:
                 experiment = Experiment(

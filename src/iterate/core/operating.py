@@ -674,6 +674,11 @@ class OperatingTally:
                 whole.add(row)
             return whole.counts(self._harness.price)
 
+    def never_answered(self) -> bool:
+        """Whether the harness was asked and every call to it failed."""
+        whole = self.totals()
+        return 0 < whole.calls == whole.failed
+
     def by_role(self) -> dict[str, CallCounts]:
         """Each role that called, in the order a run reaches them."""
         with self._lock:
@@ -748,6 +753,20 @@ class RoleClient:
             self._tally.record(self._role, str(self._inner.model), usage, seconds, failed=failed)
         except Exception:
             log.debug("a %s call could not be counted", self._role, exc_info=True)
+
+
+def silent(client: LLMClient, tally: OperatingTally) -> bool:
+    """Whether the harness has answered none of its calls and fails on the smallest question
+    too, so that one bad moment, or one reply nobody could read, ends no run."""
+    from iterate.schemas.llm import Message
+
+    if not tally.never_answered():
+        return False
+    try:
+        client.chat([Message(role="user", content="Say ok.")], max_tokens=16)
+    except Exception:
+        return True
+    return False
 
 
 # ─── Reading a run back ──────────────────────────────────────────────────────

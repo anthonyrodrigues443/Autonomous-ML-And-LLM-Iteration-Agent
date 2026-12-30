@@ -12,6 +12,7 @@ provider's own, looked up by the provider's name, and never the harness's.
 
 from __future__ import annotations
 
+import contextlib
 import difflib
 import importlib.util
 import ipaddress
@@ -394,7 +395,8 @@ def shown(url: str | None) -> str:
         return "an address that cannot be read"
     if not parsed.hostname:
         return url or ""
-    return f"{parsed.scheme}://{parsed.hostname}{port}{parsed.path.rstrip('/')}"
+    host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+    return f"{parsed.scheme}://{host}{port}{parsed.path.rstrip('/')}"
 
 
 def prompt_provider(
@@ -718,13 +720,35 @@ def harness_refusal(
     base_url: str | None,
     api_key: str | None,
     key_from: str = "",
+    named_by: str = "",
     timeout: float = 5.0,
     lister: Callable[[Provider, float, str | None], Listing] | None = None,
 ) -> str | None:
     """Why the harness cannot run the loop with this key and this model, by `check_key`,
-    or None. A company is asked at its own address and nobody else is: a server the user
-    runs or a gateway may list its models by other names, and Claude's list needs the
-    Anthropic library, which its OpenAI-compatible address does not."""
+    or None. A company is asked at its own address and Ollama at the user's. Nobody else is:
+    a server the user runs or a gateway may list its models by other names, and Claude's list
+    needs the Anthropic library, which its OpenAI-compatible address does not. ``named_by``
+    says where the model's name came from."""
+    if wire_of(backend) == "ollama":
+        url = base_url or _ollama_host(None) or ""
+        if (company := alias_for_base_url(url)) is not None:
+            return (
+                f"{shown(url)} is {company}'s address, not an Ollama server. Pass --backend "
+                f"{company} to run the loop there, and to tune a prompt for it --target-backend "
+                f"{company} --target-model {model}"
+            )
+        if url.rstrip("/").endswith("/v1"):
+            return (
+                f"{shown(url)} is the OpenAI-compatible door of a server, and Ollama is called at "
+                "its own address. Drop the /v1, or pass --backend openai-compatible for a server "
+                "that speaks OpenAI's API"
+            )
+        return ollama_refusal(
+            Provider(name="ollama", base_url=url),
+            str(model),
+            timeout=timeout,
+            harness=named_by or "--model",
+        )
     address = _harness_url(backend, base_url)
     company = alias_for_base_url(address)
     if wire_of(backend) != "openai" or company is None or wire_of(company) != "openai":
@@ -738,32 +762,148 @@ def harness_refusal(
     ).refused
 
 
+class NoSuchModel(str):
+    """A refusal because the server lacks the model: another one there may do."""
+
+    __slots__ = ()
+
+
 def ollama_refusal(
     provider: Provider,
     model: str,
     *,
     timeout: float = 5.0,
     lister: Callable[[str, float], list[str]] | None = None,
+    harness: str = "",
 ) -> str | None:
-    """Why Ollama at the model under test's address cannot answer for ``model``, or
-    None. Its model list is free and local: a server that does not answer, one that is
-    not Ollama, or a model not pulled is found before anything is written, where the
-    run would find it on every record of the baseline."""
+    """Why Ollama at this address cannot answer for ``model``, or None. Both questions are
+    free and local: a server that does not answer, one that is not Ollama, or a model it does
+    not have is found before anything is written. The name is asked about first, for a cloud
+    model needs no pull and is on no list, and Ollama reads upper and lower case as one.
+    ``harness``: the model runs the loop, so it has to call tools, and this is where its
+    name came from."""
     host = provider.base_url or ""
+    at = shown(host)
+    can: Any = None
+    status, said = None, ""
+    try:
+        can = _ollama_show(host, model, timeout).get("capabilities") or ()
+    except Exception as exc:
+        logger.info("Ollama's /api/show did not answer for %s (%s)", model, type(exc).__name__)
+        if _busy(exc):
+            return None
+        if _unreachable(exc):
+            return _no_ollama(at, exc, harness)
+        status, said = _http_error(exc)
+    if can is not None and not (harness and can and "tools" not in can):
+        return None
     try:
         names = (lister or _ollama_models)(host, timeout)
     except Exception as exc:
-        return (
-            f"no Ollama server answers at {shown(host)} ({type(exc).__name__}): start it "
-            "with `ollama serve`, or pass --target-backend and --target-model for the "
-            "provider your prompt is for"
-        )
-    if model in names or f"{model}:latest" in names:
+        return None if _busy(exc) else _no_ollama(at, exc, harness)
+    if can is None and (model in names or f"{model}:latest" in names):
         return None
+    if status in (401, 403):
+        return (
+            f"Ollama at {at} does not let you use {model}. Sign in with `ollama signin`, or "
+            "name a model you have pulled"
+        )
+    if said and status not in (400, 404):
+        return f"Ollama at {at} cannot answer for {model}: {said}"
+    pull = f"`ollama pull {model}`"
+    by_name = {name.lower(): name for name in names}
+    close = [by_name[n] for n in difflib.get_close_matches(model.lower(), by_name, n=1)]
+    if not harness:
+        meant = f"did you mean {close[0]}? Pass --target-model {close[0]}, or " if close else ""
+        return NoSuchModel(
+            f"Ollama at {at} has no model {model}: {meant}{pull}, or pass "
+            "--target-backend and --target-model for the provider your prompt is for"
+        )
+    able = _that_call_tools(host, names, timeout)
+    one = f"--model {TESTED_ON}" if TESTED_ON in able else "one with --model"
+    has = f"It has {', '.join(able[:12])}: pass {one}" if able else ""
+    tested = f"Run `ollama pull {TESTED_ON}` and pass --model {TESTED_ON}"
+    if can is not None:
+        return (
+            f"{model} ({harness}) cannot call tools, as Ollama says, and the model that runs the "
+            f"loop has to. {has or tested}"
+        )
+    ends = "" if harness == NOBODY_NAMED else ". A company's model needs --backend as well"
+    if close and close[0] in able:
+        has, ends = f"Did you mean {close[0]}? Pass --model {close[0]}", ""
+    next_step = f"{has}, or run {pull}" if has else f"Run {pull}, then start again"
+    return NoSuchModel(f"Ollama at {at} has no model {model} ({harness}). {next_step}{ends}")
+
+
+# The local model every release is tested on.
+TESTED_ON = "gemma4:12b"
+# Where the name of the harness's model came from when it is iterate's own default.
+NOBODY_NAMED = "the default, as no model was named"
+
+
+def _busy(exc: Exception) -> bool:
+    """Whether a server is there and slow: the first real call waits longer."""
+    return type(exc).__name__ == "ReadTimeout"
+
+
+def _unreachable(exc: Exception) -> bool:
+    return type(exc).__name__ in ("ConnectError", "ConnectTimeout")
+
+
+def _http_error(exc: Exception) -> tuple[int | None, str]:
+    """The status a server refused with and its own words, None and "" where there are none."""
+    response: Any = getattr(exc, "response", None)
+    try:
+        error = response.json().get("error")
+    except Exception:
+        error = None
+    return getattr(response, "status_code", None), error if isinstance(error, str) else ""
+
+
+def _no_ollama(at: str, exc: Exception, harness: str) -> str:
+    """The refusal where the address does not answer as Ollama does."""
+    status, _ = _http_error(exc)
+    if harness and status in (401, 403):
+        return (
+            f"{at} turned iterate away (HTTP {status}). A proxy in front of Ollama has to let "
+            "this machine in and send Ollama the host name localhost"
+        )
+    if harness and status is not None:
+        return (
+            f"{at} answers, but not as Ollama does (HTTP {status}). Set OLLAMA_HOST or "
+            "--base-url to where Ollama is, or pass --backend openai-compatible for a server "
+            "that speaks OpenAI's API"
+        )
+    down = f"no Ollama server answers at {at} ({type(exc).__name__})"
+    if harness:
+        return (
+            f"{down}, and it runs the loop. Open the Ollama app (https://ollama.com/download) "
+            "or run `ollama serve`, then start again. For a company's model: `iterate setup`"
+        )
     return (
-        f"Ollama at {shown(host)} has no model {model}: `ollama pull {model}`, or pass "
-        "--target-backend and --target-model for the provider your prompt is for"
+        f"{down}: start it with `ollama serve`, or pass --target-backend and "
+        "--target-model for the provider your prompt is for"
     )
+
+
+def _that_call_tools(host: str, names: Iterable[str], timeout: float) -> list[str]:
+    """The names pulled but those Ollama says cannot call a tool, the tested one first. A list
+    that does not say is asked about name by name."""
+    can: dict[str, Any] = {}
+    with contextlib.suppress(Exception):
+        for one in _ollama_tags(host, timeout):
+            for name in (one.get("name"), one.get("model")):
+                if isinstance(name, str):
+                    can[name] = one.get("capabilities")
+    able = []
+    for name in dict.fromkeys(names):
+        capabilities = can.get(name)
+        if capabilities is None:
+            with contextlib.suppress(Exception):
+                capabilities = _ollama_show(host, name, timeout).get("capabilities")
+        if not capabilities or "tools" in capabilities:
+            able.append(name)
+    return sorted(able, key=lambda name: (name != TESTED_ON, name))
 
 
 def _ollama_models(host: str, timeout: float) -> list[str]:
@@ -775,10 +915,15 @@ def _ollama_models(host: str, timeout: float) -> list[str]:
     ]
 
 
+# Seconds for a server to take the call: longer than one lost packet costs.
+_CONNECT = 3.0
+
+
 def _ollama_tags(host: str, timeout: float) -> list[dict[str, Any]]:
     import httpx
 
-    response = httpx.get(f"{host.rstrip('/')}/api/tags", timeout=timeout)
+    waits = httpx.Timeout(timeout, connect=min(timeout, _CONNECT))
+    response = httpx.get(f"{host.rstrip('/')}/api/tags", timeout=waits)
     response.raise_for_status()
     models = response.json().get("models", [])
     return [entry for entry in models if isinstance(entry, dict)]
@@ -809,7 +954,8 @@ def _ollama_listed(host: str, timeout: float) -> list[Listed]:
 def _ollama_show(host: str, model: str, timeout: float) -> dict[str, Any]:
     import httpx
 
-    response = httpx.post(f"{host.rstrip('/')}/api/show", json={"model": model}, timeout=timeout)
+    waits = httpx.Timeout(timeout, connect=min(timeout, _CONNECT))
+    response = httpx.post(f"{host.rstrip('/')}/api/show", json={"model": model}, timeout=waits)
     response.raise_for_status()
     shown = response.json()
     return shown if isinstance(shown, dict) else {}
@@ -1143,11 +1289,14 @@ def allowed_names(names: Iterable[str]) -> tuple[str, ...]:
 
 
 __all__ = [
+    "NOBODY_NAMED",
     "NO_KEY",
     "TARGET_KEY_ENV",
+    "TESTED_ON",
     "KeyCheck",
     "Listed",
     "Listing",
+    "NoSuchModel",
     "Provider",
     "ProviderError",
     "UnderTest",

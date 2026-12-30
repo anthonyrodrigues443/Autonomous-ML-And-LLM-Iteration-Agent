@@ -730,7 +730,11 @@ def test_ollama_keeps_its_default_and_is_not_asked(
 @pytest.mark.parametrize(
     ("saved", "env", "shown"),
     [
-        ({"backend": "ollama"}, None, "qwen3:14b"),
+        (
+            {"backend": "ollama"},
+            None,
+            "qwen3:14b (the default; gemma4:12b where Ollama has that one and not this)",
+        ),
         ({"backend": "ollama"}, "gemma4:12b", "gemma4:12b"),
         ({"backend": "openai", "model": "gpt-6-luna"}, "gemma4:12b", "gpt-6-luna"),
         ({"backend": "openai"}, "gpt-6-luna", "gpt-6-luna"),

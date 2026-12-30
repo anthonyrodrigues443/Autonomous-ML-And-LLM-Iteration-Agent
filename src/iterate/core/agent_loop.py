@@ -29,7 +29,7 @@ from iterate.core import vision_levers as vl
 from iterate.core.critic import stamp as stamp_verdict
 from iterate.core.critic import was_rejected
 from iterate.core.evals import REACHED, STAMP, Evals
-from iterate.core.orchestrator import RunResult
+from iterate.core.orchestrator import NO_ANSWER, RunResult
 from iterate.core.researcher import cited, credited
 from iterate.core.scoring import equals
 from iterate.core.supervisor import (
@@ -228,6 +228,8 @@ def run_supervised(
     # The run's harness calls, told the run id and each iteration, and each experiment's
     # cost_usd read from it. Reported only: nothing here decides on it.
     operating: OperatingTally | None = None,
+    # Whether the harness answers nothing at all, so that no later try can be made.
+    silent: Callable[[], bool] | None = None,
     # What this run ran on, kept in memory for the runs after it to read.
     run_record: RunRecord | None = None,
     # Holds every try to the run's bars. One that breaks a bar can never become the best,
@@ -629,6 +631,9 @@ def run_supervised(
                         last_findings = exc.findings
                     log.warning("agent loop: iteration %d supervisor failed: %s", iteration, exc)
                     memory.record_proposer_failure(run_id, iteration, "supervisor", str(exc))
+                    if silent is not None and silent():
+                        stopped_because = NO_ANSWER
+                        break
                     outcome = "proposer_error"
                     if controller is not None:  # the drained steers must survive the retry
                         for note in guidance:

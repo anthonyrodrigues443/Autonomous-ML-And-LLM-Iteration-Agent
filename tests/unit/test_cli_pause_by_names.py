@@ -260,7 +260,7 @@ def test_where_nobody_is_asked_the_screen_names_nothing_to_type(
 @pytest.mark.parametrize(
     ("answers", "calls", "why"),
     [
-        (ConnectionError("refused"), "1 call", "ConnectionError: refused"),
+        (ConnectionError("refused"), "2 calls", "ConnectionError: refused"),
         (
             "I would rather not say.",
             *("2 calls", "gemma4:12b did not say which label is dangerous to miss"),

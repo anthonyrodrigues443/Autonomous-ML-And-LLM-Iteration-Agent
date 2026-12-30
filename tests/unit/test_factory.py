@@ -454,8 +454,6 @@ def test_a_list_that_cannot_be_read_lets_the_run_go_on(lists: _Lists) -> None:
 @pytest.mark.parametrize(
     ("backend", "address"),
     [
-        ("ollama", None),
-        ("ollama", "https://api.openai.com/v1"),
         ("vllm", "http://gpu:8000/v1"),
         ("vllm", None),
         ("openai-compatible", "https://gw.test/v1"),
@@ -466,7 +464,7 @@ def test_a_list_that_cannot_be_read_lets_the_run_go_on(lists: _Lists) -> None:
         ("anthropic", None),
     ],
 )
-def test_ollama_a_server_you_run_a_gateway_and_claudes_address_are_not_asked(
+def test_a_server_you_run_a_gateway_and_claudes_address_are_not_asked(
     backend: str, address: str | None
 ) -> None:
     lists = _Lists(status=401)

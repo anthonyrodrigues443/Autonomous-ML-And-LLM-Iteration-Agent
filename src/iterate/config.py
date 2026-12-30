@@ -9,6 +9,7 @@ automatically (case-insensitive) with no aliases needed.
 
 from functools import lru_cache
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -73,6 +74,35 @@ class Settings(BaseSettings):
     # ─── Local paths ───────────────────────────────────────────────
     iterate_memory_db: str = ".iterate/memory.db"
     iterate_runs_dir: str = ".iterate/runs"
+
+    @field_validator("ollama_host")
+    @classmethod
+    def _as_ollama_reads_it(cls, host: str) -> str:
+        return as_ollama_reads_it(host) or str(cls.model_fields["ollama_host"].default)
+
+
+def as_ollama_reads_it(host: str) -> str:
+    """An address of Ollama as its own OLLAMA_HOST is read: 0.0.0.0:11434 is a whole one, and
+    where it listens on every address it is called at this machine's. "" for none."""
+    scheme, _, rest = host.strip().strip("\"'").rpartition("://")
+    if not rest:
+        return ""
+    address, _, path = rest.partition("/")
+    login, at, address = address.rpartition("@")
+    name, port = address, ""
+    # An IPv6 address has colons of its own, and brackets where a port follows it.
+    if "]:" in address or address.count(":") == 1:
+        name, _, port = address.rpartition(":")
+    name = name.strip("[]")
+    if name in ("", "0.0.0.0", "::"):
+        name = "127.0.0.1"
+    if not port and not scheme:
+        port = "11434"
+    return (
+        f"{scheme or 'http'}://{login}{at}{f'[{name}]' if ':' in name else name}"
+        + (f":{port}" if port else "")
+        + (f"/{path}" if path else "")
+    )
 
 
 @lru_cache
