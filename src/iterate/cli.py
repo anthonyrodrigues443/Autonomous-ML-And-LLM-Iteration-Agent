@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import functools
 import glob
 import importlib
 import json
@@ -40,7 +41,7 @@ from rich.markup import escape
 from rich.text import Text
 
 from iterate import __version__, userconfig
-from iterate.config import get_settings
+from iterate.config import as_ollama_reads_it, get_settings
 from iterate.deliver import saved_model
 
 # NOTE: the heavy stack (pandas, scikit-learn, joblib, the orchestrator/model
@@ -151,6 +152,8 @@ def config() -> None:
     model = _harness_model(backend, url, cfg.get("model"), settings)
     if model is None:
         model = f"none ({_no_harness_model(backend, cfg, cfg, settings)})"
+    elif backend == "ollama" and _named_by(None, cfg) == factory.NOBODY_NAMED:
+        model += f" (the default; {factory.TESTED_ON} where Ollama has that one and not this)"
     typer.echo(f"  model:       {model}")
     if url and backend != "ollama":
         typer.echo(f"  base_url:    {factory.shown(url)}")
@@ -1498,7 +1501,8 @@ def run(
         None,
         "--model",
         help="The model that runs the loop. Omitted, the one `iterate setup` saved for this "
-        "backend, else ITERATE_MODEL, else Ollama's default; no other backend has one.",
+        "backend, else ITERATE_MODEL, else on Ollama qwen3:14b, or gemma4:12b where Ollama has "
+        "that one and not qwen3:14b; no other backend has a default.",
     ),
     base_url: str | None = typer.Option(
         None, "--base-url", help="Override the harness backend's base URL."
@@ -1650,7 +1654,7 @@ def run(
     from iterate.core.coder import CodingAgent
     from iterate.core.critic import Critic
     from iterate.core.memory import SqliteMemory, cannot_keep
-    from iterate.core.orchestrator import Orchestrator
+    from iterate.core.orchestrator import NO_ANSWER, Orchestrator
     from iterate.core.prompt_runtime import TUNING_RUN_ENV
     from iterate.core.prompting import with_task
     from iterate.core.proposer import Proposer, summarize_dataset
@@ -1660,7 +1664,14 @@ def run(
     from iterate.core.summarizer import Summarizer
     from iterate.core.supervisor import Supervisor
     from iterate.core.terminator import default_terminator
-    from iterate.llm.factory import NO_KEY, build_client, harness_refusal
+    from iterate.llm.factory import (
+        NO_KEY,
+        NOBODY_NAMED,
+        TESTED_ON,
+        NoSuchModel,
+        build_client,
+        harness_refusal,
+    )
     from iterate.targets.model import ModelTarget
 
     # ─── One input split here, or two inputs the user split ────────────────
@@ -1731,8 +1742,11 @@ def run(
     backend_saved = backend is None and bool(cfg.get("backend"))
     backend = backend or cfg.get("backend") or "ollama"
     saved_harness = _saved_for(backend, base_url, cfg)
+    named_by = _named_by(model, saved_harness)
     model = model or saved_harness.get("model")
     base_url = base_url or saved_harness.get("base_url")
+    if backend == "ollama" and base_url:
+        base_url = as_ollama_reads_it(str(base_url))
     compute = (compute or cfg.get("compute") or "local").lower()
     install = install if install is not None else bool(cfg.get("install", False))
     if compute not in ("local", "e2b"):
@@ -1779,10 +1793,21 @@ def run(
     if running is None:
         raise typer.BadParameter(_no_harness_model(backend, cfg, saved_harness, settings))
     # Above every install this run asks for, the link and the paid calls.
-    if refusal := harness_refusal(
-        backend, model=running, base_url=harness_address, api_key=api_key, key_from=key_from
-    ):
-        raise typer.BadParameter(refusal)
+    runs_the_loop = functools.partial(
+        harness_refusal, backend, base_url=harness_address, api_key=api_key, key_from=key_from
+    )
+    if refusal := runs_the_loop(model=running, named_by=named_by):
+        # The quick start has people pull the model every release is tested on, not the default.
+        another_may_do = named_by == NOBODY_NAMED and isinstance(refusal, NoSuchModel)
+        if not another_may_do or runs_the_loop(model=TESTED_ON):
+            raise typer.BadParameter(refusal)
+        _dim(
+            f"no model was named and Ollama does not have {running}, so {TESTED_ON} runs the "
+            "loop; --model or `iterate setup` names another"
+        )
+        model = running = TESTED_ON
+    elif model is None and not settings.iterate_model.strip():
+        model = running
     under_test: Provider | None = None
     under_test_model = ""
     settled: UnderTest | None = None
@@ -3123,6 +3148,11 @@ def run(
                 tuning_top_up=_tuning_top_up(ledger),
                 switcher=switcher,
                 operating=tally,
+                silent=functools.partial(
+                    operating.silent,
+                    operating.RoleClient(client, operating.SUPERVISOR, tally),
+                    tally,
+                ),
                 run_record=run_record,
                 judge=judge,
                 read_words=None if builder is None else builder.reader(judge),
@@ -3226,6 +3256,9 @@ def run(
             baseline_candidate=baseline_candidate,
             wall=wall,
             operating=tally,
+            silent=functools.partial(
+                operating.silent, operating.RoleClient(client, operating.PROPOSER, tally), tally
+            ),
             run_record=run_record,
             judge=judge,
         )
@@ -3434,7 +3467,7 @@ def run(
         operating=tally,
         int8=int8_outcome,
     )
-    if lost:
+    if lost or result.stopped_because == NO_ANSWER:
         raise typer.Exit(1)
 
 
@@ -4557,12 +4590,33 @@ def _harness_model(
     from iterate.llm import factory
 
     name = str(named or settings.iterate_model)
-    if named or backend == "ollama":
+    if backend == "ollama":
+        return name.strip() or _ollamas_default(settings)
+    if named:
         return name
     if "iterate_model" not in settings.model_fields_set or not name.strip():
         return None
-    ollamas_own = name == type(settings).model_fields["iterate_model"].default
+    ollamas_own = name == _ollamas_default(settings)
     return None if ollamas_own and factory.alias_for_base_url(address) else name
+
+
+def _named_by(typed: str | None, saved: dict[str, Any]) -> str:
+    """Where the name of the harness's model came from, as `_harness_model` finds it."""
+    from iterate.llm.factory import NOBODY_NAMED
+
+    if typed:
+        return "from --model"
+    if saved.get("model"):
+        return "saved by `iterate setup`"
+    settings = get_settings()
+    # .env.example sets the default itself, so a copy of it names no model.
+    if settings.iterate_model.strip() in ("", _ollamas_default(settings)):
+        return NOBODY_NAMED
+    return "from ITERATE_MODEL"
+
+
+def _ollamas_default(settings: Any) -> str:
+    return str(type(settings).model_fields["iterate_model"].default)
 
 
 def _no_harness_model(
@@ -11599,6 +11653,8 @@ def _settle_evals(
             photos=photos,
         )
         pause.show(asks=terminal and not yes, typing=terminal, yes=yes)
+    except typer.BadParameter:
+        raise
     except Exception as exc:
         logging.getLogger(__name__).debug("evals", exc_info=True)
         _dim(
@@ -11769,6 +11825,8 @@ class _Pause:
                 continue
             try:
                 answer = self._answer(said)
+            except typer.BadParameter:
+                raise  # no model is left to run the loop
             except Exception as exc:
                 _not_done(exc)
                 continue
@@ -12000,6 +12058,7 @@ class _Builder:
         from iterate.core import eval_builder
         from iterate.core import evals as ev
         from iterate.core.eval_cells import Cells
+        from iterate.core.operating import silent
 
         _dim(f"asking {self.name} how every try should be judged. This can take 3 minutes.")
         cells = None if self._kernel is None else Cells(look, self._kernel)
@@ -12019,6 +12078,14 @@ class _Builder:
             why = f"{type(exc).__name__}: {exc}"
             if isinstance(exc, eval_builder.Stopped):
                 why = str(exc)
+            if self._tally.never_answered():
+                agent.calls += 1
+            if silent(self._client, self._tally):
+                raise typer.BadParameter(
+                    f"{self._client.model} runs the loop and gave no answer, asked twice ({why}). "
+                    "No run started. Name another model with --model, or put that right and start "
+                    "again"
+                ) from None
             _dim(
                 f"the Eval Builder stopped after {agent.seconds:.0f} s, {_cost_calls(agent.calls)}, "
                 f"{cost()} ({why}): these evals are code's"
@@ -13536,11 +13603,17 @@ def _no_winner(result: RunResult) -> list[str]:
     best of the tries came that nothing else kept from winning. A prompt run's fallback is the
     baseline's own answers, so it is no try that came close."""
     from iterate.core import dossier
+    from iterate.core.orchestrator import NO_ANSWER
     from iterate.core.supervisor import COMPARED_ON_COMMON, prompt_floor
 
     of = result.baseline.metrics
     if of is None:
         return ["the baseline has no score, so nothing was tried."]
+    if result.stopped_because == NO_ANSWER:
+        return [
+            "the model that runs the loop never answered, so nothing was tried. Name another "
+            "model with --model, or put that right and start again."
+        ]
     if not result.history:
         return ["no try was finished, so the baseline stays."]
     lines, many = ["no candidate beat the baseline."], len(result.history)

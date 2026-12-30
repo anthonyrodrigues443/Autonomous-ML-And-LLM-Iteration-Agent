@@ -1057,7 +1057,11 @@ def test_a_setting_cut_again_is_left_out_alone(
 def test_the_ollama_default_never_searches(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         "iterate.llm.factory._ollama_show",
-        lambda host, model, timeout: pytest.fail("the Ollama default reads no /api/show"),
+        lambda host, model, timeout: {"capabilities": ["completion", "tools", "thinking"]},
+    )
+    monkeypatch.setattr(
+        "iterate.llm.factory.ollama_thinks",
+        lambda *args, **kwargs: pytest.fail("the Ollama default asks for no model's settings"),
     )
     result, _, text = _searched(
         tmp_path, monkeypatch, ["--model", "gemma4:12b"], _PerSetting(), real_probe=True, env={}

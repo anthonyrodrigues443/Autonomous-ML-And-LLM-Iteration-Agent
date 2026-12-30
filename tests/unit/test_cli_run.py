@@ -2940,7 +2940,8 @@ def test_an_ollama_harness_aimed_at_a_company_is_told_both_flags(
         env={"OPENAI_API_KEY": "sk-env"},
     )
     text = _refused(result, tmp_path)
-    assert "Pass --target-backend openai --target-model gpt-4o-mini" in text
+    assert "Pass --backend openai to run the loop there" in text
+    assert "--target-backend openai --target-model gpt-4o-mini" in text
 
 
 def test_a_saved_backend_that_cannot_run_the_loop_is_named_as_saved(
