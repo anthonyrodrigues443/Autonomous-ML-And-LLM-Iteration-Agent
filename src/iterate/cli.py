@@ -1532,7 +1532,7 @@ def run(
     ctx: typer.Context,
     words: list[str] | None = typer.Argument(
         None,
-        metavar="[WHAT TO PREDICT] [FILE]",
+        metavar="WHAT TO PREDICT, FILE",
         show_default=False,
         help='What you want to know, in your own words: "which customers are about to leave us". '
         "It helps to find the column to predict. Your CSV or folder can stand here too, in the "

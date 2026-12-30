@@ -1981,7 +1981,7 @@ def test_enter_alone_is_an_answer_only_where_it_may_be_one(
 def test_the_help_names_the_line_the_file_and_the_flag() -> None:
     shown = CliRunner(env={"COLUMNS": "200"}).invoke(app, ["run", "--help"])
     assert shown.exit_code == 0
-    assert "[WHAT TO PREDICT] [FILE]" in shown.output
+    assert "[WHAT TO PREDICT, FILE]" in shown.output
     assert "--drop" in shown.output
 
 
