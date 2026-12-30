@@ -53,10 +53,12 @@ fine-tune through `fit()` or the agent's own torch code, a sealed holdout, and
 iterate run --data data.csv --target label --metric accuracy
 ```
 
+It first shows how every try will be judged and waits for your yes (`--yes` skips that).
 `--target label` is required on the CSV form. Pass `--metric accuracy` so the run's
-numbers line up with the stored baseline and ceiling: left to pick for itself, the
-metric step chose `f1_macro` here 2 times of 3. The run needs torch, which the harness
-installs at the start with your consent, or `pip install 'iterate-ai[vision]'`.
+numbers line up with the stored baseline and ceiling: with none it is scored by
+`f1_macro`, which the metric step of earlier versions chose here 2 times of 3. The run needs
+torch, which the harness installs at the start with your consent, or
+`pip install 'iterate-ai[vision]'`.
 
 First live run, 2026-09-18, gemma4:12b on an Apple M5 with MPS, 3 iterations, 43 min,
 no `--metric`, so the metric step picked `f1_macro`: the baseline reproduced the stored

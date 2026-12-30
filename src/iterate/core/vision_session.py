@@ -12,8 +12,9 @@ the run knows which lever moved. A fit submitted after a better-validated fit pr
 ``KEPT`` and writes nothing, so the last ``SUBMITTED`` line still names the file on disk.
 
 A runner that can save leaves the network of a submitted `fit()` beside its predictions,
-under a name only the harness uses, with its digest in recipe.json. No printed line
-says so: the lever gate matches ``SUBMITTED`` to ``FIT`` by equality.
+under a name only the harness uses, with its digest in recipe.json. How many validation
+photos of each class the submitted network called which class stands there too. No printed
+line says either: the lever gate matches ``SUBMITTED`` to ``FIT`` by equality.
 """
 
 from __future__ import annotations
@@ -124,12 +125,13 @@ def _tops(base: dict[str, Any], changes: dict[str, Any]) -> None:
 
 @dataclass(frozen=True)
 class Fit:
-    """One fit on the fold. `line` is what was printed; the holdout predictions stay
-    inside, and leave only through `submit`."""
+    """One fit on the fold. `line` is what was printed; the holdout predictions and the
+    counts of its validation photos stay inside, and leave only through `submit`."""
 
     line: dict[str, Any]
     _holdout_out: np.ndarray = field(repr=False)
     _network: Network | None = field(default=None, repr=False)
+    _called: dict[str, dict[str, int]] = field(default_factory=dict, repr=False)
 
     @property
     def val(self) -> float:
@@ -185,7 +187,9 @@ class Session:
         self.best = self._start_from()
         self._cell_start: float | None = None
         self._fits_in_cell = 0
-        self._models: dict[str, dict[str, Any]] = {}
+        # The line and the counts of each own model's last evaluate, set together: a cell can be
+        # stopped between any two steps.
+        self._models: dict[str, tuple[dict[str, Any], dict[str, dict[str, int]]]] = {}
         self._pixels: dict[int, tuple[np.ndarray, np.ndarray]] = {}
         self._features: dict[tuple[str, int], np.ndarray] = {}
         self._staged: list[tuple[Path, float]] = []
@@ -418,7 +422,7 @@ class Session:
                 recipe, self.task, self.classes, outputs, centre, spread, staged, folded
             )
             self._cap_staged(staged, float(line["val"]))
-        return Fit(line, out[n_val:], network)
+        return Fit(line, out[n_val:], network, self._called(val_out))
 
     def _staging(self) -> Path:
         folder = self.workdir / FITS_DIR
@@ -535,6 +539,17 @@ class Session:
         guess = np.asarray(out).argmax(1)
         return {"val_accuracy": round(float((guess == truth).mean()), 4)}
 
+    def _called(self, out: np.ndarray) -> dict[str, dict[str, int]]:
+        """How many validation photos of each class were called which class, by name. Empty where
+        the run predicts a number."""
+        if self.task == "regression":
+            return {}
+        both = np.stack([self.labels[self.val_idx], np.asarray(out).argmax(1)], axis=1)
+        table: dict[str, dict[str, int]] = {}
+        for (true, said), many in zip(*np.unique(both, axis=0, return_counts=True), strict=True):
+            table.setdefault(str(self.classes[true]), {})[str(self.classes[said])] = int(many)
+        return table
+
     # ─── the agent's own code ───
 
     def batches(self, rows: Any, size: int = 64) -> list[np.ndarray]:
@@ -585,7 +600,7 @@ class Session:
             "val": self._score(out),
             **self._plain(out),
         }
-        self._models[model] = line
+        self._models[model] = line, self._called(out)
         print("MODEL " + json.dumps(line, default=str))
         print(f"val {self.metric} = {line['val']:.4f} ({model})")
         return float(line["val"])
@@ -600,13 +615,13 @@ class Session:
                 else "submit_probabilities(probs, model=NAME)"
             )
             raise TypeError(f"submit() takes what fit() returned; for your own model call {helper}")
-        self._write(fit._holdout_out, dict(fit.line), fit._network)
+        self._write(fit._holdout_out, dict(fit.line), fit._called, fit._network)
 
     def submit_probabilities(self, probs: Any, *, model: str) -> None:
         if self.task == "regression":
             raise ValueError("this run predicts a number: call submit_numbers(values, model=NAME)")
         out = _probabilities(_numpy(probs), len(self.holdout_paths), len(self.classes), "X_holdout")
-        self._write(out, self._models.get(model, {"model": model}))
+        self._write(out, *self._models.get(model, ({"model": model}, {})))
 
     def submit_numbers(self, values: Any, *, model: str) -> None:
         if self.task != "regression":
@@ -614,7 +629,7 @@ class Session:
                 "this run predicts classes: call submit_probabilities(probs, model=NAME)"
             )
         out = _numbers(_numpy(values), len(self.holdout_paths), "X_holdout")
-        self._write(out, self._models.get(model, {"model": model}))
+        self._write(out, *self._models.get(model, ({"model": model}, {})))
 
     def _checked(self, outputs: Any, rows: int, order: str) -> np.ndarray:
         out = _numpy(outputs)
@@ -665,7 +680,13 @@ class Session:
             return None, f"its network file was not written: {exc}"
         return part, ""
 
-    def _write(self, out: np.ndarray, line: dict[str, Any], network: Network | None = None) -> None:
+    def _write(
+        self,
+        out: np.ndarray,
+        line: dict[str, Any],
+        called: dict[str, dict[str, int]],
+        network: Network | None = None,
+    ) -> None:
         import pandas as pd
 
         from iterate.core.scoring import direction, equals
@@ -706,8 +727,9 @@ class Session:
             saved = {"model_sha256": _file_sha256(final)}
         else:
             final.unlink(missing_ok=True)
+        counts = {codegen.VAL_CALLED: called} if called else {}
         (self.workdir / codegen.RECIPE_JSON).write_text(
-            json.dumps({**line, "predictions_sha256": digest, **saved}, default=str)
+            json.dumps({**line, "predictions_sha256": digest, **saved, **counts}, default=str)
         )
         print("SUBMITTED " + json.dumps(line, default=str))
         print(f"submitted {len(out)} predictions for the holdout")

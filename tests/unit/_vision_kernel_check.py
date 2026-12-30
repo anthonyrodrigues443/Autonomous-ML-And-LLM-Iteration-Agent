@@ -190,6 +190,8 @@ def session() -> dict[str, Any]:
             out["network_after_own"] = kernel.read_output(codegen.NETWORK_PT) is not None
             own_recipe = json.loads(kernel.read_output(codegen.RECIPE_JSON) or b"{}")
             out["own_recipe_names_a_network"] = "model_sha256" in own_recipe
+            out["own_called"] = own_recipe.get(codegen.VAL_CALLED)
+            out["says_the_counts"] = codegen.VAL_CALLED in fit.stdout + own.stdout
             out["model_lines"] = _tagged(own.stdout, "MODEL")
             out["own_submitted"] = _tagged(own.stdout, "SUBMITTED")
 

@@ -731,6 +731,7 @@ def run_supervised(
                         )
                         if best is experiment:
                             evals.say_who_paid(judge, before, experiment)
+                        evals.say_what_it_gets_wrong(judge, experiment)
                         if stopped:
                             raise KeyboardInterrupt
                         _add_more_scores(coder, experiment, memory, run_id)

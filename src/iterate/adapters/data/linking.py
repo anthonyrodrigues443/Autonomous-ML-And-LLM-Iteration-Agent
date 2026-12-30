@@ -17,6 +17,7 @@ import functools
 import logging
 import os
 import posixpath
+import unicodedata
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -837,8 +838,10 @@ def plan_from_choice(
 
 
 def _frame_from_class_dirs(inv: Inventory, root: Path) -> pd.DataFrame:
+    """Each photo with the name of its class folder, spelled as a keyboard types it: a Mac can
+    store the accent of a letter as a sign of its own."""
     rows = [
-        {"image": str(p), "label": label}
+        {"image": str(p), "label": unicodedata.normalize("NFC", label)}
         for p in inv.images
         if (label := class_of(p, root)) is not None
     ]

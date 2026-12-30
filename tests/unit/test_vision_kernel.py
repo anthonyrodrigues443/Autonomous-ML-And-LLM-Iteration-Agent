@@ -80,6 +80,16 @@ def test_a_fit_trains_submits_and_records_the_recipe_it_submitted(
     assert session["recipe"]["predictions_sha256"]
 
 
+def test_a_fit_and_an_own_model_leave_which_class_was_called_which_and_print_it_nowhere(
+    session: dict[str, Any],
+) -> None:
+    """A fifth of 16 photos a class is held back: three cats and three dogs."""
+    for called in (session["recipe"]["val_called"], session["own_called"]):
+        assert {true: sum(said.values()) for true, said in called.items()} == {"cat": 3, "dog": 3}
+        assert {name for said in called.values() for name in said} <= {"cat", "dog"}
+    assert not session["says_the_counts"]
+
+
 def test_a_confined_cell_stages_a_fit_and_leaves_its_network_beside_the_predictions(
     session: dict[str, Any],
 ) -> None:

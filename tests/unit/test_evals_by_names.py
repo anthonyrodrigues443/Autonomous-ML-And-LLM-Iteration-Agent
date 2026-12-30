@@ -711,7 +711,7 @@ def test_the_screen_of_photos_of_two_classes() -> None:
             "roc_auc, average_precision, log_loss and brier too, where a try's model gives them.",
         ],
         "classes": [
-            "Which ones are hard is not known yet: no network has seen your photos.",
+            "After the first try you see which ones its network gets wrong or mixes up most.",
         ],
     }
 

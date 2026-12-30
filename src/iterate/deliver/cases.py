@@ -1,5 +1,5 @@
-"""How each try did on the groups the run watches, and what the winner made better and
-worse."""
+"""How each try did on the groups the run watches, on a photo run on the classes its first
+network got wrong, and what the winner made better and worse."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from rich.text import Text
 
 from iterate.core import weak_spots
 from iterate.core.evals import answered, answers_of, numbers_of
+from iterate.core.groups import on_one_line
 from iterate.core.weak_spots import FEWEST, Paid
 
 if TYPE_CHECKING:
@@ -47,6 +48,11 @@ class Line:
     group: int = 0
     words: str = ""
     bar: bool = False
+    # The try whose network got this class wrong more often than the others, 0 for none.
+    weak_in: int = 0
+    # Whether these are the photos of two classes that network mixed up. The counts are then of
+    # those called the other one, and ``words`` names the two.
+    pair: bool = False
 
 
 @dataclass(frozen=True)
@@ -75,6 +81,7 @@ def build(result: RunResult, judge: Judge) -> Cases | None:
     dataset, evals, numbers = judge.dataset, judge.evals, judge.look.numbers
     held, truth = dataset.test_features, np.asarray(dataset.test_target.astype(str), dtype=object)
     barred = {bar.on for bar in evals.bars}
+    weak = {x.label for x in judge.wrong.weak} if judge.wrong is not None else set()
 
     def off(said: np.ndarray, rows: np.ndarray) -> float:
         """How far off it is on average, on the records it has an answer for."""
@@ -98,7 +105,15 @@ def build(result: RunResult, judge: Judge) -> Cases | None:
         group = evals.groups[number - 1] if number else None
         words = group.shown if group is not None else ""
         on = group.on if group is not None else ("", label)
-        return Line(label, int(rows.sum()), tuple(counts), number, words, on in barred)
+        weak_in = judge.wrong_in if label in weak and group is None else 0
+        return Line(label, int(rows.sum()), tuple(counts), number, words, on in barred, weak_in)
+
+    def of_both(one: str, other: str) -> Line:
+        a, b = truth == one, truth == other
+        mixed = [(a & (said == other)) | (b & (said == one)) for _, said in tries]
+        counts = tuple(float(taken.sum()) for taken in mixed)
+        words = on_one_line(f"mixed up: {one} and {other}")
+        return Line("", int((a | b).sum()), counts, words=words, pair=True)
 
     out, inside = [], {}
     for label in [""] if numbers else judge.look.labels:
@@ -110,6 +125,8 @@ def build(result: RunResult, judge: Judge) -> Cases | None:
             if group.label == label:
                 inside[number] = judge.look.rule(group.rule).mask(held) & part
                 out.append(line(inside[number], label, number))
+    mixed = () if judge.wrong is None else judge.wrong.mixed
+    out += [pair for x in mixed if (pair := of_both(x.one, x.other)).records]
     best = str(result.best.iteration) if result.best is not None else None
     names = tuple(name for name, _ in tries)
     changed: list[str] = []
@@ -175,8 +192,9 @@ class _Column(NamedTuple):
 def render(cases: Cases, width: int) -> list[Any]:
     """Every try on every row. The tries that do not fit beside the names stand in tables
     under it, so no number is ever cut."""
-    lines, called = _shown(cases), _told_apart(line.label for line in cases.lines)
-    short = [_short(cases, line, called[line.label]) for line in lines]
+    lines = _shown(cases)
+    called = _told_apart(line.label for line in cases.lines if not line.pair)
+    short = [_short(cases, line, called.get(line.label, "")) for line in lines]
     names = [_name(line, name) for line, name in zip(lines, short, strict=True)]
     head = "off by, on average" if cases.numbers else f"{cases.rows} each try got right"
     columns = _columns(cases, lines)
@@ -201,8 +219,12 @@ def render(cases: Cases, width: int) -> list[Any]:
         out += ["", _table("", [("", name) for name in short], shown, wide)]
         rest = rest[many:]
     if len(lines) < len(cases.lines):
-        every, some = (sum(not line.group for line in which) for which in (cases.lines, lines))
-        note = f"{some} of {every} labels: those with a bar or a group, then the ones the base"
+        every, some = (len(_whole(which)) for which in (cases.lines, lines))
+        first = "those with a bar or a group"
+        if cases.rows != "rows":
+            weak = next((line.weak_in for line in cases.lines if line.weak_in), 0)
+            first = "those with a bar" + (f" and those weak in try {weak}" if weak else "")
+        note = f"{some} of {every} labels: {first}, then the ones the base"
         out.append(Text(f"{note} finds least of. All are in {GROUPS_CSV}", "dim"))
     if cases.changed:
         out.append("")
@@ -239,23 +261,32 @@ def _fitting(columns: Sequence[_Column], room: int) -> int:
     return max(1, many)
 
 
+def _whole(lines: Iterable[Line]) -> list[Line]:
+    """Those of them that hold every record of a label, or all rows."""
+    return [line for line in lines if not (line.group or line.pair)]
+
+
 def _shown(cases: Cases) -> list[Line]:
-    whole = [line for line in cases.lines if not line.group]
+    whole = _whole(cases.lines)
     if len(whole) <= _ALL_LABELS:
         return list(cases.lines)
-    marked = {line.label for line in cases.lines if line.group or line.bar}
+    marked = {line.label for line in cases.lines if line.group or line.bar or line.weak_in}
     order = sorted(whole, key=lambda x: (x.label not in marked, x.counts[0] / x.records))
     keep = {line.label for line in order[:_LABELS_SHOWN]}
-    return [line for line in cases.lines if line.label in keep]
+    return [line for line in cases.lines if line.label in keep or line.pair]
 
 
 def _name(line: Line, short: str) -> tuple[str, str]:
     """What stands before the words, which wrap beside it, and the words."""
     lead, words = (f"  {line.group}  ", line.words) if line.group else ("", short)
-    return lead, f"{words}  (bar)" if line.bar else words
+    marks = ["bar"] if line.bar else []
+    marks += [f"weak in try {line.weak_in}"] if line.weak_in else []
+    return lead, f"{words}  ({', '.join(marks)})" if marks else words
 
 
 def _short(cases: Cases, line: Line, label: str) -> str:
+    if line.pair:
+        return line.words
     if line.group:
         return f"  group {line.group}"
     return f"all {cases.rows}" if cases.numbers else f"{cases.target} = {label}"
@@ -266,6 +297,9 @@ def _count(cases: Cases, count: float) -> str:
 
 
 def _change(cases: Cases, line: Line, at: int) -> str:
+    if line.pair:
+        # Fewer is better here, and more in every other row.
+        return ""
     start, count = line.counts[0], line.counts[at]
     if not cases.numbers:
         return "too few" if line.records < FEWEST else f"{count - start:+,.0f}"
@@ -298,11 +332,15 @@ def write(cases: Cases, folder: Path) -> Path:
     """Every row of the table for every try, one line each, every label among them."""
     counted = "off_by" if cases.numbers else "right"
     rows: list[list[Any]] = [["iter", "label", "group", "where", "records", counted, "bar"]]
+    of_classes = cases.rows != "rows" and not cases.numbers
+    rows[0] += ["weak_in_try", "mixed_up"] * of_classes
     for at, name in enumerate(cases.tries):
         for line in cases.lines:
             count = line.counts[at] if cases.numbers else int(line.counts[at])
             bar = "yes" if line.bar else ""
-            rows.append([name, line.label, line.group or "", line.words, line.records, count, bar])
+            right, mixed = ("", count) if line.pair else (count, "")
+            rows.append([name, line.label, line.group or "", line.words, line.records, right, bar])
+            rows[-1] += [line.weak_in or "", mixed] * of_classes
     with (folder / GROUPS_CSV).open("w", newline="", encoding="utf-8") as handle:
         csv.writer(handle).writerows(rows)
     return folder / GROUPS_CSV

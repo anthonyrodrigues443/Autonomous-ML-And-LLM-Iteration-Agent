@@ -1480,58 +1480,47 @@ def test_a_prompt_run_with_a_held_out_number_missing_is_refused_before_a_call(
 
 
 @pytest.mark.parametrize("yes", [(), ("--yes",)], ids=["alone", "with --yes"])
-def test_a_prompt_run_asks_and_counts_as_a_table_run_does(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, yes: tuple[str, ...]
+@pytest.mark.parametrize(
+    ("kind", "target", "rows", "whose"),
+    [("prompt", "y", "rows", "your task names"), ("photo", "label", "photos", "that sorts last")],
+    ids=["prompt", "photo"],
+)
+def test_prompt_and_photo_runs_ask_and_count_as_a_table_run_does(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+    target: str,
+    rows: str,
+    whose: str,
+    yes: tuple[str, ...],
 ) -> None:
-    """With no model fitted on its rows and no line of its own on whose number it is."""
+    """With no model fitted on their rows and no line of their own on whose number it is."""
     _terminal(monkeypatch)
     asked: list[str] = []
     monkeypatch.setattr(typer, "prompt", lambda text, **_: asked.append(text) or "yes")
     looked: list[Any] = []
     monkeypatch.setattr(evals, "look_at", lambda *args: looked.append(args))
     monkeypatch.setattr(weak_spots, "first_answers", lambda *args: looked.append(args))
-    train, held = map(str, _spam_files(tmp_path))
-    flags = ("--train", train, "--holdout", held, *_IS_IT_SPAM, "--metric", "f1", *yes)
-    result = _run(tmp_path, monkeypatch, _Models([_asks("many")]), *flags)
-    (folder,) = (tmp_path / ".iterate" / "runs").iterdir()
+    flags = ("--metric", "f1", *yes)
+    if kind == "photo":
+        result, folder = _a_picture_winner(tmp_path, monkeypatch, *flags)
+    else:
+        train, held = map(str, _spam_files(tmp_path))
+        flags = ("--train", train, "--holdout", held, *_IS_IT_SPAM, *flags)
+        result = _run(tmp_path, monkeypatch, _Models([_asks("many")]), *flags)
+        (folder,) = (tmp_path / ".iterate" / "runs").iterdir()
 
     assert result.exit_code == 0, result.output
     question = "yes to start, no to stop, or type a change (--yes skips this)"
     assert (asked, looked) == ([question][: not yes], [])
     ((_, lines),) = _screens(result.output)
-    main = "f1 of y = spam, the label your task names, because you typed f1 and no label."
+    main = f"f1 of {target} = spam, the label {whose}, because you typed f1 and no label."
     assert main in " ".join(" ".join(lines).split())
     assert "of the 12 holdout rows have" not in result.output
     assert "best: try 1" in result.output
-    assert re.search(r"^rows each try got right +rows ", result.output, re.MULTILINE)
+    assert re.search(rf"^{rows} each try got right +{rows} ", result.output, re.MULTILINE)
     written = {path.name for path in folder.iterdir()}
     assert {"leaderboard.csv", "evals.json", "leaderboard_by_group.csv"} <= written
-
-
-@pytest.mark.parametrize("yes", [(), ("--yes",)], ids=["alone", "with --yes"])
-def test_a_photo_run_is_as_on_day_1(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, yes: tuple[str, ...]
-) -> None:
-    _terminal(monkeypatch)
-    asked = _at_each_question(monkeypatch)
-    looked: list[Any] = []
-    monkeypatch.setattr(evals, "look_at", lambda *args: looked.append(args))
-    monkeypatch.setattr(cli_module, "_eval_builder", lambda *args, **given: looked.append(args))
-    flags = ("--metric", "f1", *yes)
-    result, folder = _a_picture_winner(tmp_path, monkeypatch, *flags)
-
-    assert result.exit_code == 0, result.output
-    assert (asked, looked, _screens(result.output)) == ([], [], [])
-    whose = (
-        "f1 of spam: 3 of the 12 holdout rows have label = 'spam', the label that sorts last."
-        ' For the other label: --metric "f1 of ham"'
-    )
-    assert whose in result.output.splitlines()
-    assert "best: try 1" in result.output
-    assert "rows each try got right" not in result.output
-    written = {path.name for path in folder.iterdir()}
-    assert "leaderboard.csv" in written
-    assert written.isdisjoint({"evals.json", "leaderboard_by_group.csv"})
 
 
 _BROKE = "ValueError: no such column"

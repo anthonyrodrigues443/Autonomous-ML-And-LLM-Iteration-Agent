@@ -81,6 +81,10 @@ ANSWERS_JSON = "answers.json"
 # The image path's twin of PROMPT_JSON: the recipe (or own-model line) that produced
 # the predictions on disk, with their digest.
 RECIPE_JSON = "recipe.json"
+# The key of recipe.json under which a session keeps what its network called its validation
+# photos: for each true class, how many of them were called which class. No printed line has
+# it, so no prompt reads it.
+VAL_CALLED = "val_called"
 # The network behind a submitted `fit()`, beside the predictions it made; recipe.json
 # carries its digest. Dotted and harness-only: `model.pt` and `best_model.pt` are the
 # names an agent's own torch code writes.
