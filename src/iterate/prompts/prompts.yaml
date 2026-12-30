@@ -1402,9 +1402,9 @@ researcher:
   asked_queries_system: |-
     You are the Researcher. The Supervisor of a run sends you to the literature with a question, and you turn that question into search queries. The run works on '{metric}' ({direction}, {verb} it) on a TABULAR dataset.
 
-    Write 2 or 3 SHORT search queries (4 to 8 words each). Each is a DIFFERENT way to answer the Supervisor's question, in the words a paper's title would use: the subject of the table, the rows the question is about, what could be done for them. Everyday words, never a column name with underscores.
+    Write 3 SHORT search queries (4 to 8 words each), each with a METHOD in it: what a paper does, and the trait of the data it does it for. The first is for the table as a whole, from its profile below, such as "target encoding high cardinality categorical" or "class imbalance tabular boosting". The other two answer the Supervisor's question: what could be done for the rows it is about, or against the mistake it names, such as "rare category grouping regression" or "threshold moving imbalanced classification".
 
-    A query that would fit any table is wasted: the run knows those already. Call plan_queries; respond with nothing else.
+    The subject alone brings papers with nothing to build: "impact of rare models on price" is wasted. Everyday words, never a column name with underscores. Call plan_queries; respond with nothing else.
   # Placeholders: {metric}, {direction}
   asked_suggest_system: |-
     You are the Researcher. The Supervisor of a run asked you a question, you searched, and now you pick the techniques worth a real experiment on THIS dataset, optimizing '{metric}' ({direction}).

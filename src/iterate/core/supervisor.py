@@ -3268,11 +3268,15 @@ def _joins_columns(line: str) -> bool:
     return False
 
 
+# A comment, and an import but for one under another name, which hides the class it is of.
+_SAYS_NOTHING = re.compile(r"#|(?:from|import)\b(?!.* as )")
+
+
 def _as_matched(code: str) -> str:
-    """A try's lowercased code as the lever markers read it: no comment line, no word that
-    only ends like "ratio" (iteration, configuration), and "interaction" beside a column
-    made by hand from two others, which holds no marker."""
-    lines = [ln for raw in code.splitlines() if (ln := raw.strip()) and not ln.startswith("#")]
+    """A try's lowercased code as the lever markers read it: no comment line, no line that only
+    imports a name, no word that only ends like "ratio" (iteration, configuration), and
+    "interaction" beside a column made by hand from two others, which holds no marker."""
+    lines = [ln for raw in code.splitlines() if (ln := raw.strip()) and not _SAYS_NOTHING.match(ln)]
     text = _neutralize_hgb("\n".join(lines)).replace("ration", " ")
     return text + (" interaction" if any(map(_joins_columns, lines)) else "")
 

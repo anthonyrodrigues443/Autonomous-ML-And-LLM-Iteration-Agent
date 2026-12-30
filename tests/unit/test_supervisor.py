@@ -862,7 +862,7 @@ def test_lever_ledger_lists_tried_and_untried_classes() -> None:
             description="baseline plus imbalance",
             changes={
                 "code": (
-                    "from sklearn.preprocessing import OneHotEncoder\n"
+                    "enc = OneHotEncoder()\n"
                     "model = RandomForestClassifier(class_weight='balanced')\n"
                     "X['tenure_per_charge'] = X['tenure'] / X['MonthlyCharges']\n"
                 )

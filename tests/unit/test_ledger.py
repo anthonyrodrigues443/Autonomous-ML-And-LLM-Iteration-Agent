@@ -169,6 +169,20 @@ def test_a_comment_or_a_word_that_ends_like_ratio_tries_no_lever() -> None:
 
 
 @pytest.mark.parametrize(
+    ("code", "tried"),
+    [
+        ("from sklearn.ensemble import VotingRegressor", False),
+        ("from sklearn.ensemble import VotingRegressor\nm = VotingRegressor(ms).fit(X, y)", True),
+        ("from sklearn.ensemble import VotingRegressor as Vote\nm = Vote(ms).fit(X, y)", True),
+    ],
+)
+def test_a_model_that_is_only_imported_tries_no_lever(code: str, tried: bool) -> None:
+    """A live run imported a vote it never made. Every plan after it read "Levers tried: ...,
+    ensembling", and the last one had a single lever left to choose."""
+    assert ("ensembling" in run_ledger([_exp(code)]).tried_levers) is tried
+
+
+@pytest.mark.parametrize(
     ("line", "tried"),
     [
         ("X['pixels'] = X['width'] * X['height']", True),
