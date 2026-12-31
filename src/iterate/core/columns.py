@@ -82,7 +82,8 @@ _FILE = re.compile(
 # A number, with a currency before it or a unit behind it.
 _NUMBER = re.compile(
     r"([$\u20ac\u00a3\u00a5\u20b9]|rs\.?|usd|eur|inr|gbp)?\s*"
-    r"([-+]?(?:\d{1,3}(?:,\d{3})+|\d+)?(?:[.,]\d+)?(?:e[-+]?\d+)?)\s*(\D{0,6})",
+    r"([-+]?(?:\d{1,3}(?:,\d{3})+|\d{1,3}(?:\.\d{3}){2,}|\d+)?(?:[.,]\d+)?(?:e[-+]?\d+)?)"
+    r"\s*(\D{0,6})",
     re.I,
 )
 
@@ -287,7 +288,8 @@ def as_number(cells: pd.Series) -> tuple[pd.Series, str, str] | None:
     units = parts["unit"].str.lower()
     parts = parts[units == units.mode()[0]]
     numbers = parts["number"]
-    written = _written(numbers)
+    unit = str(parts["unit"].mode()[0] or parts["money"].fillna("").mode()[0])
+    written = _written(numbers, money=_MONEY.fullmatch(unit) is not None)
     if written == _COMMA:
         numbers = numbers.str.replace(",", ".")
     else:
@@ -295,25 +297,31 @@ def as_number(cells: pd.Series) -> tuple[pd.Series, str, str] | None:
     if written == _POINT:
         numbers = numbers.str.replace(".", "")
     read = pd.to_numeric(numbers, errors="coerce")
-    unit = parts["unit"].mode()[0] or parts["money"].fillna("").mode()[0]
-    return read.reindex(cells.index), str(unit), written
+    return read.reindex(cells.index), unit, written
 
 
 # A comma with other than three digits behind it.
 _A_FRACTION = r",(?!\d{3}(?!\d))"
+_MONEY = re.compile(r"[$\u20ac\u00a3\u00a5\u20b9]|rs\.?|usd|eur|euros?|inr|gbp", re.I)
 
 
-def _written(numbers: pd.Series) -> str:
-    """How these numbers are written, "" for the way of 1,234.5."""
+def _written(numbers: pd.Series, *, money: bool) -> str:
+    """How these numbers are written, "" for the way of 1,234.5 and where it cannot be told."""
     commas = numbers[numbers.str.contains(",")]
     if len(commas):
         # A few can be slips, such as 1,2500 among prices.
-        return _COMMA if commas.str.contains(_A_FRACTION).mean() > 0.05 else ""
+        odd = commas.str.contains(_A_FRACTION)
+        return _COMMA if odd.mean() > 0.05 and odd.sum() > 0.02 * len(numbers) else ""
     points = numbers.str.contains(".", regex=False)
-    # 290 beside 1.628 is money. 2 beside 1.250 is a weight.
-    thousands = numbers[points].str.fullmatch(r"[-+]?[1-9]\d{0,2}(?:\.\d{3})+").all()
-    whole = pd.to_numeric(numbers[~points], errors="coerce").abs()
-    return _POINT if points.any() and thousands and whole.median() >= 100 else ""
+    pointed = numbers[points]
+    if not points.any() or not pointed.str.fullmatch(r"[-+]?[1-9]\d{0,2}(?:\.\d{3})+").all():
+        return ""
+    if (pointed.str.count(r"\.") > 1).any():
+        return _POINT
+    # 290 beside 1.628 is money. 2 beside 1.250 is a weight, and 146 beside 145.500 a frequency.
+    whole = pd.to_numeric(numbers[~points], errors="coerce").abs().median()
+    far = pd.to_numeric(pointed).abs().median() * 10 < whole
+    return _POINT if whole >= 100 and (money or far) else ""
 
 
 @dataclass(frozen=True)
@@ -355,8 +363,8 @@ def numbers_in_words(frame: pd.DataFrame, *, most: int = 4) -> str:
     for one in text_numbers(frame):
         unit = f"in {on_one_line(one.unit)}" if one.unit else ""
         written = f"with {one.written}" if one.written else ""
-        odd = filter(None, [unit, written, cells(one.blank, "blank"), cells(one.other, "no number")])
-        its = ", ".join(odd)
+        blank, other = cells(one.blank, "blank"), cells(one.other, "no number")
+        its = ", ".join(filter(None, [unit, written, blank, other]))
         said.append(f"{on_one_line(one.column)} ({its})" if its else on_one_line(one.column))
     return _listed(said, most=most)
 

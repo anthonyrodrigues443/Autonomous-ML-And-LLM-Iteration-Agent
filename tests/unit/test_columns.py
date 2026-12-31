@@ -271,18 +271,33 @@ def test_numbers_stored_as_text_are_read_with_their_unit(
     assert read[1] == unit
 
 
+_POINTS = "a point between thousands"
+
+
 @pytest.mark.parametrize(
     ("cells", "written", "numbers"),
     [
-        (["1.628 \u20ac", "290 \u20ac", "2.506 \u20ac"], "a point between thousands", [1628, 290, 2506]),
+        (["1.628 \u20ac", "290 \u20ac", "2.506 \u20ac"], _POINTS, [1628, 290, 2506]),
         # A weight, not money.
         (["1.250 kg", "2 kg", "3.125 kg"], "", [1.25, 2, 3.125]),
         (["0.250 m", "300 m", "1.125 m"], "", [0.25, 300, 1.125]),
         (["3,62", "4,1", "3,625"], "a comma before the fraction", [3.62, 4.1, 3.625]),
-        # One slip of the hand among prices.
+        # One slip of the hand among prices, few of which are over a thousand.
         ([*["$4,260", "$950"] * 20, "$1,2500"], "", [*[4260, 950] * 20, None]),
+        ([*["$950"] * 420, *["$1,260"] * 11, "$1,2500"], "", [*[950] * 420, *[1260] * 11, None]),
+        # A frequency and a dose stand beside whole ones of their own size.
+        (["145.500 MHz", "146.520 MHz", "146 MHz"], "", [145.5, 146.52, 146]),
+        (["180.156 mg", "342.297 mg", "200 mg"], "", [180.156, 342.297, 200]),
+        # Rents and houses, and an amount in the millions.
+        (["125.000 \u20ac", "310.000 \u20ac", "950 \u20ac"], _POINTS, [125_000, 310_000, 950]),
+        (["1.628 EUR", "1.234.567 EUR", "2.506 EUR"], _POINTS, [1628, 1_234_567, 2506]),
+        # A litre of petrol.
+        (["1.659 \u20ac", "1.719 \u20ac", "1.689 \u20ac"], "", [1.659, 1.719, 1.689]),
     ],
-    ids=["money", "weight", "below one", "fraction", "a slip"],
+    ids=[
+        *("money", "weight", "below one", "fraction", "a slip", "a slip among few"),
+        *("frequency", "dose", "houses", "millions", "petrol"),
+    ],
 )
 def test_how_the_numbers_are_written_is_read_off_most_of_them(
     cells: list[str], written: str, numbers: list[Any]
@@ -290,7 +305,6 @@ def test_how_the_numbers_are_written_is_read_off_most_of_them(
     read = as_number(pd.Series(cells))
     assert read is not None
     assert read[2] == written
-    assert read[0].tolist() == pytest.approx(numbers, nan_ok=True) or read[0].isna().any()
     assert [None if pd.isna(x) else x for x in read[0]] == numbers
 
 

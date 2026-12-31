@@ -47,10 +47,12 @@ def test_the_fact_names_the_column_the_unit_and_the_cells_that_are_no_number() -
     data = _with(data, "train_features", "disk", {5: " "})
     assert noticed.fact(data) == (
         "Numbers stored as text: bill (2 training cells are blank, 1 training cell is no number) "
-        "and disk (in GB, 1 training cell is blank). A plain float() or astype(float) fails on "
-        "such a column, for instance on ' '. Take off a unit and what stands between thousands, "
-        "make a comma before a fraction a point, then read it with pd.to_numeric(..., "
-        "errors='coerce'). A holdout cell can be blank too."
+        "and disk (in GB, 1 training cell is blank). Make each of them a number first, in the "
+        "training and the holdout rows, before any column is sorted into numbers and categories: "
+        "take off a unit and what stands between thousands, make a comma before a fraction a "
+        "point, then pd.to_numeric(..., errors='coerce'). As text it would be one-hot encoded "
+        "into a column for every value, and float() or astype(float) fails on it, for instance on "
+        "' '. A holdout cell can be blank too."
     )
 
 

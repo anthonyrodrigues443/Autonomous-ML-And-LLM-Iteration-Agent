@@ -1807,9 +1807,13 @@ def test_a_printed_flag_is_not_broken_by_the_width_of_the_screen(
     desk: _Desk, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(cli_module.console, "_width", 80, raising=False)
-    _copied().rename(columns={"state": "Employment Status Text"}).to_csv("copy.csv", index=False)
+    long = {"state": "Employment Status Text", "rooms": "Number Of Rooms"}
+    _copied().rename(columns=long).to_csv("copy.csv", index=False)
     ran = desk("copy.csv", "--target", "Churn")
     assert "add: --drop 'Employment Status Text'" in ran.output
+    line = "predict churn, leave out Employment Status Text and Number Of Rooms"
+    flags = "add: --drop 'Number Of Rooms' --drop 'Employment Status Text'"
+    assert flags in desk(line, "copy.csv").output
 
 
 @pytest.mark.usefixtures("votes")
@@ -2048,7 +2052,7 @@ def test_numbers_stored_as_text_are_told_and_not_changed(desk: _Desk) -> None:
     assert ran.blocks[0].endswith(f"All 7 others are used. {said}")
     assert ran.output.count("Numbers stored as text") == 1
     assert set(rows["disk"].str[-2:]) == {"GB"}
-    fact = f"\nData checks: {_STORED.format(blank)}A plain float() or astype(float) fails on"
+    fact = f"\nData checks: {_STORED.format(blank)}Make each of them a number first, in"
     assert ran.door["data_summary"].count(fact) == 1
     script = desk(*flags, "--fresh")
     assert script.lines.count(said) == 1
@@ -2173,6 +2177,41 @@ def test_a_column_that_is_only_strong_gets_one_line_and_no_proposal(desk: _Desk)
     assert head not in desk(*flags, "--drop", "none").output
     task = ("--task", "say whether the customer leaves", *_IRONY[2:])
     assert head in desk(*flags, *task, "--fresh").output
+
+
+def test_a_strong_column_is_told_whatever_an_earlier_yes_settled(desk: _Desk) -> None:
+    head = "smell alone tells nearly everything about Churn."
+    flags = ("smell.csv", "--target", "Churn")
+    _smell().assign(smell="none").to_csv("smell.csv", index=False)
+    assert head not in desk(*flags, "--drop", "none", typed=["yes"]).output
+    _smell().to_csv("smell.csv", index=False)
+    assert head in desk(*flags, typed=["no"]).output
+    assert head in desk(*flags).output
+
+
+def test_a_script_does_not_repeat_what_these_rows_no_longer_show(desk: _Desk) -> None:
+    _copied().to_csv("copy.csv", index=False)
+    flags = ("copy.csv", "--target", "Churn")
+    desk(*flags, typed=["yes"])
+    _churn().assign(state=["open", "shut"] * 200).to_csv("copy.csv", index=False)
+    assert "state" not in desk(*flags).output
+
+
+@pytest.mark.usefixtures("no_evals")
+def test_with_drop_typed_and_no_question_the_line_is_said_all_the_same(desk: _Desk) -> None:
+    _copied().to_csv("copy.csv", index=False)
+    ran = desk("copy.csv", "--target", "Churn", "--drop", "gender", typed=[])
+    assert ran.exit_code == 0, ran.output
+    assert "Still in the run: state, because it is Churn written another way." in ran.output
+
+
+def test_a_column_kept_last_time_is_not_told_again_after_another_answer(desk: _Desk) -> None:
+    _copied().to_csv("copy.csv", index=False)
+    flags = ("copy.csv", "--target", "Churn")
+    desk(*flags, typed=["keep state", "yes"])
+    ran = desk(*flags, typed=["predict gender", "predict churn", "yes"])
+    assert "state" in ran.features
+    assert "Still in the run" not in ran.output
 
 
 def test_a_look_that_fails_costs_its_line_and_not_the_run(

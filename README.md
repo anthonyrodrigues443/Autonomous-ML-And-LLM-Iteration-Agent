@@ -289,7 +289,7 @@ No --target was given, so no run was started. Type the one you mean:
 
 It prints up to four, each for a column that can be predicted.
 
-The next run on the same file, with the same columns, starts from the column and the left-out ones you said yes to, and does not bring up again what you kept. A script counts for no yes: what gives the answer away is proposed at your next question all the same. With a new line it asks, and offers the last column as another one. A split of your own needs the same columns in both files, and `--drop` leaves one out of either. Leaving out a column makes the evals and, on a prompt run, the answers kept from earlier runs with it start anew. A file split by semicolons or tabs opens too. An Excel file has to be saved as CSV first.
+The next run on the same file, with the same columns, starts from the column and the left-out ones you said yes to, and does not bring up again what you kept. A script without `--drop` changes nothing of that, and after one with `--drop` your next question starts from the columns that it left out. A column that gives the answer away and that no question has shown you yet is proposed all the same, for each run looks again. With a new line it asks, and offers the last column as another one. A split of your own needs the same columns in both files, and `--drop` leaves one out of either. Leaving out a column makes the evals and, on a prompt run, the answers kept from earlier runs with it start anew. A file split by semicolons or tabs opens too. An Excel file has to be saved as CSV first.
 
 ### How every try is judged
 

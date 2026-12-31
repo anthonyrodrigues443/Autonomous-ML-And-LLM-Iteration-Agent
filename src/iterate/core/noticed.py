@@ -51,9 +51,11 @@ def fact(dataset: TabularDataset) -> str:
     if not each:
         return ""
     return (
-        f"Numbers stored as text: {each}. A plain float() or astype(float) fails on such a column, "
-        "for instance on ' '. Take off a unit and what stands between thousands, make a comma "
-        "before a fraction a point, then read it with pd.to_numeric(..., errors='coerce'). A "
+        f"Numbers stored as text: {each}. Make each of them a number first, in the training and "
+        "the holdout rows, before any column is sorted into numbers and categories: take off a "
+        "unit and what stands between thousands, make a comma before a fraction a point, then "
+        "pd.to_numeric(..., errors='coerce'). As text it would be one-hot encoded into a column "
+        "for every value, and float() or astype(float) fails on it, for instance on ' '. A "
         "holdout cell can be blank too."
     )
 

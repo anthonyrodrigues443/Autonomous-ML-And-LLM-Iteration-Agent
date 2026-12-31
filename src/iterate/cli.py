@@ -10290,6 +10290,11 @@ def _dim(line: str) -> None:
     console.print(line, style="dim", markup=False, highlight=False)
 
 
+def _in_one_piece(line: str, style: str = "dim") -> None:
+    """A line that ends in what to add to a command: a break in it would come along when pasted."""
+    console.print(line, style=style, markup=False, highlight=False, soft_wrap=True)
+
+
 def _live_price(
     under_test: Provider | None, model: str, *, task: str | None
 ) -> tuple[Host | None, NoLivePrice | None]:
@@ -11923,18 +11928,14 @@ class _Columns:
     # What becomes of a column that gives the answer away: propose to leave it out, or tell of it
     # where --drop named the ones to leave out or nobody is asked. "" with --drop none.
     gives_away: str = ""
-    # What an earlier run predicted after a yes. A column that it kept is not brought up again.
-    settled_for: str = ""
+    # What an earlier run predicted after a yes, and what it kept: that is not brought up again.
+    kept_for: str = ""
+    kept_then: tuple[str, ...] = ()
     # Whether these rows were not looked at yet for what gives the answer away: they can be others
     # than the last run's, and the target can be read another way.
     anew: bool = True
     # What code noticed on the rows of this pass.
     noticed: tuple[str, ...] = ()
-
-    @property
-    def settled_before(self) -> bool:
-        """Whether --drop none or an earlier yes has settled which columns stay."""
-        return not self.gives_away or self.choice.target == self.settled_for
 
     def refuses(self, name: str) -> str:
         """Why the run cannot predict this column, "" where it can."""
@@ -12137,13 +12138,13 @@ def _settle_columns(
             out = kept[2]
         return tuple(name for name in out if not _named_in(prompt_file, [name]))
 
-    settled_for = kept[1] if kept and kept[3] is not None and typed is None else ""
+    stay = () if kept is None else tuple(n for n, _ in kept[3] or () if n not in kept[2])
+    kept_for = "" if kept is None or typed is not None else kept[1]
 
     def as_last(choice: Choice) -> Choice:
         """With what the last run on these columns left out and kept, and why."""
         if kept is None or typed is not None or kept[1] != choice.target:
             return choice
-        stay = (name for name, _ in kept[3] or () if name not in kept[2])
         return dataclasses.replace(choice, away=kept[3], kept=(*choice.kept, *stay), last=kept[2])
 
     listed = _photos_alone(frames[0], file, seen, choice.target) if photos else None
@@ -12175,18 +12176,21 @@ def _settle_columns(
         mine = [name for name in out if typed is None and name not in away]
         if beside:
             flags = f"{'--install ' if no_torch else ''}{_flags(beside)}"
-            _dim(f"{columns.NO_PHOTO} For a photo run add: {flags}")
+            _in_one_piece(f"{columns.NO_PHOTO} For a photo run add: {flags}")
         elif named or mine:
             each, how = _to_leave_out(choice, mine, named)
-            still = f"still in the run: {each}. {how}"
-            console.print(still, style="dim", markup=False, highlight=False, soft_wrap=True)
+            _in_one_piece(f"still in the run: {each}. {how}")
         elif not task and (text := _only_texts(choice)):
             _dim(text)
         if task is None and (text := note(said_of)):
-            _dim(text)
-        return _Columns(choice, cannot, gives_away=gives_away, settled_for=settled_for)
+            _in_one_piece(text)
+        return _Columns(
+        choice, cannot, gives_away=gives_away, kept_for=kept_for, kept_then=stay
+    )
 
-    found = _Columns(choice, cannot, gives_away=gives_away, settled_for=settled_for)
+    found = _Columns(
+        choice, cannot, gives_away=gives_away, kept_for=kept_for, kept_then=stay
+    )
     if task is not None and answers.exists():
         read = (choice.target,) if kept is None else (kept[1], *kept[2])
         found = dataclasses.replace(found, answered={*every} - {*read})
@@ -12236,19 +12240,18 @@ def _without_the_answer(
     from iterate.core import columns, giveaway
 
     choice, anew = now.choice, now.anew or now.choice.away is None
-    # What an earlier yes kept has been told of.
-    known = {name for name, _ in choice.away or () if name in choice.kept}
+    known = now.kept_then if choice.target == now.kept_for else ()
     now = dataclasses.replace(now, noticed=(), anew=False)
     if not now.gives_away or loaded.found is not None:
         return now, loaded
-    names = dict(choice.away or ())
+    names, stay = dict(choice.away or ()), (*choice.drop, *choice.kept)
     if anew:
         found = {one.column: one.why for one in giveaway.find(loaded.dataset)}
-        names |= found
+        # One of the last run that is in these rows and was not found again is none any more.
+        names = {name: why for name, why in names.items() if name in stay} | found
         last = tuple(name for name in choice.last if name not in found)
         choice = dataclasses.replace(choice, away=tuple(names.items()), last=last)
     # One that the user said to keep stays, and so does one that their own prompt needs.
-    stay = (*choice.drop, *choice.kept)
     out = [name for name in names if name not in stay and not _named_in(prompt_file, [name])]
     if anew and out and now.gives_away == "propose":
         less = dataclasses.replace(choice, drop=(*choice.drop, *out))
@@ -12267,8 +12270,8 @@ def _without_the_answer(
         if asks:
             now = dataclasses.replace(now, noticed=(line,))
         else:
-            # As it is, for a name with a line break has to go with its flag, and in one piece.
-            console.print(line, style="yellow", markup=False, highlight=False, soft_wrap=True)
+            # As it is, for a name with a line break has to go with its flag.
+            _in_one_piece(line, "yellow")
     return now, loaded
 
 
@@ -12687,11 +12690,12 @@ def _settle_evals(
         )
         asks = terminal and not yes
         if columns is not None:
-            told = None if columns.settled_before else dict(columns.choice.away or ())
+            choice = columns.choice
+            told = {*dict(choice.away or ()), *choice.kept} if columns.gives_away else None
             its = noticed.lines(pause.judge.look, files, pause.now.evals.main, asks=asks, told=told)
             columns = dataclasses.replace(columns, noticed=(*columns.noticed, *its))
             for line in () if asks else its:
-                console.print(line, style="dim", markup=False, highlight=False, soft_wrap=True)
+                _in_one_piece(line)
         pause.columns = columns
         pause.show(asks=asks, typing=terminal, yes=yes)
     except typer.BadParameter:
@@ -12707,8 +12711,12 @@ def _settle_evals(
                 run_setup_mod.check_label(metric, dataset, average=average, table=True)
             except ValueError as refused:
                 raise typer.BadParameter(f"--metric: {refused}") from None
-        if columns is not None and not columns.settled and terminal and not yes:
-            _yes_to_columns(columns, dataset.task)
+        if columns is not None and terminal and not yes:
+            if columns.settled:
+                for line in columns.noticed:
+                    _dim(line)
+            else:
+                _yes_to_columns(columns, dataset.task)
         return None
     # Outside the guard above: once the question is on the screen, only a yes starts the run.
     if terminal and not yes:
