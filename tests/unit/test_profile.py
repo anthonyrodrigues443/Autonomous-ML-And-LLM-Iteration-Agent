@@ -216,6 +216,14 @@ def test_columns_that_say_one_thing_where_they_are_read_are_no_copies() -> None:
     assert profile._copies(pd.DataFrame({"one": ["a"] * ROWS, "other": ["b"] * ROWS})) == []
 
 
+def test_an_amount_that_is_0_on_most_rows_is_measured_apart_from_them() -> None:
+    draw = np.random.default_rng(3)
+    lost = draw.random(2_000) < 0.05
+    back = np.where(lost, draw.uniform(40, 900, 2_000), 0)
+    frame = pd.DataFrame({"back": back, "lost": np.where(lost, "yes", "no")})
+    assert profile.study(split_frame(frame, "lost")).tells == (("back", 1.0),)
+
+
 @pytest.mark.parametrize(
     ("labels", "each"), [(2, 5), (12, 3), (0, 5)], ids=["two labels", "12 labels", "a number"]
 )

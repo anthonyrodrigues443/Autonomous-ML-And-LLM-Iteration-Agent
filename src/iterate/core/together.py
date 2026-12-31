@@ -1,0 +1,300 @@
+"""Rows that share an owner, and rows in the order of time.
+
+Ten visits of one patient stand on both sides of a split by single rows, so a score says how well
+a model knows the patients it has seen. Code finds whose a row is by a column's name and by its
+repeats. Whether a model will be asked about new ones only the user knows: nothing here changes
+the data."""
+
+from __future__ import annotations
+
+import functools
+import logging
+import re
+import warnings
+from dataclasses import replace
+from typing import TYPE_CHECKING, NamedTuple, ParamSpec, TypeVar
+
+import numpy as np
+import pandas as pd
+from pandas.api.types import is_numeric_dtype
+
+from iterate.adapters.data.tabular import looks_like_classification
+from iterate.core import columns, weak_spots
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable
+
+    from iterate.adapters.data.tabular import TabularDataset
+    from iterate.adapters.models.registry import Task
+    from iterate.core.weak_spots import First
+
+log = logging.getLogger(__name__)
+
+# Fewer owners than this cannot be dealt into folds as whole ones.
+FEWEST = 10
+# Of the rows, the part that has to share a value, and the most that one value may hold.
+SHARED, LARGEST = 0.2, 0.2
+# The first model is asked for its two scores on so many rows at most, and a date is read on so
+# many.
+MOST_ROWS = 10_000
+# So many times at least the date has to change, and this part of the times in one direction. One
+# store's weeks below another's go back once a store.
+CHANGES, ONE_WAY = 10, 0.9
+
+# Those a model can be asked about for the first time. Stores, machines and artists come back.
+_WHO = (
+    "patient|subj|participant|respondent|person|user|customer|cust|client|member|subscriber"
+    "|household|student|employee|passenger|visitor|borrower|applicant|donor|speaker|child|mouse"
+    "|storm|lesion"
+)
+# These say whose a row is behind a number, and what kind it is behind a name or alone.
+_OR_A_KIND = "subject|family|animal|account"
+_PART = "image|img|photo|picture|frame|scan|slide|recording|clip"
+_BEFORE = r"(?:.*(?:[\W_]|(?-i:(?<=[a-z])(?=[A-Z]))))?"
+_A_NUMBER = r"[\W_]*(?:unique|ids?|no|nr|nbr|num|number|key|uid|uuid)"
+_AN_ID = rf"(?:{_A_NUMBER}|[\W_]*(?:name|code))"
+# patient_nbr, customerID, userid and id_client say whose a row is. patient_age does not, nor do
+# months_as_customer and Customers, which are counts.
+_SAYS_WHOSE = re.compile(
+    rf"(?:{_BEFORE}(?:(?:{_WHO}){_AN_ID}+|(?:{_OR_A_KIND})(?:{_A_NUMBER})+)"
+    rf"|(?:u?u?id[\W_]*)?(?:{_WHO}|(?P<or_a_kind>{_OR_A_KIND})))[\W\d_]*",
+    re.I,
+)
+_IS_ID = re.compile(rf"{_A_NUMBER}[\W\d_]*$", re.I)
+# One of a series, whose rows are nearly alike.
+_SAYS_PART = re.compile(rf"{_BEFORE}(?:{_PART}){_AN_ID}*", re.I)
+_A_DAY = re.compile(r"(?:19|20)\d\d(?:\W?\d\d){0,2}")
+
+P = ParamSpec("P")
+R = TypeVar("R")
+D = TypeVar("D")
+
+
+def _or_else(instead: D) -> Callable[[Callable[P, R]], Callable[P, R | D]]:
+    """A look that fails costs its line, never the run."""
+
+    def guard(look: Callable[P, R]) -> Callable[P, R | D]:
+        @functools.wraps(look)
+        def guarded(*args: P.args, **kwargs: P.kwargs) -> R | D:
+            try:
+                return look(*args, **kwargs)
+            except Exception:
+                log.debug("together: %s failed", look.__name__, exc_info=True)
+                return instead
+
+        return guarded
+
+    return guard
+
+
+# ─── Whose a row is ────────────────────────────────────────────────────────
+
+
+@_or_else("")
+def owner(frame: pd.DataFrame, target: str) -> str:
+    """The column that says whose a row is, "" where none surely does. ``frame``: the file with
+    its ids still in, for one can hold the owner, as hig_168 holds the storm hig."""
+    others = {str(name): cells for name, cells in frame.items() if name != target}
+    says = {name: cells for name, cells in others.items() if _says_whose(name, cells)}
+    named = [name for name, cells in says.items() if _shares(cells)]
+    # A few patients, where nothing else says whose: each household can number its persons from 1.
+    named = named or [n for n, cells in says.items() if _IS_ID.search(n) and _are_few(cells)]
+    if named:
+        # Of a household and its persons the household: a new one has only new persons.
+        return min(named, key=lambda name: others[name].nunique())
+    # Files are often named by their label: rose_01, rose_02.
+    labels = frame[target].nunique() if looks_like_classification(frame[target]) else 0
+    for name, cells in others.items():
+        if (series := _series(name, cells)) is not None and series.nunique() > labels:
+            return name
+    return ""
+
+
+def owners(frame: pd.DataFrame, column: str) -> pd.Series:
+    """Whose each row is, as a number under the index of the row. An empty cell is nobody's, so
+    each stands alone. The name of the series is what a screen calls it. ``frame``: as for
+    ``owner``. Where the user split the rows it is both files in one, the training rows first and
+    the rows numbered on, as the dataset has them."""
+    cells = frame[column]
+    series = _series(column, cells)
+    codes, values = pd.factorize(cells if series is None else series)
+    whose = np.where(codes < 0, len(values) + np.arange(len(codes)), codes)
+    name = column if series is None else f"the start of {column}"
+    return pd.Series(whose, frame.index, name=name)
+
+
+class Shared(NamedTuple):
+    """Counts for the user's own screen. The holdout is in all three, so no agent reads them."""
+
+    owners: int
+    rows: int
+    # The holdout rows whose owner a training row has too.
+    on_both_sides: int
+
+
+@_or_else(None)
+def shared(dataset: TabularDataset, owners: pd.Series) -> Shared:
+    train, held = (owners.loc[x.index] for x in (dataset.train_features, dataset.test_features))
+    every = pd.concat([train, held])
+    return Shared(int(every.nunique()), len(every), int(held.isin(train).sum()))
+
+
+def _says_whose(name: str, cells: pd.Series) -> bool:
+    if (said := _SAYS_WHOSE.fullmatch(name.strip())) is None:
+        return False
+    # subject is 1 to 30 in one file and Math or History in another.
+    numbered = cells.dropna().astype(str).str.contains(r"\d").mean() >= columns.OWN
+    return said["or_a_kind"] is None or bool(numbered)
+
+
+def _shares(cells: pd.Series) -> bool:
+    """Whether enough rows share its values, and none holds too many. A number with a fraction is
+    a measurement, also where it is written as text."""
+    numbers = pd.to_numeric(cells, errors="coerce")
+    if (numbers.dropna() % 1 != 0).mean() > 0.01:
+        return False
+    many = cells.value_counts()
+    many = many[many > 1]
+    return bool(
+        len(many) >= FEWEST
+        and many.max() <= LARGEST * len(cells)
+        and many.sum() >= SHARED * len(cells)
+    )
+
+
+def _are_few(cells: pd.Series) -> bool:
+    """Whether nearly every row is about one of a few, each with about as many rows. Two values
+    are a flag."""
+    many = cells.value_counts()
+    return bool(
+        2 < len(many) < FEWEST
+        and many.max() <= 2 * len(cells) / len(many)
+        and many.sum() >= columns.OWN * len(cells)
+    )
+
+
+def _series(name: str, cells: pd.Series) -> pd.Series | None:
+    """What stands in front of the last number of an id such as hig_168, None where that is not
+    surely what the row is one of: each has to count its own rows, from 0 or 1 on."""
+    if is_numeric_dtype(cells) or _SAYS_PART.fullmatch(name.strip()) is None:
+        return None
+    parts = cells.astype(str).str.strip().str.extract(r"^(.*[^\W_])[\W_]+(\d+)$")
+    series, number = parts[0], pd.to_numeric(parts[1])
+    if series.notna().mean() < columns.OWN or not _shares(series):
+        return None
+    if series.str.fullmatch(_A_DAY).mean() > 0.5:
+        return None
+    each = number.groupby(series).agg(["size", "min"])
+    return series if (each["min"][each["size"] > 1] <= 1).mean() >= 0.5 else None
+
+
+# ─── What a new owner costs the first model ────────────────────────────────
+
+
+@_or_else(None)
+def two_scores(
+    dataset: TabularDataset, owners: pd.Series, metric: str = "", *, first: First | None = None
+) -> tuple[str, float, float] | None:
+    """The first model's score on training rows whose owner it has seen other rows of, and on the
+    same rows with their owner held back whole, behind the name of the score. ``metric``: the main
+    score of the question, else the one code mostly picks. ``first``: its answers where the caller
+    has them. None where whole owners cannot be dealt so that each fold has every label."""
+    from sklearn.model_selection import KFold, StratifiedGroupKFold, StratifiedKFold
+
+    from iterate.core.scoring import requires_proba, score
+
+    labels, many = dataset.task == "classification", dataset.train_target.nunique()
+    metric = metric or ("f1_macro" if labels else "mae")
+    most = min(MOST_ROWS, weak_spots.MOST_CELLS // many) if labels else MOST_ROWS
+    if len(dataset.train_target) > most:
+        dataset, first = _some(dataset, owners, most), None
+    x, y = dataset.train_features, dataset.train_target
+    whose = owners.loc[x.index].to_numpy()
+    kinds = pd.factorize(y)[0] if labels else np.zeros(len(y), dtype=int)
+    if len(np.unique(whose)) < FEWEST or min(np.bincount(kinds)) < weak_spots.FOLDS:
+        return None
+    how = {"n_splits": weak_spots.FOLDS, "shuffle": True, "random_state": weak_spots.SEED}
+    whole = list(StratifiedGroupKFold(**how).split(x, kinds, whose))
+    if any(len(np.unique(kinds[held])) < (many if labels else 1) for _, held in whole):
+        return None
+    # In the folds of ``first`` an owner whose rows were all in one of them was new there too.
+    known = np.zeros(len(x), dtype=bool)
+    for fit, held in (StratifiedKFold if labels else KFold)(**how).split(x, y):
+        known[held] = np.isin(whose[held], whose[fit])
+    if known.sum() < weak_spots.FEWEST:
+        return None
+
+    def of(asked: First) -> float:
+        truth, odds = asked.truth[known], None
+        if asked.odds is not None and requires_proba(metric):
+            odds = asked.odds[np.unique(truth)].to_numpy()[known]
+        task: Task = "classification" if labels else "regression"
+        return score(task, truth, asked.said[known], y_proba=odds, include=(metric,))[metric]
+
+    first = weak_spots.first_answers(dataset) if first is None else first
+    return metric, of(first), of(_from_folds(whole, dataset, first))
+
+
+def _from_folds(
+    folds: Iterable[tuple[np.ndarray, np.ndarray]], dataset: TabularDataset, first: First
+) -> First:
+    """What the first model answers from these folds. ``first``: its answers from its own."""
+    from iterate.targets.model import ModelTarget
+
+    x, y = dataset.train_features, dataset.train_target
+    names = [] if first.odds is None else list(first.odds.columns)
+    model = weak_spots.FOREST if len(names) > weak_spots.MOST_BOOSTED else {}
+    said, odds = np.empty_like(first.said), np.zeros((len(x), len(names)))
+    for fit, held in folds:
+        fold = replace(
+            dataset,
+            train_features=x.iloc[fit],
+            train_target=y.iloc[fit],
+            test_features=x.iloc[held],
+            test_target=y.iloc[held],
+        )
+        target = ModelTarget(fold, metric="accuracy" if names else "rmse")
+        answers, chances, _ = target.answer(model, least=weak_spots.LEAST_ROWS)
+        said[held] = [str(v) for v in answers] if names else answers
+        if names:
+            odds[held] = chances
+    return replace(first, said=said, odds=pd.DataFrame(odds, columns=names) if names else None)
+
+
+def _some(dataset: TabularDataset, owners: pd.Series, most: int) -> TabularDataset:
+    """The training rows of some owners, all that each of them has."""
+    whose = owners.loc[dataset.train_features.index]
+    order = np.random.default_rng(weak_spots.SEED).permutation(whose.unique())
+    rows = whose.value_counts().loc[order].cumsum()
+    kept = whose.isin(rows.index[rows <= most]).to_numpy()
+    x, y = dataset.train_features[kept], dataset.train_target[kept]
+    return replace(dataset, train_features=x, train_target=y)
+
+
+# ─── Rows in the order of time ─────────────────────────────────────────────
+
+
+@_or_else("")
+def in_time_order(frame: pd.DataFrame, target: str) -> str:
+    """The column of dates that the rows of a file follow, from the oldest on or back from the
+    newest, "" where they follow none. A split by single rows then has later rows to learn from
+    for each row it asks about."""
+    others = frame.drop(columns=target, errors="ignore").select_dtypes(exclude=["number", "bool"])
+    dates = [column.name for column in columns.look(others) if column.kind == "dates"]
+    return next((name for name in dates if _follows(others[name])), "")
+
+
+def _follows(cells: pd.Series) -> bool:
+    cells = cells.dropna()
+    cells = cells[cells != cells.shift()].head(MOST_ROWS)
+    # 03/04 is in March or in April. Read the wrong way no rows follow it by luck.
+    for day_first in (False, True):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            when = pd.to_datetime(cells, errors="coerce", dayfirst=day_first, utc=True).dropna()
+        steps = np.sign(np.diff(when.astype("int64")))
+        ways = np.array([(steps > 0).sum(), (steps < 0).sum()])
+        enough = len(when) >= 0.9 * len(cells) and ways.sum() >= CHANGES
+        if enough and ways.max() >= ONE_WAY * ways.sum():
+            return True
+    return False

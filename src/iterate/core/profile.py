@@ -101,9 +101,12 @@ def study(dataset: TabularDataset) -> Study:
 
 
 def _binned(cells: pd.Series) -> pd.Series:
-    """The cells as groups: a value each, or bins of a number with many, and the empty ones."""
+    """The cells as groups: a value each, or bins of a number with many, and the empty ones. A
+    value on more rows than a bin holds, such as an amount of 0, is a group of its own."""
     if is_numeric_dtype(cells) and not is_bool_dtype(cells) and cells.nunique() > MOST_VALUES:
         groups = pd.qcut(cells, BINS, duplicates="drop").astype(str)
+        often = cells.map(cells.value_counts(normalize=True)) > 1 / BINS
+        groups = groups.mask(often, cells.astype(str))
     else:
         groups = cells.astype(str).str.strip()
     return groups.where(cells.notna(), "")

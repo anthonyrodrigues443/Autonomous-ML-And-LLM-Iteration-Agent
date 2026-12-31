@@ -253,6 +253,22 @@ columns     19 of the other 20 are used. Left out: customerID, because every row
 
 It proposes to leave out ids, columns with one value on every row, empty ones and names of files, and in a list of photos what stands beside the photos: keep one of those, and the run learns from the table and looks at no photo. A column that is left out reaches nobody: not the baseline, any agent, a paper search, the notebook or a paid model.
 
+**Columns that give the answer away** are looked for once the rows are split, on the training rows alone and before any eval is written: the answer in other words or on another scale, a column with a few values that each go with one label, one that is filled nearly only for one label, and columns that together leave the first model right about everything. On such a column a run scores high and is worth nothing. The raw hate speech file in `examples/` holds the votes that its label was made from. With them the first model scores 1.0000, without them 0.29:
+
+```
+columns     2 of the other 6 are used. Left out: Unnamed: 0, because it only numbers the rows;
+            neither, hate_speech and offensive_language, because together they give class away.
+            Wrong? Type: keep neither
+```
+
+It can miss one, and it can name an honest column that decides nearly everything, so read what it names. A column that is only strong by itself gets a line and no proposal. A photo run learns from the photos alone, so nothing is looked for there.
+
+The same place tells what else code noticed, in one line each. None of it changes anything:
+
+- **Numbers stored as text**, such as `8GB`, or `TotalCharges` with blank cells. The file stays as it is, and the agents are told which columns, in which unit, whether a comma stands before the fraction, and how many cells are blank or no number.
+- **Rows that share a patient or a customer**, by a column such as `patient_id` whose values repeat. On a table you see what that does to a score: "The first model gets f1_macro 0.66 on one it has seen other rows of, and 0.53 on a new one." If you will ask about new ones, the second is the one to go by. With fewer than 10 of them the line comes without the scores. On a split of your own it counts the holdout rows that share theirs with a training row.
+- **Rows in the order of time.** A holdout drawn from all of them makes a score too good for what comes next.
+
 | you type | what it does |
 |---|---|
 | `predict tenure` | another column to predict |
@@ -263,7 +279,7 @@ It proposes to leave out ids, columns with one value on every row, empty ones an
 
 The run then starts over as if you had typed `--target`, `--drop` or `--labels-as`. What cannot be, such as a column with empty cells to predict, is said right there and nothing is lost. Where only columns change, the evals stay with all you typed, unless a group or a bar stands on a column that goes. What the Eval Builder saw of such a column is forgotten. For another column to predict the evals are made anew, without what you typed about them.
 
-**Nothing about your columns changes without a yes or a flag.** With `--target` the question still shows what the run would leave out, and your yes takes that along. `--drop customerID` leaves out that column and proposes no other, and `--drop none` keeps them all. With `--yes`, or no terminal to ask at, no column is left out by itself, and a line names the flag that does it, such as `--drop customerID`. Another one does so for a column that your own line says to leave out. Such a run starts only where `--target` or your line names the column in full. Otherwise it stops in seconds with exit code 2, asks no model, and prints the commands to copy:
+**Nothing about your columns changes without a yes or a flag.** With `--target` the question still shows what the run would leave out, and your yes takes that along. `--drop customerID` leaves out that column and proposes no other, and `--drop none` keeps them all. With `--yes`, or no terminal to ask at, no column is left out by itself, and a line names the flag that does it, such as `--drop customerID`. A column that gives the answer away stays in there too: one line names it, with the reason and the flag, and the run goes on. With `--drop` typed at a terminal you get that line as well, and after `--drop none` nothing is looked for. One more line names a column that your own line says to leave out. Such a run starts only where `--target` or your line names the column in full. Otherwise it stops in seconds with exit code 2, asks no model, and prints the commands to copy:
 
 ```
 No --target was given, so no run was started. Type the one you mean:
@@ -273,7 +289,7 @@ No --target was given, so no run was started. Type the one you mean:
 
 It prints up to four, each for a column that can be predicted.
 
-The next run on the same file, with the same columns, starts from the column and the left-out ones you said yes to. With a new line it asks, and offers the last column as another one. A split of your own needs the same columns in both files, and `--drop` leaves one out of either. Leaving out a column makes the evals and, on a prompt run, the answers kept from earlier runs with it start anew. A file split by semicolons or tabs opens too. An Excel file has to be saved as CSV first.
+The next run on the same file, with the same columns, starts from the column and the left-out ones you said yes to, and does not bring up again what you kept. A script counts for no yes: what gives the answer away is proposed at your next question all the same. With a new line it asks, and offers the last column as another one. A split of your own needs the same columns in both files, and `--drop` leaves one out of either. Leaving out a column makes the evals and, on a prompt run, the answers kept from earlier runs with it start anew. A file split by semicolons or tabs opens too. An Excel file has to be saved as CSV first.
 
 ### How every try is judged
 

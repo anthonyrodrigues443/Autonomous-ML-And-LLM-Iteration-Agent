@@ -615,6 +615,21 @@ def test_a_record_keeps_what_was_left_out_and_nothing_is_not_unknown(
     assert run.record.dropped == dropped
 
 
+@pytest.mark.parametrize("away", [(("state", "it is Churn written another way"),), (), None])
+def test_a_record_keeps_why_a_column_was_best_left_out(
+    memory: Memory, away: tuple[tuple[str, str], ...] | None
+) -> None:
+    memory.describe_run(memory.start_run("tabular-model", _baseline()), _record(away=away))
+    (run,) = memory.earlier_runs("tabular-model")
+    assert run.record == _record(away=away)
+
+
+@pytest.mark.parametrize("away", [7, [1], [["state"]], [["state", 1]], [["a", "b", "c"]]])
+def test_a_record_whose_reasons_cannot_be_read_is_none(away: Any) -> None:
+    kept = json.loads(_record().to_json())
+    assert RunRecord.from_json(json.dumps({**kept, "away": away})) is None
+
+
 def test_a_record_from_before_day_5_does_not_say_what_was_left_out() -> None:
     kept = json.loads(_record().to_json())
     del kept["dropped"]
@@ -631,16 +646,17 @@ def test_the_next_run_on_a_file_reads_what_the_last_one_predicted_and_left_out(
 ) -> None:
     db = tmp_path / "m.db"
     _ran(db, _record(target="plan", columns=("tenure", "Churn")))
-    last = _ran(db, _record())
+    away = (("customerID", "it gives Churn away"),)
+    last = _ran(db, _record(away=away))
     before = db.read_bytes()
-    assert saved_columns(db, "churn.csv", NAMES[::-1]) == (last, "Churn", ("customerID",))
+    assert saved_columns(db, "churn.csv", NAMES[::-1]) == (last, "Churn", ("customerID",), away)
     assert db.read_bytes() == before
 
 
 def test_a_user_who_kept_every_column_is_remembered_too(tmp_path: Path) -> None:
     db = tmp_path / "m.db"
     when = _ran(db, _record(columns=("customerID", "tenure", "plan"), dropped=()))
-    assert saved_columns(db, "churn.csv", NAMES) == (when, "Churn", ())
+    assert saved_columns(db, "churn.csv", NAMES) == (when, "Churn", (), None)
 
 
 def test_a_run_from_before_day_5_never_looks_as_if_every_column_was_kept(tmp_path: Path) -> None:
@@ -650,7 +666,7 @@ def test_a_run_from_before_day_5_never_looks_as_if_every_column_was_kept(tmp_pat
     assert saved_columns(db, "churn.csv", NAMES) is None
     when = _ran(db, _record())
     _ran(db, every, before_day_5=True)
-    assert saved_columns(db, "churn.csv", NAMES) == (when, "Churn", ("customerID",))
+    assert saved_columns(db, "churn.csv", NAMES) == (when, "Churn", ("customerID",), None)
 
 
 def test_a_run_on_another_file_or_on_other_columns_tells_nothing(tmp_path: Path) -> None:

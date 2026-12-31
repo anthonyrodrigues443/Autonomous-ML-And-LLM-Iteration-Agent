@@ -2285,21 +2285,32 @@ def run(
         target, labels_as = columns.choice.target, columns.choice.labels_as
     assert target is not None
     left_out = () if columns is None else columns.choice.drop
-    # What nobody was asked about is not kept as if the user had wanted every column.
-    shown = columns is not None and bool(columns.choice.columns)
-    dropped = left_out if drop or (asks and shown) else None
 
     # ─── Load data ─────────────────────────────────────────────────────────
     from pandas.api.types import is_numeric_dtype
 
     from iterate.adapters.data.tabular import describe_target
+    from iterate.core import noticed
     from iterate.core import setup as run_setup_mod
 
     named_task = metric_task(metric) if metric is not None else None
     picked = metric is not None and " of " in metric
     loaded = load(target=target, drop=left_out, labels_as=labels_as)
+    if columns is not None:
+        columns, loaded = _without_the_answer(
+            columns, loaded, load, prompt_file=prompt_file, asks=asks
+        )
+        left_out = columns.choice.drop
+    # What nobody was asked about is not kept as if the user had wanted every column.
+    shown = columns is not None and bool(columns.choice.columns)
+    dropped = left_out if drop or (asks and shown) else None
+    away = None
+    if columns is not None and asks and shown:
+        away = columns.choice.away if columns.gives_away else ()
     dataset, found, metric = loaded.dataset, loaded.found, loaded.metric
     a_table, free_text = loaded.a_table, loaded.free_text
+    if a_table and (fact := noticed.fact(dataset)):
+        dataset = dataclasses.replace(dataset, facts=(*dataset.facts, fact))
     as_labels = a_table and dataset.task == "classification"
     scored_in_loop = loop_holdout if task is not None else 0
     if not folders and data is None:
@@ -2537,6 +2548,7 @@ def run(
             task=task,
             photos=_photos_folder(given) if prepared is not None else None,
             columns=columns,
+            files=given,
             kept=passes.kept,
         )
     if judge is not None:
@@ -2846,6 +2858,7 @@ def run(
         metric=metric,
         direction=direction,
         dropped=dropped,
+        away=away,
     )
 
     # NOTE: the sqlite Memory is deliberately NOT constructed here. A sqlite
@@ -11905,8 +11918,22 @@ class _Columns:
     answered: Collection[str] | None = None
     # What the question showed before the user corrected it.
     before: tuple[_Columns, _Kept | None] | None = None
-    # What the first screen says beside it.
-    notes: tuple[str, ...] = ()
+    # What the first screen says beside a choice.
+    notes: Callable[[Choice], list[str]] = lambda _: []
+    # What becomes of a column that gives the answer away: propose to leave it out, or tell of it
+    # where --drop named the ones to leave out or nobody is asked. "" with --drop none.
+    gives_away: str = ""
+    # What an earlier run predicted after a yes. A column that it kept is not brought up again.
+    settled_for: str = ""
+    # Whether the target is read another way than when these columns were looked for.
+    anew: bool = False
+    # What code noticed on the rows of this pass.
+    noticed: tuple[str, ...] = ()
+
+    @property
+    def settled_before(self) -> bool:
+        """Whether --drop none or an earlier yes has settled which columns stay."""
+        return not self.gives_away or self.choice.target == self.settled_for
 
     def refuses(self, name: str) -> str:
         """Why the run cannot predict this column, "" where it can."""
@@ -11937,7 +11964,7 @@ class _Columns:
             )
         elif not sent and look.photos is None and (text := _only_texts(choice)):
             rows[1][1].append(text)
-        rows[1][1].extend(self.notes)
+        rows[1][1].extend([*self.notes(choice), *self.noticed])
         return rows
 
 
@@ -12081,7 +12108,8 @@ def _settle_columns(
         )
     in_vain = {c.name for c in seen if (numbers and not c.number) or (task is None and c.refused)}
     others = tuple(name for name in choice.others if name not in in_vain)
-    choice = dataclasses.replace(choice, others=others, labels_as=labels_as)
+    to_keep = tuple(columns.to_keep(said, every))
+    choice = dataclasses.replace(choice, others=others, labels_as=labels_as, kept=to_keep)
     kept = None if memory is None else saved_columns(memory, _file_names(files), every)
     last = kept[1] if kept is not None and kept[1] not in (typed or ()) else ""
     day = "" if kept is None else f"{kept[0].astimezone():%b} {kept[0].astimezone().day}"
@@ -12108,11 +12136,22 @@ def _settle_columns(
             out = kept[2]
         return tuple(name for name in out if not _named_in(prompt_file, [name]))
 
+    settled_for = kept[1] if kept and kept[3] is not None and typed is None else ""
+
+    def as_last(choice: Choice) -> Choice:
+        """With what the last run on these columns left out and kept, and why."""
+        if kept is None or typed is not None or kept[1] != choice.target:
+            return choice
+        stay = (name for name, _ in kept[3] or () if name not in kept[2])
+        return dataclasses.replace(choice, away=kept[3], kept=(*choice.kept, *stay), last=kept[2])
+
     listed = _photos_alone(frames[0], file, seen, choice.target) if photos else None
     no_torch = listed is not None and not (install or _torch_is_in())
     choice = dataclasses.replace(choice, columns=seen if no_torch else listed or seen)
     out = leaves_out(choice)
     choice = dataclasses.replace(choice, drop=out if asks and typed is None else typed or ())
+    choice = as_last(choice)
+    gives_away = "propose" if asks and typed is None else "" if typed == () else "tell"
 
     def note(choice: Choice) -> str:
         whose = "line" if task is None else "task"
@@ -12130,19 +12169,22 @@ def _settle_columns(
         apart = (choice.target, *choice.drop)
         beside = [c.name for c in listed or () if c.why and c.name not in apart]
         named = columns.beside(line, said_of)[0] if task is not None else []
+        # What gives the answer away has a line of its own.
+        away = dict(choice.away or ())
+        mine = [name for name in out if typed is None and name not in away]
         if beside:
             flags = f"{'--install ' if no_torch else ''}{_flags(beside)}"
             _dim(f"{columns.NO_PHOTO} For a photo run add: {flags}")
-        elif named or (out and typed is None):
-            each, how = _to_leave_out(choice, out if typed is None else (), named)
+        elif named or mine:
+            each, how = _to_leave_out(choice, mine, named)
             _dim(f"still in the run: {each}. {how}")
         elif not task and (text := _only_texts(choice)):
             _dim(text)
         if task is None and (text := note(said_of)):
             _dim(text)
-        return _Columns(choice, cannot)
+        return _Columns(choice, cannot, gives_away=gives_away, settled_for=settled_for)
 
-    found = _Columns(choice, cannot)
+    found = _Columns(choice, cannot, gives_away=gives_away, settled_for=settled_for)
     if task is not None and answers.exists():
         read = (choice.target,) if kept is None else (kept[1], *kept[2])
         found = dataclasses.replace(found, answered={*every} - {*read})
@@ -12157,6 +12199,7 @@ def _settle_columns(
         if choice.target == last != found.choice.target and typed is None:
             typed_here = (name for name in choice.drop if name not in out)
             choice = dataclasses.replace(choice, drop=(*leaves_out(choice), *typed_here))
+            choice = as_last(choice)
     elif choice.by != "command":
         left = f" It would leave out {_listed(choice.drop)}." if choice.drop else ""
         _dim(
@@ -12167,10 +12210,59 @@ def _settle_columns(
     found = dataclasses.replace(
         found, choice=choice, settled=as_typed and (guessed or choice.by == "command")
     )
-    notes = [note(choice)] if line else []
-    if no_torch:
-        notes.append(f"{columns.NO_PHOTO} For a photo run start again with --install")
-    return dataclasses.replace(found, notes=tuple(filter(None, notes)))
+
+    def notes(choice: Choice) -> list[str]:
+        said = [note(choice)] if line else []
+        if no_torch:
+            said.append(f"{columns.NO_PHOTO} For a photo run start again with --install")
+        return [*filter(None, said)]
+
+    return dataclasses.replace(found, notes=notes)
+
+
+def _without_the_answer(
+    now: _Columns,
+    loaded: _Loaded,
+    load: Callable[..., _Loaded],
+    *,
+    prompt_file: Path | None,
+    asks: bool,
+) -> tuple[_Columns, _Loaded]:
+    """The columns and the rows of the run without those that give the answer away, by its
+    training rows, where the question can propose that. Anywhere else one line names them and
+    the run is as it was. The split stays: it goes by the rows and the target alone."""
+    from iterate.core import columns, giveaway
+
+    choice, anew = now.choice, now.anew or now.choice.away is None
+    now = dataclasses.replace(now, noticed=(), anew=False)
+    if not now.gives_away or loaded.found is not None:
+        return now, loaded
+    names = dict(choice.away or ())
+    if anew:
+        names |= {one.column: one.why for one in giveaway.find(loaded.dataset)}
+        choice = dataclasses.replace(choice, away=tuple(names.items()))
+    # One that the user said to keep stays, and so does one that their own prompt needs.
+    stay = (*choice.drop, *choice.kept)
+    out = [name for name in names if name not in stay and not _named_in(prompt_file, [name])]
+    if anew and out and now.gives_away == "propose":
+        less = dataclasses.replace(choice, drop=(*choice.drop, *out))
+        # Refused where no column is left.
+        with contextlib.suppress(typer.BadParameter):
+            rows = load(target=less.target, drop=less.drop, labels_as=less.labels_as)
+            # A column of photos that is left alone would make another kind of run.
+            if rows.found is None:
+                choice, loaded = less, rows
+                now = dataclasses.replace(now, settled=False)
+    now = dataclasses.replace(now, choice=choice)
+    left = [n for n in names if n not in choice.drop and (anew or n not in choice.kept)]
+    if left and (anew or now.gives_away == "tell"):
+        line = columns.still_in(choice, left, asks=asks)
+        if asks:
+            now = dataclasses.replace(now, noticed=(line,))
+        else:
+            # As it is, for a name with a line break has to go with its flag.
+            console.print(line, style="yellow", markup=False, highlight=False)
+    return now, loaded
 
 
 def _nothing_done(
@@ -12322,19 +12414,25 @@ def _typed_change(
     new = columns.read(said, now.to_read(), watched, task=task)
     if not isinstance(new, columns.Correction):
         return new
-    choice = _as_asked(now.choice, new)
+    choice = _as_asked(now.choice, new, said)
     if why := now.cannot(choice):
         what = "do that" if choice.target == now.choice.target else f"predict {choice.target}"
         return f"I cannot {what}: {why.rstrip('.')}. Nothing changed."
-    return dataclasses.replace(now, choice=choice, settled=False, notes=())
+    anew = choice.labels_as != now.choice.labels_as
+    return dataclasses.replace(now, choice=choice, settled=False, notes=lambda _: [], anew=anew)
 
 
-def _as_asked(choice: Choice, new: Correction) -> Choice:
+def _as_asked(choice: Choice, new: Correction, said: str) -> Choice:
+    """The choice with what ``said`` asks for. What it keeps stays kept for another target too."""
     from iterate.core import columns
 
+    kept = [*choice.kept, *columns.to_keep(said, choice.names)]
     if new.target != choice.target:
         choice = columns.settled(choice, new.target, "", "you")
-    return dataclasses.replace(choice, drop=new.drop, labels_as=new.labels_as)
+    else:
+        kept += [name for name in choice.drop if name not in new.drop]
+    kept = [name for name in dict.fromkeys(kept) if name not in new.drop]
+    return dataclasses.replace(choice, drop=new.drop, labels_as=new.labels_as, kept=tuple(kept))
 
 
 def _ask_which(choice: Choice, cannot: Callable[[Choice], str], offer: str) -> Choice:
@@ -12369,8 +12467,10 @@ def _ask_which(choice: Choice, cannot: Callable[[Choice], str], offer: str) -> C
         if isinstance(new, str):
             _say(new)
             _forget_typed_ahead()
+            kept = (*choice.kept, *columns.to_keep(said, choice.names))
+            choice = dataclasses.replace(choice, kept=kept)
             continue
-        now = _as_asked(choice, new)
+        now = _as_asked(choice, new, said)
         if why := cannot(now):
             _say(
                 f"I cannot predict {now.target}: {why.rstrip('.')}. Type another column, or no to "
@@ -12393,7 +12493,7 @@ def _yes_to_columns(now: _Columns, task: str, kept: _Kept | None = None) -> None
     from iterate.core import columns
 
     rows = columns.lines(now.choice, asks=True, task=task, cannot=now.refuses)
-    rows[1][1].extend(now.notes)
+    rows[1][1].extend([*now.notes(now.choice), *now.noticed])
     _show_screen("What this run predicts", rows)
     console.print()
     _forget_typed_ahead()
@@ -12448,7 +12548,7 @@ def _stop_with_commands(
     now: _Columns,
     out: Sequence[str],
     typed: tuple[str, ...] | None,
-    kept: tuple[datetime, str, tuple[str, ...]] | None,
+    kept: tuple[datetime, str, tuple[str, ...], tuple[tuple[str, str], ...] | None] | None,
     note: Callable[[], str],
     *,
     data: Path | None,
@@ -12553,15 +12653,17 @@ def _settle_evals(
     task: str | None = None,
     photos: str | None = None,
     columns: _Columns | None = None,
+    files: Sequence[Path] = (),
     kept: _Kept | None = None,
 ) -> Judge | None:
     """How every try will be judged, settled before the first one. On a terminal the user says
     yes, no or a change, as often as they like; a script reads the same screen and starts.
     ``memory``: where an earlier run on the same rows left its evals, None for a fresh start.
     ``task``: what a prompt run asks for each row. ``photos``: the name of a photo run's folder.
-    ``columns``: what it predicts and leaves out, None on a folder. ``kept``: the evals of the
-    question that a run started over from.
+    ``columns``: what it predicts and leaves out, None on a folder. ``files``: the user's own.
+    ``kept``: the evals of the question that a run started over from.
     None where they cannot be worked out: the run then goes on by its main score alone."""
+    from iterate.core import noticed
     from iterate.core import setup as run_setup_mod
 
     terminal = _stdin_owns_tty() and sys.stdout.isatty()
@@ -12576,8 +12678,15 @@ def _settle_evals(
             photos=photos,
             kept=kept,
         )
+        asks = terminal and not yes
+        if columns is not None:
+            told = None if columns.settled_before else dict(columns.choice.away or ())
+            its = noticed.lines(pause.judge.look, files, pause.now.evals.main, asks=asks, told=told)
+            columns = dataclasses.replace(columns, noticed=(*columns.noticed, *its))
+            for line in () if asks else its:
+                _dim(line)
         pause.columns = columns
-        pause.show(asks=terminal and not yes, typing=terminal, yes=yes)
+        pause.show(asks=asks, typing=terminal, yes=yes)
     except typer.BadParameter:
         raise
     except Exception as exc:
@@ -13571,10 +13680,12 @@ def _run_record(
     metric: str,
     direction: str,
     dropped: tuple[str, ...] | None = None,
+    away: tuple[tuple[str, str], ...] | None = None,
 ) -> RunRecord:
     """What this run ran on, for memory: the files as the user named them, the training
     rows' fingerprint, the columns and the target, the task, the metric, the row counts, and
-    the columns the user left out, None where nobody was asked."""
+    the columns the user left out and those that give the answer away, None where nobody was
+    asked."""
     from iterate.adapters.data.tabular import train_fingerprint
     from iterate.core.memory import RunRecord
 
@@ -13589,6 +13700,7 @@ def _run_record(
         rows=dataset.n_train,
         holdout_rows=dataset.n_test,
         dropped=dropped,
+        away=away,
     )
 
 

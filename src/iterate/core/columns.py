@@ -7,13 +7,15 @@ so nothing here goes by what one column tells about another. Nothing here change
 from __future__ import annotations
 
 import re
+import shlex
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from difflib import get_close_matches
 from itertools import islice, takewhile
 from typing import TYPE_CHECKING
 
 import numpy as np
+import pandas as pd
 from pandas.api.types import is_bool_dtype, is_datetime64_any_dtype, is_numeric_dtype
 
 from iterate.adapters.data.tabular import LABELS_AS
@@ -21,8 +23,6 @@ from iterate.core.groups import on_one_line
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Sequence
-
-    import pandas as pd
 
 # Of a column that names its rows, this part of the filled cells stand once.
 OWN = 0.95
@@ -81,8 +81,8 @@ _FILE = re.compile(
 )
 # A number, with a currency before it or a unit behind it.
 _NUMBER = re.compile(
-    r"(?:[$\u20ac\u00a3\u00a5\u20b9]|rs\.?|usd|eur|inr|gbp)?\s*[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)?"
-    r"(?:[.,]\d+)?(?:e[-+]?\d+)?\s*(\D{0,6})",
+    r"([$\u20ac\u00a3\u00a5\u20b9]|rs\.?|usd|eur|inr|gbp)?\s*"
+    r"([-+]?(?:\d{1,3}(?:,\d{3})+|\d+)?(?:[.,]\d+)?(?:e[-+]?\d+)?)\s*(\D{0,6})",
     re.I,
 )
 
@@ -124,10 +124,21 @@ class Choice:
     by: str = "rules"  # rules | line | model | command | run | you
     # What was said of whole numbers: numbers, classes or nothing.
     labels_as: str | None = None
+    # The columns that give this answer away, each with why, as the training rows show it. None
+    # until they are looked for.
+    away: tuple[tuple[str, str], ...] | None = field(default=None, compare=False)
+    # The columns that a person said to keep: none is proposed again.
+    kept: tuple[str, ...] = field(default=(), compare=False)
+    # The columns that the last run left out.
+    last: tuple[str, ...] = field(default=(), compare=False)
 
     @property
     def names(self) -> list[str]:
         return [column.name for column in self.columns]
+
+    def why_out(self, name: str) -> str:
+        """Why code would leave this column out, "" where it would not."""
+        return dict(self.away or ()).get(name) or self.of(name).why
 
     def of(self, name: str) -> Column:
         return next((c for c in self.columns if c.name == name), Column(name, "", "", "", ""))
@@ -186,8 +197,7 @@ def _kind(name: str, held: pd.Series, many: int, rows: int) -> tuple[str, str]:
         if whole and can_name_rows and (why := _numbers_rows(name, held)):
             return "row name", why
         return "labels" if whole and many <= MOST_LABELS else "number", ""
-    some = held if len(held) <= LOOKED_AT else held.sample(LOOKED_AT, random_state=0)
-    texts = some.astype(str).str.strip()
+    texts = _some_of(held).astype(str).str.strip()
     if texts.str.contains(_FILE).mean() >= 0.98:
         # Pictures can be what a photo run learns from.
         pictures = texts.str.contains(_PICTURE).all()
@@ -202,6 +212,10 @@ def _kind(name: str, held: pd.Series, many: int, rows: int) -> tuple[str, str]:
     if many > max(MOST_LABELS, len(held) / 2):
         return "long text" if texts.str.split().str.len().median() >= 5 else "texts", ""
     return "labels", ""
+
+
+def _some_of(held: pd.Series) -> pd.Series:
+    return held if len(held) <= LOOKED_AT else held.sample(LOOKED_AT, random_state=0)
 
 
 def _says_id(name: str) -> bool:
@@ -238,10 +252,88 @@ def _is_code(texts: pd.Series, says_id: bool, numbers: bool) -> bool:
 
 
 def _reads_as_numbers(texts: pd.Series) -> bool:
-    """Whether all but a few of these texts are one number, in one unit."""
-    found = texts[texts.str.contains(r"\d")].str.extract(rf"^{_NUMBER.pattern}$", flags=re.I)[0]
-    most = found.str.strip().str.lower().value_counts().max()
-    return bool(texts.nunique() >= 3 and most >= 0.98 * len(texts))
+    """Whether all but a few of these texts are one number, in one unit. Two numbers with no unit
+    are more likely marks."""
+    units = _taken_apart(texts)["unit"].str.lower().value_counts()
+    fewest = 2 if units.size and units.index[0] else 3
+    return bool(texts.nunique() >= fewest and units.max() >= 0.98 * len(texts))
+
+
+def _taken_apart(texts: pd.Series) -> pd.DataFrame:
+    """The currency, the number and the unit of each text that is one number."""
+    parts = texts[texts.str.contains(r"\d")].str.extract(rf"^{_NUMBER.pattern}$", flags=re.I)
+    parts.columns = ["money", "number", "unit"]
+    return parts.assign(unit=parts["unit"].str.strip())
+
+
+def as_number(cells: pd.Series) -> tuple[pd.Series, str, bool] | None:
+    """A column of texts as numbers, the unit or the currency they stand in, "" for none, and
+    whether a comma stands before their fraction. Empty where a cell is no number in that unit.
+    None for a column that holds anything else."""
+    if is_numeric_dtype(cells):
+        return None
+    texts = cells.dropna().astype(str).str.strip()
+    texts = texts[texts != ""]
+    # One mark, such as ? or unknown, can stand for every number that is missing.
+    marks = texts[~texts.str.contains(r"\d")]
+    if 0 < len(marks) < len(texts) / 2:
+        texts = texts[texts != marks.mode()[0]]
+    if not _reads_as_numbers(_some_of(texts)):
+        return None
+    parts = _taken_apart(texts)
+    units = parts["unit"].str.lower()
+    parts = parts[units == units.mode()[0]]
+    numbers = parts["number"]
+    # A comma with other than three digits behind it stands before a fraction.
+    fraction = bool(numbers.str.contains(r",(?!\d{3}(?!\d))").any())
+    read = pd.to_numeric(numbers.str.replace(",", "." if fraction else ""), errors="coerce")
+    unit = parts["unit"].mode()[0] or parts["money"].fillna("").mode()[0]
+    return read.reindex(cells.index), str(unit), fraction
+
+
+@dataclass(frozen=True)
+class TextNumbers:
+    """A column whose numbers are stored as text. ``blank``: its cells of nothing but spaces, on
+    which float() fails; an empty cell is none of them. ``other``: its cells that hold something
+    else than a number in ``unit``. ``comma``: whether one stands before a fraction."""
+
+    column: str
+    unit: str
+    blank: int
+    other: int
+    comma: bool = False
+
+
+def text_numbers(frame: pd.DataFrame) -> tuple[TextNumbers, ...]:
+    """The columns of these rows whose numbers are stored as text, in the order of the file."""
+    out = []
+    for at, column in enumerate(look(frame)):
+        cells = frame.iloc[:, at]
+        a_name = column.kind in ("row name", "dates", "files")
+        if not a_name and (read := as_number(cells)) is not None:
+            numbers, unit, comma = read
+            blank = int((cells.dropna().astype(str).str.strip() == "").sum())
+            other = int(cells.notna().sum() - numbers.notna().sum()) - blank
+            out.append(TextNumbers(column.name, unit, blank, other, comma))
+    return tuple(out)
+
+
+def numbers_in_words(frame: pd.DataFrame, *, most: int = 4) -> str:
+    """The columns of the training rows whose numbers are stored as text, each with its unit and
+    its cells that are none, "" for no such column."""
+
+    def cells(many: int, are: str) -> str:
+        its = f"{many:,} training cells are" if many > 1 else "1 training cell is"
+        return f"{its} {are}" if many else ""
+
+    said = []
+    for one in text_numbers(frame):
+        unit = f"in {on_one_line(one.unit)}" if one.unit else ""
+        comma = "with a comma before the fraction" if one.comma else ""
+        odd = filter(None, [unit, comma, cells(one.blank, "blank"), cells(one.other, "no number")])
+        its = ", ".join(odd)
+        said.append(f"{on_one_line(one.column)} ({its})" if its else on_one_line(one.column))
+    return _listed(said, most=most)
 
 
 def _values(held: pd.Series, many: int, number: bool) -> str:
@@ -494,9 +586,19 @@ def settled(choice: Choice, target: str, why: str, by: str) -> Choice:
     """The same columns with this one to predict, as a model, a flag or the user named it."""
     before = (choice.target,) if choice.target and not choice.of(choice.target).why else ()
     others = tuple(name for name in (*before, *choice.others) if name != target)
-    out = dict.fromkeys((*choice.drop, *proposed(choice.columns, target)))
+    away = choice.away if target == choice.target else None
+    out = dict.fromkeys((*_dropped_for(choice, target), *proposed(choice.columns, target)))
     drop = tuple(name for name in out if name != target)
-    return replace(choice, target=target, why=why, others=others, drop=drop, sure=True, by=by)
+    return replace(
+        choice, target=target, why=why, others=others, drop=drop, sure=True, by=by, away=away
+    )
+
+
+def _dropped_for(choice: Choice, target: str) -> tuple[str, ...]:
+    """What stays left out where ``target`` is predicted: what gives one answer away says nothing
+    of another."""
+    of_it = {name for name, _ in choice.away or ()} if target != choice.target else {}
+    return tuple(name for name in choice.drop if name not in of_it)
 
 
 _BESIDE_PHOTOS = "a photo run learns from the photos alone"
@@ -538,7 +640,8 @@ def lines(
         offers.append(f"To predict it as {turned}, type: as {turned}")
     predicts = [f"{on_one_line(its.name)} ({holds}){because}."]
 
-    left = [name for name in choice.names if name in choice.drop]
+    away = [name for name, _ in choice.away or () if name in choice.drop]
+    left = [name for name in choice.names if name in choice.drop and name not in away] + away
     stay = [name for name in choice.names if name not in (choice.target, *left)]
     inputs = [on_one_line(name) for name in stay]
     used = f"{inputs[0]} is used." if len(inputs) == 1 else f"All {len(inputs)} others are used."
@@ -547,26 +650,57 @@ def lines(
         used = f"{_listed(inputs)} {goes} to the model with every record."
     elif left and len(inputs) > 1:
         used = f"{len(inputs)} of the other {len(inputs) + len(left)} are used."
-    alike: dict[str, list[str]] = {}
-    for name in left:
-        alike.setdefault(choice.of(name).why, []).append(on_one_line(name))
-    by_hand = "as your last run did" if choice.by == "run" else "as you said"
-    reasons = []
-    for why, names in alike.items():
-        why = re.sub(r"^it\b", "each", why) if len(names) > 1 else why
-        reasons.append(f"{_listed(names)}, {f'because {why}' if why else by_hand}")
-    columns = [f"{used} Left out: {'; '.join(reasons)}." if left else used]
+    columns = [f"{used} Left out: {_reasons(choice, left)}." if left else used]
     beside = [on_one_line(name) for name in stay if choice.of(name).why == _BESIDE_PHOTOS]
     if beside:
         so = f" For a photo run, type: leave out {', '.join(beside)}" if asks else ""
         columns.append(f"{NO_PHOTO}{so}")
     if asks:
         predicts += offers
-        for name in map(on_one_line, left[:1]):
-            photos = _BESIDE_PHOTOS in alike and not beside
+        # An id is hardly ever wrong, and what gives the answer away can be an honest column.
+        for name in map(on_one_line, away[:1] or left[:1]):
+            photos = not beside and any(choice.why_out(x) == _BESIDE_PHOTOS for x in left)
             wrong = f"To use {name} and look at no photo, type" if photos else "Wrong? Type"
             columns.append(f"{wrong}: keep {name}")
     return [("predicts", predicts), ("columns", columns)]
+
+
+def _reasons(choice: Choice, names: Sequence[str]) -> str:
+    """These columns with why each is best left out, those with the same reason together."""
+    away, alike = dict(choice.away or ()), dict[str, list[str]]()
+    for name in names:
+        by_hand, why = "as you said", choice.why_out(name)
+        if name in choice.last:
+            by_hand = "as your last run did"
+            # The file can have other rows by now.
+            why += ", as your last run found" if name in away else ""
+        alike.setdefault(f"because {why}" if why else by_hand, []).append(name)
+    reasons = []
+    for why, its in alike.items():
+        # Each of these can be an honest column, so none is hidden behind a count.
+        said = _listed([on_one_line(name) for name in its], most=12 if its[0] in away else 4)
+        if len(its) > 1:
+            why = re.sub(r"^because it\b", "because each", why)
+        else:
+            why = re.sub(r"^because together they give\b", "because with others it gives", why)
+        reasons.append(f"{said}, {why}")
+    return "; ".join(reasons)
+
+
+def still_in(choice: Choice, names: Sequence[str], *, asks: bool) -> str:
+    """One line on the columns that give the answer away and are in the run, with what to type.
+    ``asks``: a question follows."""
+    them = "it" if len(names) == 1 else "them"
+    said = (
+        f"{'S' if asks else 's'}till in the run: {_reasons(choice, names)}. With {them} in, every "
+        "score can look better than it is"
+    )
+    if not {*choice.names} - {choice.target, *choice.drop, *names}:
+        return f"{said}, and no other column is left to learn from."
+    way = f"type: leave out {', '.join(map(on_one_line, names))}"
+    if not asks:
+        way = f"add: {' '.join(f'--drop {shlex.quote(name)}' for name in names)}"
+    return f"{said}. To leave {them} out, {way}"
 
 
 # ─── What a person types ───────────────────────────────────────────────────
@@ -723,6 +857,12 @@ def mentioned(said: str, names: Sequence[str]) -> list[str]:
             found.add(name)
             taken |= at
     return [name for name in names if name in found]
+
+
+def to_keep(line: str, names: Sequence[str]) -> list[str]:
+    """The columns that a line says to keep, the ones that are in the run already too."""
+    each = (wish[0] for wish in _OUT_OR_IN.finditer(_on_a_line(line)))
+    return mentioned(" ".join(x for x in each if re.match(r"keep|bring|put", x, re.I)), names)
 
 
 def beside(line: str, choice: Choice) -> tuple[list[str], str, bool]:
@@ -961,7 +1101,8 @@ def _target(said: str, choice: Choice, how: str = "") -> Correction | str | None
         return f"I cannot predict {its.name}: {its.aside}."
     # An id that was predicted is one to leave out again.
     before = (choice.target,) if choice.of(choice.target).why else ()
-    drop = tuple(name for name in (*choice.drop, *before) if name != its.name)
+    drop = _dropped_for(choice, its.name)
+    drop = tuple(name for name in (*drop, *before) if name != its.name)
     if not {*names} - {its.name, *drop}:
         drop = proposed(choice.columns, its.name)
     new = replace(choice, target=its.name, drop=drop, labels_as=None)
