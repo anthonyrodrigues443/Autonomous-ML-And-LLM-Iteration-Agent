@@ -285,6 +285,7 @@ _POINTS, _COMMAS = "a point between thousands", "a comma before the fraction"
         # One slip of the hand among prices, few of which are over a thousand.
         ([*["$4,260", "$950"] * 20, "$1,2500"], "", [*[4260, 950] * 20, None]),
         ([*["$950"] * 420, *["$1,260"] * 11, "$1,2500"], "", [*[950] * 420, *[1260] * 11, None]),
+        ([*["$950", "$870"] * 210, "$1,2500"], "", [*[950, 870] * 210, None]),
         # A frequency and a dose stand beside whole ones of their own size.
         (["145.500 MHz", "146.520 MHz", "146 MHz"], "", [145.5, 146.52, 146]),
         (["180.156 mg", "342.297 mg", "200 mg"], "", [180.156, 342.297, 200]),
@@ -297,7 +298,7 @@ _POINTS, _COMMAS = "a point between thousands", "a comma before the fraction"
         (["1.659 \u20ac", "1.719 \u20ac", "1.689 \u20ac"], "", [1.659, 1.719, 1.689]),
     ],
     ids=[
-        *("money", "weight", "below one", "fraction", "a slip", "a slip among few"),
+        *("money", "weight", "below one", "fraction", "a slip", "a slip among few", "a slip alone"),
         *("frequency", "dose", "houses", "millions", "half hours", "petrol"),
     ],
 )

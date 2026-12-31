@@ -2170,7 +2170,8 @@ def test_a_column_that_is_only_strong_gets_one_line_and_no_proposal(desk: _Desk)
     ran = desk(*flags, typed=["leave out smell", "keep smell", "no"])
     assert f"{head}type: leave out smell" in ran.blocks[0]
     assert "Left out" not in ran.blocks[0]
-    assert head not in ran.blocks[1]
+    # Neither where it is out nor once a person said to keep it.
+    assert head not in ran.blocks[1] + ran.blocks[2]
     script = desk(*flags)
     assert script.lines.count(f"{head}add: --drop smell") == 1
     assert "smell" in script.features
@@ -2206,13 +2207,10 @@ def test_with_drop_typed_and_no_question_the_line_is_said_all_the_same(desk: _De
     assert "To leave it out, add: --drop state" in ran.output
 
 
-def test_without_a_question_nothing_counts_as_told(
-    desk: _Desk, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
-) -> None:
+@pytest.mark.usefixtures("no_evals")
+def test_without_a_question_nothing_counts_as_told(desk: _Desk) -> None:
     _copied().to_csv("copy.csv", index=False)
-    with monkeypatch.context():
-        request.getfixturevalue("no_evals")
-        assert desk("copy.csv", "--target", "Churn", "--drop", "gender", typed=[]).exit_code == 0
+    assert desk("copy.csv", "--target", "Churn", "--drop", "gender", typed=[]).exit_code == 0
     ran = desk("copy.csv", "--target", "Churn", typed=["yes"])
     assert "state, because it is Churn written another way" in ran.output
     assert "state" not in ran.features
