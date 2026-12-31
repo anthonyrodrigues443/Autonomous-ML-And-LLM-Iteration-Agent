@@ -309,9 +309,10 @@ def _written(numbers: pd.Series, *, money: bool) -> str:
     """How these numbers are written, "" for the way of 1,234.5 and where it cannot be told."""
     commas = numbers[numbers.str.contains(",")]
     if len(commas):
-        # A few can be slips, such as 1,2500 among prices.
+        # A few beside commas between thousands can be slips, such as 1,2500 among prices.
         odd = commas.str.contains(_A_FRACTION)
-        return _COMMA if odd.mean() > 0.05 and odd.sum() > 0.02 * len(numbers) else ""
+        many = odd.sum() > 0.02 * len(numbers) and odd.mean() > 0.05
+        return _COMMA if many or (odd.sum() > 2 and odd.mean() > 0.5) else ""
     points = numbers.str.contains(".", regex=False)
     pointed = numbers[points]
     if not points.any() or not pointed.str.fullmatch(r"[-+]?[1-9]\d{0,2}(?:\.\d{3})+").all():
@@ -349,29 +350,6 @@ def text_numbers(frame: pd.DataFrame) -> tuple[TextNumbers, ...]:
             other = int(cells.notna().sum() - numbers.notna().sum()) - blank
             out.append(TextNumbers(column.name, unit, blank, other, written))
     return tuple(out)
-
-
-def numbers_cell(frame: pd.DataFrame) -> str:
-    """The cell of a session that makes the numbers stored as text in these rows numbers, "" where
-    there are none that a few plain steps can read."""
-    lines = []
-    for one in text_numbers(frame):
-        cells = frame[one.column]
-        steps = [(one.unit, "")] if one.unit else []
-        if one.written:
-            steps.append((",", ".") if one.written == _COMMA else (".", ""))
-        elif cells.astype(str).str.contains(",", regex=False).any():
-            steps.append((",", ""))
-        made, how = cells, f"X[{one.column!r}]"
-        if steps:
-            made, how = cells.astype(str), f"{how}.astype(str)"
-        for old, new in steps:
-            made = made.str.replace(old, new, regex=False)
-            how += f".str.replace({old!r}, {new!r}, regex=False)"
-        read = as_number(cells)
-        if read and pd.to_numeric(made, errors="coerce").notna().sum() >= read[0].notna().sum():
-            lines.append(f"    X[{one.column!r}] = pd.to_numeric({how}, errors='coerce')")
-    return "\n".join(["for X in (X_train, X_holdout):", *lines]) if lines else ""
 
 
 def numbers_in_words(frame: pd.DataFrame, *, most: int = 4) -> str:

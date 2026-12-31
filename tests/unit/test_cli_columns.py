@@ -2052,7 +2052,7 @@ def test_numbers_stored_as_text_are_told_and_not_changed(desk: _Desk) -> None:
     assert ran.blocks[0].endswith(f"All 7 others are used. {said}")
     assert ran.output.count("Numbers stored as text") == 1
     assert set(rows["disk"].str[-2:]) == {"GB"}
-    fact = f"\nData checks: {_STORED.format(blank)}Make each of them a number first, in"
+    fact = f"\nData checks: {_STORED.format(blank)}Give no encoder and no imputer such"
     assert ran.door["data_summary"].count(fact) == 1
     script = desk(*flags, "--fresh")
     assert script.lines.count(said) == 1
@@ -2202,7 +2202,20 @@ def test_with_drop_typed_and_no_question_the_line_is_said_all_the_same(desk: _De
     _copied().to_csv("copy.csv", index=False)
     ran = desk("copy.csv", "--target", "Churn", "--drop", "gender", typed=[])
     assert ran.exit_code == 0, ran.output
-    assert "Still in the run: state, because it is Churn written another way." in ran.output
+    assert "still in the run: state, because it is Churn written another way." in ran.output
+    assert "To leave it out, add: --drop state" in ran.output
+
+
+def test_without_a_question_nothing_counts_as_told(
+    desk: _Desk, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    _copied().to_csv("copy.csv", index=False)
+    with monkeypatch.context():
+        request.getfixturevalue("no_evals")
+        assert desk("copy.csv", "--target", "Churn", "--drop", "gender", typed=[]).exit_code == 0
+    ran = desk("copy.csv", "--target", "Churn", typed=["yes"])
+    assert "state, because it is Churn written another way" in ran.output
+    assert "state" not in ran.features
 
 
 def test_a_column_kept_last_time_is_not_told_again_after_another_answer(desk: _Desk) -> None:

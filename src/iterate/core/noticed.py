@@ -51,18 +51,12 @@ def fact(dataset: TabularDataset) -> str:
     if not each:
         return ""
     return (
-        f"Numbers stored as text: {each}. Make each of them a number first, in the training and "
-        "the holdout rows, before any column is sorted into numbers and categories: take off a "
-        "unit and what stands between thousands, make a comma before a fraction a point, then "
-        "pd.to_numeric(..., errors='coerce'). As text it would be one-hot encoded into a column "
-        "for every value, and float() or astype(float) fails on it, for instance on ' '. A "
-        "holdout cell can be blank too."
+        f"Numbers stored as text: {each}. Give no encoder and no imputer such a column as it is: "
+        "one-hot encoding makes a column of every value, and float(), astype(float) and a median "
+        "fail on a cell such as ' '. In a frame of your own take off a unit, the blanks and what "
+        "stands between thousands, make a comma before a fraction a point, then "
+        "pd.to_numeric(..., errors='coerce'). A holdout cell can be blank too."
     )
-
-
-def first_cell(dataset: TabularDataset) -> str:
-    """The cell that a session on this table starts with, "" where it needs none."""
-    return _or_nothing(lambda: columns.numbers_cell(dataset.train_features))
 
 
 def _or_nothing(look: Callable[[], str]) -> str:

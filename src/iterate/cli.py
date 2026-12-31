@@ -2551,6 +2551,8 @@ def run(
             files=given,
             kept=passes.kept,
         )
+        if judge is None and columns is not None and columns.settled:
+            away = None  # it was typed with the command, so no question came
     if judge is not None:
         run_setup = run_setup_mod.resolve(dataset, explicit=judge.evals.main)
         if a_table and code:
@@ -11937,6 +11939,11 @@ class _Columns:
     # What code noticed on the rows of this pass.
     noticed: tuple[str, ...] = ()
 
+    def untold(self) -> list[str]:
+        """The columns in the run that give the answer away and that nobody said to keep."""
+        beside = (*self.choice.drop, *self.choice.kept)
+        return [name for name, _ in self.choice.away or () if name not in beside]
+
     def refuses(self, name: str) -> str:
         """Why the run cannot predict this column, "" where it can."""
         drop = tuple(x for x in self.choice.drop if x != name)
@@ -12675,6 +12682,7 @@ def _settle_evals(
     None where they cannot be worked out: the run then goes on by its main score alone."""
     from iterate.core import noticed
     from iterate.core import setup as run_setup_mod
+    from iterate.core.columns import still_in
 
     terminal = _stdin_owns_tty() and sys.stdout.isatty()
     try:
@@ -12712,11 +12720,11 @@ def _settle_evals(
             except ValueError as refused:
                 raise typer.BadParameter(f"--metric: {refused}") from None
         if columns is not None and terminal and not yes:
-            if columns.settled:
-                for line in columns.noticed:
-                    _dim(line)
-            else:
+            if not columns.settled:
                 _yes_to_columns(columns, dataset.task)
+            elif left := columns.untold():
+                # No question comes, so there is nobody to type to.
+                _in_one_piece(still_in(columns.choice, left, asks=False), "yellow")
         return None
     # Outside the guard above: once the question is on the screen, only a yes starts the run.
     if terminal and not yes:
