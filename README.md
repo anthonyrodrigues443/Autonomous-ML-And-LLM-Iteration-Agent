@@ -265,7 +265,7 @@ It can miss one, and it can name an honest column that decides nearly everything
 
 The same place tells what else code noticed, in one line each. None of it changes anything:
 
-- **Numbers stored as text**, such as `8GB`, or `TotalCharges` with blank cells. The file stays as it is, and the agents are told which columns, in which unit, whether a comma stands before the fraction, and how many cells are blank or no number.
+- **Numbers stored as text**, such as `8GB`, or `TotalCharges` with blank cells. The file stays as it is, and the agents are told which columns, in which unit, how they are written, and how many cells are blank or no number. The Coder also gets the cell to start with that makes them numbers in its own session, so it stands in the notebook you get.
 - **Rows that share a patient or a customer**, by a column such as `patient_id` whose values repeat. On a table you see what that does to a score: "The first model gets f1_macro 0.66 on one it has seen other rows of, and 0.53 on a new one." If you will ask about new ones, the second is the one to go by. With fewer than 10 of them the line comes without the scores. On a split of your own it counts the holdout rows that share theirs with a training row.
 - **Rows in the order of time.** A holdout drawn from all of them makes a score too good for what comes next.
 

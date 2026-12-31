@@ -60,6 +60,11 @@ def fact(dataset: TabularDataset) -> str:
     )
 
 
+def first_cell(dataset: TabularDataset) -> str:
+    """The cell that a session on this table starts with, "" where it needs none."""
+    return _or_nothing(lambda: columns.numbers_cell(dataset.train_features))
+
+
 def _or_nothing(look: Callable[[], str]) -> str:
     try:
         return look()

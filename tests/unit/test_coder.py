@@ -5101,3 +5101,21 @@ def test_a_cell_that_writes_the_answers_runs_again_once_another_wrote_them(tmp_p
     )
     refused = ["already ran an identical cell" in reply for reply in _tool_replies(fake)]
     assert refused[:4] == [False, True, False, False]
+
+
+def test_a_table_with_numbers_stored_as_text_ends_in_the_cell_to_start_with(tmp_path: Path) -> None:
+    plain = _dataset(tmp_path)
+    bills = [" ", *(f"{n}.50" for n in range(len(plain.train_features) - 1))]
+    text = replace(plain, train_features=plain.train_features.assign(bill=bills))
+    said = []
+    for data in (plain, text):
+        fake = _FakeLLM([_run("x = 1")])
+        coder = CodingAgent(fake, _wrote_zeros(), metric="f1", max_cells=1)  # type: ignore[arg-type]
+        coder.run(dataset=data, brief="b", experiment_id="x")
+        said.append(str(fake.calls[0][1].content))
+    assert "first cell" not in said[0]
+    assert said[1].endswith(
+        "copied as it stands, so that they count as numbers from then on:\n"
+        "for X in (X_train, X_holdout):\n"
+        "    X['bill'] = pd.to_numeric(X['bill'], errors='coerce')"
+    )

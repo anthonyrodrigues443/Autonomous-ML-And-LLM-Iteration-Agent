@@ -481,6 +481,8 @@ class CodingAgent:
     ) -> CodingResult:
         """``more_later``: the caller asks for ``more_scores`` itself, once the try is on its
         record, and closes the kernel, which stays open for that."""
+        from iterate.core import noticed
+
         cells: list[Cell] = []
         if self._controller is not None:
             # Share the live transcript by reference: a question typed mid-run
@@ -515,6 +517,7 @@ class CodingAgent:
                 family=self._family,
                 starting_recipe=starting_recipe,
                 labels=codegen.session_labels(inputs[codegen.TRAIN_CSV], dataset.target),
+                first_cell=noticed.first_cell(dataset) if self._family == "tabular" else "",
             )
             self._drive(
                 messages,
@@ -1541,8 +1544,9 @@ def _build_messages(
     family: str = "tabular",
     starting_recipe: dict[str, Any] | None = None,
     labels: Sequence[Any] = (),
+    first_cell: str = "",
 ) -> list[Message]:
-    """The session's opening messages.
+    """The session's opening messages. ``first_cell``: what a table needs before any other.
 
     The prompt family gets its own pair rather than a shared message with a few
     swapped words. The tabular system message is dense with advice about dtype
@@ -1608,6 +1612,9 @@ def _build_messages(
         preamble_output=preamble_output,
         starting_point=_with_earlier_tries(earlier_tries, starting_point, family),
     )
+    if first_cell:
+        # Last, for the template ends in what to begin with and a small model goes by that.
+        user += f"\n\n{_PROMPTS['first_cell'].format(cell=first_cell)}"
     return [Message(role="system", content=system), Message(role="user", content=user)]
 
 

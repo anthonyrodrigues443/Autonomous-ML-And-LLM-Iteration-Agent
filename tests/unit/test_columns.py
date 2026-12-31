@@ -31,6 +31,7 @@ from iterate.core.columns import (
     look,
     mentioned,
     nearest,
+    numbers_cell,
     pick,
     proposed,
     read,
@@ -361,6 +362,35 @@ def test_the_columns_with_numbers_stored_as_text_are_told_with_their_odd_cells()
         TextNumbers("width", "cm", 0, 0, "a comma before the fraction"),
     )
     pd.testing.assert_frame_equal(frame, before)
+
+
+def test_the_cell_for_a_session_reads_what_code_reads() -> None:
+    each = {
+        "plain": [" ", "29.85", "108.15", "7"],
+        "ram": ["4GB", "8GB", "16GB", "1TB"],
+        "price": ["$4,260", "$950", "$1,120", "call us"],
+        "width": ["3,62 cm", "4,1 cm", "5,25 cm", "6 cm"],
+        "it's": ["1.628 \u20ac", "290 \u20ac", "2.506 \u20ac", "310 \u20ac"],
+    }
+    frame = pd.DataFrame({name: cells * 60 for name, cells in each.items()})
+    frame.loc[frame.index > 5, ["ram", "price", "plain"]] = ["8GB", "$950", "7"]
+    cell = numbers_cell(frame.assign(town=["Oslo", "Moss"] * 120, rooms=range(240)))
+    here = {"pd": pd, "X_train": frame.copy(), "X_holdout": frame[:9].copy()}
+    exec(cell, here)
+    assert cell.count("pd.to_numeric") == len(each)
+    for name in each:
+        read = as_number(frame[name])
+        assert read is not None
+        for made in (here["X_train"], here["X_holdout"]):
+            numbers = read[0].loc[made.index].astype(float)
+            pd.testing.assert_series_equal(made[name].astype(float), numbers, check_names=False)
+
+
+def test_the_cell_leaves_out_what_a_plain_step_does_not_read() -> None:
+    both = pd.DataFrame({"rent": [f"${n} /mo" for n in range(100)]})
+    assert text_numbers(both)
+    assert numbers_cell(both) == ""
+    assert numbers_cell(pd.DataFrame({"town": ["Oslo", "Moss"] * 50})) == ""
 
 
 def test_the_churn_file_has_one_column_of_numbers_stored_as_text() -> None:

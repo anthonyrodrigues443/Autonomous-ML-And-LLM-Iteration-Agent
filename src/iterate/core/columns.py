@@ -351,6 +351,29 @@ def text_numbers(frame: pd.DataFrame) -> tuple[TextNumbers, ...]:
     return tuple(out)
 
 
+def numbers_cell(frame: pd.DataFrame) -> str:
+    """The cell of a session that makes the numbers stored as text in these rows numbers, "" where
+    there are none that a few plain steps can read."""
+    lines = []
+    for one in text_numbers(frame):
+        cells = frame[one.column]
+        steps = [(one.unit, "")] if one.unit else []
+        if one.written:
+            steps.append((",", ".") if one.written == _COMMA else (".", ""))
+        elif cells.astype(str).str.contains(",", regex=False).any():
+            steps.append((",", ""))
+        made, how = cells, f"X[{one.column!r}]"
+        if steps:
+            made, how = cells.astype(str), f"{how}.astype(str)"
+        for old, new in steps:
+            made = made.str.replace(old, new, regex=False)
+            how += f".str.replace({old!r}, {new!r}, regex=False)"
+        read = as_number(cells)
+        if read and pd.to_numeric(made, errors="coerce").notna().sum() >= read[0].notna().sum():
+            lines.append(f"    X[{one.column!r}] = pd.to_numeric({how}, errors='coerce')")
+    return "\n".join(["for X in (X_train, X_holdout):", *lines]) if lines else ""
+
+
 def numbers_in_words(frame: pd.DataFrame, *, most: int = 4) -> str:
     """The columns of the training rows whose numbers are stored as text, each with its unit and
     its cells that are none, "" for no such column."""
