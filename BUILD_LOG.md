@@ -610,7 +610,7 @@ The discovery agent is what makes the demo wow. It does:
 
 **Reviews.** In seven rounds readers found 58 points, each round also reading the mends of the one before. The heaviest: the same patient on both sides of a long file whose ids are digits at first and hold letters later; an earlier run told to the Supervisor with a patient's number in its words, in an argument of its model or in the name of its score; "keep all, split by patient_id" refused; and a wish typed before the yes that the next run had forgotten. One point is older than this day and stands in LIMITATIONS, a few rare lines are still answered with "I could not read that" or with an offer that is then refused, and the rest are settled.
 
-**Tests.** 14,426 unit tests in 179 files, 243 more than in the PR before. Without torch 14,360 pass and 66 skip, with torch 14,425 pass and 1 skips. None fails. Every new rule was broken on purpose once, and a test fails for each.
+**Tests.** 14,426 unit tests in 179 files, 243 more than in the PR before. Without torch 14,360 pass and 66 skip, with torch 14,425 pass and 1 skips. None fails on GitHub. On a Mac under heavy load two tests that go by the clock failed once each and pass by themselves: one no longer goes by the clock, and the other, a Ctrl-C test on prompt runs, does the same on main. Every new rule was broken on purpose once, and a test fails for each.
 
 **What changes for a command that works today.** Nothing, until the line is typed or the flag is passed.
 

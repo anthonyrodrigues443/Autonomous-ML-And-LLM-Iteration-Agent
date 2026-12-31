@@ -225,6 +225,8 @@ def _loop(doors: list[dict[str, Any]]) -> Callable[..., RunResult]:
 def desk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Desk]:
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(signal, "signal", lambda *args: None)
+    # On a busy machine the line about a slow look would come at any time.
+    monkeypatch.setattr(cli_module, "_SLOW_LOOK", 600.0)
     cli_module.get_settings.cache_clear()
     _churn().to_csv("churn.csv", index=False)
     doors = stub_image_run(monkeypatch, tmp_path)
