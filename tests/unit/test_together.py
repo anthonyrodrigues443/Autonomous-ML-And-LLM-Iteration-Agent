@@ -13,7 +13,7 @@ import pandas as pd
 import pytest
 
 from iterate.adapters.data.tabular import dataset_from_frames, load_csv, read_table, split_frame
-from iterate.core import scoring, weak_spots
+from iterate.core import noticed, profile, scoring, weak_spots
 from iterate.core import together as tg
 from iterate.targets.model import ModelTarget
 
@@ -230,6 +230,14 @@ def test_each_row_has_the_number_of_its_owner_and_an_empty_cell_is_nobodys() -> 
     assert whose.nunique() == 4
 
 
+def test_one_id_is_one_owner_with_a_blank_around_it_and_as_a_number() -> None:
+    cells = ["P12", "P12 ", " P12", 1234, "1234", "", " ", None]
+    whose = tg.owners(pd.DataFrame({"patient_id": cells}), "patient_id").tolist()
+    assert whose[0] == whose[1] == whose[2]
+    assert whose[3] == whose[4]
+    assert len({*whose}) == 5
+
+
 # ─── How many share ────────────────────────────────────────────────────────
 
 
@@ -239,9 +247,10 @@ def test_what_is_counted_of_our_own_split() -> None:
     data = split_frame(frame, "back")
     ids, held = data.train_features["patient_id"], data.test_features["patient_id"]
     both = int((held.isin(ids.dropna()) & held.notna()).sum())
-    owners = frame["patient_id"].nunique() + 60
     assert 0 < both < len(held)
-    assert tg.shared(data, tg.owners(frame, "patient_id")) == (owners, len(frame), both)
+    # The sixty rows without an id are about nobody known.
+    counts = frame["patient_id"].nunique(), len(frame) - 60, both
+    assert tg.shared(data, tg.owners(frame, "patient_id")) == counts
 
 
 @pytest.mark.parametrize("apart", [True, False])
@@ -264,6 +273,180 @@ def test_the_owner_is_known_where_its_column_is_left_out(tmp_path: Path) -> None
     assert "patient_id" not in data.features
     assert tg.shared(data, whose) == tg.shared(split_frame(frame, "back"), whose)
     assert tg.two_scores(data, whose) is not None
+
+
+# ─── Whole owners on one side ──────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("target", ["back", "risk"])
+def test_owners_are_dealt_whole_into_parts_that_are_alike(target: str) -> None:
+    rng = np.random.default_rng(3)
+    who = np.repeat(np.arange(200), 1 + rng.poisson(6, 200))
+    sick = rng.random(200)[who]
+    risk = pd.Series(sick + rng.normal(0, 0.2, len(who)))
+    y = {"back": pd.Series(np.where(risk > 0.8, "yes", "no")), "risk": risk}[target]
+    part = tg.dealt(who, y, target == "back", parts=5, seed=0)
+    assert pd.Series(part).groupby(who).nunique().eq(1).all()
+    assert np.bincount(part) == pytest.approx(np.full(5, len(who) / 5), rel=0.05)
+    high = pd.Series(risk > 0.8).groupby(part).mean()
+    assert high.to_numpy() == pytest.approx(np.full(5, high.mean()), abs=0.03)
+    assert (part != tg.dealt(who, y, target == "back", parts=5, seed=1)).mean() > 0.5
+
+
+def test_labels_on_fewer_rows_than_there_are_parts_are_dealt_too(
+    recwarn: pytest.WarningsRecorder,
+) -> None:
+    who, y = np.repeat(np.arange(40), 4), pd.Series(np.arange(160) % 80).astype(str)
+    part = tg.dealt(who, y, True, parts=5, seed=0)
+    assert np.bincount(part).tolist() == [32] * 5
+    assert pd.Series(part).groupby(who).nunique().eq(1).all()
+    rare = pd.Series(["ill" if n < 3 else "well" for n in range(160)])
+    assert np.bincount(tg.dealt(who, rare, True, parts=5, seed=0)).tolist() == [32] * 5
+    assert not recwarn.list
+
+
+@pytest.mark.parametrize("answers", [[None, 1.5, 2.5, 3.5], [None] * 4, ["1_000", 7.5, "x", 9.0]])
+def test_answers_that_are_no_number_are_dealt_too(answers: list[Any]) -> None:
+    who, y = np.repeat(np.arange(40), 4), pd.Series(np.resize(np.array(answers, dtype=object), 160))
+    held = tg.held_back(who, y, False, seed=0)
+    assert not {*who[held]} & {*who[~held]}
+    assert held.sum() == 32
+
+
+def test_many_owners_are_dealt_in_bundles(monkeypatch: pytest.MonkeyPatch) -> None:
+    from sklearn.model_selection import StratifiedGroupKFold
+
+    split, dealt = StratifiedGroupKFold.split, []
+
+    def counted(self: Any, x: Any, y: Any, groups: Any) -> Any:
+        dealt.append(len(np.unique(groups)))
+        return split(self, x, y, groups)
+
+    monkeypatch.setattr(StratifiedGroupKFold, "split", counted)
+    who = np.repeat(np.arange(5000), 2)
+    part = tg.dealt(who, pd.Series(np.arange(10_000) % 3).astype(str), True, parts=5, seed=0)
+    assert dealt == [2000]
+    assert (part[::2] == part[1::2]).all()
+    assert np.bincount(part) == pytest.approx(np.full(5, 2000), rel=0.01)
+
+
+def _rows_of(*rows: tuple[int, str]) -> tuple[np.ndarray, pd.Series]:
+    """Owners one after the other, each with so many rows of a label, and some with two."""
+    who = np.repeat(np.arange(len(rows)), [many for many, _ in rows])
+    return who, pd.Series([label for many, label in rows for _ in range(many)])
+
+
+def test_the_part_nearest_to_the_table_is_held_back() -> None:
+    giant = _rows_of((160, "a"), *[(5, "a")] * 40)
+    pairs = _rows_of(*[(many, "a") for many in (26, 23, 21, 20, 5, 5)])
+    for seed in range(5):
+        assert 0.12 < tg.held_back(*giant, True, seed=seed).mean() < 0.16
+        assert tg.held_back(*pairs, True, seed=seed).sum() in (20, 21)
+
+
+def test_the_owner_with_the_fewest_rows_goes_for_a_label() -> None:
+    who, y = _rows_of((40, "ill"), (40, "ill"), (30, "well"), *[(5, "well")] * 60)
+    who[who == 2] = 1
+    for seed in range(5):
+        held = tg.held_back(who, y, True, seed=seed)
+        assert (held[0], held[40]) == (True, False)
+
+
+def test_an_owner_who_goes_for_a_label_is_not_the_last_with_another() -> None:
+    who, y = _rows_of((1, "c"), (16, "e"), (4, "e"), (30, "c"), *[(5, "a")] * 40)
+    who[who == 1] = 0
+    for seed in range(5):
+        held = tg.held_back(who, y, True, seed=seed)
+        assert {*who[held]} & {0, 2, 3} == {2, 3}
+        assert {*y[held]} == {*y[~held]} == {*"ace"}
+
+
+def test_no_patient_is_on_both_sides_of_a_long_file_with_one_odd_id(tmp_path: Path) -> None:
+    """pandas reads such a file in pieces, and 01005 is a number in all but the last one."""
+    rng, file = np.random.default_rng(0), tmp_path / "visits.csv"
+    ids = [f"0{n}" for n in rng.integers(1000, 3000, 20_000)]
+    ids[-3:] = ["unknown"] * 3
+    answers = rng.choice(["yes", "no"], len(ids))
+    rows = (f"{one},{y}{',1' * 40}" for one, y in zip(ids, answers, strict=True))
+    names = ["patient_id", "back", *(f"x{n}" for n in range(40))]
+    file.write_text("\n".join([",".join(names), *rows]))
+
+    data, whose = load_csv(file, "back", split_by="patient_id"), pd.Series(ids)
+
+    train, held = ({*whose[x.index]} for x in (data.train_features, data.test_features))
+    assert (len(train | held), train & held) == (len({*ids}), set())
+    # The rows that the screen counts by are read apart from these.
+    assert tg.owners(noticed._rows([file]), "patient_id").nunique() == len({*ids})
+
+
+def test_a_split_by_patients_keeps_the_share_it_is_asked_for() -> None:
+    frame = _visits(people=200)
+    data = split_frame(frame, "back", test_size=0.5, split_by="patient_id")
+    assert data.n_test == pytest.approx(0.5 * len(frame), rel=0.1)
+
+
+@pytest.mark.parametrize("target", ["back", "risk"])
+def test_a_session_validates_on_whole_patients(target: str) -> None:
+    frame = _visits(people=150).assign(risk=lambda x: x["pulse"] + x["height"])
+    data = split_frame(frame, target, split_by="patient_id")
+    val, ids = tg.to_validate(data), frame.loc[data.train_features.index, "patient_id"].to_numpy()
+    assert val is not None
+    assert (val.dtype, len(val)) == (bool, data.n_train)
+    assert not {*ids[val]} & {*ids[~val]}
+    assert {*ids[val]} | {*ids[~val]} == {*ids}
+    assert val.mean() == pytest.approx(0.2, abs=0.02)
+    if target == "back":
+        yes = (data.train_target == "yes").to_numpy()
+        assert yes[val].mean() == pytest.approx(yes.mean(), abs=0.03)
+    assert tg.to_validate(split_frame(frame, target)) is None
+
+
+def test_a_session_learns_from_each_label_that_two_patients_have() -> None:
+    """A fold with a label that nothing was learned of cannot be scored."""
+    for seed in range(20):
+        kinds = np.r_[np.repeat(np.arange(6), 3), np.random.default_rng(seed).integers(0, 3, 32)]
+        who = np.repeat(np.arange(50), 4)
+        frame = pd.DataFrame({"patient_id": who, "x": range(200), "kind": kinds[who].astype(str)})
+        data = split_frame(frame, "kind", split_by="patient_id")
+        val, y = tg.to_validate(data), data.train_target.to_numpy()
+        two = pd.Series(who).loc[data.train_features.index].groupby(y).nunique() > 1
+        assert {*two.index[two]} <= {*y[val]} & {*y[~val]}
+
+
+@pytest.mark.parametrize("labels", [True, False])
+def test_the_first_screen_says_what_tells_of_a_new_patient(labels: bool) -> None:
+    """A name that each patient keeps tells all about the visits of one that is known."""
+    frame = _visits(people=300, labels=labels)
+    who = frame["patient_id"].to_numpy() - 1000
+    frame["name"] = [f"n{n}" for n in who]
+    frame["street"] = np.random.default_rng(1).choice([f"s{n}" for n in range(60)], 300)[who]
+    by_rows, whole = (
+        {c for c, _ in profile.study(split_frame(frame, "back", split_by=by)).tells}
+        for by in ("", "patient_id")
+    )
+    assert {"name", "street", "pulse"} <= by_rows
+    assert whole == {"pulse"}
+
+
+@pytest.mark.parametrize("seed", [2, 9, 12])
+def test_what_luck_gives_a_ward_that_patients_keep_is_not_said_to_tell(seed: int) -> None:
+    """Counted by visits, one of these wards tells something of a new patient too."""
+    frame = _visits(people=300, labels=False)
+    who = frame["patient_id"].to_numpy() - 1000
+    for n in range(6):
+        frame[f"ward {n}"] = np.random.default_rng([seed, n]).choice(list("abcd"), 300)[who]
+    data = split_frame(frame, "back", split_by="patient_id")
+    assert [column for column, _ in profile.study(data).tells] == ["pulse"]
+
+
+def test_a_big_table_is_studied_by_whole_patients_on_the_rows_drawn_from_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    frame = _visits(people=300).assign(name=lambda x: "n" + x["patient_id"].astype(str))
+    monkeypatch.setattr(profile, "MOST_ROWS", 700)
+    data = split_frame(frame, "back", split_by="patient_id")
+    assert data.n_train > 700
+    assert [column for column, _ in profile.study(data).tells] == ["pulse"]
 
 
 # ─── Both scores ───────────────────────────────────────────────────────────

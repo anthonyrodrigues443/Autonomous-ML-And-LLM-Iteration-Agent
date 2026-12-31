@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import functools
 import json
+import math
 import os
 import warnings
 from dataclasses import replace
@@ -16,7 +17,7 @@ import pytest
 import sklearn
 from sklearn.metrics import log_loss
 
-from iterate.adapters.data.tabular import dataset_from_frames
+from iterate.adapters.data.tabular import dataset_from_frames, split_frame
 from iterate.core import codegen, evals
 from iterate.core import weak_spots as ws
 from iterate.core.groups import Rule, listed, read
@@ -947,6 +948,136 @@ def test_of_a_big_table_a_random_part_is_asked(
     said = np.where(_dealt(np.where(weak, 0.6, 0.1)), "neither", first.truth)
     (spot,) = ws.find(data, replace(first, said=said))
     assert (spot.label, spot.words, spot.records) == ("yes", "plan is year", weak.sum())
+
+
+# ─── where the split holds whole patients back ───────────────────────────────
+
+
+@pytest.mark.parametrize("most", [None, 600], ids=["every row", "a part of a big table"])
+def test_no_patient_is_known_to_the_base_that_is_asked_about_them(
+    folds: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch, most: int | None
+) -> None:
+    if most:
+        monkeypatch.setattr(ws, "MOST_CELLS", 2 * most)
+    who = np.repeat(np.arange(200), 6)
+    y = np.random.default_rng(0).choice(["no", "yes"], len(who), p=[0.7, 0.3])
+    frame = pd.DataFrame({"id": range(len(who)), "patient_id": who, "y": y})
+    data = split_frame(frame, "y", split_by="patient_id")
+    first = ws.first_answers(data)
+    assert len(folds) == 5
+    for fold in folds:
+        assert not {*who[fold["learned"]]} & {*who[fold["held"]]}
+        assert (y[fold["held"]] == "yes").mean() == pytest.approx(0.3, abs=0.06)
+    asked = data.train_features["id"].to_numpy()[first.rows]
+    assert sorted(row for fold in folds for row in fold["held"]) == sorted(asked)
+    assert len(asked) == (most or data.n_train)
+    assert np.array_equal(first.owners, who[asked])
+    assert np.array_equal(first.said, y[asked])
+
+
+def _in_a_ward(people: int, each: int) -> tuple[TabularDataset, np.ndarray]:
+    """Patients who stay in one ward each, and whose each training row is."""
+    rng = np.random.default_rng(0)
+    who = np.repeat(np.arange(people), each)
+    ward, shift = rng.choice(list("abcd"), people)[who], rng.choice(["day", "night"], len(who))
+    x = pd.DataFrame({"ward": ward, "shift": shift})
+    data = _mostly_yes(x, x)
+    return data, who[data.train_features.index]
+
+
+@pytest.mark.parametrize("number", [False, True], ids=["a label", "a number"])
+def test_a_few_hard_patients_make_no_group_weak(number: bool) -> None:
+    """As many rows of the ward are missed: all those of a few patients, or some of each."""
+    data, whose = _in_a_ward(100, 20)
+    ward = (data.train_features["ward"] == "b").to_numpy()
+    few = np.isin(whose, np.unique(whose[ward])[:7]) & _is(data)
+    some = np.zeros(len(whose), dtype=bool)
+    some[np.random.default_rng(1).permutation(np.flatnonzero(ward & _is(data)))[: few.sum()]] = True
+    for wrong, named in ((few, []), (some, ["ward is b"])):
+        wrong = wrong | _dealt(np.where(ward, 0, 0.05), seed=2)
+        first = _asked(data, wrong)
+        if number:
+            told = np.random.default_rng(3).normal(100, 10, len(whose))
+            first = ws.First(told, told + np.where(wrong, 9, 3), None, first.rows)
+        words = [
+            [spot.words for spot in ws.find(data, replace(first, owners=owners))]
+            for owners in (None, whose)
+        ]
+        assert words == [["ward is b"], named]
+
+
+def test_a_few_hard_patients_are_no_worst_part() -> None:
+    data, whose = _in_a_ward(200, 10)
+    x = data.train_features
+    ward, night = (x["ward"] == "b").to_numpy(), (x["shift"] == "night").to_numpy()
+    # Two visits in three of these are missed at night, and none of them by day.
+    few = np.isin(whose, np.unique(whose[ward])[:14]) & night
+    first = _asked(data, _dealt(np.select([few, ward], [0.95, 0.15], 0.02)) & _is(data))
+    parts = []
+    for owners in (None, whose):
+        asked = replace(first, owners=owners)
+        spot = ws.measure(data, asked, listed("ward", ["b"]), "yes", "ward is b")
+        assert spot is not None
+        parts.append(ws.worst_part(data, asked, spot))
+    assert parts[0] is not None
+    assert parts[0].words == "ward is b and shift is night"
+    assert parts[1] is None
+
+
+@pytest.mark.parametrize("levels", [1, 4])
+def test_where_no_two_rows_share_a_patient_both_counts_agree(levels: int) -> None:
+    rng = np.random.default_rng(0)
+    level = np.arange(4000) % levels
+    missed = (rng.random(4000) < 0.2 + 0.15 * level).astype(float)
+    held = np.array([rng.random(4000) < 0.8 - 0.15 * level for _ in range(6)])
+    marks = ws._Marks(missed, level, False, rng.permutation(4000))
+    assert marks._by_owner(held) == pytest.approx(marks.expected(held)[1], rel=0.1)
+
+
+def test_luck_draws_a_patient_and_not_a_visit() -> None:
+    alone = np.r_[np.ones(10), -np.ones(4), np.zeros(26)]
+    assert ws.spread_by_luck(alone) == pytest.approx(math.sqrt(14 - 6**2 / 40))
+    assert ws.spread_by_luck(alone, np.arange(40)) == ws.spread_by_luck(alone)
+    # Ten patients with four visits each, and one with all of them.
+    assert ws.spread_by_luck(np.ones(40), np.arange(40) % 10) == 4
+    assert ws.spread_by_luck(np.ones(40), np.zeros(40)) == 40
+
+
+def test_a_group_is_no_clearer_by_patients_than_by_visits() -> None:
+    """Every patient misses the same six visits of ten at night and four of ten by day."""
+    whose, night = np.repeat(np.arange(30), 20), np.tile(np.repeat([True, False], 10), 30)
+    missed = np.tile([1.0] * 6 + [0.0] * 4 + [1.0] * 4 + [0.0] * 6, 30)
+    level = np.zeros(600, dtype=int)
+    by_rows, whole = (
+        ws._Marks(missed, level, False, owners).weigh(night[None]).clear[0]
+        for owners in (None, whose)
+    )
+    assert whole <= by_rows
+
+
+def test_a_row_without_a_patient_counts_as_one_of_its_own() -> None:
+    rng = np.random.default_rng(0)
+    missed, held = (rng.random(400) < 0.3).astype(float), rng.random((3, 400)) < 0.4
+    known, level = np.arange(300) % 30, np.zeros(400, dtype=int)
+    nobodys, numbered = (
+        ws._Marks(missed, level, False, np.r_[known, alone])._by_owner(held)
+        for alone in (-1 - np.arange(300, 400), 30 + np.arange(100))
+    )
+    assert nobodys == pytest.approx(numbered)
+
+
+def test_a_loss_on_two_patients_is_no_clear_loss() -> None:
+    truth = np.array(["no"] * 200 + ["yes"] * 200, dtype=object)
+    whose, frame = np.repeat(np.arange(40), 10), pd.DataFrame({"plan": ["month"] * 400})
+    for lost, clear in ((slice(0, 20), False), (slice(0, 200, 10), True)):
+        after = truth.copy()
+        after[:200][lost] = "yes"
+        by_rows, whole = (
+            ws.paid_lines(ws.who_paid(frame, truth, truth, after, owners=owners), "y")
+            for owners in (None, whose)
+        )
+        assert by_rows == ["Worse: 20 fewer of the 200 with y = no."]
+        assert whole == (by_rows if clear else [])
 
 
 # ─── what a new best gives and takes ─────────────────────────────────────────

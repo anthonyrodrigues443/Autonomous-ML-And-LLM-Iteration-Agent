@@ -28,7 +28,7 @@ from sklearn.metrics import (
     recall_score,
 )
 
-from iterate.adapters.data.tabular import dataset_from_frames
+from iterate.adapters.data.tabular import dataset_from_frames, split_frame
 from iterate.core import codegen, evals, groups
 from iterate.core.scoring import REGISTRY
 from iterate.core.weak_spots import First, Spot
@@ -1548,3 +1548,70 @@ def test_a_run_with_no_judge_passes_every_step(caplog: pytest.LogCaptureFixture)
     assert memory.kept == []
     assert experiment.candidate.changes == {"code": "..."}
     assert caplog.messages == []
+
+
+# ─── luck, where the split holds whole patients back ─────────────────────────
+
+
+def _visits(target: str) -> tuple[evals.Look, evals.Look, np.ndarray]:
+    """400 visits of 40 patients with two labels each or a number, looked at as if each stood
+    alone and as they are, and whose each visit of the holdout is."""
+    who = np.repeat(np.arange(200), 10)
+    y = np.resize(["no"] * 5 + ["yes"] * 5, 2000) if target else np.arange(2000) + 0.5
+    frame = pd.DataFrame({"patient_id": who, "plan": np.resize(["year", "month"], 2000), "y": y})
+    data = split_frame(frame, "y", split_by="patient_id")
+    whose = data.owners_of(data.test_features)
+    assert whose is not None
+    return evals.Look(replace(data, owners=None)), evals.Look(data), whose
+
+
+def _wrong_on(whose: np.ndarray, inside: np.ndarray, patients: int, each: int) -> np.ndarray:
+    """So many of these visits of each of so many patients."""
+    rows = pd.Series(np.flatnonzero(inside)).groupby(whose[inside]).head(each)
+    mine = [*dict.fromkeys(whose[inside])][:patients]
+    return np.asarray(rows[np.isin(whose[rows], mine)])
+
+
+@pytest.mark.parametrize("label", ["yes", ""], ids=["a label", "a number"])
+def test_a_bar_does_not_break_on_the_visits_of_two_patients(label: str) -> None:
+    alone, whole, whose = _visits(label)
+    truth = whole.dataset.test_target.to_numpy(dtype=object)
+    bar = evals.Bar(label, by="you")
+    inside = truth == "yes" if label else np.ones(len(truth), dtype=bool)
+    assert len(truth) == 400
+    for patients, each, broken in ((2, 5, False), (10, 1, True)):
+        answers = truth.copy()
+        wrong = _wrong_on(whose, inside, patients, each)
+        answers[wrong] = "no" if label else truth[wrong] + 40
+        for seen, thrown_out in ((alone, True), (whole, broken)):
+            told = _judge(seen, truth, bar).stamp(_try(seen, answers))
+            assert (told is not None) is thrown_out
+    # A number the user typed is counted in visits, however few patients they are of.
+    if label:
+        answers[inside] = "no"
+        floor = evals.Bar(label, floor=0.5, by="you")
+        assert _judge(whole, truth, floor).stamp(_try(whole, answers)) is not None
+
+
+def test_a_group_of_one_patient_breaks_no_bar_on_a_number() -> None:
+    _, whole, whose = _visits("")
+    data = whole.dataset
+    mine = whose == whose[0]
+    held = data.test_features.assign(plan=np.where(mine, "year", "month"))
+    seen = evals.Look(replace(data, test_features=held))
+    truth = data.test_target.to_numpy()
+    assert mine.sum() == 10
+    judge = _judge(seen, truth, OFF_IN_YEAR)
+    assert judge.stamp(_try(seen, truth + mine * np.arange(400))) is None
+
+
+def test_who_paid_for_a_new_best_is_counted_by_patients_too() -> None:
+    alone, whole, whose = _visits("y")
+    truth = whole.dataset.test_target.to_numpy(dtype=object)
+    for patients, each, clear in ((2, 5, False), (10, 1, True)):
+        answers = truth.copy()
+        answers[_wrong_on(whose, truth == "yes", patients, each)] = "no"
+        line = f"Worse than the base: 10 fewer of the {(truth == 'yes').sum()} with y = yes."
+        for seen, said in ((alone, True), (whole, clear)):
+            lines = _judge(seen, truth).who_paid(None, _try(seen, answers))
+            assert lines == ([line] if said else [])

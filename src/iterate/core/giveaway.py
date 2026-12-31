@@ -17,7 +17,7 @@ import pandas as pd
 from pandas.api.types import is_bool_dtype, is_numeric_dtype
 
 from iterate.adapters.data.tabular import mostly_unique
-from iterate.core import profile, weak_spots
+from iterate.core import profile, together, weak_spots
 from iterate.core.columns import as_number
 from iterate.core.groups import on_one_line
 
@@ -114,17 +114,18 @@ def _one_by_one(dataset: TabularDataset) -> list[Told]:
     y, target = dataset.train_target, on_one_line(str(dataset.target))
     labels = dataset.task == "classification"
     by_label = labels or y.nunique() < FEW_NUMBERS
+    owners = dataset.owners_of(dataset.train_features)
     found = []
     for column in dataset.features:
         cells = dataset.train_features[column]
         if _a_value_a_label(cells, y) if by_label else _on_one_line(cells, y):
             found.append(Told(str(column), "copy", f"it is {target} written another way"))
-        elif labels and (where := _filled_for_one(cells, y)) is not None:
+        elif labels and (where := _filled_for_one(cells, y, owners)) is not None:
             label, share, many = where
             of_them = "all" if share == 1 else profile.of_100(share)
             why = f"it is filled on {many:,} training rows, and {of_them} of them have {target}"
             found.append(Told(str(column), "later", f"{why} = {on_one_line(label)[:30]}"))
-        elif by_label and _no_value_of_two(cells, y):
+        elif by_label and _no_value_of_two(cells, y, owners):
             found.append(Told(str(column), "answer", f"it gives {target} away"))
     return found
 
@@ -142,12 +143,18 @@ def _a_value_a_label(cells: pd.Series, y: pd.Series) -> bool:
     return bool(each.sum() >= SAME * labels)
 
 
-def _no_value_of_two(cells: pd.Series, y: pd.Series) -> bool:
+def _records(rows: np.ndarray, owners: np.ndarray | None) -> int:
+    """How many of these rows count: where whole patients are held back, the fifty visits of one
+    share an age and a label and say it once."""
+    return int(rows.sum()) if owners is None else len(np.unique(owners[rows]))
+
+
+def _no_value_of_two(cells: pd.Series, y: pd.Series, owners: np.ndarray | None = None) -> bool:
     """Whether no value of this column is ever beside two labels, as the kinds of a tumour are.
     With few rows behind a value that is luck."""
     values = cells if is_numeric_dtype(cells) else _texts(cells)
     many = int(values.nunique(dropna=False))
-    if not 1 < y.nunique() <= many <= len(y) / FEWEST:
+    if not 1 < y.nunique() <= many <= _records(np.ones(len(y), dtype=bool), owners) / FEWEST:
         return False
     return len(pd.DataFrame({"value": values, "label": y}).drop_duplicates()) == many
 
@@ -176,18 +183,20 @@ def _on_one_line(cells: pd.Series, y: pd.Series) -> bool:
     return bool(slope and high > low and near.mean() >= ON_THE_LINE)
 
 
-def _filled_for_one(cells: pd.Series, y: pd.Series) -> tuple[str, float, int] | None:
+def _filled_for_one(
+    cells: pd.Series, y: pd.Series, owners: np.ndarray | None = None
+) -> tuple[str, float, int] | None:
     """The label that nearly every row has where this column is filled, with its share of these
     rows and their number. None where there is no such label or luck can give it."""
     there = cells.notna() if is_numeric_dtype(cells) else _texts(cells) != ""
-    many = int(there.sum())
-    if many < FEWEST:
+    many, records = int(there.sum()), _records(there.to_numpy(), owners)
+    if records < FEWEST:
         return None
     truth = y.astype(str)
     shares = truth[there].value_counts(normalize=True)
     label, share = str(shares.index[0]), float(shares.iloc[0])
     usual = float((truth == label).mean())
-    spread = math.sqrt(usual * (1 - usual) / many)
+    spread = math.sqrt(usual * (1 - usual) / records)
     if share < ONE_LABEL or usual > USUAL or share - usual < CLEAR * spread:
         return None
     return label, share, many
@@ -244,6 +253,8 @@ def _asked(dataset: TabularDataset) -> float:
     x, y = dataset.train_features, dataset.train_target
     spec = weak_spots.FOREST if y.nunique() > weak_spots.MOST_BOOSTED else {}
     third = y.groupby(y).cumcount().to_numpy() % 3
+    if (owners := dataset.owners_of(x)) is not None:
+        third = together.dealt(owners, y, True, parts=3, seed=SEED)
     said, truth = list[str](), list[str]()
     for held in range(1 if len(y) > SMALL else 3):
         fit, its = third != held, third == held

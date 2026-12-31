@@ -29,7 +29,7 @@ from iterate.core.groups import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Mapping, Sequence
 
     from iterate.adapters.data.tabular import TabularDataset
 
@@ -83,6 +83,8 @@ class First:
     odds: pd.DataFrame | None
     rows: np.ndarray
     unusable: int = 0
+    # Whose each row is, where the split holds whole owners back.
+    owners: np.ndarray | None = None
 
     def missed(self) -> np.ndarray:
         """1 a wrong answer, or how far off a number is."""
@@ -115,10 +117,9 @@ class Spot:
 
 
 def first_answers(dataset: TabularDataset) -> First:
-    """The baseline model's answer for each training row, from the fold it was left out of."""
+    """The baseline model's answer for each training row, from the fold it was left out of. A
+    fold holds whole owners back where the split does."""
     from sklearn.model_selection import KFold, StratifiedKFold
-
-    from iterate.targets.model import ModelTarget
 
     x, y = dataset.train_features, dataset.train_target
     labels = dataset.task == "classification"
@@ -127,13 +128,37 @@ def first_answers(dataset: TabularDataset) -> First:
     if len(rows) > most:
         rows = np.sort(np.random.default_rng(SEED).choice(rows, most, replace=False))
         x, y = x.iloc[rows], y.iloc[rows]
+        dataset = replace(dataset, train_features=x, train_target=y)
+    if (owners := dataset.owners_of(x)) is not None:
+        first = answers_from(whole_folds(owners, y, labels), dataset)
+        return replace(first, rows=rows, owners=owners)
     folds: Any = KFold
     if labels and y.value_counts().min() >= FOLDS:
         folds = StratifiedKFold
+    deal = folds(FOLDS, shuffle=True, random_state=SEED).split(x, y if labels else None)
+    return replace(answers_from(deal, dataset), rows=rows)
+
+
+def whole_folds(
+    owners: np.ndarray, target: pd.Series, labels: bool
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """The rows to learn from and to ask about, five times, with no owner in both."""
+    from iterate.core import together
+
+    part = together.dealt(owners, target, labels, parts=FOLDS, seed=SEED)
+    return [(np.flatnonzero(part != one), np.flatnonzero(part == one)) for one in range(FOLDS)]
+
+
+def answers_from(folds: Iterable[tuple[np.ndarray, np.ndarray]], dataset: TabularDataset) -> First:
+    """The baseline model's answer for each training row, from these folds."""
+    from iterate.targets.model import ModelTarget
+
+    x, y = dataset.train_features, dataset.train_target
+    labels = dataset.task == "classification"
     classes = sorted(y.unique().tolist()) if labels else []
     said = np.empty(len(x), dtype=object)
     odds = np.zeros((len(x), len(classes)))
-    for fit, held in folds(FOLDS, shuffle=True, random_state=SEED).split(x, y if labels else None):
+    for fit, held in folds:
         fold = replace(
             dataset,
             train_features=x.iloc[fit],
@@ -147,7 +172,7 @@ def first_answers(dataset: TabularDataset) -> First:
         said[held] = answers
         for column, label in enumerate(seen):
             odds[held, classes.index(label)] = chances[:, column]
-    truth = y.to_numpy()
+    truth, rows = y.to_numpy(), np.arange(len(x))
     if not labels:
         return First(said.astype(float), truth.astype(float), None, rows)
     names = [str(c) for c in classes]
@@ -158,6 +183,16 @@ def first_answers(dataset: TabularDataset) -> First:
         pd.DataFrame(odds, columns=names),
         rows,
     )
+
+
+def spread_by_luck(each: np.ndarray, owners: np.ndarray | None = None) -> float:
+    """How far luck alone moves the sum of what each record gains or loses. ``owners``: whose
+    each record is, for ten visits of one patient go one way and are one draw. One draw is no
+    more than luck, however many records it is."""
+    if owners is not None:
+        each = np.bincount(pd.factorize(owners)[0], each)
+    squares = each**2
+    return math.sqrt(max(1.0, squares.max(), squares.sum() - each.sum() ** 2 / len(each)))
 
 
 # ─── Every group one column can name ───────────────────────────────────────
@@ -295,13 +330,15 @@ class _Marks:
     missed: np.ndarray
     level: np.ndarray
     number: bool
+    owners: np.ndarray | None = None
     _by_level: list[np.ndarray] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self._by_level = [np.flatnonzero(self.level == k) for k in np.unique(self.level)]
 
     def of(self, rows: np.ndarray) -> _Marks:
-        return _Marks(self.missed[rows], self.level[rows], self.number)
+        owners = None if self.owners is None else self.owners[rows]
+        return _Marks(self.missed[rows], self.level[rows], self.number, owners)
 
     @property
     def lift(self) -> float:
@@ -330,6 +367,8 @@ class _Marks:
             rest = everyone / (everyone - records)
             gap = got / total - 1 if self.number else (got - total) / records * rest
             clear = np.where(spread > 0, (got - total) / np.sqrt(spread), 0.0)
+            if self.owners is not None:
+                clear = np.minimum(clear, (got - total) / np.sqrt(self._by_owner(held)))
             return _Weighed(
                 records,
                 got / records,
@@ -337,6 +376,26 @@ class _Marks:
                 np.nan_to_num(gap, nan=-1.0, posinf=-1.0, neginf=-1.0),
                 clear,
             )
+
+    def _by_owner(self, held: np.ndarray) -> np.ndarray:
+        """How much the misses of each group vary when luck draws owners: one hard patient with
+        ten visits makes any group look weak."""
+        from scipy.sparse import csr_array
+
+        assert self.owners is not None
+        over = self.missed.astype(float)
+        for rows in self._by_level:
+            over[rows] -= over[rows].mean()
+        its = csr_array((over, (pd.factorize(self.owners)[0], np.arange(len(over)))))
+        # What a group takes of a level it would miss by luck too.
+        usual = np.stack([its[:, rows].sum(axis=1) for rows in self._by_level])
+        out = [np.zeros(0)]
+        for i in range(0, len(held), _BLOCK):
+            part = held[i : i + _BLOCK]
+            share = np.stack([part[:, rows].mean(axis=1) for rows in self._by_level], axis=1)
+            each = (its @ part.T.astype(float)).T - share @ usual
+            out.append((each**2).sum(axis=1))
+        return np.concatenate(out)
 
     def elsewhere(self, inside: np.ndarray) -> float:
         """What the records outside a group miss, at the group's own mix of levels."""
@@ -638,10 +697,11 @@ def _marks(first: First, rows: np.ndarray | None = None) -> _Marks:
     """The misses of a number on all rows, or of one label on its own ``rows``."""
     missed = first.missed()
     if rows is not None:
-        return _Marks(missed[rows], np.zeros(len(rows), dtype=int), False)
+        its = None if first.owners is None else first.owners[rows]
+        return _Marks(missed[rows], np.zeros(len(rows), dtype=int), False, its)
     # A base that says one number for every row has no tenths: they are all of one level.
     level = pd.qcut(pd.Series(first.said), LEVELS, labels=False, duplicates="drop").fillna(0)
-    return _Marks(missed, level.to_numpy(), True)
+    return _Marks(missed, level.to_numpy(), True, first.owners)
 
 
 def measure(
@@ -965,9 +1025,10 @@ def who_paid(
     after: Sequence[Any],
     watched: Sequence[Watched] = (),
     whole: pd.DataFrame | None = None,
+    owners: np.ndarray | None = None,
 ) -> list[Paid]:
     """What a new best found of each label beside the best it replaces. ``whole``: the training
-    rows, whose common values the pause's groups go by."""
+    rows, whose common values the pause's groups go by. ``owners``: as in ``spread_by_luck``."""
     frame = frame.reset_index(drop=True)
     old, new = np.array(before, dtype=object), np.array(after, dtype=object)
     out: list[Paid] = []
@@ -979,13 +1040,13 @@ def who_paid(
         its = np.flatnonzero(truth == label)
         had, has = old[its] == label, new[its] == label
         lost, won, records = int((had & ~has).sum()), int((~had & has).sum()), len(its)
-        spread = max(1.0, won + lost - (won - lost) ** 2 / records)
+        luck = spread_by_luck(has.astype(float) - had, None if owners is None else owners[its])
         line = Paid(
             str(label),
             records,
             int(had.sum()),
             int(has.sum()),
-            (won - lost) / math.sqrt(spread),
+            (won - lost) / luck,
             sure=sure,
         )
         if won - lost <= -FEWEST / 6 and line.fell:

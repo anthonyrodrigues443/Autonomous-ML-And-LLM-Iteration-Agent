@@ -36,6 +36,7 @@ from iterate.core.columns import (
     read,
     reason,
     settled,
+    split_in,
     still_in,
     text_numbers,
     to_keep,
@@ -1084,6 +1085,7 @@ def test_no_sentence_that_people_typed_about_the_evals_is_taken() -> None:
         ("main is f1, leave out gendr", "leave out gendr", ""),
         ("main is f1, leave out sex", "leave out sex", ""),
         ("main is f1, leave out Churn", "leave out Churn", ""),
+        ("main is f1, split by Partner", "split by Partner", ""),
     ],
 )
 def test_a_line_with_a_wish_of_both_kinds_loses_neither(said: str, mine: str, rest: str) -> None:
@@ -1187,6 +1189,191 @@ def test_every_line_that_is_offered_can_be_typed() -> None:
             asked = read(line, choice)
             assert isinstance(asked, Correction), line
             assert asked != Correction(choice.target, choice.drop, choice.labels_as), line
+
+
+# ─── Whole ones held back ────────────────────────────────────────────────────
+
+
+def visits(split_by: str = "", *drop: str) -> Choice:
+    """Visits of patients, with an age beside their id and an id that holds the storm."""
+    many = np.arange(200)
+    frame = pd.DataFrame(
+        {
+            "patient_id": many % 40,
+            "patient_age": 20 + many % 40,
+            "Image ID": [f"hig_{n}" for n in many],
+            "ward": many % 11,
+            "back": np.where(many % 3, "no", "yes"),
+        }
+    )
+    choice = settled(choose(look(frame)), "back", "", "command")
+    return replace(choice, drop=drop, split_by=split_by)
+
+
+BY_PATIENT = Correction("back", (), None, "patient_id")
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        *("split by patient_id", "split by patient", "Split by patients.", "by patient_id"),
+        *(
+            "by patient",
+            "split it by patient id",
+            "split the rows by patient_id",
+            "split per patient",
+        ),
+        *("yes, split by patient_id", "no, split by patient_id", "can you split by patient_id?"),
+        *(
+            "please split on patient_id",
+            "split by patient_id instead of rows",
+            "hold back whole patients",
+        ),
+        *("hold whole patients back", "--split-by patient_id", "--split-by=patient_id"),
+        "split by patient_id, because we will see new ones",
+    ],
+)
+def test_a_line_that_holds_whole_ones_back(said: str) -> None:
+    assert read(said, visits()) == BY_PATIENT
+    assert read(said, visits("patient_id")) == "The rows are split by patient_id already."
+
+
+@pytest.mark.parametrize(
+    "said",
+    ["split by rows", "by rows", "split by row", "split by single rows again", "--split-by rows"],
+)
+def test_a_line_that_goes_back_to_single_rows(said: str) -> None:
+    assert read(said, visits("patient_id", "ward")) == Correction("back", ("ward",))
+    assert read(said, visits()) == "The rows are split one by one already."
+
+
+def test_the_name_is_taken_as_the_screen_says_it() -> None:
+    for said in ("split by the start of Image ID", "split by Image ID", '--split-by "Image ID"'):
+        assert read(said, visits()) == replace(BY_PATIENT, split_by="Image ID")
+    # Whatever stands around a name can be a part of one.
+    named = replace(visits(), columns=tuple(cols("customer id", "new customer id", "back")))
+    assert read("split by new customer id", named) == replace(
+        BY_PATIENT, split_by="new customer id"
+    )
+
+
+def test_a_split_goes_with_the_other_wishes_of_a_line() -> None:
+    both = replace(BY_PATIENT, drop=("ward",))
+    assert read("split by patient_id and leave out ward", visits()) == both
+    assert read("leave out ward, split by patient_id", visits()) == both
+    assert read("split by patient_id, predict ward", visits()) == replace(BY_PATIENT, target="ward")
+    assert read("--split-by patient_id --drop ward", visits()) == both
+    assert read("--drop ward --split-by patient_id", visits()) == both
+    back = "Type them one at a time: split by patient_id   then: main is recall"
+    assert read("split by patient_id, main is recall", visits()) == back
+    assert reason("split by patient_id, because we see new ones", visits().names) == (
+        "because we see new ones"
+    )
+
+
+@pytest.mark.parametrize(
+    ("said", "back"),
+    [
+        ("split by pateint_id", "There is no column 'pateint_id'. Type: split by patient_id"),
+        ("split by doctor", "There is no column 'doctor'. The columns: patient_id, patient_age, "),
+        ("by ward", "To hold whole ones of ward back, type: split by ward"),
+    ],
+)
+def test_a_split_by_no_one_column_says_what_to_type(said: str, back: str) -> None:
+    assert str(read(said, visits())).startswith(back)
+    names = replace(visits(), columns=tuple(cols("ward name", "ward head", "back")))
+    which = "Which one? Type: split by ward name   or: split by ward head"
+    assert read("split by ward", names) == read("by ward", names) == which
+
+
+def test_a_line_that_only_sounds_like_a_split_is_left_to_the_evals() -> None:
+    for said in (
+        *("by accuracy", "score by accuracy", "judge by patient", "split", "split by", "by"),
+        *("no split by patient_id", "don't split by patient_id", "split by patient_id?"),
+        *("I use it to split the data by ward", "watch ward", "back = no is split by ward"),
+    ):
+        assert read(said, visits()) is None, said
+        assert read(said, visits("patient_id")) is None, said
+
+
+@pytest.mark.parametrize(
+    ("line", "by"),
+    [
+        ("predict back, split by patient_id", "patient_id"),
+        ("predict back split by patient_id", "patient_id"),
+        ("split by patient_id and predict back", "patient_id"),
+        ("predict back, hold whole patients back", "patient_id"),
+        ("predict back, split by ward for new wards", "ward"),
+        ("predict back, split by doctor", ""),
+        ("predict back by patient_id", ""),
+        ("predict back, split by rows", ""),
+    ],
+)
+def test_a_first_line_can_ask_for_a_split_beside_the_column(line: str, by: str) -> None:
+    choice = choose(visits().columns, line)
+    assert (choice.target, choice.sure) == ("back", True)
+    assert split_in(line, choice) == by
+    if by:
+        assert split_in(line, replace(choice, split_by=by)) == ""
+
+
+def test_what_the_first_line_splits_by_is_not_what_it_predicts() -> None:
+    columns = visits().columns
+    assert choose(columns, "who came, split by patient_id").target != "patient_id"
+    assert choose(columns, "who came, split by ward").others == choose(columns, "who came").others
+    assert split_in("split by rows", visits("patient_id")) == "rows"
+
+
+def test_no_try_sees_the_column_that_the_rows_are_split_by() -> None:
+    told = dict(lines(visits("patient_id"), asks=True))["columns"]
+    assert told == [
+        "3 of the other 4 are used. Left out: patient_id, because the rows are split by it."
+    ]
+    # Nothing brings it back but another split.
+    keep = (
+        "No model sees patient_id where the rows are split by it. To have it in the run, type: "
+        "split by rows"
+    )
+    for said in ("keep patient_id", "keep all"):
+        assert read(said, visits("patient_id")) == keep
+        assert read(said, visits("patient_id", "patient_id")) == keep
+    assert read("keep all", visits("patient_id", "ward")) == Correction(
+        "back", (), None, "patient_id"
+    )
+    # A wish that the next one takes back is not half done.
+    for said in ("split by patient_id, keep patient_id", "split by patient_id but keep patient_id"):
+        assert read(said, visits()) == f"Nothing changed. {keep}"
+    out = "patient_id is left out already."
+    assert read("leave out patient_id", visits("patient_id")) == out
+    both = read("leave out patient_id and ward", visits("patient_id"))
+    assert both == Correction("back", ("patient_id", "ward"), None, "patient_id")
+    everything = "leave out patient_age, Image ID and ward"
+    assert read(everything, visits("patient_id")) == "Then no column is left to learn from."
+    # An id that is left out all the same has the reason that holds now, and the way back of others.
+    id_too = dict(lines(visits("Image ID", "Image ID", "ward"), asks=True))["columns"]
+    assert id_too == [
+        "2 of the other 4 are used. Left out: Image ID, because the rows are split by it; ward, as "
+        "you said.",
+        "Wrong? Type: keep ward",
+    ]
+    last = replace(visits("patient_id"), last=("patient_id",))
+    assert "because the rows are split by it, as in your last run." in str(lines(last, asks=True))
+
+
+def test_the_column_that_the_rows_are_split_by_is_nowhere_counted_as_used() -> None:
+    alone = replace(visits("patient_id", "patient_age", "Image ID"), away=(("ward", "it is back"),))
+    assert still_in(alone, ["ward"], asks=True).endswith("no other column is left to learn from.")
+    # The first line can say to leave it out, and that is done.
+    line = "predict back, ignore patient_id"
+    assert beside(line, visits())[0] == ["patient_id"]
+    assert beside(line, visits("patient_id"))[0] == []
+
+
+def test_what_is_predicted_is_not_what_the_rows_are_split_by() -> None:
+    assert read("predict patient_id", visits("patient_id")) == Correction("patient_id", ())
+    assert read("predict ward", visits("patient_id")) == replace(BY_PATIENT, target="ward")
+    offered = replace(visits("ward"), others=("ward", "patient_age"))
+    assert offered.another() == "patient_age"
 
 
 # ─── The question in front ───────────────────────────────────────────────────

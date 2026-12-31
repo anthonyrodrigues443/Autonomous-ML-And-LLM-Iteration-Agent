@@ -39,6 +39,8 @@ SAME_SHAPE = 0.9
 MOST_LABELS = 20
 # So many columns are tried for one to offer: each can take a look at the whole file.
 TRIED = 12
+# What stands behind "split by" for a split that keeps nothing together.
+ROWS = "rows"
 
 # What a column of such a kind holds. None of these is the answer, but for the first.
 _HOLDS = {
@@ -125,20 +127,31 @@ class Choice:
     by: str = "rules"  # rules | line | model | command | run | you
     # What was said of whole numbers: numbers, classes or nothing.
     labels_as: str | None = None
+    # The column whose rows are held back whole, "" for a split by single rows.
+    split_by: str = ""
     # The columns that give this answer away, each with why, as the training rows show it. None
     # until they are looked for.
     away: tuple[tuple[str, str], ...] | None = field(default=None, compare=False)
     # The columns that a person said to keep: none is proposed again.
     kept: tuple[str, ...] = field(default=(), compare=False)
-    # The columns that the last run left out.
+    # Of ``drop`` the ones that a person said to leave out: no new look brings them back.
+    out: tuple[str, ...] = field(default=(), compare=False)
+    # The columns that the last run left out, or was split by.
     last: tuple[str, ...] = field(default=(), compare=False)
 
     @property
     def names(self) -> list[str]:
         return [column.name for column in self.columns]
 
+    @property
+    def unseen(self) -> tuple[str, ...]:
+        """The columns that no try sees."""
+        return tuple(dict.fromkeys((*self.drop, *filter(None, [self.split_by]))))
+
     def why_out(self, name: str) -> str:
         """Why code would leave this column out, "" where it would not."""
+        if name == self.split_by:
+            return "the rows are split by it"
         return dict(self.away or ()).get(name) or self.of(name).why
 
     def of(self, name: str) -> Column:
@@ -146,7 +159,7 @@ class Choice:
 
     def another(self, cannot: Callable[[str], str] | None = None) -> str:
         """The likeliest other column to predict, "" for none. ``cannot``: why one cannot be."""
-        each = (n for n in self.others if n not in self.drop and not self.of(n).refused)
+        each = (n for n in self.others if n not in self.unseen and not self.of(n).refused)
         return next((n for n in islice(each, TRIED) if cannot is None or not cannot(n)), "")
 
 
@@ -157,6 +170,7 @@ class Correction:
     target: str
     drop: tuple[str, ...]
     labels_as: str | None = None
+    split_by: str = ""
 
 
 # ─── What each column holds ────────────────────────────────────────────────
@@ -554,6 +568,7 @@ def choose(columns: Sequence[Column], line: str = "") -> Choice:
     kinds of the columns. It is sure only of a column the line asks for by its whole name, and
     where the line names no other one and takes no goal back, of one with the name of an answer
     and of the only one that could be it."""
+    line = _apart_from_a_split(line)[0]
     could = [column.name for column in columns if not column.aside]
     # Where the answers are texts, no other column may be left.
     free = could or [c.name for c in columns if c.kind in _TEXTS]
@@ -632,7 +647,7 @@ def _dropped_for(choice: Choice, target: str) -> tuple[str, ...]:
     """What stays left out where ``target`` is predicted: what gives one answer away says nothing
     of another."""
     of_it = {name for name, _ in choice.away or ()} if target != choice.target else {}
-    return tuple(name for name in choice.drop if name not in of_it)
+    return tuple(name for name in choice.drop if name not in of_it or name in choice.out)
 
 
 _BESIDE_PHOTOS = "a photo run learns from the photos alone"
@@ -675,7 +690,7 @@ def lines(
     predicts = [f"{on_one_line(its.name)} ({holds}){because}."]
 
     away = [name for name, _ in choice.away or () if name in choice.drop]
-    left = [name for name in choice.names if name in choice.drop and name not in away] + away
+    left = [name for name in choice.names if name in choice.unseen and name not in away] + away
     stay = [name for name in choice.names if name not in (choice.target, *left)]
     inputs = [on_one_line(name) for name in stay]
     used = f"{inputs[0]} is used." if len(inputs) == 1 else f"All {len(inputs)} others are used."
@@ -692,7 +707,8 @@ def lines(
     if asks:
         predicts += offers
         # An id is hardly ever wrong, and what gives the answer away can be an honest column.
-        for name in map(on_one_line, away[:1] or left[:1]):
+        back = [name for name in left if name != choice.split_by]
+        for name in map(on_one_line, away[:1] or back[:1]):
             photos = not beside and any(choice.why_out(x) == _BESIDE_PHOTOS for x in left)
             wrong = f"To use {name} and look at no photo, type" if photos else "Wrong? Type"
             columns.append(f"{wrong}: keep {name}")
@@ -708,6 +724,7 @@ def _reasons(choice: Choice, names: Sequence[str]) -> str:
             by_hand = "as your last run did"
             # The file can have other rows by now.
             why += ", as your last run found" if name in away else ""
+            why += ", as in your last run" if name == choice.split_by else ""
         alike.setdefault(f"because {why}" if why else by_hand, []).append(name)
     reasons = []
     for why, its in alike.items():
@@ -729,7 +746,7 @@ def still_in(choice: Choice, names: Sequence[str], *, asks: bool) -> str:
         f"{'S' if asks else 's'}till in the run: {_reasons(choice, names)}. With {them} in, every "
         "score can look better than it is"
     )
-    if not {*choice.names} - {choice.target, *choice.drop, *names}:
+    if not {*choice.names} - {choice.target, *choice.unseen, *names}:
         return f"{said}, and no other column is left to learn from."
     way = f"type: leave out {', '.join(map(on_one_line, names))}"
     if not asks:
@@ -787,14 +804,27 @@ _AS = re.compile(
     r"|categor(?:y|ies))(?:,?\s+not\s.*)?",
     re.I,
 )
+# "no split by patient_id" can ask for it and against it.
+_SPLIT = re.compile(
+    rf"(?!no\s+split\b){_OPEN}(?:split"
+    r"(?:\s+(?:it|them|(?:(?:the|my)\s+)?(?:rows|data|file|table)))?\s+(?:by|on|per)\s+(?P<who>.+)"
+    r"|hold\s+(?:back\s+whole\s+(?P<back>.+)|whole\s+(?P<whole>.+?)\s+back)|by\s+(?P<maybe>.+))"
+    r"|--split-by[\s=]\s*(?P<flag>.+)",
+    re.I,
+)
+# What stands around the name in such a line. The screen says "the start of Image ID" where an id
+# holds whose a row is.
+_AROUND_IT = re.compile(
+    r"^(?:(?:the\s+start\s+of|the|whole|single|each|every|new)\s+)+|\s+again$", re.I
+)
 _TAKE = re.compile(rf"{_OPEN}(?:(?:(?P<new>predict)|read|take|treat|use|see)\s+(?P<who>.+))?", re.I)
 # How a wish about the columns starts, and one about how a try is judged.
 _A_WISH = (
     r"(?:predict|leave|drop|remove|ignor(?:e|ing)|exclud(?:e|ing)|without|keep|bring\s+back"
     r"|put\s+back|(?:don'?t|do\s+not|never)\s+(?:use|include|leave|drop|remove|ignore|predict)"
     r"|(?:change|set|switch)\s+(?:the\s+)?target|as\s+(?:numbers|labels)"
-    r"|(?:read|take|treat)\s+(?:it|them)\s+as"
-    r"|--(?:target|drop|labels-as))\b"
+    r"|(?:read|take|treat)\s+(?:it|them)\s+as|split\s+(?:\w+\s+){0,2}?(?:by|on|per)"
+    r"|hold\s+(?:back\s+)?whole|--(?:target|drop|labels-as|split-by))\b"
 )
 _JUDGES = re.compile(
     r"(?:(?:also|only)\s+)?(?:(?:the\s+)?main(?:\s+score)?\s*(?:is\b|[:=])|--metric\b|watch\b"
@@ -899,6 +929,31 @@ def to_keep(line: str, names: Sequence[str]) -> list[str]:
     return mentioned(" ".join(x for x in each if re.match(r"keep|bring|put", x, re.I)), names)
 
 
+def to_leave_out(line: str, names: Sequence[str]) -> list[str]:
+    """The columns that a typed line says to leave out, the ones that are out already too."""
+    wishes = (_OUT.fullmatch(one) for one in _parts(_on_a_line(line), _THEN))
+    each = (_several(wish[wish.lastgroup or 0], names)[0] for wish in wishes if wish)
+    return [name for its in each for name in its]
+
+
+def _apart_from_a_split(line: str) -> tuple[str, str]:
+    """The first line without its wish for a split by a column, and that wish, "" for none."""
+    each = _THEN.split(_on_a_line(line))
+    wish = next((one for one in each if (its := _SPLIT.fullmatch(one)) and not its["maybe"]), "")
+    return (", ".join(one for one in each if one != wish), wish) if wish else (line, "")
+
+
+def split_in(line: str, choice: Choice) -> str:
+    """The column that the first line wants the rows split by, ROWS for none, "" where it asks for
+    no split or has it already."""
+    wish = _apart_from_a_split(line)[1]
+    new = _wish(wish, choice, ()) if wish else None
+    if isinstance(new, Correction):
+        return new.split_by or ROWS
+    its = {choice.target, choice.split_by}
+    return next((name for name in mentioned(wish, choice.names) if name not in its), "")
+
+
 def beside(line: str, choice: Choice) -> tuple[list[str], str, bool]:
     """What the first line says that nothing is done with: the columns it names behind a verb of
     leaving out, how it wants the target read where that is not the usual way, and whether it
@@ -907,7 +962,7 @@ def beside(line: str, choice: Choice) -> tuple[list[str], str, bool]:
     line, names = _on_a_line(line), choice.names
     wishes = [part[0] for part in _OUT_OR_IN.finditer(line)]
     out = [wish for wish in wishes if not re.match(r"keep|bring|put|only|us(?:e|ing)", wish, re.I)]
-    aside = {choice.target, *choice.drop}
+    aside = {choice.target, *choice.unseen}
     others = [name for name in mentioned(" ".join(out), names) if name not in aside]
     its, how, said = choice.of(choice.target), "", _READ_AS.search(line)
     if its.number and choice.labels_as is None and said:
@@ -965,7 +1020,9 @@ def read(
             else:
                 # A part about the evals leaves the whole line to their reader.
                 ours = all(_wish(one, choice, watched) is not None for one in each)
-                answer = new if new and (ours or isinstance(answer, str)) else answer
+                if new and (ours or isinstance(answer, str)):
+                    as_it_was = now.split_by == choice.split_by
+                    answer = new if as_it_was else f"Nothing changed. {new}"
                 break
         else:
             answer = held if now == choice and held else _as_it_is(now)
@@ -1030,11 +1087,17 @@ def pick(said: str, choice: Choice) -> Correction | str:
 
 
 def _as_it_is(choice: Choice) -> Correction:
-    return Correction(choice.target, choice.drop, choice.labels_as)
+    return Correction(choice.target, choice.drop, choice.labels_as, choice.split_by)
 
 
 def _with(choice: Choice, new: Correction) -> Choice:
-    return replace(choice, target=new.target, drop=new.drop, labels_as=new.labels_as)
+    return replace(
+        choice,
+        target=new.target,
+        drop=new.drop,
+        labels_as=new.labels_as,
+        split_by=new.split_by,
+    )
 
 
 def _already(choice: Choice, kind: str) -> str:
@@ -1058,7 +1121,15 @@ def _wish(line: str, choice: Choice, watched: Collection[str]) -> Correction | s
     if (new := _PREDICT.fullmatch(line)) is not None:
         return _target(new["flag"] or new["who"], choice)
     if _KEEP_ALL.fullmatch(line) is not None:
-        return replace(_as_it_is(choice), drop=()) if choice.drop else "No column is left out."
+        if {*choice.drop} - {choice.split_by}:
+            return replace(_as_it_is(choice), drop=())
+        if choice.split_by:
+            return _kept(choice.split_by, choice, (), sure=True)
+        return "No column is left out."
+    if (new := _SPLIT.fullmatch(line)) is not None:
+        answer = _split(new[new.lastgroup or 0], choice, sure=not new["maybe"])
+        if answer is not None:
+            return answer
     if (out := _OUT.fullmatch(line)) is not None:
         return _left_out(out[out.lastgroup or 0], choice, watched, sure=not out["maybe"])
     if (kept := _KEEP.fullmatch(line)) is not None:
@@ -1111,6 +1182,27 @@ def _several(said: str, names: Sequence[str], *, whole: bool = False) -> tuple[l
     return [], wrong
 
 
+def _split(said: str, choice: Choice, *, sure: bool) -> Correction | str | None:
+    """The run with whole ones of a column held back, or by single rows again. ``sure``: whether
+    the line says split: "by accuracy" is about the evals, and "by tenure" can be."""
+    who = _AROUND_IT.sub("", _BEHIND_A_NAME.sub("", _ITS_REASON.sub("", said)))
+    if _joined(who) == _joined(ROWS):
+        if choice.split_by:
+            return replace(_as_it_is(choice), split_by="")
+        return "The rows are split one by one already."
+    # Of patient_id and patient_age "patient" means the first.
+    near = nearest(said, choice.names, whole=True) or nearest(who, choice.names)
+    ids = [name for name in near if _says_id(name)]
+    near = ids or near
+    if len(near) != 1:
+        return _no_such(who, choice.names, "split by") if sure or near else None
+    if near[0] == choice.split_by:
+        return f"The rows are split by {near[0]} already."
+    if not sure and not ids:
+        return f"To hold whole ones of {near[0]} back, type: split by {near[0]}"
+    return replace(_as_it_is(choice), split_by=near[0])
+
+
 def _read_as(choice: Choice, how: str) -> Correction | str:
     kind = "numbers" if how.lower().startswith("n") else "classes"
     if not choice.of(choice.target).number and kind == "numbers":
@@ -1139,7 +1231,8 @@ def _target(said: str, choice: Choice, how: str = "") -> Correction | str | None
     drop = tuple(name for name in (*drop, *before) if name != its.name)
     if not {*names} - {its.name, *drop}:
         drop = proposed(choice.columns, its.name)
-    new = replace(choice, target=its.name, drop=drop, labels_as=None)
+    split_by = "" if its.name == choice.split_by else choice.split_by
+    new = replace(choice, target=its.name, drop=drop, labels_as=None, split_by=split_by)
     as_labels = not its.number and not how.lower().startswith("n")
     return _read_as(new, how) if how and not as_labels else _as_it_is(new)
 
@@ -1164,10 +1257,10 @@ def _left_out(
         other = choice.another()
         way = f" For another one, type: predict {other}" if other else ""
         return f"{choice.target} is what it predicts.{way}"
-    drop = tuple(dict.fromkeys((*choice.drop, *found)))
-    if drop == choice.drop:
+    if {*found} <= {*choice.unseen}:
         return f"{_listed(found)} {'is' if len(found) == 1 else 'are'} left out already."
-    if not {*names} - {choice.target, *drop}:
+    drop = tuple(dict.fromkeys((*choice.drop, *found)))
+    if not {*names} - {choice.target, choice.split_by, *drop}:
         return "Then no column is left to learn from."
     return replace(_as_it_is(choice), drop=drop)
 
@@ -1181,6 +1274,11 @@ def _kept(
     if wrong:
         answer = _no_such(wrong, choice.drop, "keep")
         return answer if " Type: " in answer else None
+    if choice.split_by in found:
+        return (
+            f"No model sees {choice.split_by} where the rows are split by it. To have it in the "
+            f"run, type: split by {ROWS}"
+        )
     if {*found} & {*choice.drop}:
         return replace(_as_it_is(choice), drop=tuple(n for n in choice.drop if n not in found))
     if not sure or {*found} & {*watched, choice.target}:

@@ -19,6 +19,7 @@ import nbformat
 from nbformat.v4 import new_code_cell, new_markdown_cell, new_notebook, new_output
 
 from iterate.core.codegen import is_code_candidate
+from iterate.core.groups import on_one_line
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -58,6 +59,8 @@ def build_notebook(
     holdout_path: str | None = None,
     task: str | None = None,
     drop: Sequence[str] = (),
+    split_by: str = "",
+    owner: str = "",
 ) -> NotebookNode:
     """Render one experiment into a self-reproducing notebook.
 
@@ -68,15 +71,22 @@ def build_notebook(
     split is the run's even where --labels-as or --metric read the labels the other way.
 
     ``drop`` is what the run left out: the load cell reads the user's whole file again.
+
+    ``split_by`` is the column whose rows the run held back whole, and ``owner`` what a screen
+    calls that, where the two differ.
     """
     candidate = experiment.candidate
     nb = new_notebook()
     nb.cells = [
-        new_markdown_cell(_header_md(experiment, target, metric, baseline_score, is_best=is_best)),
+        new_markdown_cell(
+            _header_md(experiment, target, metric, baseline_score, is_best=is_best)
+            + _split_md(owner or split_by)
+        ),
     ]
     if leaderboard:
         nb.cells.append(new_markdown_cell(_leaderboard_md(leaderboard, metric, baseline_score)))
-    nb.cells.append(new_code_cell(_load_cell(data_path, target, holdout_path, task, drop)))
+    load = _load_cell(data_path, target, holdout_path, task, drop, split_by)
+    nb.cells.append(new_code_cell(load))
     if is_code_candidate(candidate.changes):
         nb.cells.append(new_code_cell(str(candidate.changes["code"]).strip()))
         nb.cells.append(new_code_cell(_score_code_cell(metric)))
@@ -99,6 +109,7 @@ def build_session_notebook(
     setup: str | None = None,
     pair: str | None = None,
     switch: str | None = None,
+    owner: str = "",
 ) -> NotebookNode:
     """Render a cell-by-cell coding session as a runnable notebook.
 
@@ -112,6 +123,8 @@ def build_session_notebook(
 
     ``pair`` names the (model, setting) a prompt run asked at, where its loop may switch
     between pairs; ``switch`` is a switch's scores and outcome, said after the header.
+
+    ``owner`` is what the run held its rows back whole by.
     """
     nb = new_notebook()
     head = [f"# {title}", ""]
@@ -133,7 +146,7 @@ def build_session_notebook(
         )
     else:
         head.append("\n_cell-by-cell session — outputs are the actual execution results_")
-    nb.cells = [new_markdown_cell("\n".join(head))]
+    nb.cells = [new_markdown_cell("\n".join(head) + _split_md(owner))]
     if switch:
         nb.cells.append(new_markdown_cell(f"## Switch\n\n{switch}"))
     if hypothesis and hypothesis.strip():
@@ -367,6 +380,15 @@ def _header_md(
     return "\n".join(lines)
 
 
+def _split_md(owner: str) -> str:
+    if not owner:
+        return ""
+    return (
+        f"\n\n**Split by {on_one_line(owner)}:** rows that share one are all on one side, so the "
+        "holdout has only ones that no training row is about."
+    )
+
+
 def _error_oneline(error: str) -> str:
     """The most informative single line of an error — the last non-empty line,
     which for a traceback is the actual exception (not 'code script failed:')."""
@@ -400,10 +422,13 @@ def _load_cell(
     holdout_path: str | None = None,
     task: str | None = None,
     drop: Sequence[str] = (),
+    split_by: str = "",
 ) -> str:
     read_as = f", task={task!r}" if task is not None else ""
     if drop:
         read_as += f", drop={[*drop]!r}"
+    if split_by:
+        read_as += f", split_by={split_by!r}"
     if holdout_path is not None:
         return (
             "# Load the split you supplied, the holdout sealed exactly as iterate measured it.\n"

@@ -648,3 +648,64 @@ def test_a_strong_column_with_a_line_break_stays_on_one_line() -> None:
 def test_a_name_with_a_line_break_stays_on_one_line() -> None:
     frame = table(status=lambda y, rng: y.map({"yes": 1, "no": 0})).rename(columns={"left": "l\nt"})
     assert why(frame, "l\nt") == ["it is l t written another way"]
+
+
+# ─── Whole patients held back ────────────────────────────────────────────────
+
+
+def _patients(people: int, each: int) -> tuple[pd.DataFrame, np.ndarray, np.ndarray]:
+    """Visits of patients who all have a label, an age and a height of their own, with whose each
+    row is and whether they are sick."""
+    rng = np.random.default_rng(0)
+    who, sick = np.repeat(np.arange(people), each), rng.random(people) < 0.5
+    frame = pd.DataFrame(
+        {
+            "patient_id": who,
+            "height": rng.normal(170, 10, people).round(2)[who],
+            "pulse": rng.normal(size=len(who)).round(3),
+            "left": np.where(sick, "yes", "no")[who],
+        }
+    )
+    return frame, who, sick[who]
+
+
+def test_what_each_patient_has_of_their_own_gives_no_answer_of_a_new_one_away() -> None:
+    frame, _, sick = _patients(25, 50)
+    # Filled for one of the sick, on fifty rows.
+    frame["dose"] = np.where(frame["patient_id"] == frame["patient_id"][sick].iloc[0], 1.5, np.nan)
+    assert told(frame) == {"patient_id": "answer", "height": "answer", "dose": "later"}
+    assert told(frame, split_by="patient_id") == {}
+
+
+def test_what_gives_it_away_of_a_new_patient_too_is_named() -> None:
+    frame, who, sick = _patients(100, 10)
+    rng = np.random.default_rng(1)
+    frame["state"] = np.where(sick, "closed", "open")
+    frame["closed_on"] = np.where(sick & (rng.random(len(who)) < 0.5), 3.0, np.nan)
+    frame["stage"] = np.where(sick, rng.choice(["b", "c"], len(who)), "a")
+    named = {"state": "copy", "closed_on": "later", "stage": "answer"}
+    assert told(frame, split_by="patient_id") == named
+
+
+@pytest.mark.parametrize(
+    ("each", "sick", "filled"),
+    [(10, 0.2, 15), (20, 0.85, 40)],
+    ids=["too few patients", "luck gives it to forty of them"],
+)
+def test_a_column_filled_for_one_label_is_counted_by_patients(
+    each: int, sick: float, filled: int
+) -> None:
+    who = np.repeat(np.arange(100), each)
+    dose = pd.Series(np.where(who < filled, 1.5, np.nan))
+    left = pd.Series(np.where(who < 100 * sick, "yes", "no"))
+    assert giveaway._filled_for_one(dose, left) is not None
+    assert giveaway._filled_for_one(dose, left, who) is None
+
+
+def test_a_height_that_tells_who_it_is_does_not_hide_a_vote() -> None:
+    """By rows the first model does well without the vote too, for it knows each patient."""
+    frame, who, sick = _patients(60, 20)
+    votes = np.random.default_rng(1).random(len(who))
+    frame["votes"] = np.where(sick, 1 + votes, -votes).round(4)
+    assert told(frame) == {}
+    assert told(frame, split_by="patient_id") == {"votes": "answer"}

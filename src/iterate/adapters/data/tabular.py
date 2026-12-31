@@ -63,6 +63,8 @@ class TabularDataset:
     labels_as: str | None = None  # the caller's word on whole-number labels: classes or numbers
     facts: tuple[str, ...] = ()  # host-run check lines, aggregate only, never a holdout row
     sources: tuple[Path, Path] | None = None  # the train and holdout files, links followed
+    owner: str = ""  # what the rows are held back whole by, as a screen calls it; "" for by rows
+    owners: pd.Series | None = None  # a number for whose each row is, training and holdout rows
 
     @property
     def n_train(self) -> int:
@@ -71,6 +73,10 @@ class TabularDataset:
     @property
     def n_test(self) -> int:
         return len(self.test_features)
+
+    def owners_of(self, rows: pd.DataFrame) -> np.ndarray | None:
+        """Whose each of these rows is, None where the split goes by single rows."""
+        return None if self.owners is None else self.owners.loc[rows.index].to_numpy()
 
     @property
     def same_labels(self) -> bool:
@@ -236,7 +242,7 @@ def _refuse_excel(path: Path, first: bytes) -> None:
         )
 
 
-def read_table(path: str | Path) -> pd.DataFrame:
+def read_table(path: str | Path, *, at_once: bool = False) -> pd.DataFrame:
     """The rows of a file as its user knows them: split by commas, semicolons or tabs, in UTF-8
     or not.
 
@@ -245,6 +251,9 @@ def read_table(path: str | Path) -> pd.DataFrame:
     accented product name is latin-1, and the user's first contact with the tool
     would be a decoding traceback on a file that opens fine in every spreadsheet.
     Try UTF-8 first, then latin-1, which is byte-complete and cannot itself fail.
+
+    ``at_once``: pandas reads a long file in pieces, and the 1005 of a piece of numbers is another
+    value than the 1005 of a piece with a word in it. Read at once, a column has one type.
     """
     path = Path(path)
     # A Mac goes on reading a file under /dev where the last look at it stopped.
@@ -255,11 +264,12 @@ def read_table(path: str | Path) -> pd.DataFrame:
 
     with io.BytesIO(_from_a_pipe(path)) if piped else path.open("rb") as file:
         _refuse_excel(path, file.read(8))
+    how = {"low_memory": False} if at_once else {}
     try:
-        return _read_split(opened)
+        return _read_split(opened, **how)
     except UnicodeDecodeError:
         _say_latin(path)
-        return _read_split(opened, encoding="latin-1")
+        return _read_split(opened, encoding="latin-1", **how)
 
 
 # Commas that can stand between thousands.
@@ -303,6 +313,10 @@ def _without(frame: pd.DataFrame, drop: Sequence[str], target: str) -> pd.DataFr
     return left
 
 
+class SplitByError(ValueError):
+    """The rows cannot be held back whole by this column; the message says why."""
+
+
 def _refuse_unknown(drop: Sequence[str], *files: pd.DataFrame) -> None:
     names = [str(name) for name in files[0].columns]
     for one in drop:
@@ -319,6 +333,7 @@ def split_frame(
     stratify: bool = True,
     task: str | None = None,
     labels_as: str | None = None,
+    split_by: str = "",
 ) -> TabularDataset:
     """A deterministic train/holdout split of one frame.
 
@@ -326,12 +341,18 @@ def split_frame(
     classification target; it is ignored for a regression target. ``task`` is the
     caller's word (an explicit metric) and overrides the heuristic. ``labels_as``
     (classes or numbers) decides the task over both, and raises LabelsAsError for
-    labels it cannot name.
+    labels it cannot name. ``split_by``: the column that says whose a row is. All rows of an
+    owner then stand on one side, and the column is no feature.
     """
     if target not in frame.columns:
         raise ValueError(f"target column {target!r} not in columns {list(frame.columns)}")
 
-    features = [col for col in frame.columns if col != target]
+    data_hash, owners = _content_hash(frame), None
+    if split_by:
+        # Whose a row is is looked up by its name, and a file can give two rows one name.
+        frame = frame if frame.index.is_unique else frame.reset_index(drop=True)
+        owners = _owners(frame, target, split_by)
+    features = [col for col in frame.columns if col not in (target, split_by)]
     feature_frame = frame[features]
     target_col = frame[target]
     resolved = _resolve_task(target_col, task, labels_as)
@@ -344,13 +365,18 @@ def split_frame(
         raise OwnAnswersError(target_col)
     if stratify_on is not None and (empty := int(target_col.isna().sum())):
         raise ValueError(f"{no_answer(target, empty, len(target_col))}; {_READS_AS_EMPTY}")
-    train_feat, test_feat, train_tgt, test_tgt = train_test_split(
-        feature_frame,
-        target_col,
-        test_size=test_size,
-        random_state=seed,
-        stratify=stratify_on,
-    )
+    if owners is None:
+        train_feat, test_feat, train_tgt, test_tgt = train_test_split(
+            feature_frame,
+            target_col,
+            test_size=test_size,
+            random_state=seed,
+            stratify=stratify_on,
+        )
+    else:
+        kept, held = _whole(owners, target_col, stratify_on is not None, test_size, seed)
+        train_feat, test_feat = feature_frame.iloc[kept], feature_frame.iloc[held]
+        train_tgt, test_tgt = target_col.iloc[kept], target_col.iloc[held]
 
     return TabularDataset(
         train_features=train_feat,
@@ -361,10 +387,52 @@ def split_frame(
         features=features,
         seed=seed,
         test_size=test_size,
-        data_hash=_content_hash(frame),
+        data_hash=data_hash,
         task=resolved,
         labels_as=labels_as,
+        owner="" if owners is None else str(owners.name),
+        owners=owners,
     )
+
+
+def _owners(frame: pd.DataFrame, target: str, split_by: str) -> pd.Series:
+    """Whose each row is by this column, or why no split can go by it."""
+    from iterate.core import together
+
+    if split_by not in frame.columns:
+        names = [str(name) for name in frame.columns]
+        raise SplitByError(f"there is no column {split_by!r} to split by; the columns are {names}")
+    if split_by == target:
+        raise SplitByError(f"{split_by!r} is the column to predict, so no split can go by it")
+    if len(frame.columns) == 2:
+        raise SplitByError(f"beside {split_by!r} no column is left to learn from")
+    owners = together.owners(frame, split_by)
+    if (many := int((owners.value_counts() > 1).sum())) < together.FEWEST:
+        stand = "no value" if not many else f"only {many} value{'s' * (many > 1)}"
+        raise SplitByError(
+            f"{stand} of {split_by!r} stand{'s' * (many < 2)} on more than one row, and to hold "
+            f"whole ones back takes {together.FEWEST}"
+        )
+    return owners
+
+
+def _whole(
+    owners: pd.Series, target: pd.Series, labels: bool, share: float, seed: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """The rows to learn from and the rows held back, by position and in no order, with all rows
+    of an owner on one side."""
+    from iterate.core import together
+
+    held = together.held_back(owners.to_numpy(), target, labels, share=share, seed=seed)
+    if labels and (gone := {*target.unique()} - ({*target[held]} & {*target[~held]})):
+        few = owners.groupby(target).nunique()[[*gone]]
+        many, label = int(few.min()), " ".join(str(few.idxmin()).split())[:30]
+        raise SplitByError(
+            f"only {many:,} of {owners.name} {'has' if many == 1 else 'have'} {target.name} = "
+            f"{label}, so a split that holds whole ones back would lack it on one side"
+        )
+    order = np.random.default_rng(seed).permutation(len(held))
+    return order[~held[order]], order[held[order]]
 
 
 _READS_AS_EMPTY = (
@@ -538,19 +606,22 @@ def load_csv(
     task: str | None = None,
     labels_as: str | None = None,
     drop: Sequence[str] = (),
+    split_by: str = "",
 ) -> TabularDataset:
     """Load a CSV and return a deterministic train/holdout split. ``drop``: the columns that
-    nothing after this may see. The split is the same with them and without."""
-    frame = read_table(path)
+    nothing after this may see. The split is the same with them and without. ``split_by``: as in
+    ``split_frame``, and it can be one of ``drop``, for an id can say whose a row is."""
+    frame = read_table(path, at_once=bool(split_by))
     _refuse_unknown(drop, frame)
     dataset = split_frame(
-        _without(frame, drop, target),
+        _without(frame, [one for one in drop if one != split_by], target),
         target,
         test_size=test_size,
         seed=seed,
         stratify=stratify,
         task=task,
         labels_as=labels_as,
+        split_by=split_by,
     )
     return replace(dataset, sources=(Path(path).resolve(), Path(path).resolve()))
 
@@ -581,7 +652,8 @@ def load_split(
 
 
 def with_smaller_holdout(dataset: TabularDataset, n: int) -> TabularDataset:
-    """The same dataset with its holdout cut to the first ``n`` rows.
+    """The same dataset with its holdout cut to the first ``n`` rows, or to whole owners with
+    about as many where the split goes by them.
 
     Both loaders shuffle rows with the fixed seed, so the first ``n`` is a random
     subset and the SAME subset for every candidate, which keeps the comparison
@@ -589,10 +661,15 @@ def with_smaller_holdout(dataset: TabularDataset, n: int) -> TabularDataset:
     """
     if n >= len(dataset.test_features) or n <= 0:
         return dataset
+    kept = np.arange(dataset.n_test) < n
+    if (whose := dataset.owners_of(dataset.test_features)) is not None:
+        from iterate.core import together
+
+        kept = together.of_some(whose, n)
     return replace(
         dataset,
-        test_features=dataset.test_features.head(n),
-        test_target=dataset.test_target.head(n),
+        test_features=dataset.test_features[kept],
+        test_target=dataset.test_target[kept],
     )
 
 
@@ -603,6 +680,7 @@ __all__ = [
     "ExcelFileError",
     "LabelsAsError",
     "OwnAnswersError",
+    "SplitByError",
     "TabularDataset",
     "dataset_from_frames",
     "describe_target",

@@ -11,7 +11,7 @@ import pandas as pd
 import pytest
 
 from iterate.adapters.data.tabular import dataset_from_frames, read_table, split_frame
-from iterate.core import evals, noticed, supervisor, weak_spots
+from iterate.core import evals, noticed, supervisor, together, weak_spots
 from iterate.core.proposer import summarize_dataset
 from tests.unit.test_together import _visits
 
@@ -156,6 +156,77 @@ def test_a_file_with_row_names_is_read_by_them(tmp_path: Path) -> None:
     frame.set_axis([7, 7, *range(10, 608)]).to_csv(file, index_label=False)
     look = evals.Look(split_frame(read_table(file), "back"))
     assert noticed.lines(look, [file], "f1_macro", asks=True, told=None) == []
+
+
+def test_it_says_what_to_type_only_where_whole_ones_can_be_held_back(tmp_path: Path) -> None:
+    file, asked = tmp_path / "a.csv", list[str]()
+    frame = _visits().rename(columns={"patient_id": "patient id"})
+    frame.to_csv(file, index=False)
+    look = evals.Look(split_frame(frame, "back"))
+
+    def said(*, asks: bool, can: bool) -> str:
+        def can_split(name: str) -> bool:
+            asked.append(name)
+            return can
+
+        (line,) = noticed.lines(look, [file], "f1_macro", asks=asks, told=None, can_split=can_split)
+        return line
+
+    plain = said(asks=True, can=False)
+    assert said(asks=False, can=False) == plain
+    assert plain.endswith("for a new one.")
+    ends = " Will you ask about new ones? Type: split by patient id"
+    assert said(asks=True, can=True) == plain + ends
+    ends = " If you will ask about new ones, add: --split-by 'patient id'"
+    assert said(asks=False, can=True) == plain + ends
+    assert {*asked} == {"patient id"}
+
+
+def test_where_whole_ones_are_held_back_it_counts_them_and_gives_both_scores() -> None:
+    frame = _visits(people=60)
+    data = split_frame(frame, "back", split_by="patient_id")
+    look = evals.look_at(data)
+
+    def said(look: evals.Look, *, asks: bool = True) -> str:
+        # The rows are in the dataset, so no file is read for it.
+        (line,) = noticed.lines(look, [], "f1_macro", asks=asks, told=None)
+        return line
+
+    held = frame.loc[data.test_features.index, "patient_id"].nunique()
+    head = (
+        f"The rows are split by patient_id: {held} of its 60 are held back whole, and no training "
+        "row is about them."
+    )
+    assert 0 < held < 60
+    owners = data.owners
+    assert owners is not None
+    by_rows = replace(data, owner="", owners=None)
+    scores = together.two_scores(by_rows, owners, "f1_macro")
+    assert scores is not None
+    _, seen, new = scores
+    assert seen > new
+    both = (
+        f" The first model gets f1_macro {new:.2f} on a new one, and {seen:.2f} on one it has seen "
+        "other rows of."
+    )
+    back = " Will you ask about the same ones again? "
+    assert said(look) == f"{head}{both}{back}Type: split by rows"
+    assert said(look, asks=False) == f"{head}{both}{back}Leave --split-by out"
+    assert said(replace(look, first=None)) == f"{head}{back}Type: split by rows"
+
+
+def test_the_agents_learn_of_a_split_by_whole_ones_in_one_line_and_no_value() -> None:
+    frame = _visits().rename(columns={"patient_id": "patient\nid"})
+    data = split_frame(frame, "back", split_by="patient\nid")
+    told = noticed.of_the_split(data, sessions=False)
+    assert told.startswith("Rows that share patient id belong together, and there is no column for")
+    assert "\n" not in told
+    assert not any(str(one) in told for one in frame["patient\nid"].unique())
+    assert "VAL" not in told
+    with_sessions = noticed.of_the_split(data, sessions=True)
+    assert with_sessions.startswith(told)
+    assert "VAL marks whole ones to validate on" in with_sessions
+    assert noticed.of_the_split(split_frame(frame, "back"), sessions=True) == ""
 
 
 def test_the_order_of_a_file_is_that_of_its_rows_and_not_of_their_names(tmp_path: Path) -> None:

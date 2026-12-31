@@ -16,7 +16,7 @@ import sqlite3
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, runtime_checkable
 from uuid import uuid4
 
 from iterate.schemas.experiment import Experiment, ExperimentResult
@@ -50,6 +50,9 @@ class RunRecord:
     # The columns that give the answer away, each with why, as the user was told before the yes.
     # None where nobody was asked. No agent is told of it: a reason can hold a label.
     away: tuple[tuple[str, str], ...] | None = None
+    # The column whose rows were held back whole, "" for a split by single rows. None for single
+    # rows that nobody was asked about.
+    split_by: str | None = None
 
     def to_json(self) -> str:
         return json.dumps(asdict(self))
@@ -78,6 +81,7 @@ class RunRecord:
             *record.columns,
             *(record.dropped or ()),
             *itertools.chain(*(record.away or ())),
+            "" if record.split_by is None else record.split_by,
         )
         counts = (record.rows, record.holdout_rows)
         if all(isinstance(t, str) for t in texts) and all(type(n) is int for n in counts):
@@ -363,15 +367,14 @@ def saved_evals(db_path: Path, kept_for: str) -> tuple[datetime, dict[str, objec
         return None
 
 
-def saved_columns(
+def _runs_on(
     db_path: Path, data_file: str, names: Collection[str]
-) -> tuple[datetime, str, tuple[str, ...], tuple[tuple[str, str], ...] | None] | None:
-    """When the latest run on a file of this name with these very columns started, what it
-    predicted, what it left out, and what gives that answer away, None where nobody was asked.
-    Read only, as ``saved_evals`` is. A record that does not say what was left out is passed
-    over."""
+) -> list[tuple[datetime, RunRecord]]:
+    """When each run on a file of this name with these very columns started, and its record, the
+    latest first. Read only, as ``saved_evals`` is."""
     if not db_path.exists():
-        return None
+        return []
+    found = []
     try:
         with contextlib.closing(
             sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
@@ -381,13 +384,51 @@ def saved_columns(
                 "ORDER BY started_at DESC"
             ):
                 record = RunRecord.from_json(text)
-                if record is None or record.dropped is None or record.data_file != data_file:
+                if record is None or record.data_file != data_file:
                     continue
-                if {*record.columns, *record.dropped, record.target} == {*names}:
-                    return _parse_iso(at), record.target, record.dropped, record.away
+                # The column that the rows were split by is no feature, and may not be left out.
+                gone = {*(record.dropped or ()), *filter(None, [record.split_by])}
+                if {*record.columns, *gone, record.target} == {*names}:
+                    found.append((_parse_iso(at), record))
     except (sqlite3.Error, ValueError):
         pass
+    return found
+
+
+class LastRun(NamedTuple):
+    """What an earlier run on a file predicted and left out."""
+
+    at: datetime
+    target: str
+    dropped: tuple[str, ...]
+    # What gives that answer away, None where nobody was asked.
+    away: tuple[tuple[str, str], ...] | None
+    split_by: str = ""
+
+    def on_other_rows(self) -> LastRun:
+        """The same for rows that are split another way: what gave the answer away there is
+        looked for anew, but for what a person kept."""
+        gone = {name for name, _ in self.away or ()}
+        kept = tuple(pair for pair in self.away or () if pair[0] not in self.dropped)
+        dropped = tuple(name for name in self.dropped if name not in gone)
+        return self._replace(dropped=dropped, away=None if self.away is None else kept)
+
+
+def saved_columns(db_path: Path, data_file: str, names: Collection[str]) -> LastRun | None:
+    """The latest run on a file of this name with these very columns. A record that does not say
+    what was left out is passed over."""
+    for at, record in _runs_on(db_path, data_file, names):
+        if record.dropped is not None:
+            split_by = record.split_by or ""
+            return LastRun(at, record.target, record.dropped, record.away, split_by)
     return None
+
+
+def saved_split(db_path: Path, data_file: str, names: Collection[str]) -> str:
+    """The column that the latest run on such a file was split by, "" for single rows. A record
+    that does not say so is passed over."""
+    each = (record.split_by for _, record in _runs_on(db_path, data_file, names))
+    return next((column for column in each if column is not None), "")
 
 
 # How long a write waits for another process that holds the file: a try cost far more.
