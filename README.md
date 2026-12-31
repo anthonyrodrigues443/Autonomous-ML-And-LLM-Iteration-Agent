@@ -104,7 +104,7 @@ What happens in a run:
 - **You get the winner as a notebook that runs again**, or as `prompts.yaml` on a prompt run.
 - **The agents run on a free local model or a paid API.** The tweet and EuroSAT runs above used gemma4:12b on my Mac, and the plant runs used Claude.
 
-13,849 unit tests across 175 files; 66 of them need torch, a few need a Mac, and CI runs the rest on every pull request and every push to main.
+14,183 unit tests across 178 files; 66 of them need torch, a few need a Mac, and CI runs the rest on every pull request and every push to main.
 
 | v0.7 today | On the roadmap |
 |---|---|
