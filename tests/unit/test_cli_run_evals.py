@@ -144,7 +144,8 @@ def _run(
     try:
         return runner.invoke(
             app,
-            ["run", *flags, "--target", "y", "--max-iterations", "1", "--plain"],
+            # The column a try submits holds one value in training, and has to stay in.
+            ["run", *flags, "--target", "y", "--drop", "none", "--max-iterations", "1", "--plain"],
             input=typed,
             env={"COLUMNS": str(columns)},
         )

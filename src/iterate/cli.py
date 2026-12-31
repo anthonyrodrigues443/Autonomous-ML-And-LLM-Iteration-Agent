@@ -11,6 +11,7 @@ defaults so they don't repeat flags.
 from __future__ import annotations
 
 import contextlib
+import copy
 import dataclasses
 import functools
 import glob
@@ -51,7 +52,7 @@ from iterate.deliver import saved_model
 
 if TYPE_CHECKING:
     import io
-    from collections.abc import Callable, Iterator, Mapping, Sequence
+    from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 
     from rich.table import Table
 
@@ -64,6 +65,7 @@ if TYPE_CHECKING:
     from iterate.core.call_settings import AskedSettings, CallSettings, ModelRules, Thinks
     from iterate.core.candidates import Candidate as ModelCandidate
     from iterate.core.candidates import Found
+    from iterate.core.columns import Choice, Column, Correction
     from iterate.core.eval_builder import EvalBuilder
     from iterate.core.eval_cells import Cells
     from iterate.core.eval_words import Reading
@@ -1290,9 +1292,252 @@ def _install_saved_packages(*, install: bool | None, compute: str | None) -> Non
         console.print(f"[dim]installs: {escape(line)}[/dim]")
 
 
+@dataclass
+class _Passes:
+    """What a run that starts over with other columns keeps of its first start. Nothing in it is
+    asked, installed or counted twice."""
+
+    done: dict[str, Any] = field(default_factory=dict)
+    # What the user corrected, with the evals of that question where they still hold.
+    columns: _Columns | None = None
+    kept: _Kept | None = None
+    builder: _Builder | None = None
+    # Whether the question is reached. Until then a refusal of the corrected run goes back to it.
+    asking: bool = False
+
+    def once(self, what: str, how: Callable[[], Any]) -> Any:
+        if what not in self.done:
+            self.done[what] = how()
+        return self.done[what]
+
+
+class _Anew(Exception):  # noqa: N818
+    """The user named other columns at a question: the run starts over as if they had been typed
+    behind the command."""
+
+    def __init__(self, columns: _Columns, kept: _Kept | None = None) -> None:
+        super().__init__()
+        self.columns, self.kept = columns, kept
+
+
+def _starts_over(command: Callable[..., None]) -> Callable[..., None]:
+    @functools.wraps(command)
+    def runs(ctx: typer.Context, **given: Any) -> None:
+        passes = ctx.obj = _Passes()
+        while True:
+            try:
+                return command(ctx, **given)
+            except _Anew as new:
+                passes.columns, passes.kept = new.columns, new.kept
+            except typer.BadParameter as refused:
+                now = passes.columns
+                if passes.asking or now is None or now.before is None:
+                    raise
+                _say(f"That cannot run: {refused.message}")
+                passes.columns, passes.kept = now.before
+            choice = passes.columns.choice
+            given |= {"target": choice.target, "labels_as": choice.labels_as}
+            given["drop"] = [*choice.drop] or [_NO_COLUMN]
+            passes.asking = False
+
+    return runs
+
+
+class _Loaded(NamedTuple):
+    """The rows of a run, every refusal that costs nothing behind them."""
+
+    dataset: Any
+    # The column of photos, where the rows are a list of them.
+    found: Any
+    metric: str | None
+    a_table: bool
+    free_text: bool
+
+
+def _load(
+    *,
+    data: Path | None,
+    train: Path | None,
+    holdout: Path | None,
+    target: str,
+    drop: Sequence[str],
+    labels_as: str | None,
+    metric: str | None,
+    average: str | None,
+    task: str | None,
+    linked_task: str | None,
+    folders: bool,
+    code: bool,
+    compute: str,
+    install: bool,
+    allow_free_text: bool,
+    loop_holdout: int,
+    prompt_file: Path | None,
+) -> _Loaded:
+    """Read and split the rows, and refuse here all that can be refused for free: the questions
+    ask this before a run starts over, so that a column nobody can predict loses nothing."""
+    from pandas.api.types import is_numeric_dtype
+
+    from iterate.adapters.data.images import OutsideDataError, image_column
+    from iterate.adapters.data.tabular import (
+        ExcelFileError,
+        LabelsAsError,
+        OwnAnswersError,
+        describe_target,
+        load_csv,
+        load_split,
+        no_answer,
+        no_numbers,
+        why_not_labels,
+    )
+    from iterate.core import setup as run_setup_mod
+    from iterate.core.scoring import requires_proba, task_for_metric
+
+    if named := _named_in(prompt_file, drop):
+        raise typer.BadParameter(
+            f"{prompt_file} fills in {{{named}}} from the column {named!r}, so that column cannot "
+            "be left out. Take it out of the prompt first"
+        )
+    # An explicit metric or --labels-as names the task; only without either does the
+    # loader guess.
+    named_task = task_for_metric(metric) if metric is not None else None
+    picked = metric is not None and " of " in metric
+    try:
+        if data is not None:
+            dataset = load_csv(data, target=target, task=named_task, labels_as=labels_as, drop=drop)
+        else:
+            assert train is not None  # validated above
+            assert holdout is not None
+            dataset = load_split(
+                train,
+                holdout,
+                target=target,
+                task=named_task or linked_task,
+                labels_as=labels_as,
+                drop=drop,
+            )
+    except (LabelsAsError, ExcelFileError) as exc:
+        raise typer.BadParameter(str(exc)) from None
+    except OwnAnswersError as exc:
+        instead = "split those rows yourself and pass --train and --holdout"
+        # Such a split is refused too: free text has no label to pick, and on a table --spec
+        # takes one file, a probability needs each label on both sides, and an answer that
+        # stands on a few rows cannot be learned.
+        in_vain = picked and not exc.numbers
+        if task is None:
+            in_vain = in_vain or not (exc.repeats and code) or requires_proba(metric or "")
+        if in_vain:
+            instead = "pick a --target with fewer different answers"
+        elif task is not None and not exc.numbers and not allow_free_text:
+            instead += ", and --allow-free-text, as each answer has to match word for word"
+        if exc.without or (exc.numbers and task is None):
+            instead = f"{_for_a_number(metric, labels_as, exc.without)}; for labels {instead}"
+        raise typer.BadParameter(
+            f"the data could not be split as given: {exc}; {instead}"
+        ) from None
+    except ValueError as exc:
+        # A split that cannot be made is a message, not a scikit-learn traceback.
+        raise typer.BadParameter(f"the data could not be split as given: {exc}") from None
+    try:
+        found = image_column(dataset)
+    except OutsideDataError as exc:
+        raise _refused(exc) from exc
+    rows = dataset.n_train + dataset.n_test
+    in_text = not is_numeric_dtype(dataset.train_target)
+    sides = dataset.train_target, dataset.test_target
+    # Of one file, the next split may give any row to learn from.
+    any_row = in_text and not dataset.user_split
+    words = no_numbers(sides[0], learned=in_text) + no_numbers(sides[1], learned=any_row)
+    if (
+        named_task == "regression"
+        and in_text
+        and (not words or sum(map(no_numbers, sides)) * 2 >= rows)
+    ):
+        raise typer.BadParameter(
+            f"--metric: {metric} scores numbers, and {target!r} has "
+            f"{describe_target(dataset.train_target)}"
+        )
+    a_table = task is None and found is None
+    as_labels = a_table and dataset.task == "classification"
+    if as_labels and (why := why_not_labels(dataset.train_target, dataset.test_target)):
+        said = f"{target!r} is read as labels ({describe_target(dataset.train_target)})"
+        if metric is not None:
+            said = f"--metric: {metric} scores labels"
+        elif labels_as is not None:
+            said = "--labels-as: classes repeat from row to row"
+        raise typer.BadParameter(f"{said}, and {why}; {_for_a_number(metric, labels_as, words)}")
+    empty = int(dataset.train_target.isna().sum() + dataset.test_target.isna().sum())
+    # A prompt is scored on the holdout rows alone.
+    if empty and (a_table or (found is None and dataset.test_target.hasnans)):
+        raise typer.BadParameter(no_answer(target, empty, rows))
+    if words and dataset.task == "regression":
+        raise typer.BadParameter(
+            f"{target!r} is not a number in {words:,} of the {rows:,} rows, and no model can learn "
+            "from such a row or be scored on it; correct each or take it out, and start again"
+        )
+    free_text = run_setup_mod.is_free_text(dataset)
+    try:
+        run_setup_mod.check_average(average, dataset)
+    except ValueError as exc:
+        raise typer.BadParameter(f"--average: {exc}") from None
+    try:
+        if picked and free_text:
+            raise ValueError(run_setup_mod.no_label_to_pick(dataset))
+        if metric is not None:
+            metric = run_setup_mod.with_label(metric, dataset)
+        if a_table and metric is None and average is None:
+            # Code picks the score, so a table is refused only where none would work.
+            run_setup_mod.check_labels(dataset)
+        else:
+            by = metric or ("f1" if a_table else None)
+            if task is not None and metric is not None and not picked:
+                from iterate.core import evals as ev
+
+                by = ev.about_the_named(metric, ev.Look(dataset, average, asked=task)) or metric
+            run_setup_mod.check_label(
+                by,
+                dataset,
+                average=average,
+                rows=loop_holdout if task is not None else 0,
+                table=a_table,
+                prompt=task is not None,
+            )
+    except ValueError as exc:
+        raise typer.BadParameter(f"--metric: {exc}") from None
+    if found is not None:
+        if not folders:
+            _refuse_for_images(compute=compute, task=task, code=code)
+        if refusal := run_setup_mod.refuse_labels(dataset, metric=metric, average=average):
+            raise typer.BadParameter(refusal)
+        if not folders:
+            _refuse_without_torch(install)
+    if task is not None:
+        _refuse_prompt_answers(dataset, metric=metric, allow_free_text=allow_free_text)
+    return _Loaded(dataset, found, metric, a_table, free_text)
+
+
+def _named_in(prompt_file: Path | None, drop: Collection[str]) -> str:
+    """The first of these columns that the user's own prompt fills in, "" for none."""
+    if prompt_file is None or not drop:
+        return ""
+    from iterate.core.prompting import ALL_INPUTS
+
+    template = _read_starting_prompt(prompt_file, say=False).user_template
+    return next((x for x in drop if x != ALL_INPUTS and f"{{{x}}}" in template), "")
+
+
 @app.command()
+@_starts_over
 def run(
     ctx: typer.Context,
+    words: list[str] | None = typer.Argument(
+        None,
+        metavar="WHAT TO PREDICT, FILE",
+        show_default=False,
+        help='What you want to know, in your own words: "which customers are about to leave us". '
+        "It helps to find the column to predict. Your CSV or folder can stand here too, in the "
+        "place of --data. A prompt run's line is --task.",
+    ),
     data: Path | None = typer.Option(
         None,
         "--data",
@@ -1318,8 +1563,17 @@ def run(
     target: str | None = typer.Option(
         None,
         "--target",
-        help="Name of the target column. Not needed for a folder of images, where the "
-        "label is found for you; with --labels it names that table's label column.",
+        help="Name of the column to predict. Left out, the run works it out and asks you; with "
+        "--yes or no terminal your line has to name the column. Not needed for a folder of "
+        "images, where the label is found for you; with --labels it names that table's label "
+        "column.",
+    ),
+    drop: list[str] | None = typer.Option(
+        None,
+        "--drop",
+        help="A column of a CSV to leave out, such as an id. Give the flag once for each. No model "
+        "and no agent sees such a column. Without the flag the run proposes the columns itself "
+        "and asks you; with --yes or no terminal none is left out. --drop none keeps them all.",
     ),
     labels: Path | None = typer.Option(
         None,
@@ -1335,8 +1589,9 @@ def run(
         False,
         "--yes",
         help="Start without asking: how every try will be judged is shown and stands as it is, "
-        "and on folders a link the rules could not fully prove, or one the Linker proposed, is "
-        "accepted. Every such plan was measured first.",
+        "no column is left out that --drop does not name, and on folders a link the rules could "
+        "not fully prove, or one the Linker proposed, is accepted. Every such plan was measured "
+        "first.",
     ),
     metric: str | None = typer.Option(
         None,
@@ -1634,7 +1889,14 @@ def run(
     ),
 ) -> None:
     """Run the agent on a table, an LLM prompt or a folder of images."""
+    passes: _Passes = ctx.obj
     # Needs only the flags, so it comes before a saved install or the setup can run.
+    said, data = _the_line(words, data, own_split=train is not None or holdout is not None)
+    if said and task is not None:
+        raise typer.BadParameter(
+            f"--task is the line of a prompt run, so {said!r} is one too many. Put all you want to "
+            "say into --task"
+        )
     if code and (source is not None or baseline is not None):
         raise typer.BadParameter(
             "--source and --baseline work only with --spec (one table, passed with --data): a "
@@ -1643,12 +1905,12 @@ def run(
         )
     # An install saved by the last run may move numpy, pandas or scikit-learn, which
     # this process must not have loaded yet.
-    _install_saved_packages(install=install, compute=compute)
+    passes.once("packages", lambda: _install_saved_packages(install=install, compute=compute))
     # Heavy imports live here, not at module top, so `iterate version`/`--help`
     # don't pay the pandas + scikit-learn import cost.
     from iterate.adapters.compute.kernel import E2BKernel, LocalKernel
     from iterate.adapters.compute.local import LocalExecutor
-    from iterate.adapters.data.tabular import load_csv, load_split, with_smaller_holdout
+    from iterate.adapters.data.tabular import with_smaller_holdout
     from iterate.core import codegen, operating
     from iterate.core.agent_loop import run_supervised
     from iterate.core.coder import CodingAgent
@@ -1661,6 +1923,7 @@ def run(
     from iterate.core.reconstructor import Reconstructor
     from iterate.core.researcher import Researcher
     from iterate.core.scoring import direction as metric_direction
+    from iterate.core.scoring import task_for_metric as metric_task
     from iterate.core.summarizer import Summarizer
     from iterate.core.supervisor import Supervisor
     from iterate.core.terminator import default_terminator
@@ -1677,8 +1940,8 @@ def run(
     # ─── One input split here, or two inputs the user split ────────────────
     if data is None and (train is None or holdout is None):
         raise typer.BadParameter(
-            "pass --data for a dataset split here, or both --train and --holdout for a "
-            "split you made yourself"
+            "name your file, as in: iterate run churn.csv. --data churn.csv does the same. For "
+            "a split you made yourself pass both --train and --holdout"
         )
     if data is not None and (train is not None or holdout is not None):
         raise typer.BadParameter(
@@ -1697,11 +1960,16 @@ def run(
         )
     if folders and len(folders) != len(given):
         raise typer.BadParameter("give folders for every input, or files for every input")
-    if not folders:
-        if target is None:
-            raise typer.BadParameter("--target is required for a CSV")
-        if labels is not None or key is not None:
-            raise typer.BadParameter("--labels and --key describe a folder of images")
+    if not folders and (labels is not None or key is not None):
+        raise typer.BadParameter("--labels and --key describe a folder of images")
+    if folders and drop:
+        raise typer.BadParameter(
+            "--drop names a column of a CSV, and a folder of images has none. Drop --drop"
+        )
+    if folders and said:
+        raise typer.BadParameter(
+            f"the labels of a folder are found for you, so a line is not read. Leave {said!r} out"
+        )
 
     _clouds_in_use(cloud, region)
     if serving_budget is not None and serving_budget <= 0:
@@ -1796,7 +2064,9 @@ def run(
     runs_the_loop = functools.partial(
         harness_refusal, backend, base_url=harness_address, api_key=api_key, key_from=key_from
     )
-    if refusal := runs_the_loop(model=running, named_by=named_by):
+    if "model" in passes.done:
+        model = passes.done["model"]
+    elif refusal := runs_the_loop(model=running, named_by=named_by):
         # The quick start has people pull the model every release is tested on, not the default.
         another_may_do = named_by == NOBODY_NAMED and isinstance(refusal, NoSuchModel)
         if not another_may_do or runs_the_loop(model=TESTED_ON):
@@ -1808,6 +2078,7 @@ def run(
         model = running = TESTED_ON
     elif model is None and not settings.iterate_model.strip():
         model = running
+    passes.done["model"] = model
     under_test: Provider | None = None
     under_test_model = ""
     settled: UnderTest | None = None
@@ -1823,30 +2094,39 @@ def run(
     )
     screen_from: _ScreenFrom | None = None
     if screen_names is not None:
-        screen_from = _screen_providers(
-            names=screen_names,
-            target_backend=target_backend,
-            target_base_url=target_base_url,
-            providers=providers,
-            compute=compute,
-            install=install,
-            settings=settings,
-            backend=backend,
-            base_url=base_url,
+        screen_from = passes.once(
+            "providers",
+            functools.partial(
+                _screen_providers,
+                names=screen_names,
+                target_backend=target_backend,
+                target_base_url=target_base_url,
+                providers=providers,
+                compute=compute,
+                install=install,
+                settings=settings,
+                backend=backend,
+                base_url=base_url,
+            ),
         )
     elif task is not None:
-        settled = _model_under_test(
-            backend=backend,
-            model=model,
-            base_url=base_url,
-            target_backend=target_backend,
-            target_model=target_model,
-            target_base_url=target_base_url,
-            providers=providers,
-            compute=compute,
-            install=install,
-            settings=settings,
+        settled = passes.once(
+            "under test",
+            functools.partial(
+                _model_under_test,
+                backend=backend,
+                model=model,
+                base_url=base_url,
+                target_backend=target_backend,
+                target_model=target_model,
+                target_base_url=target_base_url,
+                providers=providers,
+                compute=compute,
+                install=install,
+                settings=settings,
+            ),
         )
+        assert settled is not None
         under_test, under_test_model = settled.provider, settled.model
         target_backend = settled.backend
     elif providers is not None or target_base_url is not None:
@@ -1857,10 +2137,13 @@ def run(
     linked_task: str | None = None
     # Every harness call is counted from here on, by the role whose object made it: the
     # Linker can call before the memory db and the harness's price are known.
-    tally = operating.OperatingTally(
-        operating.Harness.of(backend, str(model or ""), harness_address)
+    tally: OperatingTally = passes.once(
+        "tally",
+        lambda: operating.OperatingTally(
+            operating.Harness.of(backend, str(model or ""), harness_address)
+        ),
     )
-    ctx.call_on_close(tally.close)
+    passes.once("closes", lambda: ctx.call_on_close(tally.close))
 
     # ─── A folder of images is linked first and shown before anything runs ──
     # Rules alone where they can prove it; the Linker only where they could not,
@@ -1898,7 +2181,6 @@ def run(
         # frame would lose it.
         linked_task = json.loads(ws.plan_file.read_text(encoding="utf-8"))["plan"]["task"]
         data, train, holdout, target = None, ws.train_csv, ws.holdout_csv, "label"
-    assert target is not None  # a CSV run was checked above
 
     tally.set_memory_path(resolved_memory_path)
 
@@ -1910,140 +2192,129 @@ def run(
     if not use_tui:
         _configure_logging()
 
+    def clients() -> tuple[Any, Any]:
+        """The harness's client and the coder's, the price of their calls known."""
+        # Two clients on purpose: thinking applies to the CODER only. The supervisor
+        # (and every other tool-only role) must answer with a single structured tool
+        # call, and a thinking trace eats the reply budget before the call is emitted.
+        # Observed live: every supervisor turn failed with "no plan" under thinking.
+        client = build_client(backend, model=model, base_url=base_url, api_key=api_key)
+        coder_client = (
+            build_client(backend, model=model, base_url=base_url, api_key=api_key, think=True)
+            if think
+            else client
+        )
+        price, price_line = operating.harness_price(backend, client.model, harness_address)
+        if price_line is not None:
+            _dim(price_line)
+        # build_client hands --think to Ollama alone; on any other backend the flag changes
+        # nothing.
+        coder_thinks = think and backend == "ollama"
+        tally.set_harness(
+            operating.Harness.of(
+                backend,
+                client.model,
+                harness_address,
+                price=price,
+                think=coder_thinks,
+                coder_model=coder_client.model if coder_thinks else None,
+            )
+        )
+        return client, coder_client
+
+    def picks(seen: Sequence[Column]) -> tuple[str, str] | None:
+        """The column the Eval Builder would predict, and why."""
+        client, _ = passes.once("clients", clients)
+        passes.builder = _eval_builder(client, tally, protected=None)
+        return None if passes.builder is None else passes.builder.pick(task or said, seen)
+
+    # ─── What it predicts and what it leaves out ───────────────────────────
+    answer_cache = (Path(settings.iterate_runs_dir).parent / "prompt-answers.db").resolve()
+    asks = interactive_tty and sys.stdout.isatty() and not yes
+    load = functools.partial(
+        _load,
+        data=data,
+        train=train,
+        holdout=holdout,
+        metric=metric,
+        average=average,
+        task=task,
+        linked_task=linked_task,
+        folders=bool(folders),
+        code=code,
+        compute=compute,
+        install=install,
+        allow_free_text=allow_free_text,
+        loop_holdout=loop_holdout,
+        prompt_file=prompt_file,
+    )
+
+    @functools.cache
+    def cannot_have(new: Choice, metric: str | None = metric) -> str:
+        """Why no run can have these columns, "" where one can."""
+        try:
+            _checked_labels_as(new.labels_as, metric)
+            load(target=new.target, drop=new.drop, labels_as=new.labels_as)
+        except typer.BadParameter as refused:
+            return refused.message
+        return ""
+
+    columns = passes.columns
+    if columns is None and not folders:
+        with _no_run_is_said(passes):
+            columns = _settle_columns(
+                ctx,
+                given,
+                target=target,
+                drop=drop,
+                labels_as=labels_as,
+                said=said,
+                task=task,
+                prompt_file=prompt_file,
+                asks=asks,
+                data=data,
+                memory=None if fresh or source is not None else resolved_memory_path,
+                answers=answer_cache,
+                photos=code and task is None and compute == "local",
+                install=install,
+                numbers=metric is not None and metric_task(metric) == "regression",
+                cannot=cannot_have,
+                picks=picks,
+            )
+    if columns is not None:
+        target, labels_as = columns.choice.target, columns.choice.labels_as
+    assert target is not None
+    left_out = () if columns is None else columns.choice.drop
+    # What nobody was asked about is not kept as if the user had wanted every column.
+    shown = columns is not None and bool(columns.choice.columns)
+    dropped = left_out if drop or (asks and shown) else None
+
     # ─── Load data ─────────────────────────────────────────────────────────
-    # An explicit metric or --labels-as names the task; only without either does the
-    # loader guess.
     from pandas.api.types import is_numeric_dtype
 
-    from iterate.adapters.data.tabular import (
-        LabelsAsError,
-        OwnAnswersError,
-        describe_target,
-        no_answer,
-        no_numbers,
-        why_not_labels,
-    )
-    from iterate.core.scoring import requires_proba
-    from iterate.core.scoring import task_for_metric as _task_for_metric
+    from iterate.adapters.data.tabular import describe_target
+    from iterate.core import setup as run_setup_mod
 
-    named_task = _task_for_metric(metric) if metric is not None else None
+    named_task = metric_task(metric) if metric is not None else None
     picked = metric is not None and " of " in metric
-    try:
-        if data is not None:
-            dataset = load_csv(data, target=target, task=named_task, labels_as=labels_as)
-        else:
-            assert train is not None  # validated above
-            assert holdout is not None
-            dataset = load_split(
-                train, holdout, target=target, task=named_task or linked_task, labels_as=labels_as
-            )
-    except LabelsAsError as exc:
-        raise typer.BadParameter(str(exc)) from None
-    except OwnAnswersError as exc:
-        instead = "split those rows yourself and pass --train and --holdout"
-        # Such a split is refused too: free text has no label to pick, and on a table --spec
-        # takes one file, a probability needs each label on both sides, and an answer that
-        # stands on a few rows cannot be learned.
-        in_vain = picked and not exc.numbers
-        if task is None:
-            in_vain = in_vain or not (exc.repeats and code) or requires_proba(metric or "")
-        if in_vain:
-            instead = "pick a --target with fewer different answers"
-        elif task is not None and not exc.numbers and not allow_free_text:
-            instead += ", and --allow-free-text, as each answer has to match word for word"
-        if exc.without or (exc.numbers and task is None):
-            instead = f"{_for_a_number(metric, labels_as, exc.without)}; for labels {instead}"
-        raise typer.BadParameter(
-            f"the data could not be split as given: {exc}; {instead}"
-        ) from None
-    except ValueError as exc:
-        # A split that cannot be made is a message, not a scikit-learn traceback.
-        raise typer.BadParameter(f"the data could not be split as given: {exc}") from None
+    loaded = load(target=target, drop=left_out, labels_as=labels_as)
+    dataset, found, metric = loaded.dataset, loaded.found, loaded.metric
+    a_table, free_text = loaded.a_table, loaded.free_text
+    as_labels = a_table and dataset.task == "classification"
+    scored_in_loop = loop_holdout if task is not None else 0
     if not folders and data is None:
         console.print(
             f"[dim]your split: {dataset.n_train} train rows, {dataset.n_test} holdout rows, "
             "sealed as given[/dim]"
         )
-    from iterate.adapters.data.images import OutsideDataError, image_column
-
-    try:
-        found = image_column(dataset)
-    except OutsideDataError as exc:
-        raise _refused(exc) from exc
-    from iterate.core import setup as run_setup_mod
-
-    rows = dataset.n_train + dataset.n_test
-    in_text = not is_numeric_dtype(dataset.train_target)
-    sides = dataset.train_target, dataset.test_target
-    # Of one file, the next split may give any row to learn from.
-    any_row = in_text and not dataset.user_split
-    words = no_numbers(sides[0], learned=in_text) + no_numbers(sides[1], learned=any_row)
-    if (
-        named_task == "regression"
-        and in_text
-        and (not words or sum(map(no_numbers, sides)) * 2 >= rows)
-    ):
-        raise typer.BadParameter(
-            f"--metric: {metric} scores numbers, and {target!r} has "
-            f"{describe_target(dataset.train_target)}"
-        )
-    a_table = task is None and found is None
-    as_labels = a_table and dataset.task == "classification"
-    if as_labels and (why := why_not_labels(dataset.train_target, dataset.test_target)):
-        said = f"{target!r} is read as labels ({describe_target(dataset.train_target)})"
-        if metric is not None:
-            said = f"--metric: {metric} scores labels"
-        elif labels_as is not None:
-            said = "--labels-as: classes repeat from row to row"
-        raise typer.BadParameter(f"{said}, and {why}; {_for_a_number(metric, labels_as, words)}")
-    empty = int(dataset.train_target.isna().sum() + dataset.test_target.isna().sum())
-    # A prompt is scored on the holdout rows alone.
-    if empty and (a_table or (found is None and dataset.test_target.hasnans)):
-        raise typer.BadParameter(no_answer(target, empty, rows))
-    if words and dataset.task == "regression":
-        raise typer.BadParameter(
-            f"{target!r} is not a number in {words:,} of the {rows:,} rows, and no model can learn "
-            "from such a row or be scored on it; correct each or take it out, and start again"
-        )
-    free_text = run_setup_mod.is_free_text(dataset)
-    try:
-        run_setup_mod.check_average(average, dataset)
-    except ValueError as exc:
-        raise typer.BadParameter(f"--average: {exc}") from None
-    scored_in_loop = loop_holdout if task is not None else 0
-    try:
-        if picked and free_text:
-            raise ValueError(run_setup_mod.no_label_to_pick(dataset))
-        if metric is not None:
-            metric = run_setup_mod.with_label(metric, dataset)
-        if a_table and metric is None and average is None:
-            # Code picks the score, so a table is refused only where none would work.
-            run_setup_mod.check_labels(dataset)
-        else:
-            by = metric or ("f1" if a_table else None)
-            if task is not None and metric is not None and not picked:
-                from iterate.core import evals as ev
-
-                by = ev.about_the_named(metric, ev.Look(dataset, average, asked=task)) or metric
-            run_setup_mod.check_label(
-                by,
-                dataset,
-                average=average,
-                rows=scored_in_loop,
-                table=a_table,
-                prompt=task is not None,
-            )
-    except ValueError as exc:
-        raise typer.BadParameter(f"--metric: {exc}") from None
-    if found is not None:
-        # A CSV of image paths only reads as images once it is loaded, so its
-        # refusals and its install land here instead of above the link.
-        if not folders:
-            _refuse_for_images(compute=compute, task=task, code=code)
-        if refusal := run_setup_mod.refuse_labels(dataset, metric=metric, average=average):
-            raise typer.BadParameter(refusal)
-        if not folders:
-            _ensure_torch(install)
+    if found is not None and not folders:
+        # A CSV of image paths only reads as images once it is loaded.
+        if columns is not None and not columns.settled and not _torch_is_in():
+            # The usual question comes behind the install, and nothing is installed without a yes.
+            with _no_run_is_said(passes):
+                _yes_to_columns(columns, dataset.task, passes.kept)
+            columns = dataclasses.replace(columns, settled=True)
+        _ensure_torch(install)
     if labels_as is not None:
         how = describe_target(dataset.train_target)
         line = (
@@ -2084,11 +2355,9 @@ def run(
         dataset = prepared.dataset
     sample: _Sample | None = None
     if task is not None:
-        # The answers a prompt run cannot score, then the sample every prompt is ranked
-        # on, drawn and checked: free, so before any price is read or call made.
-        _refuse_prompt_answers(dataset, metric=metric, allow_free_text=allow_free_text)
+        # The sample every prompt is ranked on, drawn and checked: free, so before any price is
+        # read or call made.
         sample = _draw_sample(dataset, metric=metric)
-    answer_cache = (Path(settings.iterate_runs_dir).parent / "prompt-answers.db").resolve()
     in_loop = min(loop_holdout, dataset.n_test) if loop_holdout else dataset.n_test
     free_screen: _FreeScreen | None = None
     if screen_from is not None:
@@ -2127,7 +2396,9 @@ def run(
     )
     wall_model = under_test_model
     wall_prompt_chars = _prompt_chars(task, prompt_file)
-    live_price, no_live_price = _live_price(under_test, under_test_model, task=task)
+    live_price, no_live_price = passes.once(
+        "price", lambda: _live_price(under_test, under_test_model, task=task)
+    )
     live_tiers = _live_tiers(under_test, under_test_model, priced=live_price is not None)
     if serving_budget is not None and no_live_price is not None and under_test is not None:
         raise typer.BadParameter(
@@ -2235,31 +2506,7 @@ def run(
             else "\nFew-shot pool: none. Every training row can be measured, so EXAMPLES "
             "has no rows."
         )
-    # Two clients on purpose: thinking applies to the CODER only. The supervisor
-    # (and every other tool-only role) must answer with a single structured tool
-    # call, and a thinking trace eats the reply budget before the call is emitted.
-    # Observed live: every supervisor turn failed with "no plan" under thinking.
-    client = build_client(backend, model=model, base_url=base_url, api_key=api_key)
-    coder_client = (
-        build_client(backend, model=model, base_url=base_url, api_key=api_key, think=True)
-        if think
-        else client
-    )
-    price, price_line = operating.harness_price(backend, client.model, harness_address)
-    if price_line is not None:
-        _dim(price_line)
-    # build_client hands --think to Ollama alone; on any other backend the flag changes nothing.
-    coder_thinks = think and backend == "ollama"
-    tally.set_harness(
-        operating.Harness.of(
-            backend,
-            client.model,
-            harness_address,
-            price=price,
-            think=coder_thinks,
-            coder_model=coder_client.model if coder_thinks else None,
-        )
-    )
+    client, coder_client = passes.once("clients", clients)
     run_setup = None
     judge: Judge | None = None
     builder: _Builder | None = None
@@ -2273,9 +2520,12 @@ def run(
     # Python only on a table: elsewhere no model has answered a row the agent could look at.
     with_python = a_table and code and compute == "local"
     if with_python:
-        _say_what_cells_open()
+        passes.once("cells", _say_what_cells_open)
     builder = _eval_builder(client, tally, protected=protected if with_python else None)
-    try:
+    if builder is not None and passes.builder is not None:
+        builder.goes_on_from(passes.builder)
+    passes.builder, passes.asking = builder, True
+    with _no_run_is_said(passes):
         judge = _settle_evals(
             # The rows the loop scores its tries on.
             with_smaller_holdout(dataset, scored_in_loop) if scored_in_loop else dataset,
@@ -2286,14 +2536,9 @@ def run(
             builder=builder,
             task=task,
             photos=_photos_folder(given) if prepared is not None else None,
+            columns=columns,
+            kept=passes.kept,
         )
-    except (typer.Exit, typer.Abort, KeyboardInterrupt):
-        # A key held down sends more of them, which would cut the way out.
-        with contextlib.suppress(ValueError):
-            signal.signal(signal.SIGINT, signal.SIG_IGN)
-        if builder is not None:
-            builder.no_run()
-        raise
     if judge is not None:
         run_setup = run_setup_mod.resolve(dataset, explicit=judge.evals.main)
         if a_table and code:
@@ -2600,6 +2845,7 @@ def run(
         target=target,
         metric=metric,
         direction=direction,
+        dropped=dropped,
     )
 
     # NOTE: the sqlite Memory is deliberately NOT constructed here. A sqlite
@@ -2652,6 +2898,7 @@ def run(
             holdout_path=_absolute(holdout) or None,
             target=str(target),
             data_task=dataset.task,
+            drop=left_out,
         )
 
     def ran_first() -> Cells | None:
@@ -3068,6 +3315,7 @@ def run(
                 metric=metric,
                 inputs=_inputs_at(session_inputs, experiment, switch_hooks),
                 data_task=dataset.task,
+                drop=left_out,
             )
 
         def on_best_moved(
@@ -3092,6 +3340,7 @@ def run(
                 metric=metric,
                 inputs=_inputs_at(session_inputs, best, switch_hooks),
                 data_task=dataset.task,
+                drop=left_out,
             )
 
         def _show_in_the_run(title: str, rows: _Rows) -> None:
@@ -3448,6 +3697,7 @@ def run(
                 else session_inputs
             ),
             data_task=dataset.task,
+            drop=left_out,
         )
 
     # ─── Summary ───────────────────────────────────────────────────────────
@@ -11618,6 +11868,675 @@ def _by_the_harness(exp: Experiment) -> str:
     return ", answered by the harness's own fallback" if fallback else ""
 
 
+# ─── What a run predicts and what it leaves out ─────────────────────────────
+
+# What --drop takes where the user wants every column kept.
+_NO_COLUMN = "none"
+# A single word that ends like this is meant as a file, there or not.
+_DATA_FILES = {
+    ".csv",
+    ".tsv",
+    ".txt",
+    ".xlsx",
+    ".xls",
+    ".zip",
+    ".gz",
+    ".parquet",
+    ".json",
+    ".jsonl",
+}
+_YES = ("yes", "y", "ok", "okay", "start")
+_NO = ("no", "n", "nope", "stop", "quit", "exit")
+# How many columns a script is given a command for.
+_COMMANDS = 4
+
+
+@dataclass(frozen=True)
+class _Columns:
+    """What the run predicts and leaves out, as the user is asked about it."""
+
+    choice: Choice
+    # Why no run can have such a choice, "" where one can.
+    cannot: Callable[[Choice], str] = lambda _: ""
+    # Whether the user typed or confirmed all of it already.
+    settled: bool = True
+    # What the model under test read in the earlier prompt run whose answers are kept, None
+    # where there are none.
+    answered: Collection[str] | None = None
+    # What the question showed before the user corrected it.
+    before: tuple[_Columns, _Kept | None] | None = None
+    # What the first screen says beside it.
+    notes: tuple[str, ...] = ()
+
+    def refuses(self, name: str) -> str:
+        """Why the run cannot predict this column, "" where it can."""
+        drop = tuple(x for x in self.choice.drop if x != name)
+        return self.cannot(dataclasses.replace(self.choice, target=name, drop=drop, labels_as=None))
+
+    def to_read(self) -> Choice:
+        """The choice for the reader of a typed line, which offers no column that is refused."""
+        other = self.choice.another(self.refuses)
+        return dataclasses.replace(self.choice, others=(other,) if other else ())
+
+    def lines(self, look: Look) -> list[tuple[str, list[str]]]:
+        """The two parts of the screen above a question."""
+        from iterate.core import columns
+
+        choice, sent = self.choice, look.asked is not None
+        if look.free_text:
+            # A label is then an answer of the sealed holdout, which no line may name.
+            choice = _without_examples(choice)
+        rows = columns.lines(
+            choice, asks=True, sent=sent, task=look.dataset.task, cannot=self.refuses
+        )
+        inputs = {*choice.names} - {choice.target, *choice.drop}
+        if sent and self.answered not in (None, inputs):
+            rows[1][1].append(
+                "Answers kept from a run with other columns do not count here, so the model is "
+                "asked again."
+            )
+        elif not sent and look.photos is None and (text := _only_texts(choice)):
+            rows[1][1].append(text)
+        rows[1][1].extend(self.notes)
+        return rows
+
+
+class _Kept(NamedTuple):
+    """The evals of a question that a run starts over from."""
+
+    now: _Shown
+    fresh: _Shown | None
+    cells: Cells | None
+    # The screens that undo goes back to.
+    before: tuple[_Shown, ...] = ()
+
+    def without(self, gone: Collection[str], look: Look) -> _Kept:
+        """The evals for a run that leaves these columns out: nothing the Eval Builder wrote or
+        ran about one goes along, and no earlier screen, for an undo there goes back over this
+        change first. ``look``: the one that still has them."""
+        from iterate.core import evals as ev
+
+        def less(shown: _Shown) -> _Shown:
+            return shown._replace(evals=ev.without_columns(shown.evals, look, gone))
+
+        def names_one(cell: Any) -> bool:
+            shown = json.dumps(cell.outputs, ensure_ascii=False, default=str)
+            held = f"{cell.code} {shown}".lower()
+            return any(json.dumps(x, ensure_ascii=False)[1:-1].lower() in held for x in gone)
+
+        if not gone:
+            return self._replace(before=())
+        cells = self.cells
+        if cells is not None:
+            cells = copy.copy(cells)
+            cells.ran = [cell for cell in cells.ran if not names_one(cell)]
+        return _Kept(less(self.now), None if self.fresh is None else less(self.fresh), cells)
+
+
+def _the_line(
+    words: list[str] | None, data: Path | None, *, own_split: bool
+) -> tuple[str, Path | None]:
+    """The user's sentence behind `run`, and the data: a word that is a file is it where no flag
+    names one. A second file, or one that is not there, would else be read as the sentence."""
+    words = [word for word in words or [] if word.strip()]
+    given = data is not None or own_split
+    files = [word for word in words if os.path.isfile(word)]
+    if not files and not given:
+        files = [word for word in words if os.path.isdir(word)]
+    if len(files) > (0 if given else 1):
+        raise typer.BadParameter(
+            f"a run takes one file, and {files[-1]!r} is one more. For a split of your own pass "
+            "--train and --holdout"
+        )
+    for word in words:
+        # With a file at hand, a word with a space in it is the sentence.
+        a_file = Path(word).suffix.lower() in _DATA_FILES and not (" " in word and (files or given))
+        if word not in files and a_file:
+            last, way = word.split()[-1], ""
+            if last != word and os.path.isfile(last):
+                way = f'. Put {last} on its own, as in: iterate run "predict churn" {last}'
+            raise typer.BadParameter(f"there is no file {word!r} here{way}")
+    said = " ".join(" ".join(word for word in words if word not in files).split())
+    return said, Path(files[0]) if files else data
+
+
+def _settle_columns(
+    ctx: typer.Context,
+    files: Sequence[Path],
+    *,
+    target: str | None,
+    drop: list[str] | None,
+    labels_as: str | None,
+    said: str,
+    task: str | None,
+    prompt_file: Path | None,
+    asks: bool,
+    data: Path | None,
+    memory: Path | None,
+    answers: Path,
+    photos: bool,
+    install: bool,
+    numbers: bool,
+    cannot: Callable[[Choice], str],
+    picks: Callable[[Sequence[Column]], tuple[str, str] | None],
+) -> _Columns:
+    """What the run predicts and which columns it leaves out: as the command says, as the line
+    the user ``said`` says, as an earlier run on these files had it where there is no line, or as
+    code and then the Eval Builder guess. A guess is asked about here, before anything slow. With
+    nobody to ask, a run whose target nobody named stops with the commands to type, and one that
+    starts leaves out only what --drop names. Without a look at the columns nothing is proposed
+    or asked. ``numbers``: whether the score that was typed takes numbers alone."""
+    from iterate.adapters.data.tabular import ExcelFileError, read_table
+    from iterate.core import columns
+    from iterate.core.memory import saved_columns
+
+    file, frames = files[0], []
+    for one in files:
+        try:
+            frames.append(read_table(one))
+        except ValueError as exc:
+            if target is None:
+                excel = isinstance(exc, ExcelFileError)
+                why = str(exc) if excel else f"{one.name} cannot be read as a CSV: {exc}"
+                raise typer.BadParameter(why) from None
+            # The loader reads it again, and has the words.
+            unread = columns.Choice((), target, drop=tuple(drop or ()), by="command")
+            return _Columns(unread, cannot)
+    held = [[str(name) for name in frame.columns] for frame in frames]
+    every = list(dict.fromkeys(name for names in held for name in names))
+    typed = _typed_drop(drop, every, " and ".join(one.name for one in files))
+    if typed and target in typed:
+        raise typer.BadParameter(f"--target and --drop both name {target!r}")
+    _refuse_a_stray_name(said, every, target, typed)
+    if said and " " not in said and not columns.nearest(said, held[0]):
+        raise typer.BadParameter(
+            f"{said!r} is no column of {file.name}, and one word says no more. Put what you want "
+            'to know in quotes: iterate run "which customers will leave" --data churn.csv'
+        )
+    line = task or said
+    try:
+        seen = columns.look(frames[0])
+        choice = columns.choose([c for c in seen if c.name not in (typed or ())], line)
+    except Exception:
+        if target is None:
+            raise
+        logging.getLogger(__name__).debug("the columns", exc_info=True)
+        unseen = columns.Choice((), target, drop=typed or (), by="command", labels_as=labels_as)
+        return _Columns(unseen, cannot)
+    differ = [
+        n for n in every if n not in (target, *(typed or ())) and any(n not in x for x in held)
+    ]
+    if {*differ} - {*(columns.proposed(seen) if asks and typed is None else ())}:
+        lacks = [
+            f"{one.name} has no column {_listed([n for n in differ if n not in has])}"
+            for one, has in zip(files, held, strict=True)
+            if {*differ} - {*has}
+        ]
+        way = "To run without"
+        if (target or choice.target) in differ:
+            way = f"The run needs the one to predict in both. If that is not {choice.target}"
+        raise typer.BadParameter(
+            f"{', and '.join(lacks)}, and both files need the same columns. {way}, add: "
+            f"{_flags(differ)}"
+        )
+    in_vain = {c.name for c in seen if (numbers and not c.number) or (task is None and c.refused)}
+    others = tuple(name for name in choice.others if name not in in_vain)
+    choice = dataclasses.replace(choice, others=others, labels_as=labels_as)
+    kept = None if memory is None else saved_columns(memory, _file_names(files), every)
+    last = kept[1] if kept is not None and kept[1] not in (typed or ()) else ""
+    day = "" if kept is None else f"{kept[0].astimezone():%b} {kept[0].astimezone().day}"
+    if target is not None:
+        choice = columns.settled(choice, target, "", "command")
+    elif last and not line:
+        choice = columns.settled(choice, last, f"your run of {day} predicted it", "run")
+    elif last not in ("", choice.target) and choice.by != "line":
+        choice = dataclasses.replace(choice, sure=False)
+    if not choice.target:
+        raise typer.BadParameter(
+            f"no column of {file.name} could be the one to predict. Name it with --target"
+        )
+    guessed = asks and not choice.sure
+    if guessed and (picked := picks([c for c in seen if c.name not in (typed or ())])) is not None:
+        choice = columns.settled(choice, *picked, "model")
+    if last not in ("", choice.target) and target is None:
+        others = tuple(name for name in choice.others if name != last)
+        choice = dataclasses.replace(choice, others=(last, *others))
+
+    def leaves_out(choice: Choice) -> tuple[str, ...]:
+        out = columns.proposed(choice.columns, choice.target)
+        if kept is not None and kept[1] == choice.target:
+            out = kept[2]
+        return tuple(name for name in out if not _named_in(prompt_file, [name]))
+
+    listed = _photos_alone(frames[0], file, seen, choice.target) if photos else None
+    no_torch = listed is not None and not (install or _torch_is_in())
+    choice = dataclasses.replace(choice, columns=seen if no_torch else listed or seen)
+    out = leaves_out(choice)
+    choice = dataclasses.replace(choice, drop=out if asks and typed is None else typed or ())
+
+    def note(choice: Choice) -> str:
+        whose = "line" if task is None else "task"
+        return _nothing_done(line, choice, cannot, whose=whose, asks=asks)
+
+    if not asks:
+        # No second --drop goes with --drop none.
+        known = out if typed is None else typed or every
+        said_of = dataclasses.replace(choice, drop=tuple(known))
+        if choice.by not in ("line", "command"):
+            more = functools.partial(note, said_of)
+            _stop_with_commands(ctx, _Columns(choice, cannot), out, typed, kept, more, data=data)
+        if choice.by == "line":
+            _dim(f"the run predicts {_its(choice)}, because {choice.why}")
+        apart = (choice.target, *choice.drop)
+        beside = [c.name for c in listed or () if c.why and c.name not in apart]
+        named = columns.beside(line, said_of)[0] if task is not None else []
+        if beside:
+            flags = f"{'--install ' if no_torch else ''}{_flags(beside)}"
+            _dim(f"{columns.NO_PHOTO} For a photo run add: {flags}")
+        elif named or (out and typed is None):
+            each, how = _to_leave_out(choice, out if typed is None else (), named)
+            _dim(f"still in the run: {each}. {how}")
+        elif not task and (text := _only_texts(choice)):
+            _dim(text)
+        if task is None and (text := note(said_of)):
+            _dim(text)
+        return _Columns(choice, cannot)
+
+    found = _Columns(choice, cannot)
+    if task is not None and answers.exists():
+        read = (choice.target,) if kept is None else (kept[1], *kept[2])
+        found = dataclasses.replace(found, answered={*every} - {*read})
+    if guessed:
+        if (why := cannot(choice)) and (other := choice.another(found.refuses)):
+            _say(f"{choice.target} cannot be predicted: {why}")
+            choice = columns.settled(choice, other, "it is the likeliest one that can be", "rules")
+        offer = ""
+        if last not in ("", choice.target) and not found.refuses(last):
+            offer = f"Your run of {day} predicted {last}. For that one, type: predict {last}"
+        choice = _ask_which(choice, cannot, offer)
+        if choice.target == last != found.choice.target and typed is None:
+            typed_here = (name for name in choice.drop if name not in out)
+            choice = dataclasses.replace(choice, drop=(*leaves_out(choice), *typed_here))
+    elif choice.by != "command":
+        left = f" It would leave out {_listed(choice.drop)}." if choice.drop else ""
+        _dim(
+            f"the run predicts {_its(choice)}, because {choice.why}.{left} Wrong? Say so at the "
+            "question, or press Ctrl-C and add --target NAME"
+        )
+    as_typed = (choice.drop, choice.labels_as) == (typed or (), labels_as)
+    found = dataclasses.replace(
+        found, choice=choice, settled=as_typed and (guessed or choice.by == "command")
+    )
+    notes = [note(choice)] if line else []
+    if no_torch:
+        notes.append(f"{columns.NO_PHOTO} For a photo run start again with --install")
+    return dataclasses.replace(found, notes=tuple(filter(None, notes)))
+
+
+def _nothing_done(
+    line: str, choice: Choice, cannot: Callable[[Choice], str], *, whose: str, asks: bool
+) -> str:
+    """One line on what the user's first line says beside the column to predict, "" for nothing."""
+    from iterate.core import columns
+
+    names, kind, more = columns.beside(line, choice)
+    does, says, ways = "type" if asks else "add", list[str](), list[str]()
+    if names:
+        says.append(f"names {' and '.join(names)}")
+        way = f"leave out {', '.join(names)}" if asks else _flags(names)
+        ways.append(f"to leave {'it' if len(names) == 1 else 'them'} out, {does}: {way}")
+    if kind and not cannot(dataclasses.replace(choice, labels_as=kind)):
+        how = "numbers" if kind == "numbers" else "labels"
+        says.append(f"says how to read {choice.target}")
+        ways.append(f"for {how}, {does}: {f'as {how}' if asks else f'--labels-as {kind}'}")
+    if says:
+        return (
+            f"Your {whose} also {' and '.join(says)}. Nothing was done with that; {'; '.join(ways)}"
+        )
+    if more and whose == "line":
+        way = "leave out NAME" if asks else "--drop NAME"
+        return (
+            "Your line only helps to find the column to predict. Nothing else was done with it; to "
+            f"leave a column out, {does}: {way}"
+        )
+    return ""
+
+
+def _flags(names: Sequence[str]) -> str:
+    return " ".join(f"--drop {shlex.quote(name)}" for name in names)
+
+
+def _typed_drop(drop: list[str] | None, names: Sequence[str], where: str) -> tuple[str, ...] | None:
+    """The columns that --drop names, None without the flag. ``where``: the files."""
+    from iterate.core import columns
+
+    if drop is None:
+        return None
+    if drop == [_NO_COLUMN] and _NO_COLUMN not in names:
+        return ()
+    for one in drop:
+        if one not in names:
+            near = columns.nearest(one, names)[:3]
+            meant = (
+                f"Did you mean {' or '.join(near)}?" if near else f"The columns: {_listed(names)}"
+            )
+            raise typer.BadParameter(f"--drop: there is no column {one!r} in {where}. {meant}")
+    return tuple(dict.fromkeys(drop))
+
+
+def _refuse_a_stray_name(
+    said: str, names: Sequence[str], target: str | None, drop: tuple[str, ...] | None
+) -> None:
+    """Refuse a line of nothing but names of columns beside --drop or --target: the shell hands
+    over `--drop a b` as --drop a and a line that says b."""
+    from iterate.core import columns
+
+    if not said or (drop is None and target is None):
+        return
+    whole = columns.nearest(said, names, whole=True)
+    part = columns.nearest(said, names) if drop is not None and " " not in said else []
+    if part and not whole:
+        meant = " or ".join(_flags([name]) for name in part[:3])
+        raise typer.BadParameter(f"{said!r} stands there without a flag. Did you mean {meant}?")
+    each = [whole] if whole else [columns.nearest(x, names, whole=True) for x in said.split()]
+    named = [found[0] for found in each if found and found[0] != target]
+    if not all(each) or not named:
+        return
+    if drop is None:
+        raise typer.BadParameter(
+            f"--target names the column to predict already, so {said!r} is one too many. To leave "
+            f"it out, add: {_flags(named)}"
+        )
+    or_that = "" if target else f". To predict it, type: --target {shlex.quote(named[0])}"
+    raise typer.BadParameter(
+        f"{said!r} stands there without a flag. --drop takes one column each: "
+        f"{_flags(list(dict.fromkeys([*drop, *named])))}{or_that}"
+    )
+
+
+def _photos_alone(
+    frame: Any, file: Path, seen: Sequence[Column], target: str
+) -> tuple[Column, ...] | None:
+    """The columns of a list of photos where something stands beside the photos, None for any
+    other file. Two columns of measurements make it a table that has a photo in it."""
+    from iterate.adapters.data.images import photo_column
+    from iterate.core import columns
+
+    beside = [column for column in seen if column.name != target]
+    measured = sum(column.kind in ("number", "numbers as text") for column in beside)
+    if len(beside) < 2 or measured > 1:
+        return None
+    name = photo_column(frame, file)
+    return None if name in (None, target) else columns.beside_photos(seen, str(name))
+
+
+def _torch_is_in() -> bool:
+    from iterate.adapters.compute import deps
+
+    return set(deps.installed()) >= deps.FROZEN
+
+
+def _listed(names: Sequence[str], most: int = 12) -> str:
+    more = [f"{len(names) - most} more"] if len(names) > most else []
+    return ", ".join([*map(_unbroken, names[:most]), *more])
+
+
+def _without_examples(choice: Choice) -> Choice:
+    """The choice with no label of a column with many of them."""
+    seen = (dataclasses.replace(c, holds=c.holds.split(", such as ")[0]) for c in choice.columns)
+    return dataclasses.replace(choice, columns=tuple(seen))
+
+
+def _its(choice: Choice) -> str:
+    return f"{choice.target} ({_without_examples(choice).of(choice.target).holds})"
+
+
+def _only_texts(choice: Choice) -> str:
+    """What to say of a run on a table that has nothing but texts to learn from, else ""."""
+    used = [c for c in choice.columns if c.name not in (choice.target, *choice.drop)]
+    if not used or any(column.kind != "long text" for column in used):
+        return ""
+    hold = "holds" if len(used) == 1 else "hold"
+    return (
+        f"{_listed([c.name for c in used])} {hold} long texts, and this run builds a model for "
+        "tables. For a prompt that reads them, add --task and one line on the job."
+    )
+
+
+def _to_leave_out(choice: Choice, out: Sequence[str], named: Sequence[str] = ()) -> tuple[str, str]:
+    """The columns a run would propose to leave out, with their reasons, and what to add to the
+    command for it. ``named``: more of them, which stand in the task."""
+    why = {name: choice.of(name).why or "left out in your last run" for name in out}
+    why |= dict.fromkeys(named, "your task names it")
+    it = "it" if len(why) == 1 else "them"
+    return _listed([f"{x} ({why[x]})" for x in why]), f"To leave {it} out, add: {_flags([*why])}"
+
+
+def _typed_change(
+    now: _Columns, said: str, watched: Mapping[str, int], task: str
+) -> _Columns | str | None:
+    """The columns with what a typed line asks for, a line to say back, or None for a line about
+    the evals. ``task``: how the rows are read."""
+    from iterate.core import columns
+
+    new = columns.read(said, now.to_read(), watched, task=task)
+    if not isinstance(new, columns.Correction):
+        return new
+    choice = _as_asked(now.choice, new)
+    if why := now.cannot(choice):
+        what = "do that" if choice.target == now.choice.target else f"predict {choice.target}"
+        return f"I cannot {what}: {why.rstrip('.')}. Nothing changed."
+    return dataclasses.replace(now, choice=choice, settled=False, notes=())
+
+
+def _as_asked(choice: Choice, new: Correction) -> Choice:
+    from iterate.core import columns
+
+    if new.target != choice.target:
+        choice = columns.settled(choice, new.target, "", "you")
+    return dataclasses.replace(choice, drop=new.drop, labels_as=new.labels_as)
+
+
+def _ask_which(choice: Choice, cannot: Callable[[Choice], str], offer: str) -> Choice:
+    """The question in front, about a column that code is not sure of. A yes or the name of
+    another column ends it, and a line about the others has it asked again. ``offer``: a line
+    on what an earlier run predicted."""
+    from iterate.core import columns
+
+    asked: Choice | None = None
+    before: list[Choice] = []
+    while True:
+        if asked != choice:
+            why = f"{choice.target}: {choice.why}" if choice.why else choice.target
+            console.print()
+            _say(f"I would predict {why}{'' if why.endswith('.') else '.'}")
+            _say(offer)
+            asked = choice
+            _forget_typed_ahead()
+        said = _a_line("Enter for yes, no to stop, or type another column", empty=True)
+        word = re.sub(r"[\s,]+please$", "", said.strip(" .!").lower())
+        if word in _NO:
+            raise typer.Exit(code=1)
+        if _is_undo(said):
+            was = before.pop() if before else choice
+            back = "There is nothing to undo" if was == choice else f"Noted: {_changed(choice, was)}"
+            _say(f"{back}.")
+            _forget_typed_ahead()
+            choice = was
+            continue
+        said = "" if word in _YES else said
+        new = columns.pick(said, _Columns(choice, cannot).to_read() if said else choice)
+        if isinstance(new, str):
+            _say(new)
+            _forget_typed_ahead()
+            continue
+        now = _as_asked(choice, new)
+        if why := cannot(now):
+            _say(
+                f"I cannot predict {now.target}: {why.rstrip('.')}. Type another column, or no to "
+                "stop."
+            )
+            _forget_typed_ahead()
+            continue
+        unread = _not_read(said, choice)
+        if now == choice or now.target != choice.target:
+            _say(unread.removeprefix(". "))
+            return now
+        _say(f"Noted: {_changed(choice, now)}{unread or '.'}")
+        before.append(choice)
+        choice = now
+
+
+def _yes_to_columns(now: _Columns, task: str, kept: _Kept | None = None) -> None:
+    """The question where the usual one does not come, or comes too late: nothing that the run
+    proposed starts or installs anything without a yes. ``kept``: the evals it goes with."""
+    from iterate.core import columns
+
+    rows = columns.lines(now.choice, asks=True, task=task, cannot=now.refuses)
+    rows[1][1].extend(now.notes)
+    _show_screen("What this run predicts", rows)
+    console.print()
+    _forget_typed_ahead()
+    while True:
+        said = _a_line("yes to start, no to stop, or type a change of the columns")
+        word = said.strip(" .!").lower()
+        if word in _YES:
+            return
+        if word in _NO:
+            raise typer.Exit(code=1)
+        if now.before is not None and _is_undo(said):
+            _dim(_starting_over(now.choice, now.before[0].choice))
+            raise _Anew(*now.before)
+        new = _typed_change(now, said, {}, task)
+        if isinstance(new, _Columns):
+            _dim(f"{_starting_over(now.choice, new.choice)}{_not_read(said, now.choice)}")
+            raise _Anew(dataclasses.replace(new, before=(now, kept)))
+        other = now.choice.another(now.refuses)
+        ways = f"yes, no or: predict {other}" if other else "yes or no"
+        _say(new or f"I could not read that. Type {ways}")
+        _forget_typed_ahead()
+
+
+def _changed(old: Choice, new: Choice) -> str:
+    """What is other in the new choice."""
+    if new.target != old.target:
+        return f"the run predicts {new.target} now"
+    if new.labels_as != old.labels_as:
+        return f"{new.target} is read as {'numbers' if new.labels_as == 'numbers' else 'labels'}"
+    out = [name for name in new.drop if name not in old.drop]
+    back = [name for name in old.drop if name not in new.drop]
+    each = (f"without {_listed(out)}" if out else "", f"with {_listed(back)}" if back else "")
+    return " and ".join(filter(None, each))
+
+
+def _starting_over(old: Choice, new: Choice, *, gone: str = "") -> str:
+    """The line before a run starts over. ``gone``: what becomes of its evals."""
+    return f"starting over: {_changed(old, new)}{gone}"
+
+
+def _not_read(said: str, choice: Choice) -> str:
+    """What to say of the words behind a change of the columns that pass for its reason."""
+    from iterate.core import columns
+
+    why = columns.reason(said, choice.names)
+    way = "If it is about how tries are judged, type it alone"
+    return f". The rest of your line was not read: {why}. {way}" if why else ""
+
+
+def _stop_with_commands(
+    ctx: typer.Context,
+    now: _Columns,
+    out: Sequence[str],
+    typed: tuple[str, ...] | None,
+    kept: tuple[datetime, str, tuple[str, ...]] | None,
+    note: Callable[[], str],
+    *,
+    data: Path | None,
+) -> NoReturn:
+    """End a run that has nobody to ask which column it should predict. ``out``: what it would
+    propose to leave out. ``typed``: what --drop named. ``kept``: what an earlier run predicted
+    and left out, after a yes. ``note``: what else the line says."""
+    from iterate.core import columns
+
+    choice = now.choice
+    commands: dict[str, str] = {}
+    others = [name for name in choice.others if name not in (typed or ())]
+    each = [choice.target, *others[: columns.TRIED]]
+    for one in each:
+        drop = typed or ()
+        if typed is None and kept is not None and kept[1] == one:
+            drop = kept[2]
+        if not now.cannot(dataclasses.replace(choice, target=one, drop=drop)):
+            flags = [_NO_COLUMN] if typed == () else drop
+            commands[one] = _typed_again(ctx, data, target=one, drop=flags)
+        if len(commands) == _COMMANDS:
+            break
+    more = len(others) > columns.TRIED
+    if not commands:
+        way = ". Another one can still be named with --target" if more else ""
+        why = f"{choice.target} cannot be predicted: {now.cannot(choice)}"
+        raise typer.BadParameter(f"no --target was given, and {why}{way}")
+    console.print()
+    _say("No --target was given, so no run was started. Type the one you mean:")
+    for command in commands.values():
+        console.print(f"  {command}", soft_wrap=True, highlight=False, markup=False)
+    if more or len(each) > len(commands) == _COMMANDS:
+        _say("or the same with another column behind --target")
+    if out and typed is None and (kept is None or kept[1] != choice.target):
+        said, how = _to_leave_out(choice, out)
+        _say(f"Of little use to a model: {said}. {how}")
+    _say(note())
+    if hidden := [flag for flag, is_one in _hidden(ctx) if is_one]:
+        _say(f"Not shown above, so type it again: {', '.join(hidden)}")
+    raise typer.Exit(code=2)
+
+
+def _hidden(ctx: typer.Context) -> Iterator[tuple[str, bool]]:
+    """The flags whose value is a secret, and whether this command has it."""
+    from iterate.llm import factory
+
+    yield "--api-key", bool(ctx.params.get("api_key"))
+    for name in ("base_url", "target_base_url"):
+        url = str(ctx.params.get(name) or "")
+        yield f"--{name.replace('_', '-')}", factory.shown(url).rstrip("/") != url.rstrip("/")
+
+
+def _typed_again(ctx: typer.Context, data: Path | None, **new: Any) -> str:
+    """The command as it was typed, with these flags in the place of the sentence."""
+    hidden = {flag for flag, value in _hidden(ctx) if value}
+    words = ["iterate", "run"]
+    if data is not None:
+        words += ["--data", str(data)]
+    for param in ctx.command.params:
+        name = str(param.name)
+        value = ctx.params.get(name)
+        typed = getattr(ctx.get_parameter_source(name), "name", "") == "COMMANDLINE"
+        if not typed or value is None or name in (*new, "words", "data") or param.opts[0] in hidden:
+            continue
+        if isinstance(value, bool):
+            words.append((param.opts if value else param.secondary_opts)[0])
+            continue
+        words += [param.opts[0], str(value)]
+    for name, value in new.items():
+        for one in [value] if isinstance(value, str) else value:
+            words += [f"--{name}", str(one)]
+    return shlex.join(words)
+
+
+@contextlib.contextmanager
+def _no_run_is_said(passes: _Passes) -> Iterator[None]:
+    """Where a question ends in no run: what the Eval Builder's calls came to."""
+    try:
+        yield
+    except (typer.Exit, typer.Abort, KeyboardInterrupt):
+        # A key held down sends more of them, which would cut the way out.
+        with contextlib.suppress(ValueError):
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+        if passes.builder is not None:
+            passes.builder.no_run()
+        raise
+
+
 # How long the look at the data may take before a line says what the run is doing.
 _SLOW_LOOK = 3.0
 _NO_RUN = "no run started"
@@ -11633,11 +12552,15 @@ def _settle_evals(
     builder: _Builder | None = None,
     task: str | None = None,
     photos: str | None = None,
+    columns: _Columns | None = None,
+    kept: _Kept | None = None,
 ) -> Judge | None:
     """How every try will be judged, settled before the first one. On a terminal the user says
     yes, no or a change, as often as they like; a script reads the same screen and starts.
     ``memory``: where an earlier run on the same rows left its evals, None for a fresh start.
     ``task``: what a prompt run asks for each row. ``photos``: the name of a photo run's folder.
+    ``columns``: what it predicts and leaves out, None on a folder. ``kept``: the evals of the
+    question that a run started over from.
     None where they cannot be worked out: the run then goes on by its main score alone."""
     from iterate.core import setup as run_setup_mod
 
@@ -11651,7 +12574,9 @@ def _settle_evals(
             builder=builder,
             task=task,
             photos=photos,
+            kept=kept,
         )
+        pause.columns = columns
         pause.show(asks=terminal and not yes, typing=terminal, yes=yes)
     except typer.BadParameter:
         raise
@@ -11661,12 +12586,13 @@ def _settle_evals(
             f"the evals could not be worked out ({type(exc).__name__}: {exc}), so only the main "
             "score decides in this run"
         )
-        if task is not None or photos is not None:
-            return None
-        try:
-            run_setup_mod.check_label(metric, dataset, average=average, table=True)
-        except ValueError as refused:
-            raise typer.BadParameter(f"--metric: {refused}") from None
+        if task is None and photos is None:
+            try:
+                run_setup_mod.check_label(metric, dataset, average=average, table=True)
+            except ValueError as refused:
+                raise typer.BadParameter(f"--metric: {refused}") from None
+        if columns is not None and not columns.settled and terminal and not yes:
+            _yes_to_columns(columns, dataset.task)
         return None
     # Outside the guard above: once the question is on the screen, only a yes starts the run.
     if terminal and not yes:
@@ -11683,9 +12609,10 @@ def _first_evals(
     builder: _Builder | None,
     task: str | None = None,
     photos: str | None = None,
+    kept: _Kept | None = None,
 ) -> _Pause:
-    """What the first screen shows: the evals of an earlier run on these rows, else the Eval
-    Builder's, else code's."""
+    """What the first screen shows: the evals of the question a run started over from, those of
+    an earlier run on these rows, else the Eval Builder's, else code's."""
     from iterate.adapters.data.tabular import train_fingerprint
     from iterate.core import evals as ev
     from iterate.core.memory import saved_evals
@@ -11719,14 +12646,28 @@ def _first_evals(
     kept_for = " | ".join(
         (train_fingerprint(dataset), look.target, dataset.task, metric or "", average or "", *kind)
     )
+    if kept is not None:
+        try:
+            mine = _relaid(kept.now, code, look)
+            first = None if kept.fresh is None else _relaid(kept.fresh, code, look)
+            back = [_relaid(shown, code, look) for shown in kept.before]
+        except Exception:
+            logging.getLogger(__name__).debug("the evals of the question before", exc_info=True)
+            _dim("the evals could not be taken along, so they are worked out anew")
+        else:
+            if builder is not None:
+                builder.cells = kept.cells
+                builder = builder if builder.can_read(look) else None
+            judge = ev.Judge(mine.evals, look, kept_for=kept_for)
+            return _Pause(judge, mine, first, code, builder, back)
     saved: Evals | None = None
     now: _Shown | None = None
     day = ""
-    if memory is not None and (kept := saved_evals(memory, kept_for)) is not None:
-        when = kept[0].astimezone()
+    if memory is not None and (earlier := saved_evals(memory, kept_for)) is not None:
+        when = earlier[0].astimezone()
         day = f"{when:%b} {when.day}"
         try:
-            saved = ev.without_kinds(ev.Evals.read(kept[1]), look)
+            saved = ev.without_kinds(ev.Evals.read(earlier[1]), look)
             now = _came_back(saved, code, look, day)
         except Exception as exc:
             saved = now = None
@@ -11743,10 +12684,22 @@ def _first_evals(
         fresh = wrote = builder.write(look, code.evals, None if saved is None else saved.notes)
         if wrote is not None:
             now = None
-            if saved is not None and (mine := ev.again(saved, wrote.evals, look)) != wrote.evals:
-                now = _Shown(mine, wrote.head, f"{wrote.head}, with your changes of {day}")
+            if saved is not None and (yours := ev.again(saved, wrote.evals, look)) != wrote.evals:
+                now = _Shown(yours, wrote.head, f"{wrote.head}, with your changes of {day}")
     now = now or fresh or code
     return _Pause(ev.Judge(now.evals, look, kept_for=kept_for), now, fresh, code, builder)
+
+
+def _relaid(shown: _Shown, code: _Shown, look: Look) -> _Shown:
+    """The evals of a screen for the same question on other columns. Those that code wrote are
+    what it writes now."""
+    from iterate.core import evals as ev
+
+    if shown.evals.by == "code":
+        return code
+    evals = ev.again(shown.evals, code.evals, look)
+    ev.lines(evals, look)
+    return shown._replace(evals=evals)
 
 
 def _came_back(saved: Evals, code: _Shown, look: Look, day: str) -> _Shown | None:
@@ -11791,6 +12744,8 @@ class _Pause:
     before: list[_Shown] = field(default_factory=list)
     # What a label means, typed while the agent weighed another one. It is read next.
     ahead: list[str] = field(default_factory=list)
+    # None on a folder, whose labels were found by the link.
+    columns: _Columns | None = None
 
     def show(self, *, asks: bool, typing: bool, yes: bool) -> None:
         """The first screen. ``asks``: a question follows. ``typing``: a line can be typed
@@ -11799,6 +12754,8 @@ class _Pause:
 
         evals, look = self.now.evals, self.judge.look
         if asks:
+            if self.columns is not None and self.columns.choice.columns:
+                _show_screen("What this run predicts", self.columns.lines(look))
             _show_evals(self.now.head, ev.lines(evals, look))
             return
         _show_evals(self.now.head, ev.lines_unasked(evals, look, typing=typing))
@@ -11830,27 +12787,44 @@ class _Pause:
             except Exception as exc:
                 _not_done(exc)
                 continue
+            # Behind the guard, which would take it for something that broke.
+            if isinstance(answer, _Anew):
+                raise answer
             if answer is False:
                 raise typer.Exit(code=1)
             if answer is True:
                 return
 
-    def _answer(self, said: str) -> bool | None:
-        """True to start, False to stop, None after any other line."""
+    def _answer(self, said: str) -> bool | _Anew | None:
+        """True to start, False to stop, None after any other line. A line about the columns has
+        the run start over."""
         from iterate.core import evals as ev
 
         last, look = self.before[-1] if self.before else None, self.judge.look
+        if self.columns is not None and self.columns.choice.columns:
+            if last is None and self.columns.before is not None and _is_undo(said):
+                old, kept = self.columns.before
+                _dim(_starting_over(self.columns.choice, old.choice))
+                return _Anew(old, kept)
+            new = _typed_change(self.columns, said, self._watched(), look.dataset.task)
+            if isinstance(new, str):
+                _say(new)
+                _forget_typed_ahead()
+                return None
+            if new is not None:
+                return self._anew(new, _not_read(said, self.columns.choice))
         answer = ev.read_reply(
             said,
             self.now.evals,
             look,
             fresh=None if self.fresh is None else self.fresh.evals,
             before=None if last is None else last.evals,
+            undo=self._undoes_columns(),
         )
         if isinstance(answer, bool):
             return answer
         # A start over can give the very evals an undo would.
-        if last is not None and " ".join(said.split()).strip(" .!").lower() == "undo":
+        if last is not None and _is_undo(said):
             self._show(last)
             del self.before[-2:]
             return None
@@ -11890,9 +12864,63 @@ class _Pause:
             self._show(_Shown(answer, first, f"{first}, with your changes"))
         else:
             _say(answer)
+            _say(self._of_the_columns(said, listed="I can read: " in str(answer)))
             # A yes pasted behind a line that changed nothing was typed for the change.
             _forget_typed_ahead()
         return None
+
+    def _undoes_columns(self) -> bool:
+        return self.columns is not None and self.columns.before is not None
+
+    def _anew(self, new: _Columns, unread: str) -> _Anew:
+        """The run with these columns. The evals stay where they are about the same labels and
+        no rule stands on a column that goes. ``unread``: words of the line that count for
+        nothing."""
+        assert self.columns is not None
+        was, now = self.columns.choice, new.choice
+        cells = None if self.builder is None else self.builder.cells
+        kept = _Kept(self.now, self.fresh, cells, tuple(self.before))
+        lost = sorted({*now.drop} & {*self._watched()})
+        gone = ""
+        if (was.target, was.labels_as) != (now.target, now.labels_as):
+            gone = ", so how every try is judged is worked out anew"
+        elif lost:
+            gone = f". A group or a bar stands on {lost[0]}, so how every try is judged is worked out anew"
+        if gone and self.now.evals.by == "you":
+            gone += ", without what you typed about it"
+        along = None if gone else kept.without({*now.drop} - {*was.drop}, self.judge.look)
+        _dim(f"{_starting_over(was, now, gone=gone)}{unread}")
+        return _Anew(dataclasses.replace(new, before=(self.columns, kept)), along)
+
+    def _of_the_columns(self, said: str, *, listed: bool) -> str:
+        """What to type about the columns, behind an answer that changed nothing: where the line
+        names one, and where the answer lists the lines that can be read."""
+        from iterate.core import columns
+
+        if self.columns is None:
+            return ""
+        choice = self.columns.choice
+        used = [name for name in choice.names if name not in (choice.target, *choice.drop)]
+        if listed:
+            other = choice.another(self.columns.refuses)
+            each = [("predict", other), ("leave out", used[0] if len(used) > 1 else "")]
+            each.append(("keep", choice.drop[0] if choice.drop else ""))
+            can = ", ".join(f"{verb} {name}" for verb, name in each if name)
+            return f"Of the columns: {can}." if can else ""
+        if not (names := columns.mentioned(said, used)):
+            return ""
+        name = names[0]
+        predict = "" if self.columns.refuses(name) else f"   to predict it: predict {name}"
+        return f"To leave a column out of the run, type: leave out {name}{predict}"
+
+    def _watched(self) -> dict[str, int]:
+        """The columns that a group or a bar stands on, each with the number of the group."""
+        evals = self.now.evals
+        found: dict[str, int] = {}
+        for on in (*(group.on for group in evals.groups), *(bar.on for bar in evals.bars)):
+            for column in self.judge.look.columns(on[0]):
+                found.setdefault(column, evals.number(on))
+        return found
 
     def _show(self, new: _Shown) -> None:
         from iterate.core import evals as ev
@@ -11952,23 +12980,29 @@ class _Pause:
                 why = reading.said
             finally:
                 _forget_typed_ahead()
-        undo = bool(self.before)
+        undo = bool(self.before) or self._undoes_columns()
         return ev.can_read(self.now.evals, self.judge.look, said, undo=undo, why=why), ""
 
 
-def _a_line(question: str) -> str:
+def _is_undo(said: str) -> bool:
+    return " ".join(said.split()).strip(" .!").lower() == "undo"
+
+
+def _a_line(question: str, *, empty: bool = False) -> str:
     """What is typed behind a question. On a terminal its line editor is told the whole of it:
-    an edit would land on a question it does not know of."""
+    an edit would land on a question it does not know of. ``empty``: whether Enter alone is an
+    answer."""
     keyboard = sys.__stdin__
     real = keyboard is not None and keyboard is sys.stdin and keyboard.isatty()
     if not (real and sys.stdout.isatty()):
-        return str(typer.prompt(question, prompt_suffix=": "))
+        nothing: dict[str, Any] = {"default": "", "show_default": False} if empty else {}
+        return str(typer.prompt(question, prompt_suffix=": ", **nothing))
     # Without it an arrow key is typed into the answer, and a Mac takes no line of more than
     # 1,023 letters.
     with contextlib.suppress(ImportError):
         import readline  # noqa: F401
     try:
-        while not (said := input(f"{question}: ")):
+        while not (said := input(f"{question}: ")) and not empty:
             pass
     except (KeyboardInterrupt, EOFError):
         raise typer.Abort from None
@@ -12033,6 +13067,32 @@ class _Builder:
         # What its Python ran, where its evals stand.
         self.cells: Cells | None = None
 
+    def goes_on_from(self, before: _Builder) -> None:
+        """Count on where the builder of this run's earlier questions stopped."""
+        self._agents = before._agents
+
+    def pick(self, line: str, columns: Sequence[Column]) -> tuple[str, str] | None:
+        """The column it would predict and why, None where it cannot say."""
+        _dim(f"asking {self.name} which column to predict")
+        agent = self._agent()
+        found = agent.pick_target(line, columns)
+        if found is None:
+            self._refuse_a_silent_model(agent)
+        return found
+
+    def _refuse_a_silent_model(self, agent: EvalBuilder, why: str = "") -> None:
+        """End the run where the model that runs the loop answers nothing at all."""
+        from iterate.core.operating import silent
+
+        if self._tally.never_answered():
+            agent.calls += 1
+        if silent(self._client, self._tally):
+            raise typer.BadParameter(
+                f"{self._client.model} runs the loop and gave no answer, asked twice{why}. "
+                "No run started. Name another model with --model, or put that right and start "
+                "again"
+            ) from None
+
     def can_ask(self, look: Look, code: Evals) -> bool:
         from iterate.core import eval_builder
 
@@ -12058,7 +13118,6 @@ class _Builder:
         from iterate.core import eval_builder
         from iterate.core import evals as ev
         from iterate.core.eval_cells import Cells
-        from iterate.core.operating import silent
 
         _dim(f"asking {self.name} how every try should be judged. This can take 3 minutes.")
         cells = None if self._kernel is None else Cells(look, self._kernel)
@@ -12078,14 +13137,7 @@ class _Builder:
             why = f"{type(exc).__name__}: {exc}"
             if isinstance(exc, eval_builder.Stopped):
                 why = str(exc)
-            if self._tally.never_answered():
-                agent.calls += 1
-            if silent(self._client, self._tally):
-                raise typer.BadParameter(
-                    f"{self._client.model} runs the loop and gave no answer, asked twice ({why}). "
-                    "No run started. Name another model with --model, or put that right and start "
-                    "again"
-                ) from None
+            self._refuse_a_silent_model(agent, f" ({why})")
             _dim(
                 f"the Eval Builder stopped after {agent.seconds:.0f} s, {_cost_calls(agent.calls)}, "
                 f"{cost()} ({why}): these evals are code's"
@@ -12506,16 +13558,28 @@ def _prior_best(memory: Memory, target_name: str, task: str) -> Experiment | Non
     return None
 
 
+def _file_names(given: Sequence[Path]) -> str:
+    """The files of a run as the user named them, for memory."""
+    return " + ".join(p.name for p in given)
+
+
 def _run_record(
-    given: Sequence[Path], dataset: Any, *, target: str, metric: str, direction: str
+    given: Sequence[Path],
+    dataset: Any,
+    *,
+    target: str,
+    metric: str,
+    direction: str,
+    dropped: tuple[str, ...] | None = None,
 ) -> RunRecord:
     """What this run ran on, for memory: the files as the user named them, the training
-    rows' fingerprint, the columns and the target, the task, the metric, the row counts."""
+    rows' fingerprint, the columns and the target, the task, the metric, the row counts, and
+    the columns the user left out, None where nobody was asked."""
     from iterate.adapters.data.tabular import train_fingerprint
     from iterate.core.memory import RunRecord
 
     return RunRecord(
-        data_file=" + ".join(p.name for p in given),
+        data_file=_file_names(given),
         fingerprint=train_fingerprint(dataset),
         columns=tuple(str(c) for c in dataset.features),
         target=target,
@@ -12524,6 +13588,7 @@ def _run_record(
         direction=direction,
         rows=dataset.n_train,
         holdout_rows=dataset.n_test,
+        dropped=dropped,
     )
 
 
@@ -12773,6 +13838,7 @@ def _render_experiment(
     target: str,
     leaderboard: list[Experiment] | None = None,
     data_task: str | None = None,
+    drop: Sequence[str] = (),
 ) -> Any:
     """Render ONE experiment to a notebook node — shared by the incremental
     per-iteration save and the end-of-run write, so both produce identical files.
@@ -12846,6 +13912,7 @@ def _render_experiment(
         is_best=is_best,
         leaderboard=leaderboard,
         task=data_task,
+        drop=drop,
     )
 
 
@@ -12916,6 +13983,7 @@ def _write_experiment_notebook(
     metric: str,
     inputs: dict[str, bytes] | None = None,
     data_task: str | None = None,
+    drop: Sequence[str] = (),
 ) -> None:
     """Save one finished iteration's notebook the moment it completes (and keep
     best.ipynb pointing at the best-so-far), so a crash or Ctrl-C mid-run still
@@ -12936,6 +14004,7 @@ def _write_experiment_notebook(
                 holdout_path=holdout_path,
                 target=target,
                 data_task=data_task,
+                drop=drop,
             ),
             run_dir / "notebooks" / name,
         )
@@ -12951,6 +14020,7 @@ def _write_experiment_notebook(
                 holdout_path=holdout_path,
                 target=target,
                 data_task=data_task,
+                drop=drop,
             ),
             run_dir / "best.ipynb",
         )
@@ -12984,6 +14054,7 @@ def _write_notebooks(
     metric: str,
     inputs: dict[str, bytes] | None = None,
     data_task: str | None = None,
+    drop: Sequence[str] = (),
 ) -> None:
     """Render the run as runnable notebooks: the winner (`best`) or one per
     experiment (`all`). The full record is already in Memory; this just renders it.
@@ -13013,6 +14084,7 @@ def _write_notebooks(
                         holdout_path=holdout_path,
                         target=target,
                         data_task=data_task,
+                        drop=drop,
                     ),
                     run_dir / "notebooks" / name,
                 )
@@ -13032,6 +14104,7 @@ def _write_notebooks(
                     target=target,
                     leaderboard=result.history,
                     data_task=data_task,
+                    drop=drop,
                 ),
                 run_dir / "best.ipynb",
             )

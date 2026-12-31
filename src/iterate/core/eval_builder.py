@@ -3,7 +3,9 @@ judged. It says what the labels stand for, which of two mistakes costs the owner
 groups of rows are watched and what to call them. Code measures what it names, makes the main
 score out of the worse mistake and refuses what cannot be right. On a prompt run and a photo run
 no model has answered yet, so there it goes by the task or the folder and the names of the
-labels: of three or more it says which one must not be missed, and it watches no group."""
+labels: of three or more it says which one must not be missed, and it watches no group. Where
+nobody named the column to predict it picks one first, by the names and the kinds of the columns
+alone."""
 
 from __future__ import annotations
 
@@ -53,6 +55,7 @@ if TYPE_CHECKING:
 
     import pandas as pd
 
+    from iterate.core.columns import Column
     from iterate.core.evals import By, Evals, Look, Mistake
     from iterate.core.profile import Study
     from iterate.core.weak_spots import First, Spot
@@ -88,6 +91,8 @@ MOST_ASKED = 40
 SAME = 0.7
 # The part of the mistakes in code's own groups that the agent's have to hold.
 COVER = 0.9
+# A name that is none of the columns has to be this much like one of them to be taken for it.
+ALIKE = 0.9
 
 _LETTERS = "ABCDEF"
 # A key by its own shape, or by the word before it, which may stay.
@@ -108,6 +113,14 @@ _ONE_ROW = re.compile(r"(?im)^[^\w\n]*one row is[^\w\n]*(.+)$")
 _USE = re.compile(r"(?im)^[^\w\n]*they use it to[^\w\n]*(.+)$")
 _WORSE = re.compile(r"(?im)^[^\w\n]*worse mistake[ \t*]*:(.+)$")
 _MOST_DANGEROUS = re.compile(r"(?im)^[^\w\n]*most dangerous to overlook[ \t*]*:(.+)$")
+_PREDICT = re.compile(r"(?im)^[^\w\n]*predict[ \t*`]*:\s*(.+?)(?:\W*\balso possible\b.*)?$")
+# What can stand behind the name of a column on that line, and what a name of the model's own
+# ends at.
+_BEHIND = re.compile(
+    r"[\"'`*]*\s*(?:$|[,;:()]|[.!?](?:\s|$)|[-\u2013\u2014]+\s|(?:column|because)\b)", re.I
+)
+_ITS_END = re.compile(r"[,;:(]|\s[-\u2013\u2014]+\s|\b(?:column|because)\b", re.I)
+_NOT_SURE = re.compile(r"\bnot (?:\w+ )?sure\b|\bunsure\b", re.I)
 _IN_DANGER = re.compile(r"\bdanger\W*(yes|no)\b|\b(no)\s+danger\b", re.I)
 # A key with nothing behind it, where the next line is no key itself.
 _ALONE = re.compile(
@@ -182,10 +195,16 @@ def _can_watch(look: Look) -> bool:
     return any((truth == label).sum() >= 2 * FEWEST for label in look.judged)
 
 
+def pick_target(client: LLMClient, line: str, columns: Sequence[Column]) -> tuple[str, str] | None:
+    """The column to predict and why, by an Eval Builder that does this one job. It never
+    raises."""
+    return EvalBuilder(client).pick_target(line, columns)
+
+
 class EvalBuilder:
-    """Four jobs, each with limits of its own: write the evals, weigh the two mistakes again,
-    read words typed at the pause, look again while the run goes. A job ends with an answer or
-    with ``Stopped``."""
+    """Five jobs, each with limits of its own: pick the column to predict, write the evals, weigh
+    the two mistakes again, read words typed at the pause, look again while the run goes. A job
+    ends with an answer or with ``Stopped``, but the first, which has no answer then."""
 
     def __init__(
         self,
@@ -206,6 +225,33 @@ class EvalBuilder:
         self.seconds = 0.0
         # The groups its look while the run goes tested, those too that are too small to judge.
         self.tested: tuple[str, ...] = ()
+
+    def pick_target(self, line: str, columns: Sequence[Column]) -> tuple[str, str] | None:
+        """The name of the column that the user's ``line`` seems to be about and why, "" where
+        the model gives no reason. None where it is not sure, where two replies name no column
+        that could be the answer, and where a call fails."""
+        ask = _WORDS["target"]
+        if all(column.aside for column in columns):
+            return None
+        try:
+            with self._job():
+                said = _short(on_one_line(line), ANSWER)
+                said = f"{_WORDS['owner_says'].format(line=said)}\n\n" if said else ""
+                user = ask["user"].format(columns=_by_kind(columns), said=said)
+                talk = _talk(ask["system"], user)
+                while True:
+                    text = self._text(talk, 160)
+                    try:
+                        return _target_in(text, columns)
+                    except _No as why:
+                        if self.calls - self._before > 1:
+                            raise Stopped(f"{self._client.model} named no column") from None
+                        # This was the one more chance, also for a reply that cannot be read.
+                        self._malformed = True
+                        talk += _back(text, ask["again"].format(why=why))
+        except Stopped as why:
+            log.debug("eval builder: no column to predict: %s", why)
+            return None
 
     def write(self, look: Look, code: Evals, told: Notes | None = None) -> Evals:
         """The evals of a run, on top of what ``code`` writes. ``told``: what the owner of the
@@ -1465,6 +1511,25 @@ def _in_short(message: Message) -> Message:
     return message.model_copy(update={"content": content, "tool_calls": calls})
 
 
+def _by_kind(columns: Sequence[Column]) -> str:
+    """The columns by name and kind, a line each. What else code says of one can hold a value of
+    the file. Of a wide table the ends have lines, for there the answer mostly stands."""
+    ask, half = _WORDS["target"], COLUMNS // 2
+    lines = [
+        f"{_short(on_one_line(column.name), LINE)}: {ask['kinds'].get(column.kind, column.kind)}"
+        for column in columns
+    ]
+    if len(lines) > COLUMNS:
+        names = _could_be(columns[half:-half])
+        lines[half:-half] = [ask["more"].format(names=names)] if names else []
+    return "\n".join(lines)
+
+
+def _could_be(columns: Iterable[Column]) -> str:
+    """The names of the columns that could be the answer, in one line."""
+    return _short(", ".join(on_one_line(c.name) for c in columns if not c.aside), ANSWER)
+
+
 def _owner_says(look: Look, typed: str, means: Iterable[Meaning]) -> str:
     """What the owner of the data typed, a line each, for a question that goes by it."""
     lines = [typed] if typed else []
@@ -1582,6 +1647,64 @@ def _clean(said: str) -> str:
 def _behind_keys(text: str) -> str:
     """The reply with an answer that stands on the line under its key put behind the key."""
     return _ALONE.sub(r"\1 ", text)
+
+
+def _target_in(text: str, columns: Sequence[Column]) -> tuple[str, str] | None:
+    """The column a reply names and why, None where it says that it is not sure."""
+    ask, names = _WORDS["target"], [column.name for column in columns]
+    line = _PREDICT.search(text)
+    if line is None or "because WHY" in line[1]:
+        raise _No(ask["no_line"])
+    said = on_one_line(line[1])
+    # A column can be called `the end` or `column 5`, so the line as it stands comes first.
+    bare = re.sub(r"(?i)^(?:the\s+)?(?:column\b[\s:]*)?[*`\"']*", "", said.strip(" *`\"'"))
+    name, behind = _in_front(said, names) or _in_front(bare, names) or ("", "")
+    if not name:
+        own = _ITS_END.split(bare, maxsplit=1)[0]
+        name, behind = _near(own, names), bare[len(own) :]
+        if not name:
+            own = _short(own.strip(" .*`\"'"), STEP)
+            if own.lower() == "none" or _NOT_SURE.search(own):
+                return None
+            raise _No(ask["no_column"].format(name=own, columns=_could_be(columns)))
+    if _NOT_SURE.search(re.split(r"(?i)\bbecause\b", behind, maxsplit=1)[0]):
+        return None
+    if any(column.aside for column in columns if column.name == name):
+        its = _short(on_one_line(name), STEP)
+        raise _No(ask["not_that_one"].format(name=its, columns=_could_be(columns)))
+    return name, _because(re.sub(r"[\u2013\u2014]", "-", behind))
+
+
+def _in_front(said: str, names: Sequence[str]) -> tuple[str, str] | None:
+    """The column a line begins with, the longest that does, and what stands behind it. No name
+    where two differ in capitals or blanks alone and the line has neither."""
+    for name in sorted(names, key=lambda name: len(_bare(name)), reverse=True):
+        its = _bare(name)
+        head, behind = said[: len(its)], said[len(its) :]
+        if its and head.lower() == its.lower() and _BEHIND.match(behind):
+            same = [x for x in names if _bare(x).lower() == its.lower()]
+            fits = [x for x in same if _bare(x) == head] or same
+            return (fits[0] if len(fits) == 1 else ""), behind
+    return None
+
+
+def _near(said: str, names: Sequence[str]) -> str:
+    """The one column a name is another spelling of, "" where that could be two. x_1 is none of
+    x_2."""
+
+    def letters(name: str) -> str:
+        return re.sub(r"[\W_]+", "", name).lower()
+
+    def number(name: str) -> str:
+        return re.sub(r"\D", "", name)
+
+    its, spelled = letters(said), dict[str, list[str]]()
+    for name in names:
+        spelled.setdefault(letters(name), []).append(name)
+    alike = [x for x in spelled if x and number(x) == number(its)]
+    near = [its] if its in alike else get_close_matches(its, alike, 2, ALIKE)
+    fits = spelled[near[0]] if len(near) == 1 else []
+    return fits[0] if len(fits) == 1 else ""
 
 
 def _lettered(text: str) -> list[tuple[str, str]]:

@@ -15,5 +15,10 @@ a prompt run and a photo run had evals. What moved on a table since: the second 
 measured (roc_auc and the other scores that read probabilities), and `lenient` beside each bar
 that is kept. Both seeds were byte-identical again.
 
+Recorded again on 2026-12-30, the same way, once a typed line could leave a column out or have
+another one predicted. What moved on a table since: under `own words`, the rules for the lines no
+longer say that they cannot change the data, but what to type for it, with one more example. Both
+seeds were byte-identical again.
+
 A change that is meant to move what a table run asks, shows or keeps records it again the
 same way, and says in its own words which lines moved.

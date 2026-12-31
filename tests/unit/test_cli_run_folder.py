@@ -72,12 +72,13 @@ def test_a_folder_needs_no_target_and_runs_after_linking(
     assert (roots[0] / "holdout" / "cat").is_dir()
 
 
-def test_a_csv_still_needs_a_target(tmp_path: Path) -> None:
+def test_a_csv_still_needs_a_target_in_a_script(tmp_path: Path) -> None:
     frame = pd.DataFrame({"f1": range(20), "y": [i % 2 for i in range(20)]})
     frame.to_csv(tmp_path / "t.csv", index=False)
     result = runner.invoke(app, ["run", "--data", str(tmp_path / "t.csv")])
-    assert result.exit_code != 0
-    assert "--target is required for a CSV" in _plain(result.output)
+    assert result.exit_code == 2
+    assert "No --target was given, so no run was started." in _plain(result.output)
+    assert f"iterate run --data {tmp_path / 't.csv'} --target y" in _plain(result.output)
 
 
 def test_folder_flags_are_refused_on_a_csv(

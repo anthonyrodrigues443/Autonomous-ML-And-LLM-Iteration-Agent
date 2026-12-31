@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import nbformat
+import pandas as pd
 
 from iterate.deliver.notebook import build_notebook, save_eval_builder, save_notebook, slug
 from iterate.schemas.experiment import Candidate, Experiment, ExperimentResult, Metrics
@@ -564,6 +565,28 @@ def test_the_load_cell_of_a_users_split_names_both_files() -> None:
     plain = _load_cell("data.csv", "y")
     assert "load_csv('data.csv', target='y')" in plain
     assert "load_split" not in plain
+
+
+def test_the_load_cell_leaves_out_what_the_run_left_out(tmp_path: Path) -> None:
+    rows = {"customerID": range(60), "tenure": [i % 7 for i in range(60)], "y": [0, 1, 1] * 20}
+    data, held = tmp_path / "data.csv", tmp_path / "held.csv"
+    pd.DataFrame(rows).to_csv(data, index=False)
+    pd.DataFrame(rows).drop(columns=["customerID"]).to_csv(held, index=False)
+
+    for holdout_path in (None, str(held)):
+        nb = build_notebook(
+            _experiment(model="HistGradientBoostingClassifier"),
+            data_path=str(data),
+            holdout_path=holdout_path,
+            target="y",
+            metric="f1",
+            drop=("customerID",),
+        )
+        (load,) = [c.source for c in nb.cells if c.source.startswith("# Load the")]
+        assert "target='y', drop=['customerID'])" in load
+        ran: dict[str, Any] = {}
+        exec(load, ran)
+        assert [*ran["X_train"]] == [*ran["X_holdout"]] == ["tenure"]
 
 
 # ─── the notebook runs again: its inputs, its setup cell, its dead ends ───

@@ -342,9 +342,12 @@ class ModelTarget:
         if least > 1:
             common = {col: _common(cells[col], least) for col in categorical}
             kept = [col for col in categorical if common[col]]
-            # A table of rare values alone keeps them all: no estimator fits without a column.
             if kept or cells[numeric].notna().any(axis=None):
                 categorical, values = kept, [common[col] for col in kept]
+            elif some := [col for col in categorical if cells[col].notna().any()]:
+                # No estimator fits without a column, and no tree can split on a value this rare,
+                # so one value stands for all.
+                categorical, values = some[:1], [[_as_object(cells[some[0]]).dropna().iloc[0]]]
         transformers: list[Any] = []
         if numeric:
             transformers.append(("num", SimpleImputer(strategy="median"), numeric))

@@ -650,6 +650,7 @@ def test_the_saved_install_runs_before_the_run_imports_pandas(tmp_path: Path) ->
         "deps.Installer.pending = lambda self: [{'package': 'sktime'}]\n"
         "import iterate.llm.factory as factory\n"
         "factory.build_client = no_llm\n"
+        "factory._ollama_show = lambda host, model, timeout: {}\n"
         "open('d.csv', 'w').write('num,churn\\n' + ''.join(f'{i},{i % 2}\\n' for i in range(40)))\n"
         "args = ['run', '--data', 'd.csv', '--target', 'churn', '--metric', 'f1', '--install',\n"
         "        '--compute', 'local', '--no-research', '--plain']\n"

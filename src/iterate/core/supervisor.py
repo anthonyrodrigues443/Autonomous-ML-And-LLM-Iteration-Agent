@@ -3488,15 +3488,43 @@ def earlier_runs_index(runs: Sequence[EarlierRun], this: RunRecord | None, name:
     lines = [_earlier_line(run, this, name) for run in runs[:_EARLIER_SHOWN]]
     if len(runs) > _EARLIER_SHOWN:
         lines.append(f"- and {len(runs) - _EARLIER_SHOWN} older runs, not listed")
-    return "\n".join(lines)
+    return _unnamed("\n".join(lines), runs, this)
 
 
-def earlier_runs_read(runs: Sequence[EarlierRun], asked: Sequence[str], family: str) -> str:
+def _unnamed(text: str, runs: Sequence[EarlierRun], this: RunRecord | None) -> str:
+    """What earlier runs left, without the names of the columns that this run leaves out and the
+    names made from them, such as gender_Male and log_tenure: no agent may learn of them."""
+    out = (this.dropped or ()) if this is not None else ()
+    spelled = []
+    # A name with no letter in it tells nothing, and scores hold it.
+    for name in sorted((x for x in out if re.search(r"[^\W\d_]", x)), key=len, reverse=True):
+        words = re.findall(r"[^\W_]+", re.sub(r"(?<=[a-z])(?=[A-Z])", " ", name))
+        spelled += [re.escape(name), r"[\W_]*".join(words)]
+    if this is None or not spelled:
+        return text
+    # A name can end at a sign, at a digit, and where small letters turn into capitals.
+    turn = r"(?-i:(?<=[a-z])(?=[A-Z]))"
+    made = (
+        rf"(?<!\w)\w*?(?:(?<![^\W_])|(?<=\d)(?=\D)|{turn})(?:{'|'.join(spelled)})"
+        rf"(?:(?:e?s)?(?![^\W_])|(?<=\D)(?=\d)|{turn})\w*"
+    )
+    # A column that stays, the id of a run and the name of its score can look like one.
+    known = [*this.columns, this.target, this.metric]
+    known += [name for run in runs for name in (run.run_id[:8], _earlier_metric(run))]
+    stays = "|".join(re.escape(x) for x in known if re.search(made, x, re.I)) or "(?!)"
+    either = re.compile(rf"(?<!\w)(?-i:(?P<stays>{stays}))(?!\w)|{made}", re.I)
+    return either.sub(lambda its: its["stays"] or "a left-out column", text)
+
+
+def earlier_runs_read(
+    runs: Sequence[EarlierRun], asked: Sequence[str], family: str, this: RunRecord | None = None
+) -> str:
     """The record of each earlier run the Supervisor named by the id the index shows, at
     most three: its data, its baseline, what won and how, and what it tried with every
     score and digest, all marked as measured on that run's data. A record longer than
     `_EARLIER_RECORD_CHARS` keeps each try's line and next idea, then the lines alone."""
-    return "\n\n".join(_earlier_record(run, family) for run in earlier_runs_chosen(runs, asked))
+    read = "\n\n".join(_earlier_record(run, family) for run in earlier_runs_chosen(runs, asked))
+    return _unnamed(read, runs, this)
 
 
 def earlier_runs_chosen(runs: Sequence[EarlierRun], asked: Sequence[str]) -> list[EarlierRun]:
@@ -3516,11 +3544,25 @@ def _earlier_line(run: EarlierRun, this: RunRecord | None, name: str) -> str:
         f"{ran} experiment{'' if ran == 1 else 's'}"
     )
     if run.record is not None and this is not None:
-        same = run.record.fingerprint == this.fingerprint
-        line += "; same training rows as this run" if same else "; other training rows"
         then, now = run.record.columns, this.columns
         gained = [c for c in now if c not in then]
-        lost = [c for c in then if c not in now]
+        # What the user left out is counted and not named, for no agent may learn of it.
+        out = [c for c in then if c not in now and c in (this.dropped or ())]
+        lost = [c for c in then if c not in now and c not in out]
+        # The fingerprint is one of the rows with their columns.
+        alike = (run.record.data_file, run.record.rows, run.record.holdout_rows) == (
+            this.data_file,
+            this.rows,
+            this.holdout_rows,
+        )
+        if run.record.fingerprint == this.fingerprint:
+            line += "; same training rows as this run"
+        elif alike and {*then} != {*now}:
+            line += "; as many rows of the same file, with other columns"
+        else:
+            line += "; other training rows"
+        if out:
+            line += f"; this run leaves {len(out)} of its columns out"
         for verb, names in (("adds", gained), ("drops", lost)):
             if names:
                 said = f"{len(names)} column{'s' if len(names) > 1 else ''}"

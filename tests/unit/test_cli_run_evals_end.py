@@ -250,6 +250,8 @@ def _play(
 
     folder.mkdir(parents=True)
     roles = models(*([_submits(t)] if isinstance(t, str) else t for t in tries))
+    # The columns of the tries hold one value in training, and have to stay in.
+    flags = ("--drop", "none", *flags)
     flags = ("--max-iterations", str(len(tries)), "--notebooks", "best", *flags)
     base = base or _base()
     with pytest.MonkeyPatch.context() as patched:
@@ -1382,11 +1384,15 @@ _EAGER = "sklearn.neighbors.NearestCentroid"
 
 
 def test_a_thrown_out_try_from_the_fixed_list_has_its_notebook_too(tmp_path: Path) -> None:
-    """It finds more "yes" than the base and clearly fewer "no". Its notebook fits it again."""
-    made.frame(900).to_csv(tmp_path / "d.csv", index=False)
+    """It finds more "yes" than the base and clearly fewer "no". Its notebook fits it again, on
+    the user's own file without the column that was left out."""
+    frame = made.frame(900)
+    tells = (frame["y"] == "yes") * 100.0
+    frame.assign(tells=tells).to_csv(tmp_path / "d.csv", index=False)
     person = _Person("y = no must not get worse", "yes")
+    flags = ("--metric", "recall of yes", "--drop", "tells")
 
-    ran = _from_the_list(tmp_path, _EAGER, "--metric", "recall of yes", person=person)
+    ran = _from_the_list(tmp_path, _EAGER, *flags, person=person)
 
     (notebook,) = (tmp_path / ".iterate" / "runs").glob(f"*/{_THROWN_OUT}")
     again = _run_all(notebook)["result"].metrics.values

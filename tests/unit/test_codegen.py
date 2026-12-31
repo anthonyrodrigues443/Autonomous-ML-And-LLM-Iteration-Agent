@@ -328,6 +328,52 @@ def test_fallback_baseline_matches_the_task_and_parses() -> None:
     assert "random_state=42" in clf  # deterministic floor
 
 
+def _fallback(
+    monkeypatch: pytest.MonkeyPatch, folder: Path, train: pd.DataFrame, held: pd.DataFrame
+) -> dict[str, Any]:
+    """What the floor's cell leaves behind, on rows whose answer is column ``y``."""
+    monkeypatch.chdir(folder)
+    names = {
+        "X_train": train.drop(columns="y"),
+        "y_train": train["y"],
+        "X_holdout": held.drop(columns="y"),
+    }
+    exec(codegen.fallback_baseline("classification", with_proba=True), names)
+    names["said"] = pd.read_csv(codegen.PREDICTIONS_CSV, header=None)[0]
+    return names
+
+
+def _rows(rows: int, start: int = 0) -> pd.DataFrame:
+    kind = ["a", "b", None, "a"] * (rows // 4)
+    return pd.DataFrame(
+        {
+            "code": [f"C-{n:05}" for n in range(start, start + rows)],
+            "kind": kind,
+            "size": range(rows),
+            "y": ["yes" if one == "a" else "no" for one in kind],
+        }
+    )
+
+
+def test_the_fallback_gives_no_column_to_a_text_that_stands_on_one_row(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    left = _fallback(monkeypatch, tmp_path, _rows(400), _rows(40, start=390))
+    wide = ["size", "kind_a", "kind_b"]
+    assert list(left["_fb_Xt"].columns) == list(left["_fb_Xh"].columns) == wide
+    assert left["said"].tolist() == _rows(40)["y"].tolist()
+    # The next cell reads the rows as they came.
+    assert left["X_train"].equals(_rows(400).drop(columns="y"))
+
+
+def test_the_fallback_answers_where_every_text_stands_on_one_row(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    left = _fallback(monkeypatch, tmp_path, _rows(400)[["code", "y"]], _rows(40)[["code", "y"]])
+    assert left["_fb_Xt"].shape == (400, 1)
+    assert len(left["said"]) == 40
+
+
 def test_validate_accepts_a_well_formed_function() -> None:
     assert codegen.validate_train_and_predict(_GOOD_FN) is None
 

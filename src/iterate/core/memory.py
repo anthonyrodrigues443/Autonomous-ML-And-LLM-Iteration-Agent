@@ -15,10 +15,13 @@ import sqlite3
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 from uuid import uuid4
 
 from iterate.schemas.experiment import Experiment, ExperimentResult
+
+if TYPE_CHECKING:
+    from collections.abc import Collection
 
 
 def _now() -> datetime:
@@ -40,6 +43,9 @@ class RunRecord:
     direction: str
     rows: int
     holdout_rows: int
+    # The columns of the file that no try saw. None in a record of an older version, which
+    # must not read as if the user had kept every column.
+    dropped: tuple[str, ...] | None = None
 
     def to_json(self) -> str:
         return json.dumps(asdict(self))
@@ -50,7 +56,9 @@ class RunRecord:
         other types, as another version could write them."""
         try:
             found = json.loads(text or "")
-            record = cls(**{**found, "columns": tuple(found["columns"])})
+            columns, dropped = tuple(found["columns"]), found.get("dropped")
+            dropped = None if dropped is None else tuple(dropped)
+            record = cls(**{**found, "columns": columns, "dropped": dropped})
         except (TypeError, ValueError, KeyError):
             return None
         texts = (
@@ -61,6 +69,7 @@ class RunRecord:
             record.metric,
             record.direction,
             *record.columns,
+            *(record.dropped or ()),
         )
         counts = (record.rows, record.holdout_rows)
         if all(isinstance(t, str) for t in texts) and all(type(n) is int for n in counts):
@@ -344,6 +353,32 @@ def saved_evals(db_path: Path, kept_for: str) -> tuple[datetime, dict[str, objec
     except (sqlite3.Error, ValueError):
         # A file from before this table, or no memory of ours at all.
         return None
+
+
+def saved_columns(
+    db_path: Path, data_file: str, names: Collection[str]
+) -> tuple[datetime, str, tuple[str, ...]] | None:
+    """When the latest run on a file of this name with these very columns started, what it
+    predicted and what it left out. Read only, as ``saved_evals`` is. A record that does not say
+    what was left out is passed over."""
+    if not db_path.exists():
+        return None
+    try:
+        with contextlib.closing(
+            sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+        ) as conn:
+            for text, at in conn.execute(
+                "SELECT record_json, started_at FROM run_records JOIN runs ON runs.id = run_id "
+                "ORDER BY started_at DESC"
+            ):
+                record = RunRecord.from_json(text)
+                if record is None or record.dropped is None or record.data_file != data_file:
+                    continue
+                if {*record.columns, *record.dropped, record.target} == {*names}:
+                    return _parse_iso(at), record.target, record.dropped
+    except (sqlite3.Error, ValueError):
+        pass
+    return None
 
 
 # How long a write waits for another process that holds the file: a try cost far more.

@@ -21,7 +21,7 @@ from nbformat.v4 import new_code_cell, new_markdown_cell, new_notebook, new_outp
 from iterate.core.codegen import is_code_candidate
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
     from pathlib import Path
 
     from nbformat import NotebookNode
@@ -57,6 +57,7 @@ def build_notebook(
     leaderboard: list[Experiment] | None = None,
     holdout_path: str | None = None,
     task: str | None = None,
+    drop: Sequence[str] = (),
 ) -> NotebookNode:
     """Render one experiment into a self-reproducing notebook.
 
@@ -65,6 +66,8 @@ def build_notebook(
 
     ``task`` is the task the run read its labels as, which the load cell names so the
     split is the run's even where --labels-as or --metric read the labels the other way.
+
+    ``drop`` is what the run left out: the load cell reads the user's whole file again.
     """
     candidate = experiment.candidate
     nb = new_notebook()
@@ -73,7 +76,7 @@ def build_notebook(
     ]
     if leaderboard:
         nb.cells.append(new_markdown_cell(_leaderboard_md(leaderboard, metric, baseline_score)))
-    nb.cells.append(new_code_cell(_load_cell(data_path, target, holdout_path, task)))
+    nb.cells.append(new_code_cell(_load_cell(data_path, target, holdout_path, task, drop)))
     if is_code_candidate(candidate.changes):
         nb.cells.append(new_code_cell(str(candidate.changes["code"]).strip()))
         nb.cells.append(new_code_cell(_score_code_cell(metric)))
@@ -392,9 +395,15 @@ def _leaderboard_md(
 
 
 def _load_cell(
-    data_path: str, target: str, holdout_path: str | None = None, task: str | None = None
+    data_path: str,
+    target: str,
+    holdout_path: str | None = None,
+    task: str | None = None,
+    drop: Sequence[str] = (),
 ) -> str:
     read_as = f", task={task!r}" if task is not None else ""
+    if drop:
+        read_as += f", drop={[*drop]!r}"
     if holdout_path is not None:
         return (
             "# Load the split you supplied, the holdout sealed exactly as iterate measured it.\n"

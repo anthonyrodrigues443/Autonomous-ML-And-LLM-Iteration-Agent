@@ -1,0 +1,1013 @@
+"""Which column a run predicts and which it leaves out, by code and before the rows are split.
+
+``look`` says what each column holds, ``choose`` names the one to predict, ``lines`` puts both on
+the screen, and ``read`` takes what a person types back. Some of these rows are the holdout later,
+so nothing here goes by what one column tells about another. Nothing here changes the data."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
+from difflib import get_close_matches
+from itertools import islice, takewhile
+from typing import TYPE_CHECKING
+
+import numpy as np
+from pandas.api.types import is_bool_dtype, is_datetime64_any_dtype, is_numeric_dtype
+
+from iterate.adapters.data.tabular import LABELS_AS
+from iterate.core.groups import on_one_line
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Collection, Iterable, Sequence
+
+    import pandas as pd
+
+# Of a column that names its rows, this part of the filled cells stand once.
+OWN = 0.95
+# Fewer filled cells than this tell nothing about an id.
+FEWEST = 20
+# The words of a column are read on so many of its cells.
+LOOKED_AT = 2_000
+# Whole numbers this tight would have repeated so many times by luck. A column with more than this
+# part of those repeats is a measurement, such as an income or a loan amount.
+REPEATS, BY_LUCK = 10, 0.02
+# Letters and digits in the same order on this part of the rows: a code.
+SAME_SHAPE = 0.9
+# The split takes whole numbers with more values than this for a measurement.
+MOST_LABELS = 20
+# So many columns are tried for one to offer: each can take a look at the whole file.
+TRIED = 12
+
+# What a column of such a kind holds. None of these is the answer, but for the first.
+_HOLDS = {
+    "numbers as text": "numbers stored as text",
+    "row name": "another one on every row",
+    "dates": "dates",
+    "files": "names of files",
+    "long text": "long texts",
+    "texts": "other words on most rows",
+    "one value": "the same on every row",
+    "nothing": "empty on every row",
+}
+_TEXTS = ("long text", "texts")
+_NO_NEWS = ("one value", "nothing")
+
+_SAYS_ID = re.compile(
+    r"(?:^|[\W_])(?:id|ids|uid|uuid|guid|key|sku|serial|hash|e-?mail|phone|no|nr|nbr|num|number"
+    r"|code|barcode|vin|isbn|ssn)$|^(?:id|uuid|guid)[\W_]"
+    r"|^(?:index|idx|row|rownames?|row[\W_]?(?:id|no|num|number|index)|unnamed: ?\d+)$"
+    r"|(?-i:[a-z](?:ID|Id|UID|Uid|Key|Uuid|UUID|Guid|No|Nr|Num|Number|Code)$)"
+    r"|^(?:customer|client|user|patient|member|order|product|account|employee|student|passenger"
+    r"|case|record|loan|card|item|session|device|store|transaction)(?:id|no|nr|num)$",
+    re.I,
+)
+_SAYS_WHEN = re.compile(
+    r"(?:^|[\W_])(?:year|yr|date|dt|day|week|month|quarter|hour|minute|second|time|timestamp|t"
+    r"|step|period|epoch|age)(?:$|[\W_])",
+    re.I,
+)
+_DATE = re.compile(
+    r"(?:\d{4}[-/.]\d{1,2}(?:[-/.]\d{1,2})?"
+    r"|\d{1,2}[-/. ](?:\d{1,2}|[A-Za-z]{3,9})[-/. ]\d{2,4})(?:[ T,]|$)"
+)
+_HEX = re.compile(r"[0-9a-fA-F-]{16,}")
+_PICTURE = re.compile(r"\.(?:jpe?g|png|bmp|gif|tiff?|webp)$", re.I)
+_FILE = re.compile(
+    rf"{_PICTURE.pattern}|\.(?:wav|mp3|flac|ogg|m4a|mp4|avi|mov|mkv|webm|pdf|dcm|nii|npy|npz|gz"
+    r"|csv|tsv|txt|json|xml|parquet)$",
+    re.I,
+)
+# A number, with a currency before it or a unit behind it.
+_NUMBER = re.compile(
+    r"(?:[$\u20ac\u00a3\u00a5\u20b9]|rs\.?|usd|eur|inr|gbp)?\s*[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)?"
+    r"(?:[.,]\d+)?(?:e[-+]?\d+)?\s*(\D{0,6})",
+    re.I,
+)
+
+
+@dataclass(frozen=True)
+class Column:
+    name: str
+    # number, numbers as text, labels, yes or no, dates, row name, files, long text, texts, one
+    # value or nothing. A model is told it, so it never holds a value or a count.
+    kind: str
+    # Why it cannot be the answer, "" where it could be.
+    aside: str
+    # Why it is left out, "" where it stays in.
+    why: str
+    # What it holds, for the user's own screen.
+    holds: str
+    number: bool = False
+    many: int = 0
+    # Whether some of its cells are empty. The split takes no such column for the answer.
+    gaps: bool = False
+
+    @property
+    def refused(self) -> bool:
+        """Whether no table run takes it for the answer, which is known before one tries."""
+        return self.gaps or self.kind == "numbers as text"
+
+
+@dataclass(frozen=True)
+class Choice:
+    """What is predicted and what is left out, with who said so."""
+
+    columns: tuple[Column, ...]
+    target: str = ""
+    why: str = ""
+    # The other columns that could be it, the likeliest first.
+    others: tuple[str, ...] = ()
+    drop: tuple[str, ...] = ()
+    sure: bool = False
+    by: str = "rules"  # rules | line | model | command | run | you
+    # What was said of whole numbers: numbers, classes or nothing.
+    labels_as: str | None = None
+
+    @property
+    def names(self) -> list[str]:
+        return [column.name for column in self.columns]
+
+    def of(self, name: str) -> Column:
+        return next((c for c in self.columns if c.name == name), Column(name, "", "", "", ""))
+
+    def another(self, cannot: Callable[[str], str] | None = None) -> str:
+        """The likeliest other column to predict, "" for none. ``cannot``: why one cannot be."""
+        each = (n for n in self.others if n not in self.drop and not self.of(n).refused)
+        return next((n for n in islice(each, TRIED) if cannot is None or not cannot(n)), "")
+
+
+@dataclass(frozen=True)
+class Correction:
+    """What a typed line asks for, all of it: the run starts over as if these had been its flags."""
+
+    target: str
+    drop: tuple[str, ...]
+    labels_as: str | None = None
+
+
+# ─── What each column holds ────────────────────────────────────────────────
+
+
+def look(frame: pd.DataFrame) -> tuple[Column, ...]:
+    """What each column holds, by its cells and its name, in the order of the file."""
+    return tuple(_look_at(str(name), frame.iloc[:, at]) for at, name in enumerate(frame.columns))
+
+
+def _look_at(name: str, cells: pd.Series) -> Column:
+    held = cells.dropna()
+    if not is_numeric_dtype(cells) and not is_datetime64_any_dtype(cells):
+        held = held[held.astype(str).str.strip() != ""]
+    many, number = int(held.nunique()), is_numeric_dtype(cells) and not is_bool_dtype(cells)
+    kind, why = _kind(name, held, many, len(cells))
+    holds = _HOLDS.get(kind) or _values(held, many, number)
+    aside = f"it {'is' if kind in _NO_NEWS else 'holds'} {holds}"
+    if many < 2 and kind not in _NO_NEWS:
+        aside = "it holds one value and empty cells"
+    elif kind not in _HOLDS or kind == "numbers as text" or (kind in _TEXTS and _is_answer(name)):
+        aside = ""
+    out = why or (aside if kind in _NO_NEWS else "")
+    return Column(name, kind, aside, out, holds, number, many, len(held) < len(cells))
+
+
+def _kind(name: str, held: pd.Series, many: int, rows: int) -> tuple[str, str]:
+    """The kind of a column by its filled cells, and why it names rows or files alone."""
+    if many < 2 and len(held) in (0, rows):
+        return "one value" if many else "nothing", ""
+    if is_datetime64_any_dtype(held):
+        return "dates", ""
+    if many == 2:
+        return "yes or no", ""
+    own = many >= OWN * len(held)
+    can_name_rows = own and len(held) >= max(FEWEST, rows / 2)
+    if is_numeric_dtype(held):
+        whole = bool(np.isfinite(held).all() and (held % 1 == 0).all())
+        if whole and can_name_rows and (why := _numbers_rows(name, held)):
+            return "row name", why
+        return "labels" if whole and many <= MOST_LABELS else "number", ""
+    some = held if len(held) <= LOOKED_AT else held.sample(LOOKED_AT, random_state=0)
+    texts = some.astype(str).str.strip()
+    if texts.str.contains(_FILE).mean() >= 0.98:
+        # Pictures can be what a photo run learns from.
+        pictures = texts.str.contains(_PICTURE).all()
+        return "files", "it holds names of files" if own and not pictures else ""
+    numbers, days = _reads_as_numbers(texts), texts.str.match(_DATE).mean() > 0.9
+    if can_name_rows and not days and _is_code(texts, _says_id(name), numbers):
+        return "row name", _own(held)
+    if numbers and many > 6:
+        return "numbers as text", ""
+    if days:
+        return "dates", ""
+    if many > max(MOST_LABELS, len(held) / 2):
+        return "long text" if texts.str.split().str.len().median() >= 5 else "texts", ""
+    return "labels", ""
+
+
+def _says_id(name: str) -> bool:
+    return _SAYS_ID.search(name.strip().rstrip(".")) is not None
+
+
+def _own(held: pd.Series) -> str:
+    return "every row has its own" if held.is_unique else "nearly every row has its own"
+
+
+def _numbers_rows(name: str, held: pd.Series) -> str:
+    """Why these whole numbers, nearly all different, only name their rows, "" where they may be
+    a measurement. A year or a day counts up too, and says when."""
+    if _SAYS_WHEN.search(name) or (held.between(1800, 2100).all() and not _says_id(name)):
+        return ""
+    room = float(held.max()) - float(held.min()) + 1
+    by_luck = len(held) * (len(held) - 1) / 2 / room
+    tight = by_luck >= REPEATS and len(held) - held.nunique() <= BY_LUCK * by_luck
+    if tight and held.is_monotonic_increasing:
+        return "it only numbers the rows"
+    return _own(held) if tight or _says_id(name) else ""
+
+
+def _is_code(texts: pd.Series, says_id: bool, numbers: bool) -> bool:
+    """Whether these texts, nearly all different, only name their rows: a word each, all of one
+    shape or under a name that says so."""
+    if texts.str.contains(r"\s").mean() > 0.02:
+        return False
+    if says_id or numbers:
+        return says_id
+    shapes = texts.str.replace(r"[^\W\d_]+", "A", regex=True).str.replace(r"\d+", "9", regex=True)
+    alike = max(shapes.value_counts().iloc[0] / len(texts), texts.str.fullmatch(_HEX).mean())
+    return bool(min(alike, texts.str.contains(r"\d").mean()) >= SAME_SHAPE)
+
+
+def _reads_as_numbers(texts: pd.Series) -> bool:
+    """Whether all but a few of these texts are one number, in one unit."""
+    found = texts[texts.str.contains(r"\d")].str.extract(rf"^{_NUMBER.pattern}$", flags=re.I)[0]
+    most = found.str.strip().str.lower().value_counts().max()
+    return bool(texts.nunique() >= 3 and most >= 0.98 * len(texts))
+
+
+def _values(held: pd.Series, many: int, number: bool) -> str:
+    """What a column of numbers or labels holds, in words that fit between brackets."""
+    if many > 4 and number:
+        whole = "whole numbers" if (held % 1 == 0).all() else "numbers"
+        return f"{whole}, {_figure(held.min())} to {_figure(held.max())}"
+    each = sorted(held.unique()) if number else list(held.value_counts().index)
+    said = [_figure(v) if number else _short(str(v)) for v in each[:4]]
+    return _listed(said, "or") if many <= 4 else f"{many:,} labels, such as {_listed(said[:2])}"
+
+
+def _figure(value: float) -> str:
+    # Four digits can be a year.
+    if value % 1 == 0 and abs(value) < 10_000:
+        return f"{value:.0f}"
+    return f"{value:,.0f}" if 1000 <= abs(value) < 1e15 else f"{value:.4g}"
+
+
+def _short(text: str) -> str:
+    text = on_one_line(text)
+    return text if len(text) <= 30 else f"{text[:27].rstrip()}..."
+
+
+def _listed(names: Sequence[str], word: str = "and", most: int = 4) -> str:
+    if len(names) > most:
+        names = [*names[: most - 1], f"{len(names) - most + 1} more"]
+    return f" {word} ".join(filter(None, [", ".join(names[:-1]), *names[-1:]]))
+
+
+# ─── Which one is the answer ───────────────────────────────────────────────
+
+# A column with this name is the answer, and with one of the others it may be.
+_ANSWER = re.compile(r"target|label|class|y|outcome")
+_LIKELY = re.compile(r"classification|response|result|output|diagnosis|status")
+# Behind "predict" stands what is asked for. Behind the others it can be what is sorted, as in
+# "classify the texts".
+_PREDICTS = r"predict(?:ing|ion\s+of|s)?|estimat(?:e|es|ing|ion\s+of)|forecast(?:s|ing)?"
+_SORTS = r"classify(?:ing)?|classifies"
+_TELLS = (
+    r"determin(?:e|es|ing)|detect(?:s|ing)?|guess(?:es|ing)?|find\s+out|tell(?:s|ing)?"
+    r"|work(?:s|ing)?\s+out"
+)
+_GOAL = re.compile(rf"\b(?:(?P<predict>{_PREDICTS})|(?P<sort>{_SORTS})|{_TELLS})\b", re.I)
+_NEXT_GOAL = re.compile(
+    r"(?:\s*[,;.]\s*|\s+(?=(?:and|or|but|then|now|so)\b))"
+    rf"(?=[^,;.]*?\b(?:{_PREDICTS}|{_SORTS}|{_TELLS})\b)",
+    re.I,
+)
+# In front of a goal these take it back.
+_NOT = re.compile(
+    r"n't\b|\b(?:dont|not|never|cannot|no\s+longer|stop\w*|instead\s+of|rather\s+than"
+    r"|(?:i|we|they|you)\s+used\s+to)\b",
+    re.I,
+)
+_ASKS = re.compile(r"whether|if|who|which|what|when|that|how")
+_WILL = re.compile(r"will|would|can|could|is|are|was|were|has|have|had|get")
+_LEAD = re.compile(
+    r"me|us|the|an?|their|its|our|my|whether|if|which|what|how|much|many|when|who|of|number"
+    r"|amount|level|value|kind|type"
+)
+# What can stand right behind a name that is asked for. "customers who leave" asks for no
+# customers, and "contract cancellations" for no contract.
+_ENDS = re.compile(
+    r"\W|and|or|from|by|using|based|given|for|of|in|per|because|so|before|after|when|as|on|next"
+    r"|this|within|each|every|column|field|instead|but|without|ignoring|excluding"
+)
+_STOPS = re.compile(rf"{_ENDS.pattern}|{_WILL.pattern}|that|who|with|to|at|exceed|where")
+# Words that say nothing of which column is meant.
+_SMALL = re.compile(
+    r"\d+|\w|number|num|type|value|total|count|level|name|of|the|and|for|per|is|has|was|in"
+)
+_ENDING = re.compile(r"(?:e?s|e|y|e?d|al|l?ed|l?ing|l?ations?|ions?|is|ies|e?rs?|ment|ness|ive)?")
+
+
+def _one(word: str) -> str:
+    """The word without the s of many. Both sides of a comparison go through it."""
+    if len(word) < 4:
+        return word
+    word = re.sub(r"(?<=ss|sh|ch)es$|(?<=x)es$", "", re.sub(r"ies?$", "y", word))
+    return re.sub(r"(?<![sui])s$", "", word)
+
+
+def _words(text: str, signs: str = "") -> list[str]:
+    """The words of a name or a line, in small letters: TotalCharges, total_charges and "total
+    charge" have the same. ``signs``: a pattern of other marks to keep."""
+    apart = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", text)
+    return [_one(word) for word in re.findall(rf"[^\W_]+{signs}", apart.lower())]
+
+
+def _joined(text: str) -> str:
+    return "".join(_words(text))
+
+
+def _is_answer(name: str) -> bool:
+    return _ANSWER.fullmatch(_joined(name)) is not None
+
+
+def _goals(line: str) -> tuple[list[tuple[str, list[str]]], bool]:
+    """What a line asks for, each time as the verb and the words behind it with their commas,
+    and whether it takes a goal back, as "don't predict churn" does."""
+    goals, back = [], False
+    for part in _NEXT_GOAL.split(line.replace("\u2019", "'")):
+        if (goal := _GOAL.search(part)) is None:
+            continue
+        if _NOT.search(part, 0, goal.start()):
+            back = True
+            continue
+        verb = "predict" if goal["predict"] else "sort" if goal["sort"] else "tell"
+        goals.append((verb, _asked(part[goal.end() :])))
+    return goals, back
+
+
+def _asked(behind: str) -> list[str]:
+    """The words behind the verb. Of "if a customer will churn" the question is what stands
+    behind "will"."""
+    words = _words(behind, signs=r"|[,;:?!(&]|\.(?=\s|$)|(?<=\s)-(?=\s)")
+    while words[:1] in (["me"], ["us"], [":"]):
+        words = words[1:]
+    if words and _ASKS.fullmatch(words[0]):
+        at = next((n for n, word in enumerate(words) if _WILL.fullmatch(word)), len(words))
+        last = [word for word in words[at + 1 :] if word != "be"]
+        head = words[:at]
+        while head and head[-1] in ("it", "they", "there", "he", "she"):
+            head = head[:-1]
+        words = last if last and not _ENDS.fullmatch(last[0]) else head
+    return words
+
+
+def _by_whole_name(verb: str, words: list[str], line: str, columns: Sequence[Column]) -> list[str]:
+    """The columns that these words of a line ask for by their whole names."""
+    if verb == "sort" and {"by", "into", "as", "in", "to"} & {*words}:
+        return []
+    named: dict[str, list[str]] = {}
+    for column in columns:
+        # Texts, pictures and rows are what a line sorts, unless it says predict.
+        if (verb == "predict" or not column.aside) and (spelled := _joined(column.name)):
+            named.setdefault(spelled, []).append(column.name)
+    if not verb:
+        return named.get(_joined(line), [])
+    found: list[str] = []
+    while words:
+        lead = next((n for n, w in enumerate(words) if not _LEAD.fullmatch(w)), len(words) - 1)
+        fits = [
+            (end - start, end)
+            for start in range(lead + 1)
+            for end in range(start + 1, len(words) + 1)
+            if "".join(words[start:end]) in named
+            and (end == len(words) or _ENDS.fullmatch(words[end]))
+            # "year on year growth" asks for no year.
+            and words[start:end] != words[end + 1 : 2 * end - start + 1]
+        ]
+        if not fits:
+            break
+        # "time in hospital" asks for time_in_hospital, not for time.
+        long, end = max(fits)
+        its = named["".join(words[end - long : end])]
+        exact = [name for name in its if name in line]
+        found += exact if len(exact) == 1 else its
+        # "price and rooms" asks for two.
+        words = words[end + 1 :] if words[end : end + 1] in (["and"], ["or"], [","], ["&"]) else []
+    return found
+
+
+def _held_by(said: Collection[str], names: Iterable[str]) -> list[str]:
+    """The names whose every telling word is said, the ones with the most words."""
+
+    def alike(a: str, b: str) -> bool:
+        # In their endings alone: a house is no household.
+        same = sum(1 for _ in takewhile(lambda pair: pair[0] == pair[1], zip(a, b, strict=False)))
+        return a == b or (same >= 4 and all(_ENDING.fullmatch(word[same:]) for word in (a, b)))
+
+    fits = []
+    for name in names:
+        its = {word for word in _words(name) if not _SMALL.fullmatch(word)}
+        if its and all(any(alike(word, one) for one in said) for word in its):
+            fits.append((len(its), name))
+    most = max((many for many, _ in fits), default=0)
+    return [name for many, name in fits if many == most]
+
+
+def choose(columns: Sequence[Column], line: str = "") -> Choice:
+    """The column to predict and the ones to leave out, by the user's ``line`` and the names and
+    kinds of the columns. It is sure only of a column the line asks for by its whole name, and
+    where the line names no other one and takes no goal back, of one with the name of an answer
+    and of the only one that could be it."""
+    could = [column.name for column in columns if not column.aside]
+    # Where the answers are texts, no other column may be left.
+    free = could or [c.name for c in columns if c.kind in _TEXTS]
+    goals, back = _goals(line)
+    each = (_by_whole_name(*goal, line, columns) for goal in goals or [("", [])])
+    whole = list(dict.fromkeys(name for names in each for name in names))
+    # x beside y is a place, not a question and its answer.
+    place = {"x", "y"} <= {_joined(c.name) for c in columns}
+    ignored = {*mentioned(" ".join(p[0] for p in _OUT_OR_IN.finditer(_on_a_line(line))), free)}
+    if len(ignored) == len(free):
+        ignored = set()
+    known = [n for n in free if _is_answer(n) and not (place and _joined(n) == "y")]
+    known = [n for n in known if n not in ignored]
+    likely = [n for n in free if _LIKELY.fullmatch(_joined(n)) and n not in ignored]
+    asked: list[str] = []
+    for _, words in goals:
+        until = next((n for n, w in enumerate(words) if n and _STOPS.fullmatch(w)), len(words))
+        asked += [name for name in _held_by(words[:until], free) if name not in asked]
+    # What it says of leaving out and keeping names no answer.
+    in_line = _held_by(_words(_OUT_OR_IN.sub("", _on_a_line(line))), free)
+    # The last column first, and the code of a thing after the thing.
+    last = free[::-1]
+    last.sort(key=lambda name: (name in ignored, _words(name)[-1:] in (["id"], ["ids"])))
+    ranked = list(dict.fromkeys([*whole, *known, *asked, *likely, *in_line, *last]))
+
+    def made(target: str, why: str, *, sure: bool = False, by: str = "rules") -> Choice:
+        others = tuple(name for name in ranked if name != target)
+        return Choice(tuple(columns), target, why, others, proposed(columns, target), sure, by)
+
+    if len(whole) == 1:
+        return made(whole[0], "your line asks for it", sure=True, by="line")
+    if whole:
+        return made(whole[0], "it is one of those that your line asks for")
+    if not ranked:
+        return made("", "no column could be the answer")
+    if len(could) == 1:
+        return made(could[0], "no other column could be the answer", sure=not back)
+    if len(known) == 1:
+        sure = not back and not {*asked, *in_line} - {*known}
+        return made(known[0], "a column with that name is usually the answer", sure=sure)
+    for fits, why in (
+        (asked, "your line seems to ask for it"),
+        (likely, "its name sounds like an answer"),
+        (in_line, "your line names it"),
+    ):
+        if len(fits) == 1:
+            return made(fits[0], why)
+    if known or asked:
+        return made(ranked[0], "it is one of several that could be it")
+    return made(last[0], "it is the last column that could be the answer, so this is a guess")
+
+
+def proposed(columns: Sequence[Column], target: str = "") -> tuple[str, ...]:
+    """The columns to leave out where ``target`` is predicted. Names of rows or files stay where
+    nothing else is left to learn from."""
+    inputs = [column for column in columns if column.name != target]
+    out = [column for column in inputs if column.why]
+    if len(out) == len(inputs):
+        out = [column for column in out if column.kind in _NO_NEWS]
+    return tuple(column.name for column in out) if len(out) < len(inputs) else ()
+
+
+def settled(choice: Choice, target: str, why: str, by: str) -> Choice:
+    """The same columns with this one to predict, as a model, a flag or the user named it."""
+    before = (choice.target,) if choice.target and not choice.of(choice.target).why else ()
+    others = tuple(name for name in (*before, *choice.others) if name != target)
+    out = dict.fromkeys((*choice.drop, *proposed(choice.columns, target)))
+    drop = tuple(name for name in out if name != target)
+    return replace(choice, target=target, why=why, others=others, drop=drop, sure=True, by=by)
+
+
+_BESIDE_PHOTOS = "a photo run learns from the photos alone"
+NO_PHOTO = "The photos are not looked at, only the names of their files."
+
+
+def beside_photos(columns: Sequence[Column], photos: str) -> tuple[Column, ...]:
+    """The columns of a list of photos: what stands beside them can go, for a photo run sees
+    nothing else."""
+    return tuple(c if c.name == photos else replace(c, why=_BESIDE_PHOTOS) for c in columns)
+
+
+# ─── The two lines of the screen ───────────────────────────────────────────
+
+
+def lines(
+    choice: Choice,
+    *,
+    asks: bool,
+    sent: bool = False,
+    task: str = "",
+    cannot: Callable[[str], str] | None = None,
+) -> list[tuple[str, list[str]]]:
+    """What is predicted and what no try sees, each with its reason. ``asks``: a question follows,
+    so what to type stands there too. ``sent``: a model gets the columns with every record.
+    ``task``: classification or regression, once that is known. ``cannot``: why a column cannot
+    be predicted, "" where it can."""
+    its, holds = choice.of(choice.target), choice.of(choice.target).holds
+    task = task or LABELS_AS.get(choice.labels_as or "", "")
+    because = f", because {on_one_line(choice.why).rstrip(' .')}" if choice.why else ""
+    if choice.by in ("command", "you"):
+        because = ", as you said"
+    offers = []
+    if asks and (other := choice.another(cannot)):
+        offers.append(f"Another one? Type: predict {on_one_line(other)}")
+    if its.number and its.kind == "labels" and its.many > 4:
+        kind, turned = ("numbers", "labels") if task == "regression" else ("labels", "numbers")
+        holds += f", taken as {kind}" if task else ""
+        offers.append(f"To predict it as {turned}, type: as {turned}")
+    predicts = [f"{on_one_line(its.name)} ({holds}){because}."]
+
+    left = [name for name in choice.names if name in choice.drop]
+    stay = [name for name in choice.names if name not in (choice.target, *left)]
+    inputs = [on_one_line(name) for name in stay]
+    used = f"{inputs[0]} is used." if len(inputs) == 1 else f"All {len(inputs)} others are used."
+    if sent:
+        goes = "goes" if len(inputs) == 1 else "go"
+        used = f"{_listed(inputs)} {goes} to the model with every record."
+    elif left and len(inputs) > 1:
+        used = f"{len(inputs)} of the other {len(inputs) + len(left)} are used."
+    alike: dict[str, list[str]] = {}
+    for name in left:
+        alike.setdefault(choice.of(name).why, []).append(on_one_line(name))
+    by_hand = "as your last run did" if choice.by == "run" else "as you said"
+    reasons = []
+    for why, names in alike.items():
+        why = re.sub(r"^it\b", "each", why) if len(names) > 1 else why
+        reasons.append(f"{_listed(names)}, {f'because {why}' if why else by_hand}")
+    columns = [f"{used} Left out: {'; '.join(reasons)}." if left else used]
+    beside = [on_one_line(name) for name in stay if choice.of(name).why == _BESIDE_PHOTOS]
+    if beside:
+        so = f" For a photo run, type: leave out {', '.join(beside)}" if asks else ""
+        columns.append(f"{NO_PHOTO}{so}")
+    if asks:
+        predicts += offers
+        for name in map(on_one_line, left[:1]):
+            photos = _BESIDE_PHOTOS in alike and not beside
+            wrong = f"To use {name} and look at no photo, type" if photos else "Wrong? Type"
+            columns.append(f"{wrong}: keep {name}")
+    return [("predicts", predicts), ("columns", columns)]
+
+
+# ─── What a person types ───────────────────────────────────────────────────
+
+_OPEN = (
+    r"(?:(?:no|nope|yes|ok|okay|but|and|also|then|please|actually|rather|instead|now|sorry"
+    r"|(?:can|could)\s+you|i\s+want(?:\s+you)?\s+to|i(?:'d|\s+would)\s+like(?:\s+you)?\s+to|let's"
+    r"|(?:you|it)\s+should)\b[\s,.:;-]*)*"
+)
+_PREDICT = re.compile(
+    rf"{_OPEN}(?:predict|guess|forecast|estimate)\s+(?P<who>.+)|--target[\s=]\s*(?P<flag>.+)", re.I
+)
+_THE_TARGET = (
+    r"(?:(?:the|my)\s+)?(?:target|answer|(?:column|one)\s+to\s+predict)(?:\s+column)?"
+    r"(?:\s+instead)?"
+)
+# Lines that name another column to predict without the verb: only a whole name counts there.
+_IT_IS = re.compile(
+    rf"{_OPEN}(?:(?:the\s+)?(?:target|answer|column\s+to\s+predict)(?:\s+column)?|it|that)"
+    r"(?:'s|\s+is|\s*=|\s+should\s+be)\s+(?P<who>.+)"
+    rf"|{_OPEN}(?:(?:change|set|switch)\s+(?:{_THE_TARGET}|it)?\s*(?:\bto\b|=)\s*(?P<to>.+)"
+    rf"|(?:use|take|make)\s+(?P<made>.+?)(?:\s+as)?\s+{_THE_TARGET}|i\s+meant?\s+(?P<meant>.+)"
+    rf"|(?P<its>.+?)\s+(?:is|should\s+be)\s+{_THE_TARGET})"
+    r"|no\s*[,.:;-]+\s*(?P<no>.+)|(?:(?:use|take|try)\s+)?(?P<instead>.+?),?\s+instead",
+    re.I,
+)
+# ``maybe`` in these two: what stands behind verbs that bars and groups are changed with too.
+_OUT = re.compile(
+    rf"{_OPEN}(?:leave\s+out\s+(?P<who>.+)"
+    r"|(?:leave|take)\s+(?!out\b)(?P<its>.+?)\s+out(?:\s+of\s+it)?(?:,?\s+please)?"
+    r"|(?:drop|remove|ignor(?:e|ing)|exclud(?:e|ing)|delete|skip|without(?:\s+using)?|take\s+out"
+    r"|(?:don'?t|do\s+not|never)\s+(?:use|include|look\s+at|learn\s+from))\s+(?P<maybe>.+))"
+    r"|--drop[\s=]\s*(?P<flag>.+)",
+    re.I,
+)
+_KEEP = re.compile(
+    rf"{_OPEN}(?:(?:use|include|(?:don'?t|do\s+not)\s+(?:leave\s+out|drop|remove|ignore))"
+    r"\s+(?P<maybe>.+)|(?:keep|(?:bring|put)\s+back)\s+(?P<who>.+)"
+    r"|(?:bring|put)\s+(?P<its>.+?)\s+back(?:\s+in)?)",
+    re.I,
+)
+_KEEP_ALL = re.compile(
+    rf"{_OPEN}(?:(?:keep|use)\s+(?:everything|every\s+column|all(?:\s+(?:of\s+)?(?:the\s+)?columns)?)"
+    r"|leave\s+(?:out\s+nothing|nothing\s+out))",
+    re.I,
+)
+_AS = re.compile(
+    rf"(?:--labels-as|(?P<what>.*?)[\s,]*\bas(?:\s+an?)?|{_OPEN}(?:it(?:'s|\s+is)\s+an?"
+    r"|they(?:'re|\s+are)|these\s+are))[\s=]+(?P<how>numbers?|labels?|class(?:es)?"
+    r"|categor(?:y|ies))(?:,?\s+not\s.*)?",
+    re.I,
+)
+_TAKE = re.compile(rf"{_OPEN}(?:(?:(?P<new>predict)|read|take|treat|use|see)\s+(?P<who>.+))?", re.I)
+# How a wish about the columns starts, and one about how a try is judged.
+_A_WISH = (
+    r"(?:predict|leave|drop|remove|ignor(?:e|ing)|exclud(?:e|ing)|without|keep|bring\s+back"
+    r"|put\s+back|(?:don'?t|do\s+not|never)\s+(?:use|include|leave|drop|remove|ignore|predict)"
+    r"|(?:change|set|switch)\s+(?:the\s+)?target|as\s+(?:numbers|labels)"
+    r"|(?:read|take|treat)\s+(?:it|them)\s+as"
+    r"|--(?:target|drop|labels-as))\b"
+)
+_JUDGES = re.compile(
+    r"(?:(?:also|only)\s+)?(?:(?:the\s+)?main(?:\s+score)?\s*(?:is\b|[:=])|--metric\b|watch\b"
+    r"|(?:score|judge)\s+by\b|find\s+at\s+least\b|(?:i|we)\s+use\s+(?:it|this)\s+(?:to|for)\b"
+    r"|(?:use\s+)?(?:f1|accuracy|precision|recall|mae|rmse|r2|roc_auc|log_loss)\b"
+    r"|no\s+(?:groups?|bars?)\b|[^,;]*?\b(?:means|stands\s+for|as\s+bad|other\s+mistake"
+    r"|(?:is|are|be|get)\s+(?:(?:far|much|the)\s+)?worse)\b)",
+    re.I,
+)
+# Where one more wish starts on the same line.
+_THEN = re.compile(
+    r"(?<!n't)(?<!\bdont)(?<!\bnot)(?<!never)(?:\s*[,;.]\s*|\s+)"
+    rf"(?:(?:and|but|then|also)\s+)*(?={_A_WISH})",
+    re.I,
+)
+# The same for wishes of both kinds. A sentence on what the answers are for can hold "predict",
+# so a sign or a joining word has to stand there.
+_AND = re.compile(
+    r"(?:(?:\s*[,;.&+]\s*|\s+(?=(?:and|but|then|also|so)\s))"
+    r"(?:(?:and|but|then|also|so|please|(?:can|could)\s+you)\s+)*"
+    rf"(?={_A_WISH}|{_JUDGES.pattern})|\s+(?=--\w))",
+    re.I,
+)
+# "don't predict churn, predict tenure" asks for tenure.
+_NOT_THAT = re.compile(
+    rf"{_OPEN}(?:(?:don'?t|do\s+not|never)\s+predict|(?:stop|instead\s+of)\s+predicting)"
+    r"\s+(.+)",
+    re.I,
+)
+# What the first line can say beside the column to predict. "drop their contract" and "without a
+# job" are about people, so nothing goes by it.
+_OUT_OR_IN = re.compile(
+    r"\b(?:leav(?:e|ing)\s+(?:\S+\s+){0,2}?out|drop(?:ping)?(?!\s+out\b)|remov(?:e|ing)"
+    r"|ignor(?:e|ing)|exclud(?:e|ing)|without|keep(?:ing)?|(?:bring|put)\s+back"
+    r"|(?:don'?t|not|never)\s+(?:use|include|look\s+at|learn\s+from)"
+    r"|(?:only\s+us(?:e|ing)|us(?:e|ing)\s+only)|(?:(?<=[,;]\s)|(?<=\())(?:no|not))\b[^,;.]*"
+    # More names behind a comma, and no question.
+    rf"(?:,\s*(?!(?:{_ASKS.pattern}|{_PREDICTS}|{_SORTS}|{_TELLS})\b)\w+(?:\s+\w+){{0,3}}\s*"
+    r"(?=[,;.]|$))*",
+    re.I,
+)
+_READ_AS = re.compile(
+    r"\bas\s+(?:an?\s+)?(?:(numbers?)|labels?|class(?:es)?|categor(?:y|ies))\b", re.I
+)
+_OF_THE_EVALS = re.compile(
+    r"(?:(?:all|the|every)\s+)*(?:groups?|bars?)(?:\s+\d+|\s+(?:on|of|where)\s.*)?", re.I
+)
+# "the tenure one" is a group on the screen.
+_OF_SOME_ROWS = re.compile(
+    r"[=<>%]|\b(?:must|where|at\s+(?:least|most)|more|fewer|less|better|worse|over|under|ones?)\b",
+    re.I,
+)
+_BEFORE_A_NAME = re.compile(r"^(?:(?:the|a|an|my|our|columns?|fields?)\s+)+", re.I)
+_BEHIND_A_NAME = re.compile(
+    r"(?:,?\s+(?:columns?|fields?|please|too|as\s+well|also|then|now|instead))+$", re.I
+)
+# A reason behind the name, or the column it is not.
+_ITS_REASON = re.compile(
+    r"[\s,(]+(?:(?:instead\s+of|rather\s+than|not)\s.*"
+    r"|(?P<why>(?:because|since|so|as\s+(?:it|they|we|i)|it(?:'s|\s+is))\s.*))$"
+    r"|,\s+(?P<it>(?:it|we|they|i)\s.*)$",
+    re.I,
+)
+_LISTED = re.compile(r"\s*[,;&]\s*(?:and\s+)?|\s+(?:and|or)\s+|\s+--drop[\s=]\s*", re.I)
+# Words that point at something and name no column.
+_POINTS = re.compile(r"\d+|it|this|that|them|those|these|all|last|first|one|rest|other|both|new")
+
+
+def nearest(said: str, names: Sequence[str], *, whole: bool = False) -> list[str]:
+    """The columns these words can mean: the one with that name, however it is spelled, else those
+    whose names hold every one of the words. ``whole``: the first alone."""
+    bare = said.strip(" .!?\"'`")
+    short = _BEHIND_A_NAME.sub("", _BEFORE_A_NAME.sub("", bare)).strip(" \"'`")
+    for text in dict.fromkeys((said.strip(), bare, short)):
+        for form in (str, str.lower, _joined):
+            if (its := form(text)) and (same := [n for n in names if form(n.strip()) == its]):
+                return same
+    words = _words(short)
+    if whole or all(_POINTS.fullmatch(word) for word in words):
+        return []
+    return [name for name in names if {*words} <= {*_words(name)}]
+
+
+def mentioned(said: str, names: Sequence[str]) -> list[str]:
+    """The columns that a line holds by their whole names. "time in hospital" names no time."""
+    words, found, taken = _words(said), set[str](), set[int]()
+    long = {name: len(_words(name)) for name in names}
+    # A task can be a page of words, and "zip code" can be a column of one.
+    most, ends = max(long.values(), default=0) + 1, range(1, len(words) + 1)
+    where = {"".join(words[a:b]): {*range(a, b)} for b in ends for a in range(max(0, b - most), b)}
+    for name in sorted(long, key=long.__getitem__, reverse=True):
+        at = where.get(_joined(name), set())
+        if at and not at & taken:
+            found.add(name)
+            taken |= at
+    return [name for name in names if name in found]
+
+
+def beside(line: str, choice: Choice) -> tuple[list[str], str, bool]:
+    """What the first line says that nothing is done with: the columns it names behind a verb of
+    leaving out, how it wants the target read where that is not the usual way, and whether it
+    speaks of leaving out or keeping and names no column. A column it names in any other way is
+    one to go by: "predict the animal on the photo"."""
+    line, names = _on_a_line(line), choice.names
+    wishes = [part[0] for part in _OUT_OR_IN.finditer(line)]
+    out = [wish for wish in wishes if not re.match(r"keep|bring|put|only|us(?:e|ing)", wish, re.I)]
+    aside = {choice.target, *choice.drop}
+    others = [name for name in mentioned(" ".join(out), names) if name not in aside]
+    its, how, said = choice.of(choice.target), "", _READ_AS.search(line)
+    if its.number and choice.labels_as is None and said:
+        kind = "numbers" if said[1] else "classes"
+        how = kind if (kind == "numbers") != (its.kind == "number") else ""
+    only = any(re.match(r"only|us(?:e|ing)", wish, re.I) for wish in wishes)
+    held = mentioned(" ".join(wishes), names)
+    return others, how, bool(wishes) and not others and (only or not held)
+
+
+def reason(said: str, names: Sequence[str]) -> str:
+    """The words of a line that ``read`` takes for the reason of a wish, "" for none. They can be
+    about how a try is judged."""
+    for one in _parts(_on_a_line(said), _THEN):
+        cut = _ITS_REASON.search(re.sub(rf"^{_OPEN}", "", one, flags=re.I))
+        why = "" if cut is None else cut["why"] or cut["it"] or ""
+        if why and not any(_joined(why) in _joined(name) for name in names):
+            return why
+    return ""
+
+
+def _on_a_line(said: str) -> str:
+    return " ".join(said.replace("\u2019", "'").split()).strip(" .!")
+
+
+def read(
+    said: str, choice: Choice, watched: Collection[str] | None = None, *, task: str = ""
+) -> Correction | str | None:
+    """What a typed line asks of the target or the columns, a line to say back, or None for one
+    that is about the evals. ``watched``: the columns that a group or a bar stands on, best with
+    the number of each, for "drop Contract" can mean either. ``task``: classification or
+    regression, as the rows are read now."""
+    line, watched, names = _on_a_line(said), watched or (), choice.names
+    asks = [" ".join(name.lower().split()) for name in names if name.strip().endswith("?")]
+    if line.endswith("?") and not line.lower().endswith(tuple(asks)):
+        if re.search(r"(?:^|\W)(?:can|could)\s+you\b", line, re.I) is None:
+            return None
+        line = line.rstrip(" ?")
+    each = _THEN.split(line)
+    stay = [x for x in each if not (no := _NOT_THAT.fullmatch(x)) or not nearest(no[1], names)]
+    if len(stay) < len(each) and any(map(_PREDICT.match, stay)):
+        line = ", ".join(stay)
+    answer = _wish(line, choice, watched)
+    if apart := _of_both_kinds(line, answer, choice, watched):
+        return apart
+    if len(each := _parts(line, _THEN)) > 1:
+        now, held = choice, ""
+        # The column to predict first, for "leave out churn, predict tenure".
+        for one in sorted(each, key=lambda one: _PREDICT.match(one) is None):
+            new = _wish(one, now, watched)
+            if isinstance(new, Correction):
+                now = _with(now, new)
+            elif new and new.endswith(" already."):
+                held = held or new
+            else:
+                # A part about the evals leaves the whole line to their reader.
+                ours = all(_wish(one, choice, watched) is not None for one in each)
+                answer = new if new and (ours or isinstance(answer, str)) else answer
+                break
+        else:
+            answer = held if now == choice and held else _as_it_is(now)
+    kind = next((kind for kind, its in LABELS_AS.items() if its == task), None)
+    as_now = replace(_as_it_is(choice), labels_as=kind)
+    if kind and not choice.labels_as and isinstance(answer, Correction):
+        if answer == as_now:
+            return _already(choice, kind)
+        if (answer.target, answer.labels_as) == (choice.target, kind):
+            return replace(answer, labels_as=None)
+    return answer
+
+
+def _of_both_kinds(
+    line: str, answer: Correction | str | None, choice: Choice, watched: Collection[str]
+) -> str:
+    """What to say to a line that holds a wish about the columns and one about the evals, "" for
+    any other. ``answer``: what the whole line comes to. One of the two would else be lost."""
+    mine, rest = list[str](), list[str]()
+    for one in _parts(line, _AND):
+        its = _wish(one, choice, watched)
+        if its is None:
+            # What stands behind the name of a column can be the reason, or one more name.
+            reason = isinstance(answer, Correction) and not _JUDGES.match(one)
+            if not reason and not nearest(one, choice.names, whole=True):
+                rest.append(one)
+        # "predict who leaves" says what the answers are for, and no column.
+        elif isinstance(its, Correction) or not (
+            its.endswith(" already.") or (_PREDICT.match(one) and _NAMES in its)
+        ):
+            mine.append(one)
+    if not mine or not rest:
+        return ""
+    return f"Type them one at a time: {', '.join(mine)}   then: {'   then: '.join(rest)}"
+
+
+def _parts(line: str, cut: re.Pattern[str]) -> list[str]:
+    """The wishes of a line, without words such as yes and please that stand alone."""
+    return [one for one in cut.split(line) if not re.fullmatch(_OPEN, one, re.I)]
+
+
+def pick(said: str, choice: Choice) -> Correction | str:
+    """An answer to the question in front, where the name of a column is enough. The proposed one
+    and an empty line are a yes. What --labels-as says goes for the column that is picked."""
+    line = _on_a_line(said)
+    opened = rf"{_OPEN}(?:(?:predict|guess|forecast|estimate|use|take|try|i\s+meant?)\s+)?"
+    bare = re.sub(opened, "", line, count=1, flags=re.I) or line
+    if not line or nearest(bare, choice.names) == [choice.target]:
+        return _as_it_is(choice)
+    kind = _AS.fullmatch(bare)
+    if (answer := read(line, choice)) is None:
+        who, how = (kind["what"], kind["how"]) if kind and kind["what"] else (bare, "")
+        answer = _target(who, choice, how) or _no_such(bare, choice.names, "predict")
+    if isinstance(answer, str) or answer.target == choice.target or kind is not None:
+        return answer
+    if choice.labels_as == "numbers" and not choice.of(answer.target).number:
+        return (
+            f"{answer.target} does not hold plain numbers, so it cannot be read as numbers. Type: "
+            f"predict {answer.target} as labels"
+        )
+    return replace(answer, labels_as=choice.labels_as)
+
+
+def _as_it_is(choice: Choice) -> Correction:
+    return Correction(choice.target, choice.drop, choice.labels_as)
+
+
+def _with(choice: Choice, new: Correction) -> Choice:
+    return replace(choice, target=new.target, drop=new.drop, labels_as=new.labels_as)
+
+
+def _already(choice: Choice, kind: str) -> str:
+    said = "labels" if kind == "classes" else kind
+    return f"{choice.target} is predicted as {said} already."
+
+
+def _wish(line: str, choice: Choice, watched: Collection[str]) -> Correction | str | None:
+    """What one line asks for, as ``read`` says it."""
+    names = choice.names
+    if (new := _AS.fullmatch(line)) is not None:
+        if (its := _TAKE.fullmatch(new["what"] or "")) is None:
+            return None
+        who = its["who"] or "it"
+        if _POINTS.fullmatch(who.lower()) or nearest(who, names) == [choice.target]:
+            return _read_as(choice, new["how"])
+        if its["new"]:
+            return _target(who, choice, new["how"])
+        only = f"Only {choice.target}, which the run predicts, is read as numbers or as labels."
+        return only if nearest(who, names) else None
+    if (new := _PREDICT.fullmatch(line)) is not None:
+        return _target(new["flag"] or new["who"], choice)
+    if _KEEP_ALL.fullmatch(line) is not None:
+        return replace(_as_it_is(choice), drop=()) if choice.drop else "No column is left out."
+    if (out := _OUT.fullmatch(line)) is not None:
+        return _left_out(out[out.lastgroup or 0], choice, watched, sure=not out["maybe"])
+    if (kept := _KEEP.fullmatch(line)) is not None:
+        answer = _kept(kept[kept.lastgroup or 0], choice, watched, sure=not kept["maybe"])
+        if answer is not None:
+            return answer
+    if (new := _IT_IS.fullmatch(line)) is not None:
+        # Where the target is called "target", such a line is about its labels.
+        if new["who"] and _joined(choice.target) in ("target", "answer"):
+            return None
+        who = _ITS_REASON.sub("", new[new.lastgroup or 0])
+        if nearest(who, names, whole=True):
+            return _target(who, choice)
+        near = [] if _OF_SOME_ROWS.search(who) else _near(who, names)
+        return _no_such(who, names, "predict") if near and choice.target not in near else None
+    return None
+
+
+_NAMES = " The columns: "
+
+
+def _near(said: str, names: Sequence[str]) -> list[str]:
+    """The columns these words can mean, or the one that is spelled nearly like them."""
+    if near := nearest(said, names):
+        return near
+    spelled = {_joined(name): name for name in names if _joined(name)}
+    bare = _joined(_BEFORE_A_NAME.sub("", said))
+    return [spelled[one] for one in get_close_matches(bare, spelled, 1, 0.8)]
+
+
+def _no_such(said: str, names: Sequence[str], verb: str) -> str:
+    """What to type in the place of words that are not one column."""
+    near = _near(said, names)
+    head = "Which one?" if len(near) > 1 else f"There is no column {said!r}."
+    if near:
+        return f"{head} Type: {'   or: '.join(f'{verb} {name}' for name in near[:4])}"
+    return f"{head}{_NAMES}{_listed([*names], most=13)}"
+
+
+def _several(said: str, names: Sequence[str], *, whole: bool = False) -> tuple[list[str], str]:
+    """The columns of a list of names, and the first words of it that are not one column."""
+    wrong = said
+    for words in dict.fromkeys((said, _ITS_REASON.sub("", said))):
+        one = len(nearest(words, names, whole=whole)) == 1
+        each = [words] if one else [part for part in _LISTED.split(words) if part]
+        found = [nearest(part, names, whole=whole) for part in each]
+        if found and all(len(its) == 1 for its in found):
+            return [its[0] for its in found], ""
+        wrong = next((p for p, its in zip(each, found, strict=True) if len(its) != 1), said)
+    return [], wrong
+
+
+def _read_as(choice: Choice, how: str) -> Correction | str:
+    kind = "numbers" if how.lower().startswith("n") else "classes"
+    if not choice.of(choice.target).number and kind == "numbers":
+        return f"{choice.target} does not hold plain numbers, so it is predicted as labels."
+    if not choice.of(choice.target).number or kind == choice.labels_as:
+        return _already(choice, kind)
+    return replace(_as_it_is(choice), labels_as=kind)
+
+
+def _target(said: str, choice: Choice, how: str = "") -> Correction | str | None:
+    """The run with another column to predict. None for words that go on about the evals, such as
+    "predict fewer false alarms"."""
+    names = choice.names
+    found = nearest(said, names) or nearest(_ITS_REASON.sub("", said), names)
+    if len(found) != 1:
+        of_the_evals = not found and (_OF_SOME_ROWS.search(said) or len(said.split()) > 5)
+        return None if of_the_evals else _no_such(said, names, "predict")
+    its = choice.of(found[0])
+    if its.name == choice.target:
+        return _read_as(choice, how) if how else f"{its.name} is what it predicts already."
+    if its.kind in _NO_NEWS:
+        return f"I cannot predict {its.name}: {its.aside}."
+    # An id that was predicted is one to leave out again.
+    before = (choice.target,) if choice.of(choice.target).why else ()
+    drop = tuple(name for name in (*choice.drop, *before) if name != its.name)
+    if not {*names} - {its.name, *drop}:
+        drop = proposed(choice.columns, its.name)
+    new = replace(choice, target=its.name, drop=drop, labels_as=None)
+    as_labels = not its.number and not how.lower().startswith("n")
+    return _read_as(new, how) if how and not as_labels else _as_it_is(new)
+
+
+def _left_out(
+    said: str, choice: Choice, watched: Collection[str], *, sure: bool
+) -> Correction | str | None:
+    """The run without these columns too. ``sure``: whether the verb speaks of columns alone."""
+    names = choice.names
+    named = nearest(said, names, whole=True)
+    if _OF_THE_EVALS.fullmatch(said) and not (sure and named):
+        return None
+    found, wrong = _several(said, names, whole=not sure)
+    if wrong:
+        answer = _no_such(wrong, names, "leave out")
+        return answer if sure or (" Type: " in answer and not _OF_SOME_ROWS.search(said)) else None
+    if not sure and (both := [name for name in found if name in watched]):
+        number = watched[both[0]] if isinstance(watched, Mapping) else "N"
+        its = f"leave out {both[0]}   or: drop group {number}"
+        return f"Out of the run, or only the group? Type: {its}"
+    if choice.target in found:
+        other = choice.another()
+        way = f" For another one, type: predict {other}" if other else ""
+        return f"{choice.target} is what it predicts.{way}"
+    drop = tuple(dict.fromkeys((*choice.drop, *found)))
+    if drop == choice.drop:
+        return f"{_listed(found)} {'is' if len(found) == 1 else 'are'} left out already."
+    if not {*names} - {choice.target, *drop}:
+        return "Then no column is left to learn from."
+    return replace(_as_it_is(choice), drop=drop)
+
+
+def _kept(
+    said: str, choice: Choice, watched: Collection[str], *, sure: bool
+) -> Correction | str | None:
+    """The run with these columns again. ``sure``: whether the verb speaks of columns that are
+    not left out too."""
+    found, wrong = _several(said, choice.names)
+    if wrong:
+        answer = _no_such(wrong, choice.drop, "keep")
+        return answer if " Type: " in answer else None
+    if {*found} & {*choice.drop}:
+        return replace(_as_it_is(choice), drop=tuple(n for n in choice.drop if n not in found))
+    if not sure or {*found} & {*watched, choice.target}:
+        return None
+    return f"{_listed(found)} {'is' if len(found) == 1 else 'are'} used already."
