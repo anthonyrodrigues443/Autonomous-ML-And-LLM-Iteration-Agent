@@ -9,6 +9,7 @@ ephemeral; `SqliteMemory(path)` is one sqlite file with no server and no auth.
 from __future__ import annotations
 
 import contextlib
+import itertools
 import json
 import os
 import sqlite3
@@ -46,6 +47,9 @@ class RunRecord:
     # The columns of the file that no try saw. None in a record of an older version, which
     # must not read as if the user had kept every column.
     dropped: tuple[str, ...] | None = None
+    # The columns that give the answer away, each with why, as the user was told before the yes.
+    # None where nobody was asked. No agent is told of it: a reason can hold a label.
+    away: tuple[tuple[str, str], ...] | None = None
 
     def to_json(self) -> str:
         return json.dumps(asdict(self))
@@ -58,7 +62,10 @@ class RunRecord:
             found = json.loads(text or "")
             columns, dropped = tuple(found["columns"]), found.get("dropped")
             dropped = None if dropped is None else tuple(dropped)
-            record = cls(**{**found, "columns": columns, "dropped": dropped})
+            away = found.get("away")
+            away = None if away is None else tuple((name, why) for name, why in away)
+            more = {"columns": columns, "dropped": dropped, "away": away}
+            record = cls(**{**found, **more})
         except (TypeError, ValueError, KeyError):
             return None
         texts = (
@@ -70,6 +77,7 @@ class RunRecord:
             record.direction,
             *record.columns,
             *(record.dropped or ()),
+            *itertools.chain(*(record.away or ())),
         )
         counts = (record.rows, record.holdout_rows)
         if all(isinstance(t, str) for t in texts) and all(type(n) is int for n in counts):
@@ -357,10 +365,11 @@ def saved_evals(db_path: Path, kept_for: str) -> tuple[datetime, dict[str, objec
 
 def saved_columns(
     db_path: Path, data_file: str, names: Collection[str]
-) -> tuple[datetime, str, tuple[str, ...]] | None:
+) -> tuple[datetime, str, tuple[str, ...], tuple[tuple[str, str], ...] | None] | None:
     """When the latest run on a file of this name with these very columns started, what it
-    predicted and what it left out. Read only, as ``saved_evals`` is. A record that does not say
-    what was left out is passed over."""
+    predicted, what it left out, and what gives that answer away, None where nobody was asked.
+    Read only, as ``saved_evals`` is. A record that does not say what was left out is passed
+    over."""
     if not db_path.exists():
         return None
     try:
@@ -375,7 +384,7 @@ def saved_columns(
                 if record is None or record.dropped is None or record.data_file != data_file:
                     continue
                 if {*record.columns, *record.dropped, record.target} == {*names}:
-                    return _parse_iso(at), record.target, record.dropped
+                    return _parse_iso(at), record.target, record.dropped, record.away
     except (sqlite3.Error, ValueError):
         pass
     return None

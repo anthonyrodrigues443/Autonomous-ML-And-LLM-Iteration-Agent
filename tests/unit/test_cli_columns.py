@@ -6,7 +6,9 @@ stopped at its door in most of these, and every model is a stand-in."""
 from __future__ import annotations
 
 import contextlib
+import functools
 import json
+import re
 import shlex
 import signal
 import sqlite3
@@ -24,9 +26,9 @@ from typer.testing import CliRunner
 from iterate import cli as cli_module
 from iterate import userconfig
 from iterate.adapters.compute import deps
-from iterate.adapters.data.tabular import split_frame, train_fingerprint
+from iterate.adapters.data.tabular import read_table, split_frame, train_fingerprint
 from iterate.cli import app
-from iterate.core import agent_loop, columns, eval_builder, evals
+from iterate.core import agent_loop, columns, eval_builder, evals, giveaway, together
 from iterate.core.orchestrator import RunResult
 from iterate.llm import factory
 from iterate.schemas.experiment import ExperimentResult
@@ -36,6 +38,7 @@ from tests.unit.test_cli_eval_builder import _Asked, _writes
 from tests.unit.test_cli_run import _submits
 from tests.unit.test_cli_run_evals import _no_paper_is_fetched, _Papers
 from tests.unit.test_cli_run_evals import _run as _whole
+from tests.unit.test_together import _visits
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
@@ -1568,6 +1571,685 @@ def test_where_the_columns_cannot_be_looked_at_a_typed_target_goes_on(
     assert "gender" not in ran.features
 
 
+# ─── columns that give the answer away ───────────────────────────────────────
+
+_TWEETS = Path(__file__).parents[2] / "examples/hate_speech_davidson/labeled_data.csv"
+_VOTES = ["neither", "offensive_language", "hate_speech"]
+_AWAY = "neither, offensive_language and hate_speech, because together they give class away"
+_OF_VOTES = ("votes.csv", "--target", "class")
+
+
+@functools.cache
+def _voted() -> pd.DataFrame:
+    """Tweets with the votes that their label was made from."""
+    return read_table(_TWEETS).sample(1_500, random_state=0)
+
+
+@pytest.fixture
+def votes(desk: _Desk) -> None:
+    _voted().to_csv("votes.csv", index=False)
+
+
+def _copied(rows: int = 400) -> pd.DataFrame:
+    """A file with a column that is only filled in later: the answer in other words."""
+    frame = _churn(rows)
+    return frame.assign(state=frame["Churn"].map({"Yes": "closed", "No": "open"}))
+
+
+def _never(*_: Any, **__: Any) -> Any:
+    raise AssertionError("nobody may look for these columns here")
+
+
+@pytest.mark.usefixtures("votes")
+def test_the_votes_behind_an_answer_are_out_before_the_eval_builder_is_asked(desk: _Desk) -> None:
+    ran = desk(*_OF_VOTES, typed=["yes"])
+    assert ran.exit_code == 0, ran.output
+    assert ran.blocks[0].partition("columns ")[2] == (
+        "2 of the other 6 are used. Left out: Unnamed: 0, because every row has its own; "
+        f"{_AWAY}. Wrong? Type: keep neither"
+    )
+    assert desk.jobs == [("write", "class", ["count", "tweet"])]
+    assert ran.features == ["count", "tweet"]
+    assert ran.door is not None
+    assert ran.door["run_record"].dropped == ("Unnamed: 0", *_VOTES)
+    its = ran.door["judge"]
+    assert [*its.look.dataset.features] == ["count", "tweet"]
+    assert not any(vote in ran.door["data_summary"] for vote in _VOTES)
+    assert not any(vote in line for vote in _VOTES for line in desk.client.sent)
+    # The same rows stand on the same sides with them and without.
+    kept = desk(*_OF_VOTES, "--fresh", "--drop", "none", typed=["yes"])
+    assert _handed(ran)["rows"] == _handed(kept)["rows"]
+    assert ran.door["dataset"].test_target.equals(kept.door and kept.door["dataset"].test_target)
+    assert desk(*_OF_VOTES, "--fresh", typed=["no"]).door is None
+
+
+@pytest.mark.usefixtures("votes")
+@pytest.mark.parametrize(
+    ("typed", "left"),
+    [
+        ([], _VOTES),
+        (["keep neither"], _VOTES[1:]),
+        (["keep offensive_language and hate_speech"], _VOTES[:1]),
+        (["keep neither", "undo"], _VOTES),
+        (["keep neither", "keep hate_speech", "undo"], _VOTES[1:]),
+        (["keep neither", "leave out neither"], [*_VOTES[1:], "neither"]),
+        (["leave out count", "keep neither"], [*_VOTES[1:], "count"]),
+        (["as numbers"], [*_VOTES, "--labels-as", "numbers"]),
+    ],
+    ids=["yes", "one", "two", "undo", "undo one", "there and back", "after another", "numbers"],
+)
+def test_what_is_kept_of_them_is_the_run_with_the_flags_typed(
+    desk: _Desk, typed: list[str], left: list[str]
+) -> None:
+    ran = desk(*_OF_VOTES, "--fresh", typed=[*typed, "yes"])
+    drops = [word for x in ["Unnamed: 0", *left] for word in ("--drop", x)]
+    if "--labels-as" in left:
+        drops = [*drops[: 2 * len(_VOTES) + 2], *left[-2:]]
+    as_typed = desk(*_OF_VOTES, "--fresh", *drops, typed=["yes"])
+    mine, flags = _handed(ran), _handed(as_typed)
+    for one in (mine, flags):
+        one["record"]["dropped"] = {*one["record"]["dropped"]}
+        # Beside a typed --drop only what stays in is looked at.
+        del one["record"]["away"]
+    assert mine == flags
+    assert [job[0] for job in desk.jobs] in (["write"] * 2, ["write"] * 3)
+
+
+@pytest.mark.usefixtures("votes")
+def test_a_kept_column_is_not_proposed_or_told_again(desk: _Desk) -> None:
+    ran = desk(*_OF_VOTES, typed=["keep neither", "keep everything", "yes"])
+    assert [len(re.findall("give class away|gives class away", x)) for x in ran.blocks] == [1, 1, 0]
+    assert "Wrong? Type: keep offensive_language" in ran.blocks[1]
+    assert "All 6 others are used." in ran.blocks[2]
+    assert "Still in the run" not in ran.output
+
+
+@pytest.mark.usefixtures("votes")
+def test_for_another_answer_they_come_back_and_are_looked_for_anew(desk: _Desk) -> None:
+    ran = desk(*_OF_VOTES, typed=["leave out tweet", "predict count", "undo", "yes"])
+    assert "count (whole numbers, 3 to " in ran.blocks[2] or "count (" in ran.blocks[2]
+    assert desk.jobs[1][:2] == ("write", "count")
+    # What was typed stays out, and what gives class away says nothing of count.
+    assert desk.jobs[1][2] == ["hate_speech", "offensive_language", "neither", "class"]
+    assert (ran.target, ran.features) == ("class", ["count"])
+
+
+def test_a_copy_of_another_answer_is_proposed_after_a_correction(desk: _Desk) -> None:
+    _copied().to_csv("copy.csv", index=False)
+    ran = desk("copy.csv", "--target", "gender", typed=["predict churn", "yes"])
+    assert "written another way" not in ran.blocks[0]
+    assert "state, because it is Churn written another way. Wrong? Type: keep state" in ran.blocks[1]
+    assert (ran.target, "state" in ran.features) == ("Churn", False)
+    assert "state" in desk.jobs[0][2]
+    assert "state" not in desk.jobs[1][2]
+    # One that gives both answers away is out for both.
+    frame = _copied()
+    frame.assign(gone=frame["Churn"].map({"Yes": 1, "No": 0})).to_csv("copy.csv", index=False)
+    ran = desk("copy.csv", "--target", "gone", typed=["predict churn", "yes"])
+    assert "Churn and state, because each is gone written another way" in ran.blocks[0]
+    assert "state and gone, because each is Churn written another way" in ran.blocks[1]
+    assert (ran.target, {"state", "gone"} & {*ran.features}) == ("Churn", set())
+
+
+@pytest.mark.usefixtures("votes")
+@pytest.mark.parametrize("typed", [None, ()], ids=["no terminal", "--yes at one"])
+def test_a_script_keeps_them_and_names_them_with_the_flag(
+    desk: _Desk, typed: Sequence[str] | None
+) -> None:
+    yes = [] if typed is None else ["--yes"]
+    ran = desk(*_OF_VOTES, *yes, "--memory", "one.db", typed=typed)
+    assert ran.features == [x for x in _voted() if x != "class"]
+    assert ran.door is not None
+    assert ran.door["run_record"].dropped is None
+    plain = desk(*_OF_VOTES, *yes, "--memory", "two.db", "--drop", "none", typed=typed)
+    more = [line for line in ran.lines if line not in plain.lines]
+    flags = "--drop neither --drop offensive_language --drop hate_speech"
+    assert more == [
+        "still in the run: Unnamed: 0 (every row has its own). To leave it out, add: "
+        "--drop 'Unnamed: 0'",
+        f"still in the run: {_AWAY}. With them in, every score can look better than it is. To "
+        f"leave them out, add: {flags}",
+    ]
+    # What it says to add does it, and then there is nothing more to say.
+    typed_out = desk(*_OF_VOTES, *yes, *shlex.split(flags), "--memory", "three.db", typed=typed)
+    assert typed_out.features == ["Unnamed: 0", "count", "tweet"]
+    assert "still in the run" not in typed_out.output
+
+
+@pytest.mark.usefixtures("votes")
+def test_with_drop_typed_one_line_warns_and_nothing_more_goes(desk: _Desk) -> None:
+    ran = desk(*_OF_VOTES, "--drop", "count", typed=["leave out neither", "yes"])
+    said = f"Still in the run: {_AWAY}. With them in, every score can look better than it is. "
+    assert ran.blocks[0].endswith(
+        f"{said}To leave them out, type: leave out neither, offensive_language, hate_speech"
+    )
+    assert "Left out: count, as you said." in ran.blocks[0]
+    assert ran.blocks[1].count("Still in the run: offensive_language and hate_speech, ") == 1
+    assert "neither, because with others it gives class away." in ran.blocks[1]
+    assert ran.features == ["Unnamed: 0", "hate_speech", "offensive_language", "tweet"]
+    script = desk(*_OF_VOTES, "--drop", "count")
+    assert sum("still in the run" in line for line in script.lines) == 1
+
+
+def test_drop_none_has_nobody_look_for_them(desk: _Desk, monkeypatch: pytest.MonkeyPatch) -> None:
+    _copied().to_csv("copy.csv", index=False)
+    monkeypatch.setattr(giveaway, "find", _never)
+    flags = ("copy.csv", "--target", "Churn", "--drop", "none")
+    for ran in (desk(*flags), desk(*flags, typed=["yes"])):
+        assert "state" in ran.features
+        assert "way" not in ran.output.partition("your data")[0]
+        assert "state alone tells" not in ran.output
+
+
+_FOUND = "written another way, as your last run found"
+
+
+def test_the_next_run_remembers_what_was_left_out_and_what_was_kept(desk: _Desk) -> None:
+    _copied().to_csv("copy.csv", index=False)
+    flags = ("copy.csv", "--target", "Churn")
+    first = desk(*flags, typed=["yes"])
+    assert first.features == ["gender", "tenure", "Contract", "rooms", "Charges"]
+    assert _handed(desk(*flags, typed=["yes"])) == _handed(first)
+    script = desk(*flags, "--memory", ".iterate/memory.db")
+    way = "With it in, every score can look better than it is. To leave it out, add: --drop "
+    assert script.lines[:2] == [
+        "still in the run: customerID (every row has its own). To leave it out, add: --drop "
+        "customerID",
+        f"still in the run: state, because it is Churn written another way. {way}state",
+    ]
+    kept = desk(*flags, typed=["keep state", "yes"])
+    assert f"state, because it is Churn {_FOUND}. Wrong? Type: keep state" in kept.blocks[0]
+    assert "state" in kept.features
+    again = desk(*flags, typed=["yes"])
+    assert _handed(again) == _handed(kept)
+    assert "6 of the other 7 are used. Left out: customerID, because" in again.blocks[0]
+    assert "Still in the run" not in again.output
+    assert "still in the run: state" not in desk(*flags).output
+    # A yes to one answer settles nothing of another, nor does a run that nobody was asked at.
+    other = desk("copy.csv", "--target", "state", typed=["yes"])
+    assert "Churn, because it is state written another way. Wrong? Type: keep Churn" in (
+        other.blocks[0]
+    )
+    fresh = desk(*flags, "--fresh")
+    assert "still in the run: state, because it is Churn written another way" in fresh.output
+    # One line is enough for it, and none once it is kept.
+    kept = desk(*flags, "--fresh", typed=["keep state", "no"])
+    assert "state alone tells" not in fresh.output + kept.output
+    assert "Left out: customerID" in desk(*flags, typed=["no"]).blocks[0]
+
+
+@pytest.mark.usefixtures("votes")
+def test_a_script_with_drop_settles_nothing_of_the_votes(desk: _Desk) -> None:
+    desk(*_OF_VOTES, "--drop", "count")
+    ran = desk(*_OF_VOTES, typed=["yes"])
+    assert f"count, as your last run did; {_AWAY}. Wrong?" in ran.blocks[0]
+    assert ran.features == ["Unnamed: 0", "tweet"]
+
+
+@pytest.mark.usefixtures("votes")
+def test_a_column_nobody_was_told_of_is_brought_up_the_next_time(desk: _Desk) -> None:
+    """A yes settles the columns that it was shown, and none that a run did not look for."""
+    for before in (("--drop", "none"), ("--labels-as", "numbers")):
+        assert "give class away" not in desk(*_OF_VOTES, *before, typed=["yes"]).output
+        assert _AWAY in desk(*_OF_VOTES, typed=["no"]).blocks[0]
+        assert "still in the run: neither, " in desk(*_OF_VOTES).output
+
+
+def test_next_month_s_file_is_looked_at_again(desk: _Desk) -> None:
+    _churn().assign(state=["open", "shut"] * 200).to_csv("copy.csv", index=False)
+    flags = ("copy.csv", "--target", "Churn")
+    assert desk(*flags, typed=["yes"]).exit_code == 0
+    _copied().to_csv("copy.csv", index=False)
+    assert "state, because it is Churn written another way." in desk(*flags, typed=["no"]).blocks[0]
+
+
+def test_a_printed_flag_is_not_broken_by_the_width_of_the_screen(
+    desk: _Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli_module.console, "_width", 80, raising=False)
+    long = {"state": "Employment Status Text", "rooms": "Number Of Rooms"}
+    _copied().rename(columns=long).to_csv("copy.csv", index=False)
+    ran = desk("copy.csv", "--target", "Churn")
+    assert "add: --drop 'Employment Status Text'" in ran.output
+    line = "predict churn, leave out Employment Status Text and Number Of Rooms"
+    flags = "add: --drop 'Number Of Rooms' --drop 'Employment Status Text'"
+    assert flags in desk(line, "copy.csv").output
+
+
+@pytest.mark.usefixtures("votes")
+def test_what_was_left_out_last_time_stays_out_after_a_look_at_another_answer(
+    desk: _Desk,
+) -> None:
+    first = desk(*_OF_VOTES, typed=["keep neither", "yes"])
+    ran = desk(*_OF_VOTES, typed=["predict count", "predict class", "yes"])
+    # For the other answer they are back.
+    assert "hate_speech" in next(job for job in desk.jobs if job[1] == "count")[2]
+    assert ran.features == first.features == ["count", "neither", "tweet"]
+
+
+@pytest.mark.parametrize(
+    ("words", "typed"),
+    [
+        (("copy.csv",), ["keep state", "", "yes"]),
+        (("predict churn, keep state", "copy.csv"), ["yes"]),
+        (("copy.csv", "--target", "Churn"), ["keep state", "predict gender", "predict churn", "yes"]),
+    ],
+    ids=["at the first question", "in the line", "before another answer"],
+)
+def test_a_column_that_was_named_with_keep_is_told_and_not_proposed(
+    desk: _Desk, words: tuple[str, ...], typed: list[str]
+) -> None:
+    _copied().to_csv("copy.csv", index=False)
+    ran = desk(*words, typed=typed)
+    assert ran.exit_code == 0, ran.output
+    assert (ran.target, "state" in ran.features) == ("Churn", True)
+    assert "Still in the run: state, because it is Churn written another way." in ran.blocks[-1]
+    assert "Left out: customerID, because every row has its own. " in ran.blocks[-1]
+
+
+def test_a_kept_column_that_is_left_out_again_is_no_longer_kept(desk: _Desk) -> None:
+    _copied().to_csv("copy.csv", index=False)
+    typed = ["keep state", "leave out state", "predict gender", "predict churn", "yes"]
+    ran = desk("copy.csv", "--target", "Churn", typed=typed)
+    assert (ran.target, "state" in ran.features) == ("Churn", False)
+
+
+def test_read_as_labels_the_columns_are_looked_at_again(desk: _Desk) -> None:
+    draw = np.random.default_rng(0)
+    grade = pd.Series(draw.integers(0, 25, 3_000))
+    code = grade.map(lambda n: f"c{n}").where(draw.random(3_000) > 0.004, "c1")
+    more = {"age": draw.integers(18, 80, 3_000), "pay": draw.random(3_000).round(3)}
+    twice = grade * 2 + 1
+    pd.DataFrame({**more, "code": code, "twice": twice, "grade": grade}).to_csv(
+        "grades.csv", index=False
+    )
+    flags = ("grades.csv", "--target", "grade", "--fresh")
+    ran = desk(*flags, typed=["as labels", "yes"])
+    assert "Left out: twice, because it is grade written another way." in ran.blocks[0]
+    assert "Left out: twice and code, because each is grade written" in ran.blocks[1]
+    as_typed = desk(*flags, "--labels-as", "classes", typed=["yes"])
+    assert ran.features == as_typed.features == ["age", "pay"]
+    # What was typed back in stays, and an undo goes back over the look too.
+    ran = desk(*flags, typed=["keep everything", "as labels", "yes"])
+    assert ran.features == ["age", "pay", "twice"]
+    assert desk(*flags, typed=["as labels", "undo", "yes"]).features == ["age", "pay", "code"]
+
+
+def test_a_run_without_them_reads_the_answer_as_the_flag_says(desk: _Desk) -> None:
+    frame = _churn(600)
+    size = frame["rooms"].map(dict(enumerate("abcdef", 1)))
+    frame.assign(size=size).to_csv("rooms.csv", index=False)
+    ran = desk("rooms.csv", "--target", "rooms", "--labels-as", "numbers", typed=["yes"])
+    assert "size, because it is rooms written another way" in ran.blocks[0]
+    assert ran.door is not None
+    assert (ran.door["dataset"].task, "size" in ran.features) == ("regression", False)
+
+
+@pytest.mark.parametrize("name", ["[red]state", "account\nstate"])
+def test_the_flag_a_script_prints_for_an_odd_name_can_be_copied(desk: _Desk, name: str) -> None:
+    copied = _copied().drop(columns="customerID").rename(columns={"state": name})
+    copied.to_csv("copy.csv", index=False)
+    flags = ("copy.csv", "--target", "Churn")
+    said = desk(*flags).output.partition("your data")[0]
+    assert f"still in the run: {' '.join(name.split())}, because it is Churn" in said
+    typed = shlex.split(said.partition("add: ")[2])[:2]
+    assert typed == ["--drop", name]
+    assert name not in desk(*flags, *typed).features
+
+
+def test_the_flag_for_a_strong_column_with_a_line_break_can_be_copied(desk: _Desk) -> None:
+    _smell().rename(columns={"smell": "its\nsmell"}).to_csv("smell.csv", index=False)
+    said = desk("smell.csv", "--target", "Churn").output
+    head = "its smell alone tells nearly everything about Churn. If you only know it afterwards"
+    assert f"{head}, add: --drop 'its\nsmell'\n" in said
+
+
+@pytest.mark.usefixtures("votes")
+def test_on_a_prompt_run_the_votes_are_not_sent(desk: _Desk) -> None:
+    task = ("--task", "say what kind of speech it is", *_IRONY[2:])
+    ran = desk(*_OF_VOTES, *task, typed=["yes"])
+    assert ran.exit_code == 0, ran.output
+    assert ran.features == ["count", "tweet"]
+    assert "count and tweet go to the model with every record. Left out: Unn" in ran.blocks[0]
+    assert f"{_AWAY}. Wrong? Type: keep neither" in ran.blocks[0]
+    assert not any(vote in line for vote in _VOTES for line in desk.client.sent)
+    script = desk(*_OF_VOTES, *task, "--fresh")
+    assert f"still in the run: {_AWAY}. With them in" in script.output
+    assert "neither" in script.features
+
+
+@pytest.mark.usefixtures("votes")
+def test_a_vote_that_your_prompt_fills_in_is_told_and_stays(desk: _Desk) -> None:
+    Path("mine.yaml").write_text('system: Say it.\nuser_template: "{neither}: {tweet}"\n')
+    task = ("--task", "say what kind of speech it is", *_IRONY[2:], "--prompt-file", "mine.yaml")
+    ran = desk(*_OF_VOTES, *task, typed=["yes"])
+    assert "offensive_language and hate_speech, because together they give" in ran.blocks[0]
+    assert "Still in the run: neither, because with others it gives class away" in ran.blocks[0]
+    assert ran.features == ["count", "neither", "tweet"]
+
+
+def test_a_table_is_not_emptied_or_turned_into_photos(desk: _Desk) -> None:
+    _copied()[["customerID", "state", "Churn"]].to_csv("two.csv", index=False)
+    ran = desk("two.csv", "--target", "Churn", typed=["yes"])
+    said = "state, because it is Churn written another way. With it in, every score can look better"
+    assert ran.blocks[0].endswith(
+        f"Still in the run: {said} than it is, and no other column is left to learn from."
+    )
+    assert ran.features == ["state"]
+    assert f"still in the run: {said}" in desk("two.csv", "--target", "Churn", "--fresh").output
+    # Without both of these the photos alone would be left.
+    _photo_list(desk.folder)
+    knots = np.random.default_rng(0).random(60) * 90 + 20
+    frame = pd.read_csv("pets.csv")[["image"]].assign(knots=knots, kmh=knots * 1.852, wind=knots * 2)
+    frame.to_csv("storms.csv", index=False)
+    ran = desk("storms.csv", "--target", "wind", typed=["yes"])
+    assert (_family(ran), ran.features) == ("ModelTarget", ["image", "knots", "kmh"])
+    assert "Still in the run: knots and kmh, because each is wind written another" in ran.blocks[0]
+
+
+def test_a_column_typed_back_in_beside_photos_is_told_and_stays(desk: _Desk) -> None:
+    _photo_list(desk.folder)
+    frame = pd.read_csv("pets.csv")
+    frame.assign(kind=frame["label"].str.upper()).to_csv("pets.csv", index=False)
+    typed = ["keep camera and kind", "yes"]
+    ran = desk("pets.csv", "--target", "label", typed=typed)
+    assert (_family(ran), ran.features) == ("ModelTarget", ["image", "camera", "kind"])
+    assert "Still in the run: kind, because it is label written another way" in ran.blocks[1]
+
+
+def test_nobody_looks_for_them_beside_photos(desk: _Desk, monkeypatch: pytest.MonkeyPatch) -> None:
+    _photo_list(desk.folder)
+    class_tree(desk.folder / "photos", per_class=6)
+    monkeypatch.setattr(giveaway, "find", _never)
+    for file in (("pets.csv", "--target", "label"), ("photos",)):
+        assert _family(desk(*file, typed=["yes"])) == "DLModelTarget"
+
+
+@pytest.mark.usefixtures("votes")
+def test_a_line_that_names_a_vote_to_leave_out_is_not_held_against_it(desk: _Desk) -> None:
+    line = "predict class, ignore neither"
+    assert "Your line also names" not in desk(line, "votes.csv", typed=["no"]).output
+    ran = desk(line, "votes.csv", "--drop", "count", typed=["no"])
+    assert "Your line also names neither. Nothing was done with that" in ran.blocks[0]
+
+
+@pytest.mark.usefixtures("no_evals")
+def test_what_stays_in_is_told_where_there_are_no_evals_too(desk: _Desk) -> None:
+    _copied()[["customerID", "state", "Churn"]].to_csv("two.csv", index=False)
+    ran = desk("two.csv", "--target", "Churn", typed=["yes"])
+    assert "Still in the run: state, because it is Churn written another way" in ran.blocks[0]
+
+
+@pytest.mark.usefixtures("no_evals")
+def test_what_is_proposed_after_the_split_waits_for_a_yes_too(desk: _Desk) -> None:
+    _copied().drop(columns="customerID").to_csv("copy.csv", index=False)
+    flags = ("copy.csv", "--target", "Churn")
+    ran = desk(*flags, typed=["no"])
+    assert (ran.door, "state, because it is Churn written" in ran.blocks[0]) == (None, True)
+    assert "state" not in desk(*flags, typed=["yes"]).features
+    assert "state" in desk(*flags, typed=["keep state", "yes"]).features
+
+
+def test_a_split_of_your_own_is_looked_at_by_its_training_rows(desk: _Desk) -> None:
+    frame = _copied()
+    frame[:300].to_csv("fit.csv", index=False)
+    # In the holdout the column says nothing.
+    frame[300:].assign(state="open").to_csv("held.csv", index=False)
+    ran = desk(*_SPLIT, "--target", "Churn", typed=["yes"])
+    assert "state, because it is Churn written another way" in ran.blocks[0]
+    frame[:300].assign(state=["open", "closed"] * 150).to_csv("fit.csv", index=False)
+    frame[300:].to_csv("held.csv", index=False)
+    flags = (*_SPLIT, "--target", "Churn", "--fresh")
+    assert "written another way" not in desk(*flags, typed=["no"]).output
+
+
+@pytest.mark.parametrize("lane", ["--code", "--spec"])
+def test_the_raw_files_of_the_project(desk: _Desk, lane: str) -> None:
+    churn = _TWEETS.parents[1] / "churn_tabular/data.csv"
+    for file, target in ((_TWEETS, "class"), (churn, "Churn")):
+        frame = read_table(file)
+        frame.to_csv("raw.csv", index=False)
+        ran = desk("raw.csv", "--target", target, lane, "--fresh", typed=["no"])
+        said = ran.blocks[0].partition("Left out: ")[2]
+        if target == "class":
+            away = "neither, hate_speech and offensive_language, because together they give class"
+            assert said == (
+                f"Unnamed: 0, because it only numbers the rows; {away} away. Wrong? Type: keep "
+                "neither"
+            )
+        else:
+            assert said == (
+                "customerID, because every row has its own. Wrong? Type: keep customerID Numbers "
+                "stored as text: TotalCharges (8 training cells are blank). Nothing is changed, "
+                "and the agents are told."
+            )
+
+
+# ─── what else is noticed ────────────────────────────────────────────────────
+
+
+def _bills(rows: int = 400) -> pd.DataFrame:
+    """Numbers stored as text: with blank cells, with a unit, and with words among them."""
+    draw = np.random.default_rng(4)
+    bill = [f"{x:.2f}" for x in 20 + 80 * draw.random(rows)]
+    bill[:10] = [" "] * 10
+    disk = [f"{x}GB" for x in draw.integers(1, 90, rows)]
+    return _churn(rows).drop(columns="customerID").assign(bill=bill, disk=disk)
+
+
+_STORED = "Numbers stored as text: bill ({} training cells are blank) and disk (in GB). "
+
+
+def test_numbers_stored_as_text_are_told_and_not_changed(desk: _Desk) -> None:
+    _bills().to_csv("bills.csv", index=False)
+    flags = ("bills.csv", "--target", "Churn")
+    ran = desk(*flags, typed=["yes"])
+    assert ran.door is not None
+    rows = ran.door["dataset"].train_features
+    blank = int((rows["bill"] == " ").sum())
+    assert 0 < blank < 10
+    said = f"{_STORED.format(blank)}Nothing is changed, and the agents are told."
+    assert ran.blocks[0].endswith(f"All 7 others are used. {said}")
+    assert ran.output.count("Numbers stored as text") == 1
+    assert set(rows["disk"].str[-2:]) == {"GB"}
+    fact = f"\nData checks: {_STORED.format(blank)}Give no encoder and no imputer such"
+    assert ran.door["data_summary"].count(fact) == 1
+    script = desk(*flags, "--fresh")
+    assert script.lines.count(said) == 1
+    assert script.door is not None
+    assert script.door["data_summary"].count(fact) == 1
+    # Without them there is nothing to tell.
+    ran = desk(*flags, "--drop", "bill", "--drop", "disk")
+    assert ran.door is not None
+    assert "stored as text" not in ran.output + ran.door["data_summary"]
+
+
+def test_a_prompt_reads_numbers_stored_as_text_as_they_are(desk: _Desk) -> None:
+    _bills().to_csv("bills.csv", index=False)
+    task = ("--task", "say whether the customer leaves", *_IRONY[2:])
+    ran = desk("bills.csv", "--target", "Churn", *task, typed=["yes"])
+    assert ran.exit_code == 0, ran.output
+    assert ran.door is not None
+    assert "stored as text" not in ran.output + ran.door["data_summary"]
+
+
+def test_rows_that_share_a_patient_get_a_line_with_both_scores(desk: _Desk) -> None:
+    _visits().to_csv("visits.csv", index=False)
+    flags = ("visits.csv", "--target", "back")
+    ran = desk(*flags, typed=["yes"])
+    said = re.compile(
+        r"patient_id repeats: 600 rows are about 120 of them\. The first model gets f1 of no "
+        r"(0\.\d\d) on one it has seen other rows of, and (0\.\d\d) on a new one\."
+    )
+    (seen, new) = map(float, said.findall(ran.blocks[0])[0])
+    assert seen > new + 0.1
+    assert ran.features == ["patient_id", "height", "pulse"]
+    assert "split by" not in ran.output
+    # A script has it as one line, and it stands where the column itself is left out.
+    script = desk(*flags, "--fresh")
+    assert sum(said.fullmatch(line) is not None for line in script.lines) == 1
+    assert "patient_id repeats: 600 rows" in desk(*flags, "--drop", "patient_id").output
+    # No agent is told of it, since the holdout is counted too.
+    assert ran.door is not None
+    assert "repeats" not in ran.door["data_summary"]
+
+
+def test_of_your_own_split_the_shared_holdout_rows_are_counted(desk: _Desk) -> None:
+    frame = _visits().sort_values("patient_id", kind="stable")
+    frame[:450].to_csv("fit.csv", index=False)
+    frame[450:].to_csv("held.csv", index=False)
+    flags = (*_SPLIT, "--target", "back")
+    assert "repeats" not in desk(*flags, typed=["no"]).output
+    frame[440:].to_csv("held.csv", index=False)
+    assert "patient_id repeats: 10 of your 160 holdout rows share theirs with a training row. " in (
+        desk(*flags, typed=["no"]).blocks[0]
+    )
+
+
+def test_of_your_own_split_of_photos_the_shared_photos_are_counted(desk: _Desk) -> None:
+    _photo_list(desk.folder)
+    frame = pd.read_csv("pets.csv").assign(patient_id=np.arange(60) % 15)
+    frame[:45].to_csv("fit.csv", index=False)
+    frame[45:].to_csv("held.csv", index=False)
+    ran = desk(*_SPLIT, "--target", "label", typed=["no"])
+    assert "15 of your 15 holdout photos share theirs with a training photo" in ran.blocks[0]
+
+
+def test_photos_of_one_patient_get_the_line_without_scores(desk: _Desk) -> None:
+    _photo_list(desk.folder)
+    frame = pd.read_csv("pets.csv").assign(patient_id=np.arange(60) % 15)
+    frame.to_csv("pets.csv", index=False)
+    ran = desk("pets.csv", "--target", "label", typed=["yes"])
+    assert (_family(ran), ran.features) == ("DLModelTarget", ["image"])
+    assert ran.blocks[0].endswith(
+        "patient_id repeats: 60 photos are about 15 of them, so every score can be too good for a "
+        "new one."
+    )
+
+
+def test_a_prompt_run_says_nothing_of_patients_and_dates(desk: _Desk) -> None:
+    frame = _visits()
+    day = pd.date_range("2024-01-01", periods=len(frame), freq="h").astype(str)
+    frame.assign(day=day).to_csv("visits.csv", index=False)
+    task = ("--task", "say whether they come back", *_IRONY[2:])
+    ran = desk("visits.csv", "--target", "back", *task, typed=["no"])
+    assert "patient_id repeats" not in ran.output
+    assert "The rows follow" not in ran.output
+
+
+def test_rows_in_the_order_of_time_get_a_line(desk: _Desk) -> None:
+    day = pd.date_range("2024-01-01", periods=400, freq="D").strftime("%Y-%m-%d")
+    frame = _churn().drop(columns="customerID").assign(day=day)
+    frame.to_csv("days.csv", index=False)
+    said = (
+        "The rows follow day, and the holdout is drawn from all of them, so every score is likely "
+        "too good for what comes next. To test on the latest ones, put the rows with the latest "
+        "day in a file of their own and start with --train and --holdout."
+    )
+    assert desk("days.csv", "--target", "Churn", typed=["no"]).blocks[0].endswith(said)
+    assert desk("days.csv", "--target", "Churn").lines.count(said) == 1
+    # What it says to do needs no such line.
+    frame[:300].to_csv("fit.csv", index=False)
+    frame[300:].to_csv("held.csv", index=False)
+    assert "The rows follow" not in desk(*_SPLIT, "--target", "Churn", typed=["no"]).output
+    frame.sample(frac=1, random_state=0).to_csv("days.csv", index=False)
+    assert "The rows follow" not in desk("days.csv", "--target", "Churn", typed=["no"]).output
+
+
+def _smell() -> pd.DataFrame:
+    """A column that decides nearly everything, and honestly: it is wrong on 1 row in 20."""
+    frame, draw = _churn(1_000).drop(columns="customerID"), np.random.default_rng(6)
+    smell = frame["Churn"].map({"Yes": "foul", "No": "none"})
+    return frame.assign(smell=smell.where(draw.random(1_000) > 0.05, "none"))
+
+
+def test_a_column_that_is_only_strong_gets_one_line_and_no_proposal(desk: _Desk) -> None:
+    _smell().to_csv("smell.csv", index=False)
+    flags = ("smell.csv", "--target", "Churn")
+    head = "smell alone tells nearly everything about Churn. If you only know it afterwards, "
+    ran = desk(*flags, typed=["leave out smell", "keep smell", "no"])
+    assert f"{head}type: leave out smell" in ran.blocks[0]
+    assert "Left out" not in ran.blocks[0]
+    # Neither where it is out nor once a person said to keep it.
+    assert head not in ran.blocks[1] + ran.blocks[2]
+    script = desk(*flags)
+    assert script.lines.count(f"{head}add: --drop smell") == 1
+    assert "smell" in script.features
+    assert head not in desk(*flags, "--drop", "none").output
+    task = ("--task", "say whether the customer leaves", *_IRONY[2:])
+    assert head in desk(*flags, *task, "--fresh").output
+
+
+def test_a_strong_column_is_told_whatever_an_earlier_yes_settled(desk: _Desk) -> None:
+    head = "smell alone tells nearly everything about Churn."
+    flags = ("smell.csv", "--target", "Churn")
+    _smell().assign(smell="none").to_csv("smell.csv", index=False)
+    assert head not in desk(*flags, "--drop", "none", typed=["yes"]).output
+    _smell().to_csv("smell.csv", index=False)
+    assert head in desk(*flags, typed=["no"]).output
+    assert head in desk(*flags).output
+
+
+def test_a_script_does_not_repeat_what_these_rows_no_longer_show(desk: _Desk) -> None:
+    _copied().to_csv("copy.csv", index=False)
+    flags = ("copy.csv", "--target", "Churn")
+    desk(*flags, typed=["yes"])
+    _churn().assign(state=["open", "shut"] * 200).to_csv("copy.csv", index=False)
+    assert "state" not in desk(*flags).output
+
+
+@pytest.mark.usefixtures("no_evals")
+def test_with_drop_typed_and_no_question_the_line_is_said_all_the_same(desk: _Desk) -> None:
+    _copied().to_csv("copy.csv", index=False)
+    ran = desk("copy.csv", "--target", "Churn", "--drop", "gender", typed=[])
+    assert ran.exit_code == 0, ran.output
+    assert "still in the run: state, because it is Churn written another way." in ran.output
+    assert "To leave it out, add: --drop state" in ran.output
+
+
+@pytest.mark.usefixtures("no_evals")
+def test_without_a_question_nothing_counts_as_told(desk: _Desk) -> None:
+    _copied().to_csv("copy.csv", index=False)
+    assert desk("copy.csv", "--target", "Churn", "--drop", "gender", typed=[]).exit_code == 0
+    ran = desk("copy.csv", "--target", "Churn", typed=["yes"])
+    assert "state, because it is Churn written another way" in ran.output
+    assert "state" not in ran.features
+
+
+def test_a_column_kept_last_time_is_not_told_again_after_another_answer(desk: _Desk) -> None:
+    _copied().to_csv("copy.csv", index=False)
+    flags = ("copy.csv", "--target", "Churn")
+    desk(*flags, typed=["keep state", "yes"])
+    ran = desk(*flags, typed=["predict gender", "predict churn", "yes"])
+    assert "state" in ran.features
+    assert "Still in the run" not in ran.output
+
+
+def test_a_look_that_fails_costs_its_line_and_not_the_run(
+    desk: _Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    frame = _bills(600).assign(patient_id=_visits()["patient_id"])
+    frame.to_csv("bills.csv", index=False)
+    flags = ("bills.csv", "--target", "Churn")
+    monkeypatch.setattr(columns, "text_numbers", _never)
+    monkeypatch.setattr(giveaway, "strong", _never)
+    monkeypatch.setattr(giveaway, "_one_by_one", _never)
+    ran = desk(*flags, typed=["yes"])
+    assert (ran.exit_code, len(ran.features)) == (0, 8)
+    assert "stored as text" not in ran.output
+    assert "patient_id repeats: " in ran.blocks[0]
+    monkeypatch.setattr(together, "owners", _never)
+    assert desk(*flags, typed=["yes"]).exit_code == 0
+
+
+def test_a_file_with_none_of_it_gets_no_line_more(desk: _Desk) -> None:
+    _churn().drop(columns="customerID").to_csv("plain.csv", index=False)
+    ran = desk("plain.csv", "--target", "Churn", typed=["no"])
+    assert ran.blocks[0].endswith("columns All 5 others are used. ") or ran.blocks[0].endswith(
+        "columns All 5 others are used."
+    )
+
+
 # ─── the next run ────────────────────────────────────────────────────────────
 
 
@@ -1987,7 +2669,7 @@ def test_the_help_names_the_line_the_file_and_the_flag() -> None:
 
 def test_a_correction_leaves_the_choice_before_it_as_it_was() -> None:
     choice = columns.choose(columns.look(_churn()), "predict churn")
-    new = cli_module._as_asked(choice, columns.Correction("tenure", ("gender",), "numbers"))
+    new = cli_module._as_asked(choice, columns.Correction("tenure", ("gender",), "numbers"), "")
     assert (new.target, new.drop, new.labels_as, new.by) == (
         "tenure",
         ("gender",),

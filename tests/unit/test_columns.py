@@ -22,6 +22,8 @@ from iterate.core.columns import (
     Choice,
     Column,
     Correction,
+    TextNumbers,
+    as_number,
     beside,
     beside_photos,
     choose,
@@ -34,6 +36,9 @@ from iterate.core.columns import (
     read,
     reason,
     settled,
+    still_in,
+    text_numbers,
+    to_keep,
 )
 from iterate.prompts import PROMPTS
 
@@ -233,6 +238,138 @@ def test_no_reason_and_no_kind_holds_a_value_of_the_file() -> None:
     )
     said = " ".join(f"{c.kind} {c.aside} {c.why}" for c in look(frame))
     assert not re.search("zorp|quib|vint|drusk", said)
+
+
+@pytest.mark.parametrize(
+    ("cells", "unit", "numbers"),
+    [
+        (["8GB", "16GB", "4 gb", "32GB"], "GB", [8, 16, 4, 32]),
+        (["1.37kg", "2kg", ".5kg"], "kg", [1.37, 2, 0.5]),
+        (["1,234", "999", "-12,345.5"], "", [1234, 999, -12345.5]),
+        (["$1,200", "$ 80", "$7.5"], "$", [1200, 80, 7.5]),
+        (["12 %", "3%", "1.5%"], "%", [12, 3, 1.5]),
+        # A comma can stand before a fraction.
+        (["1,37 kg", "2 kg", "0,125 kg"], "kg", [1.37, 2, 0.125]),
+        (["1e3", "2E-1", "30"], "", [1000, 0.2, 30]),
+        (["29.85", " ", None, "56.95", "42.3"], "", [29.85, None, None, 56.95, 42.3]),
+        ([*["5GB", "6GB", "7GB"] * 40, "call us", "1TB"], "GB", [*[5, 6, 7] * 40, None, None]),
+        # Two numbers with a unit, the unit of most, and one mark for what is missing.
+        ([" 36 months", " 60 months"], "months", [36, 60]),
+        (["8 gb", "16GB", "4GB", "32GB"], "GB", [8, 16, 4, 32]),
+        (["1", "?", "7", "?", "10", "4", "2"], "", [1, None, 7, None, 10, 4, 2]),
+    ],
+)
+def test_numbers_stored_as_text_are_read_with_their_unit(
+    cells: list[Any], unit: str, numbers: list[Any]
+) -> None:
+    given = pd.Series(cells, index=range(5, 5 + len(cells)))
+    read = as_number(given)
+    assert read is not None
+    pd.testing.assert_series_equal(
+        read[0], pd.Series(numbers, given.index, dtype=float), check_names=False, check_dtype=False
+    )
+    assert read[1] == unit
+
+
+_POINTS, _COMMAS = "a point between thousands", "a comma before the fraction"
+
+
+@pytest.mark.parametrize(
+    ("cells", "written", "numbers"),
+    [
+        (["1.628 \u20ac", "290 \u20ac", "2.506 \u20ac"], _POINTS, [1628, 290, 2506]),
+        # A weight, not money.
+        (["1.250 kg", "2 kg", "3.125 kg"], "", [1.25, 2, 3.125]),
+        (["0.250 m", "300 m", "1.125 m"], "", [0.25, 300, 1.125]),
+        (["3,62", "4,1", "3,625"], "a comma before the fraction", [3.62, 4.1, 3.625]),
+        # One slip of the hand among prices, few of which are over a thousand.
+        ([*["$4,260", "$950"] * 20, "$1,2500"], "", [*[4260, 950] * 20, None]),
+        ([*["$950"] * 420, *["$1,260"] * 11, "$1,2500"], "", [*[950] * 420, *[1260] * 11, None]),
+        ([*["$950", "$870"] * 210, "$1,2500"], "", [*[950, 870] * 210, None]),
+        # A frequency and a dose stand beside whole ones of their own size.
+        (["145.500 MHz", "146.520 MHz", "146 MHz"], "", [145.5, 146.52, 146]),
+        (["180.156 mg", "342.297 mg", "200 mg"], "", [180.156, 342.297, 200]),
+        # Rents and houses, and an amount in the millions.
+        (["125.000 \u20ac", "310.000 \u20ac", "950 \u20ac"], _POINTS, [125_000, 310_000, 950]),
+        (["1.628 EUR", "1.234.567 EUR", "2.506 EUR"], _POINTS, [1628, 1_234_567, 2506]),
+        # A half hour that few worked.
+        ([*["8", "6"] * 300, *["7,5"] * 5], _COMMAS, [*[8, 6] * 300, *[7.5] * 5]),
+        # A litre of petrol.
+        (["1.659 \u20ac", "1.719 \u20ac", "1.689 \u20ac"], "", [1.659, 1.719, 1.689]),
+    ],
+    ids=[
+        *("money", "weight", "below one", "fraction", "a slip", "a slip among few", "a slip alone"),
+        *("frequency", "dose", "houses", "millions", "half hours", "petrol"),
+    ],
+)
+def test_how_the_numbers_are_written_is_read_off_most_of_them(
+    cells: list[str], written: str, numbers: list[Any]
+) -> None:
+    read = as_number(pd.Series(cells))
+    assert read is not None
+    assert read[2] == written
+    assert [None if pd.isna(x) else x for x in read[0]] == numbers
+
+
+@pytest.mark.parametrize(
+    "cells",
+    [
+        [1.5, 2, 3],
+        [True, False, True],
+        ["a", "b", "c"],
+        ["4GB", "5kg", "6m", "7GB"],
+        ["2024-05-01", "2024-05-02", "2024-05-03"],
+        ["2 of 10", "3 of 10", "4 of 10"],
+        [None, " ", None],
+        pd.Series(pd.date_range("2024-01-01", periods=3)),
+        ["0", "1", " "],
+        ["ok", "ok", "ok", "404", "500", "502"],
+        ["?", "-", *map(str, range(20))],
+    ],
+    ids=[
+        *("numbers", "flags", "words", "many units", "dates", "two numbers", "nothing", "times"),
+        *("two marks", "mostly a word", "many marks"),
+    ],
+)
+def test_a_column_of_anything_else_is_not_read_as_numbers(cells: Any) -> None:
+    assert as_number(pd.Series(cells)) is None
+
+
+def test_the_columns_with_numbers_stored_as_text_are_told_with_their_odd_cells() -> None:
+    frame = pd.DataFrame(
+        {
+            "weight": [f"{n / 7:.2f}kg" for n in range(300)],
+            "charges": [" " if n < 11 else None if n < 14 else f"{n * 1.5}" for n in range(300)],
+            "price": ["call us" if n in (3, 9) else f"${n % 90}" for n in range(300)],
+            "phone no": [f"{n:08d}" for n in range(300)],
+            "day": [f"2024-{n % 12 + 1:02d}-{n % 28 + 1:02d}" for n in range(300)],
+            "rooms": range(300),
+            "town": ["Oslo", "Bergen", "Moss"] * 100,
+            "ram": ["4GB", "8GB", "16GB"] * 100,
+            "term": [" 36 months", " 60 months"] * 150,
+            "nuclei": ["?" if n % 20 == 0 else str(n % 10) for n in range(300)],
+            "width": [f"{n % 70},{n % 9} cm" for n in range(300)],
+            "photo": [f"{n}.jpg" for n in range(300)],
+        }
+    )
+    before = frame.copy()
+    assert text_numbers(frame) == (
+        TextNumbers("weight", "kg", 0, 0),
+        # An empty cell is no trouble for float(), and one of spaces is.
+        TextNumbers("charges", "", 11, 0),
+        TextNumbers("price", "$", 0, 2),
+        TextNumbers("ram", "GB", 0, 0),
+        TextNumbers("term", "months", 0, 0),
+        TextNumbers("nuclei", "", 0, 15),
+        TextNumbers("width", "cm", 0, 0, "a comma before the fraction"),
+    )
+    pd.testing.assert_frame_equal(frame, before)
+
+
+def test_the_churn_file_has_one_column_of_numbers_stored_as_text() -> None:
+    frame = read_table(EXAMPLES / "churn_tabular/data.csv")
+    assert text_numbers(frame) == (TextNumbers("TotalCharges", "", 11, 0),)
+    assert text_numbers(read_table(EXAMPLES / "churn_tabular/data.clean.csv")) == ()
 
 
 # ─── Which one is predicted ──────────────────────────────────────────────────
@@ -592,8 +729,10 @@ def test_columns_with_one_reason_stand_together_and_yours_apart() -> None:
     yours = Choice(choice.columns, "y", "", (), ("id", "sex"), True, "you")
     said = "id, because it only numbers the rows; sex, {}."
     assert said.format("as you said") in str(lines(yours, asks=False))
-    last = Choice(choice.columns, "y", "", (), ("id", "sex"), True, "run")
+    last = replace(yours, last=("id", "sex"))
     assert said.format("as your last run did") in str(lines(last, asks=False))
+    more = replace(yours, drop=("id", "sex", "age"), last=("sex",))
+    assert "age, as you said; sex, as your last run did." in str(lines(more, asks=False))
 
 
 def test_a_prompt_run_says_what_goes_to_the_model() -> None:
@@ -1227,3 +1366,90 @@ def test_a_first_line_can_say_as_a_number_too() -> None:
     choice = replace(sizes(), target="size")
     for line in ("predict size as numbers", "predict size as a number"):
         assert beside(line, choice)[1] == "numbers"
+
+
+# ─── columns that give the answer away ───────────────────────────────────────
+
+_TOGETHER = "together they give class away"
+
+
+def _votes_out(*kept: str) -> Choice:
+    """The tweets with the votes behind the answer left out, but for ``kept``."""
+    choice = choose(example(TWEETS))
+    votes = ("neither", "offensive_language", "hate_speech")
+    drop = (*choice.drop, *(vote for vote in votes if vote not in kept))
+    return replace(choice, drop=drop, away=tuple((vote, _TOGETHER) for vote in votes))
+
+
+def test_what_gives_the_answer_away_stands_last_with_one_reason_and_its_way_back() -> None:
+    head = "Left out: Unnamed: 0, because it only numbers the rows; "
+    assert dict(lines(_votes_out(), asks=True))["columns"] == [
+        f"2 of the other 6 are used. {head}neither, offensive_language and hate_speech, because "
+        f"{_TOGETHER}.",
+        "Wrong? Type: keep neither",
+    ]
+    assert dict(lines(_votes_out("neither", "hate_speech"), asks=True))["columns"] == [
+        f"4 of the other 6 are used. {head}offensive_language, because with others it gives class "
+        "away.",
+        "Wrong? Type: keep offensive_language",
+    ]
+    same = "it is class written another way"
+    copies = replace(_votes_out(), away=(("neither", same), ("hate_speech", same)))
+    assert f"neither and hate_speech, because each{same[2:]}" in str(lines(copies, asks=True))
+
+
+def test_every_column_that_gives_the_answer_away_is_named() -> None:
+    names = [f"vote {n}" for n in range(10)]
+    choice = Choice(tuple(cols(*names, "class", "other")), "class", drop=tuple(names))
+    choice = replace(choice, away=tuple((name, _TOGETHER) for name in names))
+    assert all(name in str(lines(choice, asks=True)) for name in names)
+
+
+def test_what_stays_in_is_told_with_what_to_type() -> None:
+    choice = _votes_out("neither", "hate_speech")
+    said = "neither and hate_speech, because together they give class away. With them in, every"
+    end = f"till in the run: {said} score can look better than it is. To leave them out, "
+    names = ["neither", "hate_speech"]
+    assert still_in(choice, names, asks=True) == f"S{end}type: leave out neither, hate_speech"
+    assert still_in(choice, names, asks=False) == f"s{end}add: --drop neither --drop hate_speech"
+    spaced = replace(choice, away=(("Unnamed: 0", "it is class written another way"),))
+    assert still_in(spaced, ["Unnamed: 0"], asks=False).endswith("add: --drop 'Unnamed: 0'")
+
+
+def test_a_name_with_a_line_break_is_typed_on_one_line() -> None:
+    choice = replace(_votes_out("neither"), away=(("a\nvote", "it is class written another way"),))
+    assert still_in(choice, ["a\nvote"], asks=True).endswith("type: leave out a vote")
+
+
+@pytest.mark.parametrize(
+    ("line", "names"),
+    [
+        ("predict class, keep neither", ["neither"]),
+        ("keep hate_speech and offensive language", ["hate_speech", "offensive_language"]),
+        ("put back count", ["count"]),
+        ("predict class, ignore neither", []),
+        ("predict class", []),
+        ("", []),
+    ],
+)
+def test_what_a_line_says_to_keep(line: str, names: list[str]) -> None:
+    assert to_keep(line, choose(example(TWEETS)).names) == names
+
+
+def test_what_gives_one_answer_away_goes_with_that_answer_alone() -> None:
+    choice = _votes_out("neither")
+    count = Correction("count", ("Unnamed: 0",))
+    assert read("predict count", choice) == count
+    assert read("predict count, leave out hate_speech", choice) == Correction(
+        "count", ("Unnamed: 0", "hate_speech")
+    )
+    new = settled(choice, "count", "", "you")
+    assert (new.drop, new.away) == (("Unnamed: 0",), None)
+    # What was found out about a choice makes it no other one, or its rows would be read again.
+    assert {choice, replace(choice, away=None)} == {choice}
+    # The same answer, read another way or named again, is given away by the same columns.
+    assert settled(choice, "class", "", "command").away == choice.away
+    assert read("as numbers", choice) == Correction("class", choice.drop, "numbers")
+    assert read("keep hate_speech", choice) == Correction(
+        "class", ("Unnamed: 0", "offensive_language")
+    )
