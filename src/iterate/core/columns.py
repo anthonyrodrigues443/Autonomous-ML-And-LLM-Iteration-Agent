@@ -925,8 +925,9 @@ def mentioned(said: str, names: Sequence[str]) -> list[str]:
 
 def to_keep(line: str, names: Sequence[str]) -> list[str]:
     """The columns that a line says to keep, the ones that are in the run already too."""
-    each = (wish[0] for wish in _OUT_OR_IN.finditer(_on_a_line(line)))
-    return mentioned(" ".join(x for x in each if re.match(r"keep|bring|put", x, re.I)), names)
+    wishes = (_KEEP.fullmatch(one) for one in _parts(_on_a_line(line), _THEN))
+    each = (_several(wish[wish.lastgroup or 0], names)[0] for wish in wishes if wish)
+    return [name for its in each for name in its]
 
 
 def keeps_all(line: str) -> bool:
@@ -1026,10 +1027,14 @@ def read(
     if len(each := _parts(line, _THEN)) > 1:
         now, held = choice, ""
         # The column to predict first, for "leave out churn, predict tenure", then the split, for
-        # "keep patient_id, split by rows".
-        for one in sorted(each, key=lambda one: (not _PREDICT.match(one), not _SPLIT.match(one))):
+        # "keep patient_id, split by rows", and "keep all" before what the line leaves out.
+        first = _PREDICT.match, _SPLIT.match, _KEEP_ALL.fullmatch
+        for one in sorted(each, key=lambda one: [not is_one(one) for is_one in first]):
             new = _wish(one, now, watched)
-            if isinstance(new, Correction):
+            if new and now.split_by != choice.split_by and _KEEP_ALL.fullmatch(one):
+                # All but the one that the same line splits by.
+                now = replace(now, drop=())
+            elif isinstance(new, Correction):
                 now = _with(now, new)
             elif new and new.endswith(" already."):
                 held = held or new

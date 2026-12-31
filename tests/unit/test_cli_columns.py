@@ -1510,6 +1510,8 @@ def test_one_yes_in_front_is_enough_where_nothing_else_is_proposed(desk: _Desk) 
     _churn().drop(columns="customerID").to_csv("plain.csv", index=False)
     ran = desk("plain.csv", typed=[""])
     assert (ran.exit_code, ran.target, ran.blocks) == (0, "Churn", [])
+    # It counts for the next run too.
+    assert _handed(ran)["record"]["dropped"] == []
 
 
 def _keyboard(monkeypatch: pytest.MonkeyPatch, *keys: str) -> None:
@@ -1875,9 +1877,10 @@ def test_read_as_labels_the_columns_are_looked_at_again(desk: _Desk) -> None:
     assert "Left out: twice and code, because each is grade written" in ran.blocks[1]
     as_typed = desk(*flags, "--labels-as", "classes", typed=["yes"])
     assert ran.features == as_typed.features == ["age", "pay"]
-    # What was typed back in stays, and an undo goes back over the look too.
+    # Everything is what is found later too, and an undo goes back over the look too.
     ran = desk(*flags, typed=["keep everything", "as labels", "yes"])
-    assert ran.features == ["age", "pay", "twice"]
+    assert ran.features == ["age", "pay", "code", "twice"]
+    assert "Still in the run: twice and code, because each is grade" in ran.blocks[-1]
     assert desk(*flags, typed=["as labels", "undo", "yes"]).features == ["age", "pay", "code"]
 
 
@@ -2632,6 +2635,75 @@ def test_a_line_that_keeps_every_column_keeps_what_is_found_after_it_too(
     assert desk(*_BACK, typed=["yes"]).features == every
 
 
+def test_keep_all_holds_from_the_first_question_on_and_beside_other_wishes(desk: _Desk) -> None:
+    _told_by_the_height()
+    ran = desk(*_BACK, "--fresh", typed=["keep all, split by patient_id", "yes"])
+    assert _sides(ran)[0].isdisjoint(_sides(ran)[1])
+    assert ran.features == ["height", "pulse", "state", "sex"]
+    ran = desk(*_BACK, "--fresh", typed=["leave out sex, keep all", "yes"])
+    assert ran.features == ["patient_id", "height", "pulse", "state"]
+    desk.agent.picks = ("back", "")
+    ran = desk("visits.csv", "--fresh", typed=["keep all", "", "yes"])
+    assert ran.features == ["patient_id", "height", "pulse", "state", "sex"]
+    assert "Still in the run: " in ran.blocks[0]
+
+
+def test_what_you_keep_after_drop_none_holds_for_the_next_run(desk: _Desk) -> None:
+    _told_by_the_height()
+    flags = ("--drop", "none", "--split-by", "patient_id")
+    desk(*_BACK, *flags, typed=["keep height", "leave out patient_id", "yes"])
+    again = desk(*_BACK, typed=["split by rows", "yes"])
+    assert again.features == ["height", "pulse", "sex"]
+    # You kept it before anything spoke against it, so now you are told.
+    assert "Still in the run: height, because it gives back away" in again.blocks[1]
+
+
+@pytest.mark.parametrize("evals", [True, False], ids=["evals", "no evals"])
+def test_an_undo_takes_back_a_line_that_was_so_already(
+    desk: _Desk, request: pytest.FixtureRequest, evals: bool
+) -> None:
+    _told_by_the_height()
+    if not evals:
+        request.getfixturevalue("no_evals")
+    typed = ["split by patient_id", "keep height", "undo", "yes"]
+    ran = desk(*_BACK, typed=typed)
+    assert "Noted: your last line does not count." in ran.lines
+    assert _sides(ran)[0].isdisjoint(_sides(ran)[1])
+    assert desk(*_BACK, typed=["split by rows", "yes"]).features == ["pulse", "sex"]
+    # Behind a start over the undo is of that one.
+    typed = ["keep pulse", "leave out sex", "undo", "yes"]
+    assert desk(*_BACK, "--fresh", typed=typed).features == ["pulse", "sex"]
+
+
+def test_an_undo_in_front_takes_back_a_line_that_was_so_already(desk: _Desk) -> None:
+    _told_by_the_height()
+    desk.agent.picks = ("back", "")
+    ran = desk("visits.csv", "--fresh", typed=["keep height", "undo", "", "yes"])
+    assert "Noted: your last line does not count." in ran.lines
+    assert ran.features == ["pulse", "sex"]
+    typed = ["keep height", "", "yes"]
+    assert desk("visits.csv", "--fresh", typed=typed).features == ["height", "pulse", "sex"]
+
+
+def test_a_run_that_asked_nothing_is_not_remembered_as_your_yes(
+    desk: _Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _told_by_the_height()
+    kept = desk(*_BACK, typed=["keep all", "yes"]).features
+    assert len(kept) == 5
+
+    def fails(*_: Any) -> Any:
+        raise MemoryError("too many rows")
+
+    with monkeypatch.context() as now:
+        now.setattr(evals, "look_at", fails)
+        quiet = desk(*_BACK, typed=[])
+        assert (quiet.blocks, quiet.features) == ([], kept)
+        record = _handed(quiet)["record"]
+        assert [record[x] for x in ("dropped", "away", "split_by")] == [None, None, None]
+    assert desk(*_BACK, typed=["yes"]).features == kept
+
+
 @pytest.mark.usefixtures("visits")
 def test_a_split_that_the_same_line_takes_back_is_not_said_to_be(desk: _Desk) -> None:
     ran = desk(*_BACK, "--fresh", typed=["split by patient_id, keep patient_id", "yes"])
@@ -2677,9 +2749,11 @@ def test_a_split_by_nothing_is_offered_no_flag_where_no_column_can_do_it(desk: _
     assert "It works with --data" in ran.output
     assert "--split-by" not in ran.output
     _photo_list(desk.folder)
-    ran = desk("predict label, split by time", "pets.csv", "--fresh")
-    assert "the split cannot be: a photo run compares its networks on single photos" in ran.output
-    assert "--split-by" not in ran.output
+    pd.read_csv("pets.csv")[["image", "label"]].to_csv("bare.csv", index=False)
+    for file in ("pets.csv", "bare.csv"):
+        ran = desk("predict label, split by time", file, "--fresh")
+        assert "the split cannot be: a photo run compares its networks on single" in ran.output
+        assert "--split-by" not in ran.output
 
 
 def test_ids_that_are_not_there_are_not_counted_as_patients(desk: _Desk) -> None:
@@ -3212,6 +3286,8 @@ def test_a_yes_to_the_install_is_given_once_and_for_these_columns(
     monkeypatch.setattr(evals, "look_by_names", None)
     ran = desk(*flags, typed=["yes"])
     assert (_family(ran), done, len(ran.blocks)) == ("DLModelTarget", [True], 1)
+    # The next run knows of that yes.
+    assert _handed(ran)["record"]["dropped"] is not None
 
 
 def test_a_prompt_run_settles_its_columns_first(desk: _Desk) -> None:
