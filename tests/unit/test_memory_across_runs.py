@@ -433,6 +433,36 @@ def test_an_earlier_run_that_saw_the_split_column_is_told_without_its_words(memo
 
 
 @pytest.mark.parametrize("then", ["no record", "it predicted the column"])
+def test_an_earlier_model_is_told_to_a_run_by_patients_without_its_arguments(
+    memory: Memory, then: str
+) -> None:
+    code = """
+import pandas as pd
+from sklearn.ensemble import HistGradientBoostingClassifier
+m = HistGradientBoostingClassifier(max_iter=90, class_weight={"P1006": 3.0})
+m.fit(X_train, y_train)
+pd.DataFrame({"prediction": m.predict(X_holdout)}).to_csv("predictions.csv", index=False)
+"""
+    record = _record(columns=("tenure",), target="patient_id", metric="f1 of P1006")
+    tried = _experiment("a flag", 0.81, code=code, metric="f1 of P1006")
+    _earlier(memory, [tried], record=None if then == "no record" else record)
+    now = memory.start_run("tabular-model", _scored(0.5))
+    earlier = memory.earlier_runs("tabular-model", now)
+
+    def told(split_by: str) -> str:
+        this = _record(fingerprint="b" * 16, columns=("tenure",), split_by=split_by)
+        index = earlier_runs_index(earlier, this, "tabular-model")
+        return index + earlier_runs_read(earlier, [earlier[0].run_id[:8]], "tabular", this)
+
+    mine = told("patient_id")
+    assert "P1006" not in mine
+    assert "final model: HistGradientBoostingClassifier; used" in mine
+    assert "best f1 0.8100" in mine
+    assert "P1006" in told("")
+    assert "class_weight" in told("")
+
+
+@pytest.mark.parametrize("then", ["no record", "it predicted the column"])
 def test_words_that_may_quote_a_patient_are_not_told_to_a_run_by_patients(
     memory: Memory, then: str
 ) -> None:

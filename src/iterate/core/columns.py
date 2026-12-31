@@ -568,7 +568,7 @@ def choose(columns: Sequence[Column], line: str = "") -> Choice:
     kinds of the columns. It is sure only of a column the line asks for by its whole name, and
     where the line names no other one and takes no goal back, of one with the name of an answer
     and of the only one that could be it."""
-    line = _apart_from_a_split(line)[0]
+    line = _apart_from_a_split(line, [column.name for column in columns])[0]
     could = [column.name for column in columns if not column.aside]
     # Where the answers are texts, no other column may be left.
     free = could or [c.name for c in columns if c.kind in _TEXTS]
@@ -929,6 +929,11 @@ def to_keep(line: str, names: Sequence[str]) -> list[str]:
     return mentioned(" ".join(x for x in each if re.match(r"keep|bring|put", x, re.I)), names)
 
 
+def keeps_all(line: str) -> bool:
+    """Whether a typed line says to keep every column."""
+    return any(_KEEP_ALL.fullmatch(one) for one in _parts(_on_a_line(line), _THEN))
+
+
 def to_leave_out(line: str, names: Sequence[str]) -> list[str]:
     """The columns that a typed line says to leave out, the ones that are out already too."""
     wishes = (_OUT.fullmatch(one) for one in _parts(_on_a_line(line), _THEN))
@@ -936,17 +941,19 @@ def to_leave_out(line: str, names: Sequence[str]) -> list[str]:
     return [name for its in each for name in its]
 
 
-def _apart_from_a_split(line: str) -> tuple[str, str]:
-    """The first line without its wish for a split by a column, and that wish, "" for none."""
+def _apart_from_a_split(line: str, names: Sequence[str]) -> tuple[str, str]:
+    """The first line without its wish for a split by a column, and that wish, "" for none. A
+    column can be called "split per km"."""
     each = _THEN.split(_on_a_line(line))
-    wish = next((one for one in each if (its := _SPLIT.fullmatch(one)) and not its["maybe"]), "")
+    asks = [one for one in each if (its := _SPLIT.fullmatch(one)) and not its["maybe"]]
+    wish = next((one for one in asks if not nearest(one, names, whole=True)), "")
     return (", ".join(one for one in each if one != wish), wish) if wish else (line, "")
 
 
 def split_in(line: str, choice: Choice) -> str:
     """The column that the first line wants the rows split by, ROWS for none, "" where it asks for
     no split or has it already."""
-    wish = _apart_from_a_split(line)[1]
+    wish = _apart_from_a_split(line, choice.names)[1]
     new = _wish(wish, choice, ()) if wish else None
     if isinstance(new, Correction):
         return new.split_by or ROWS
@@ -956,7 +963,7 @@ def split_in(line: str, choice: Choice) -> str:
 
 def split_by_nothing(line: str, choice: Choice) -> bool:
     """Whether the first line wants a split by something that is no column, such as time."""
-    wish = _apart_from_a_split(line)[1]
+    wish = _apart_from_a_split(line, choice.names)[1]
     new = _wish(wish, choice, ()) if wish else None
     said = isinstance(new, str) and not new.endswith(" already.")
     return said and not mentioned(wish, choice.names)
@@ -1018,8 +1025,9 @@ def read(
         return apart
     if len(each := _parts(line, _THEN)) > 1:
         now, held = choice, ""
-        # The column to predict first, for "leave out churn, predict tenure".
-        for one in sorted(each, key=lambda one: _PREDICT.match(one) is None):
+        # The column to predict first, for "leave out churn, predict tenure", then the split, for
+        # "keep patient_id, split by rows".
+        for one in sorted(each, key=lambda one: (not _PREDICT.match(one), not _SPLIT.match(one))):
             new = _wish(one, now, watched)
             if isinstance(new, Correction):
                 now = _with(now, new)

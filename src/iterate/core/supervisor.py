@@ -3497,7 +3497,7 @@ _NOT_TOLD = "a try whose words are not told"
 def _no_words(run: EarlierRun, this: RunRecord | None) -> EarlierRun:
     """The run without the words of its agents, where they saw the column that this run is split
     by or nobody knows what they saw: any of them can quote a patient, who can be in the holdout
-    now."""
+    now. The label that a score is of can be one too."""
     by = None if this is None else this.split_by
     if not by or (run.record and by not in (*run.record.columns, run.record.target)):
         return run
@@ -3505,7 +3505,15 @@ def _no_words(run: EarlierRun, this: RunRecord | None) -> EarlierRun:
     for exp in run.experiments:
         its = exp.candidate.model_copy(update={"description": _NOT_TOLD})
         tries.append(exp.model_copy(update={"candidate": its}))
-    return replace(run, experiments=tuple(tries))
+    record, baseline, metrics = run.record, run.baseline, run.baseline.metrics
+    if record is not None and record.target == by:
+        record = replace(record, metric=record.metric.partition(" of ")[0])
+    if record is None and metrics is not None:
+        name = metrics.primary.partition(" of ")[0]
+        bare = {"primary": name, "values": {name: metrics.primary_value}}
+        metrics = metrics.model_copy(update=bare)
+        baseline = baseline.model_copy(update={"metrics": metrics})
+    return replace(run, record=record, baseline=baseline, experiments=tuple(tries))
 
 
 def _unnamed(text: str, runs: Sequence[EarlierRun], this: RunRecord | None) -> str:
@@ -3683,7 +3691,11 @@ def _winning_recipe(won: Experiment, family: str) -> str:
         model = changes.get("model")
         return f" (model: {model})" if isinstance(model, str) else ""
     parts = []
-    if config := _carried_config(code):
+    config = _carried_config(code)
+    if config and won.candidate.description == _NOT_TOLD:
+        # An argument can quote a patient, and behind it the line can be of two models.
+        config = "" if " or " in config else re.split(r"[(,]", config)[0]
+    if config:
         parts.append(f"final model: {_named_model(config)}")
     if used := _submit_components(code)[:4]:
         parts.append("used: " + ", ".join(used))

@@ -1609,8 +1609,9 @@ def run(
         help="The column that says whose a row is, such as patient_id, where a model will be asked "
         "about new ones. Whole ones are then held back: no training row is about a patient of the "
         "holdout, and no model and no agent sees the column. Without the flag single rows are held "
-        "back, and the question tells you where such a column repeats. --split-by rows goes back "
-        "to that. For a table in one CSV.",
+        "back, and the question tells you where such a column repeats. At a terminal the next run "
+        "starts from the split you last said yes to, and asks. --split-by rows goes back to single "
+        "rows. For a table in one CSV.",
     ),
     labels: Path | None = typer.Option(
         None,
@@ -2344,18 +2345,7 @@ def run(
             columns, loaded, load, prompt_file=prompt_file, asks=asks
         )
         left_out = columns.choice.drop
-    # What nobody was asked about is not kept as if the user had wanted every column.
     shown = columns is not None and bool(columns.choice.columns)
-    dropped = left_out if drop or (asks and shown) else None
-    away = None
-    if columns is not None and asks and shown:
-        away = columns.choice.away if columns.gives_away else ()
-        if away:
-            # What the user left out stays out, however the next run is split.
-            away = tuple(pair for pair in away if pair[0] not in columns.choice.out)
-        if columns.gives_away and held_by in columns.choice.kept:
-            # It stands in no line of this run, and a run by rows is not to bring it up again.
-            away = (*(away or ()), (held_by, ""))
     dataset, found, metric = loaded.dataset, loaded.found, loaded.metric
     a_table, free_text = loaded.a_table, loaded.free_text
     # A run of another kind splits by single rows whatever the user wants of a table.
@@ -2375,7 +2365,7 @@ def run(
         if columns is not None and not columns.settled and not _torch_is_in():
             # The usual question comes behind the install, and nothing is installed without a yes.
             with _no_run_is_said(passes):
-                _yes_to_columns(columns, dataset.task, passes.kept)
+                columns = _yes_to_columns(columns, dataset.task, passes.kept)
             columns = dataclasses.replace(columns, settled=True)
         _ensure_torch(install)
     if labels_as is not None:
@@ -2587,7 +2577,11 @@ def run(
     builder = _eval_builder(client, tally, protected=protected if with_python else None)
     if builder is not None and passes.builder is not None:
         builder.goes_on_from(passes.builder)
-    passes.builder, passes.asking = builder, True
+    passes.builder, passes.asking, passes.columns = builder, True, columns
+
+    def agreed(now: _Columns) -> None:
+        passes.columns = now
+
     with _no_run_is_said(passes):
         judge = _settle_evals(
             # The rows the loop scores its tries on.
@@ -2602,9 +2596,15 @@ def run(
             columns=columns,
             files=given,
             kept=passes.kept,
+            agreed=agreed,
         )
-        if judge is None and columns is not None and columns.settled:
-            away = None  # it was typed with the command, so no question came
+    columns = passes.columns
+    # What nobody was asked about is not kept as if the user had wanted every column.
+    dropped, away = left_out if drop else None, None
+    if columns is not None and asks and shown:
+        dropped = columns.choice.drop
+        # Without a judge, what was typed with the command brought no question.
+        away = columns.to_remember() if judge is not None or not columns.settled else None
     if judge is not None:
         run_setup = run_setup_mod.resolve(dataset, explicit=judge.evals.main)
         if a_table and code:
@@ -12007,6 +12007,17 @@ class _Columns:
         drop = tuple(x for x in self.choice.drop if x != name)
         return self.cannot(dataclasses.replace(self.choice, target=name, drop=drop, labels_as=None))
 
+    def to_remember(self) -> tuple[tuple[str, str], ...] | None:
+        """What gives the answer away, with why, for the next run on the file. What the user left
+        out is not among them, so it stays out however that run is split. What they kept is, with
+        no reason where this run found none, so it is not brought up again."""
+        choice = self.choice
+        if not self.gives_away:
+            return ()
+        its = {name: why for name, why in choice.away or () if name not in choice.out}
+        its |= {name: "" for name in choice.kept if name not in (*its, *choice.drop)}
+        return tuple(its.items()) if its or choice.away is not None else None
+
     def told(self, said: str) -> _Columns:
         """With what a line that changed nothing says to keep and to leave out."""
         return dataclasses.replace(self, choice=_as_asked(self.choice, None, said))
@@ -12252,9 +12263,15 @@ def _settle_columns(
     choice = as_last(choice)
     gives_away = "propose" if asks and typed is None else "" if typed == () else "tell"
 
+    try:
+        _refuse_whole_ones(own_split=data is None, photos=bool(listed) and not no_torch)
+        no_split = ""
+    except typer.BadParameter as refused:
+        no_split = refused.message
+
     def note(choice: Choice) -> str:
         whose = "line" if task is None else "task"
-        return _nothing_done(line, choice, cannot, whose=whose, asks=asks)
+        return _nothing_done(line, choice, cannot, whose=whose, asks=asks, no_split=no_split)
 
     if not asks:
         out = tuple(name for name in out if name != by)
@@ -12289,13 +12306,9 @@ def _settle_columns(
                 f"your last run was split by {was}, and this one by single rows. To hold whole ones "
                 f"back again, add: --split-by {shlex.quote(was)}"
             )
-        return _Columns(
-        choice, cannot, gives_away=gives_away, kept_for=kept_for, kept_then=stay
-    )
+        return _Columns(choice, cannot, gives_away=gives_away, kept_for=kept_for, kept_then=stay)
 
-    found = _Columns(
-        choice, cannot, gives_away=gives_away, kept_for=kept_for, kept_then=stay
-    )
+    found = _Columns(choice, cannot, gives_away=gives_away, kept_for=kept_for, kept_then=stay)
     if task is not None and answers.exists():
         read = (choice.target,) if kept is None else (kept[1], *kept[2])
         found = dataclasses.replace(found, answered={*every} - {*read})
@@ -12403,9 +12416,16 @@ def _without_the_answer(
 
 
 def _nothing_done(
-    line: str, choice: Choice, cannot: Callable[[Choice], str], *, whose: str, asks: bool
+    line: str,
+    choice: Choice,
+    cannot: Callable[[Choice], str],
+    *,
+    whose: str,
+    asks: bool,
+    no_split: str = "",
 ) -> str:
-    """One line on what the user's first line says beside the column to predict, "" for nothing."""
+    """One line on what the user's first line says beside the column to predict, "" for nothing.
+    ``no_split``: why no column at all can split this run."""
     from iterate.core import columns
 
     names, kind, more = columns.beside(line, choice)
@@ -12426,7 +12446,8 @@ def _nothing_done(
         ways.append(f"the split cannot be: {why}" if why else f"for the split, {does}: {way}")
     elif whose == "line" and columns.split_by_nothing(line, choice):
         says.append("speaks of a split")
-        ways.append(f"for one by a column, {does}: {'split by' if asks else '--split-by'} NAME")
+        way = f"for one by a column, {does}: {'split by' if asks else '--split-by'} NAME"
+        ways.append(f"the split cannot be: {no_split}" if no_split else way)
     if says:
         return (
             f"Your {whose} also {' and '.join(says)}. Nothing was done with that; {'; '.join(ways)}"
@@ -12592,6 +12613,10 @@ def _as_asked(choice: Choice, new: Correction | None, said: str) -> Choice:
     could = (*new.drop, new.split_by, choice.split_by)
     out += [name for name in its if name in could and name not in out]
     kept = [*choice.kept, *columns.to_keep(said, choice.names)]
+    was = choice.target, choice.labels_as, choice.split_by
+    if was != (new.target, new.labels_as, new.split_by) and columns.keeps_all(said):
+        # What is found on the rows as they are read then was never shown, and is kept too.
+        kept += [name for name in choice.names if name != new.target]
     if new.target != choice.target:
         choice = columns.settled(choice, new.target, "", "you")
     else:
@@ -12656,9 +12681,10 @@ def _ask_which(choice: Choice, cannot: Callable[[Choice], str], offer: str) -> C
         choice = now
 
 
-def _yes_to_columns(now: _Columns, task: str, kept: _Kept | None = None) -> None:
+def _yes_to_columns(now: _Columns, task: str, kept: _Kept | None = None) -> _Columns:
     """The question where the usual one does not come, or comes too late: nothing that the run
-    proposed starts or installs anything without a yes. ``kept``: the evals it goes with."""
+    proposed starts or installs anything without a yes. ``kept``: the evals it goes with. The
+    columns come back with what was typed before the yes."""
     from iterate.core import columns
 
     rows = columns.lines(now.choice, asks=True, task=task, cannot=now.refuses)
@@ -12670,7 +12696,7 @@ def _yes_to_columns(now: _Columns, task: str, kept: _Kept | None = None) -> None
         said = _a_line("yes to start, no to stop, or type a change of the columns")
         word = said.strip(" .!").lower()
         if word in _YES:
-            return
+            return now
         if word in _NO:
             raise typer.Exit(code=1)
         if now.before is not None and _is_undo(said):
@@ -12835,13 +12861,15 @@ def _settle_evals(
     columns: _Columns | None = None,
     files: Sequence[Path] = (),
     kept: _Kept | None = None,
+    agreed: Callable[[_Columns], None] = lambda _: None,
 ) -> Judge | None:
     """How every try will be judged, settled before the first one. On a terminal the user says
     yes, no or a change, as often as they like; a script reads the same screen and starts.
     ``memory``: where an earlier run on the same rows left its evals, None for a fresh start.
     ``task``: what a prompt run asks for each row. ``photos``: the name of a photo run's folder.
     ``columns``: what it predicts and leaves out, None on a folder. ``files``: the user's own.
-    ``kept``: the evals of the question that a run started over from.
+    ``kept``: the evals of the question that a run started over from. ``agreed``: gets the columns
+    with all that was typed about them before the yes.
     None where they cannot be worked out: the run then goes on by its main score alone."""
     from iterate.core import noticed
     from iterate.core import setup as run_setup_mod
@@ -12891,7 +12919,7 @@ def _settle_evals(
                 raise typer.BadParameter(f"--metric: {refused}") from None
         if columns is not None and terminal and not yes:
             if not columns.settled:
-                _yes_to_columns(columns, dataset.task)
+                agreed(_yes_to_columns(columns, dataset.task))
             elif left := columns.untold():
                 # No question comes, so there is nobody to type to.
                 _in_one_piece(still_in(columns.choice, left, asks=False), "yellow")
@@ -12899,6 +12927,8 @@ def _settle_evals(
     # Outside the guard above: once the question is on the screen, only a yes starts the run.
     if terminal and not yes:
         pause.ask()
+        if pause.columns is not None:
+            agreed(pause.columns)
     return pause.judge
 
 

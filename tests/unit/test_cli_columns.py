@@ -247,12 +247,15 @@ def _handed(ran: _Ran) -> dict[str, Any]:
     if judged and "eval_builder" in judged:
         # The groups it tested first do not go along where a column goes.
         del judged["eval_builder"]["seen"]
+    record = json.loads(record.to_json())
+    # What was typed back in is for the next run alone.
+    record["away"] = record["away"] and [[name, why] for name, why in record["away"] if why]
     return {
         "train": train_fingerprint(data),
         "rows": (data.n_train, data.n_test, [*data.train_features.index[:20]]),
         "holdout": data.test_features.to_csv(index=False) + data.test_target.to_csv(index=False),
         "features": data.features,
-        "record": json.loads(record.to_json()),
+        "record": record,
         "summary": ran.door["data_summary"],
         "judged by": judged,
         "kept for": None if judge is None else judge.kept_for,
@@ -2598,6 +2601,37 @@ def test_a_column_is_not_said_to_be_out_and_in(desk: _Desk) -> None:
     assert {"height", "patient_id"} <= {*again.features}
 
 
+@pytest.mark.parametrize("evals", [True, False], ids=["evals", "no evals"])
+def test_what_was_so_already_when_you_typed_it_holds_for_the_next_run(
+    desk: _Desk, request: pytest.FixtureRequest, evals: bool
+) -> None:
+    """No start over comes of such a line, so nothing but the yes carries it on."""
+    _told_by_the_height()
+    if not evals:
+        request.getfixturevalue("no_evals")
+    typed = ["split by patient_id", "leave out patient_id", "keep height", "yes"]
+    ran = desk(*_BACK, typed=typed)
+    assert "patient_id is left out already." in ran.output
+    assert "height is used already." in ran.output
+    assert ran.features == ["height", "pulse", "sex"]
+    # By rows both give the label away, and only one of them is one you kept.
+    again = desk(*_BACK, typed=["split by rows", "yes"])
+    assert again.features == ["height", "pulse", "sex"]
+    assert not _sides(again)[0].isdisjoint(_sides(again)[1])
+
+
+@pytest.mark.parametrize("line", ["split by rows, keep all", "keep every column and split by rows"])
+def test_a_line_that_keeps_every_column_keeps_what_is_found_after_it_too(
+    desk: _Desk, line: str
+) -> None:
+    _told_by_the_height()
+    ran = desk(*_BACK, typed=["split by patient_id", line, "yes"])
+    every = ["patient_id", "height", "pulse", "state", "sex"]
+    assert ran.features == every
+    assert "Left out" not in ran.blocks[-1]
+    assert desk(*_BACK, typed=["yes"]).features == every
+
+
 @pytest.mark.usefixtures("visits")
 def test_a_split_that_the_same_line_takes_back_is_not_said_to_be(desk: _Desk) -> None:
     ran = desk(*_BACK, "--fresh", typed=["split by patient_id, keep patient_id", "yes"])
@@ -2629,6 +2663,19 @@ def test_a_split_in_the_first_line_is_answered(desk: _Desk) -> None:
     never = desk("predict back, split by sex", "visits.csv", "--fresh").output
     assert "the split cannot be: only 2 values of 'sex' stand on more than one row" in never
     assert "--split-by sex" not in never
+
+
+@pytest.mark.usefixtures("visits")
+def test_a_split_by_nothing_is_offered_no_flag_where_no_column_can_do_it(desk: _Desk) -> None:
+    frame = pd.read_csv("visits.csv")
+    frame[:450].to_csv("one.csv", index=False)
+    frame[450:].to_csv("two.csv", index=False)
+    ran = desk("predict back, split by time", "--train", "one.csv", "--holdout", "two.csv")
+    assert "Your line also speaks of a split. Nothing was done with that; the split cannot be: " in (
+        ran.output
+    )
+    assert "It works with --data" in ran.output
+    assert "--split-by" not in ran.output
 
 
 def test_ids_that_are_not_there_are_not_counted_as_patients(desk: _Desk) -> None:

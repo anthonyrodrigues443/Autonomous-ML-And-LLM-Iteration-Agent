@@ -27,6 +27,7 @@ from iterate.core.columns import (
     beside,
     beside_photos,
     choose,
+    keeps_all,
     lines,
     look,
     mentioned,
@@ -36,6 +37,7 @@ from iterate.core.columns import (
     read,
     reason,
     settled,
+    split_by_nothing,
     split_in,
     still_in,
     text_numbers,
@@ -1262,6 +1264,12 @@ def test_a_split_goes_with_the_other_wishes_of_a_line() -> None:
     assert read("split by patient_id and leave out ward", visits()) == both
     assert read("leave out ward, split by patient_id", visits()) == both
     assert read("split by patient_id, predict ward", visits()) == replace(BY_PATIENT, target="ward")
+    by_rows = Correction("back", ())
+    for said in (
+        *("keep patient_id, split by rows", "split by rows, keep patient_id"),
+        *("keep all, split by rows", "split by rows and keep every column"),
+    ):
+        assert read(said, visits("patient_id")) == by_rows, said
     assert read("--split-by patient_id --drop ward", visits()) == both
     assert read("--drop ward --split-by patient_id", visits()) == both
     back = "Type them one at a time: split by patient_id   then: main is recall"
@@ -1315,6 +1323,15 @@ def test_a_first_line_can_ask_for_a_split_beside_the_column(line: str, by: str) 
     assert split_in(line, choice) == by
     if by:
         assert split_in(line, replace(choice, split_by=by)) == ""
+
+
+def test_a_column_can_have_the_name_of_a_split() -> None:
+    columns = cols("split per km", "runner_id", "pace", "steps")
+    line = "tell me what moves the pace, split per km"
+    choice = choose(columns, line)
+    assert (split_in(line, choice), split_by_nothing(line, choice)) == ("", False)
+    assert choose(columns, "split per km").target == "split per km"
+    assert split_in("predict pace, split by runner_id", choice) == "runner_id"
 
 
 def test_what_the_first_line_splits_by_is_not_what_it_predicts() -> None:
@@ -1610,6 +1627,13 @@ def test_what_stays_in_is_told_with_what_to_type() -> None:
 def test_a_name_with_a_line_break_is_typed_on_one_line() -> None:
     choice = replace(_votes_out("neither"), away=(("a\nvote", "it is class written another way"),))
     assert still_in(choice, ["a\nvote"], asks=True).endswith("type: leave out a vote")
+
+
+def test_which_lines_keep_every_column() -> None:
+    for said in ("keep all", "split by rows, keep all", "keep every column, predict count"):
+        assert keeps_all(said), said
+    for said in ("keep all bars", "keep neither", "do not keep all", "leave out neither", ""):
+        assert not keeps_all(said), said
 
 
 @pytest.mark.parametrize(
