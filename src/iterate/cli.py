@@ -2603,8 +2603,9 @@ def run(
     said_yes = False
     if columns is not None and columns.choice.columns:
         said_yes = columns.confirmed or passes.agreed
-        if said_yes:
-            dropped, away = columns.choice.drop, columns.to_remember()
+        dropped = columns.choice.drop if said_yes else dropped
+        # A yes in front came before anything was found to give the answer away.
+        away = columns.to_remember() if passes.agreed else None
     # A run of another kind splits by single rows whatever the user wants of a table.
     split_as = held_by if a_table and (split_by is not None or said_yes) else None
     if judge is not None:
@@ -12001,8 +12002,9 @@ class _Columns:
     anew: bool = True
     # What code noticed on the rows of this pass.
     noticed: tuple[str, ...] = ()
-    # As it was before a line that only said what is so already, for an undo.
-    as_it_was: _Columns | None = None
+    # As it was before a line that only said what is so already, for an undo, with how many changes
+    # of the evals came before that line.
+    as_it_was: tuple[_Columns, int] | None = None
 
     def untold(self) -> list[str]:
         """The columns in the run that give the answer away and that nobody said to keep."""
@@ -12023,11 +12025,13 @@ class _Columns:
         its |= {name: "" for name in choice.kept if name not in (*its, *choice.drop)}
         return tuple(its.items())
 
-    def told(self, said: str) -> _Columns:
-        """With what a line that changed nothing says to keep and to leave out."""
-        choice = _as_asked(self.choice, None, said)
-        same = {*choice.kept} == {*self.choice.kept} and {*choice.out} == {*self.choice.out}
-        return self if same else dataclasses.replace(self, choice=choice, as_it_was=self)
+    def told(self, said: str, answer: str | None, changes: int = 0) -> _Columns:
+        """With what a line says to keep and to leave out where it is so already. ``answer``: what
+        was said back. ``changes``: how often the evals were changed until then."""
+        choice = _so_already(self.choice, said, answer)
+        if choice is self.choice:
+            return self
+        return dataclasses.replace(self, choice=choice, as_it_was=(self, changes))
 
     def to_read(self) -> Choice:
         """The choice for the reader of a typed line, which offers no column that is refused."""
@@ -12632,7 +12636,7 @@ def _as_asked(choice: Choice, new: Correction | None, said: str) -> Choice:
     kept = [*choice.kept, *columns.to_keep(said, choice.names)]
     if columns.keeps_all(said):
         # What is found later was not shown yet, and is kept too.
-        kept += [name for name in choice.names if name != new.target]
+        kept += choice.names
     if new.target != choice.target:
         choice = columns.settled(choice, new.target, "", "you")
     else:
@@ -12646,6 +12650,16 @@ def _as_asked(choice: Choice, new: Correction | None, said: str) -> Choice:
         kept=tuple(kept),
         out=tuple(out),
     )
+
+
+def _so_already(choice: Choice, said: str, answer: str | None) -> Choice:
+    """The choice with what a line says to keep and to leave out where that is so already, the
+    very same one for any other line. ``answer``: what was said back to it."""
+    if answer is None or not answer.endswith(" already."):
+        return choice
+    now = _as_asked(choice, None, said)
+    same = {*now.kept} == {*choice.kept} and {*now.out} == {*choice.out}
+    return choice if same else now
 
 
 def _ask_which(choice: Choice, cannot: Callable[[Choice], str], offer: str) -> Choice:
@@ -12681,8 +12695,8 @@ def _ask_which(choice: Choice, cannot: Callable[[Choice], str], offer: str) -> C
         if isinstance(new, str):
             _say(new)
             _forget_typed_ahead()
-            now = _as_asked(choice, None, said)
-            if ({*now.kept}, {*now.out}) != ({*choice.kept}, {*choice.out}):
+            now = _so_already(choice, said, new)
+            if now is not choice:
                 before.append(choice)
             choice = now
             continue
@@ -12720,7 +12734,7 @@ def _yes_to_columns(now: _Columns, task: str, kept: _Kept | None = None) -> _Col
         if word in _NO:
             raise typer.Exit(code=1)
         if now.as_it_was is not None and _is_undo(said):
-            now = now.as_it_was
+            now = now.as_it_was[0]
             _say(_TAKEN_BACK)
             _forget_typed_ahead()
             continue
@@ -12735,7 +12749,7 @@ def _yes_to_columns(now: _Columns, task: str, kept: _Kept | None = None) -> _Col
         ways = f"yes, no or: predict {other}" if other else "yes or no"
         _say(new or f"I could not read that. Type {ways}")
         _forget_typed_ahead()
-        now = now.told(said)
+        now = now.told(said, new)
 
 
 def _changed(old: Choice, new: Choice) -> str:
@@ -13159,8 +13173,9 @@ class _Pause:
 
         last, look = self.before[-1] if self.before else None, self.judge.look
         if self.columns is not None and self.columns.choice.columns:
-            if last is None and self.columns.as_it_was is not None and _is_undo(said):
-                self.columns = self.columns.as_it_was
+            as_it_was, changes = self.columns.as_it_was or (None, 0)
+            if as_it_was is not None and changes == len(self.before) and _is_undo(said):
+                self.columns = as_it_was
                 _say(_TAKEN_BACK)
                 return None
             if last is None and self.columns.before is not None and _is_undo(said):
@@ -13171,7 +13186,7 @@ class _Pause:
             if isinstance(new, str):
                 _say(new)
                 _forget_typed_ahead()
-                self.columns = self.columns.told(said)
+                self.columns = self.columns.told(said, new, len(self.before))
                 return None
             if new is not None:
                 return self._anew(new, _not_read(said, self.columns.choice))

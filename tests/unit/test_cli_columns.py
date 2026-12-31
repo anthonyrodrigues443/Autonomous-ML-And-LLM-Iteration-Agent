@@ -238,6 +238,11 @@ def _error(ran: _Ran) -> str:
     return " ".join(ran.output.replace("│", "").split())
 
 
+def _all_of_the_record(ran: _Ran) -> dict[str, Any]:
+    assert ran.door is not None, ran.output
+    return dict(json.loads(ran.door["run_record"].to_json()))
+
+
 def _handed(ran: _Ran) -> dict[str, Any]:
     """All that says which run the loop is handed."""
     assert ran.door is not None, ran.output
@@ -2670,6 +2675,13 @@ def test_an_undo_takes_back_a_line_that_was_so_already(
     assert "Noted: your last line does not count." in ran.lines
     assert _sides(ran)[0].isdisjoint(_sides(ran)[1])
     assert desk(*_BACK, typed=["split by rows", "yes"]).features == ["pulse", "sex"]
+    # The last line goes first, whatever it was about.
+    lines = ["main is recall", "keep height"]
+    for two in (lines, lines[::-1]) if evals else ():
+        ran = desk(*_BACK, "--fresh", typed=["split by patient_id", *two, "undo", "yes"])
+        assert ran.door is not None
+        assert ("recall" in ran.door["judge"].evals.main) is (two == lines)
+        assert (["height", ""] in _all_of_the_record(ran)["away"]) is (two != lines)
     # Behind a start over the undo is of that one.
     typed = ["keep pulse", "leave out sex", "undo", "yes"]
     assert desk(*_BACK, "--fresh", typed=typed).features == ["pulse", "sex"]
@@ -2683,6 +2695,31 @@ def test_an_undo_in_front_takes_back_a_line_that_was_so_already(desk: _Desk) -> 
     assert ran.features == ["pulse", "sex"]
     typed = ["keep height", "", "yes"]
     assert desk("visits.csv", "--fresh", typed=typed).features == ["height", "pulse", "sex"]
+
+
+def test_a_line_that_is_refused_keeps_nothing(desk: _Desk) -> None:
+    _told_by_the_height()
+    typed = ["split by patient_id", "keep all, split by foo", "split by rows", "yes"]
+    ran = desk(*_BACK, "--fresh", typed=typed)
+    assert "There is no column 'foo'." in ran.output
+    assert ran.features == ["pulse", "sex"]
+
+
+def test_keep_all_is_about_the_column_you_predicted_too(desk: _Desk) -> None:
+    _told_by_the_height()
+    ran = desk(*_BACK, "--fresh", typed=["keep all", "predict state", "yes"])
+    assert ran.features == ["patient_id", "height", "pulse", "sex", "back"]
+
+
+@pytest.mark.usefixtures("no_evals")
+def test_a_yes_in_front_keeps_nothing_that_was_found_after_it(desk: _Desk) -> None:
+    _told_by_the_height()
+    desk.agent.picks = ("back", "")
+    ran = desk("visits.csv", "--drop", "sex", typed=[""])
+    assert (ran.blocks, ran.features) == ([], ["patient_id", "height", "pulse", "state"])
+    again = desk(*_BACK, typed=["yes"])
+    assert again.features == ["pulse"]
+    assert "Left out: sex, as your last run did; " in again.blocks[0]
 
 
 def test_a_run_that_asked_nothing_is_not_remembered_as_your_yes(

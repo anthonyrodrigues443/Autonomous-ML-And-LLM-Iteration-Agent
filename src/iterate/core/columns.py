@@ -866,6 +866,9 @@ _OUT_OR_IN = re.compile(
     r"(?=[,;.]|$))*",
     re.I,
 )
+# In front of a wish it turns it round, and behind one it starts what the wish is not about.
+_NOT_SO = re.compile(r"(?:n't|\b(?:dont|not|never))\s+$", re.I)
+_BUT_FOR = re.compile(r"\s(?:but|except|other\s+than|apart\s+from|and\s+not)\b", re.I)
 _READ_AS = re.compile(
     r"\bas\s+(?:an?\s+)?(?:(numbers?)|labels?|class(?:es)?|categor(?:y|ies))\b", re.I
 )
@@ -925,9 +928,15 @@ def mentioned(said: str, names: Sequence[str]) -> list[str]:
 
 def to_keep(line: str, names: Sequence[str]) -> list[str]:
     """The columns that a line says to keep, the ones that are in the run already too."""
-    wishes = (_KEEP.fullmatch(one) for one in _parts(_on_a_line(line), _THEN))
-    each = (_several(wish[wish.lastgroup or 0], names)[0] for wish in wishes if wish)
-    return [name for its in each for name in its]
+    line, kept = _on_a_line(line), list[str]()
+    for wish in _OUT_OR_IN.finditer(line):
+        if not re.match(r"keep|bring|put", wish[0], re.I) or _NOT_SO.search(line[: wish.start()]):
+            continue
+        its = mentioned(_BUT_FOR.split(wish[0])[0], names)
+        # "keep height out" is no wish to keep it, and a column can be called "time out".
+        away = wish[0].lower().endswith(" out")
+        kept += [name for name in its if not away or _words(name)[-1:] == ["out"]]
+    return [name for name in names if name in kept]
 
 
 def keeps_all(line: str) -> bool:
@@ -1031,9 +1040,9 @@ def read(
         first = _PREDICT.match, _SPLIT.match, _KEEP_ALL.fullmatch
         for one in sorted(each, key=lambda one: [not is_one(one) for is_one in first]):
             new = _wish(one, now, watched)
-            if new and now.split_by != choice.split_by and _KEEP_ALL.fullmatch(one):
-                # All but the one that the same line splits by.
-                now = replace(now, drop=())
+            if isinstance(new, str) and _KEEP_ALL.fullmatch(one):
+                # Nothing is out but the one that the rows are split by.
+                held = held or new
             elif isinstance(new, Correction):
                 now = _with(now, new)
             elif new and new.endswith(" already."):

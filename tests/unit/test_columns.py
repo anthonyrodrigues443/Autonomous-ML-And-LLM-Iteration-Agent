@@ -1273,6 +1273,8 @@ def test_a_split_goes_with_the_other_wishes_of_a_line() -> None:
     for said in ("keep all, split by patient_id", "split by patient_id, keep every column"):
         assert read(said, visits()) == read(said, visits("", "ward")) == BY_PATIENT, said
     for said in ("leave out ward, keep all", "keep all, leave out ward"):
+        new = read(said, visits("patient_id"))
+        assert new == Correction("back", ("ward",), None, "patient_id"), said
         assert read(said, visits("", "patient_age")) == Correction("back", ("ward",)), said
     assert read("--split-by patient_id --drop ward", visits()) == both
     assert read("--drop ward --split-by patient_id", visits()) == both
@@ -1646,11 +1648,14 @@ def test_which_lines_keep_every_column() -> None:
         ("predict class, keep neither", ["neither"]),
         ("keep hate_speech and offensive language", ["hate_speech", "offensive_language"]),
         ("put back count", ["count"]),
-        ("predict class, don't drop count", ["count"]),
+        ("predict class, keep neither in the run", ["neither"]),
+        ("predict class, keeping count even if it tells a lot", ["count"]),
+        ("predict class, keep both count and neither", ["count", "neither"]),
+        ("predict class, do not keep neither", []),
         ("predict class, don't keep neither", []),
         ("predict class, keep neither out", []),
         ("keep all but neither", []),
-        ("predict class for authors who keep their count", []),
+        ("keep count but not neither", ["count"]),
         ("predict class, ignore neither", []),
         ("predict class", []),
         ("", []),
