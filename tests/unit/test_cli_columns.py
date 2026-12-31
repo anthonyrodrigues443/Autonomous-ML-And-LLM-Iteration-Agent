@@ -2676,6 +2676,10 @@ def test_a_split_by_nothing_is_offered_no_flag_where_no_column_can_do_it(desk: _
     )
     assert "It works with --data" in ran.output
     assert "--split-by" not in ran.output
+    _photo_list(desk.folder)
+    ran = desk("predict label, split by time", "pets.csv", "--fresh")
+    assert "the split cannot be: a photo run compares its networks on single photos" in ran.output
+    assert "--split-by" not in ran.output
 
 
 def test_ids_that_are_not_there_are_not_counted_as_patients(desk: _Desk) -> None:
