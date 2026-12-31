@@ -591,6 +591,31 @@ The discovery agent is what makes the demo wow. It does:
 
 ## Done
 
+### 2026-12-31 | Sprint 6 Day 5, PR 4 of 4 | `split by patient_id` holds whole patients back
+
+**Task:** The last of four PRs of v0.8's Day 5, from the plan Tony approved on Dec 30 ("approved both a"). PR 3 says at the question that ten visits of one patient land on both sides of a split, with both scores of the first model. This one gives the user the line to type.
+
+**What a run does now.**
+- **`split by patient_id` at the question starts the run over with whole patients held back**: about a fifth of the rows, the labels kept as even as whole patients allow, and no patient on both sides. `split by rows` goes back.
+- **Everything that is measured goes by patients then**: the holdout, the folds of the first look, the weak groups, the bars, where ten lost visits of one patient are one loss, and `VAL`, a mask over the training rows that each session starts with, for the Coder to compare its models on.
+- **No model and no agent sees the column.** Earlier runs that saw it are told to the Supervisor without the words of their agents, for those can quote a patient who is held back now. The notebook, `best.json` and the run record say how the rows were split.
+- **The next run at a terminal starts from the split you last typed or gave with the flag**, says so and waits for a yes. A script or `--yes` splits by single rows, as before, and one line names the flag.
+- **What gives the answer away is looked for again on the new rows.** By rows a height can tell which patient a row is about, and so the label. By patients it tells nothing, and it comes back in.
+
+**It makes the score honest, not the model better.** On 24 made-up tables of 300 patients the holdout gave a roc_auc of 0.76 by rows and 0.59 by patients, and the same models got 0.60 on 4,000 new patients both times. A bar on a label broke by luck in 10.9 of 100 cases counted by visits and in 2.5 counted by patients.
+
+**Live**, on gemma4:12b at a real terminal: 1,793 made-up visits of 300 patients, `split by patient_id` typed at the question, two tries, 24 minutes to the end. In both sessions the Coder compared its models on `VAL`, in cell after cell, and made no split of its own. No patient number stands in a notebook or in any file of the run. No try beat the base model (f1_macro 0.5440 against 0.5696), and the run says so.
+
+**What changed from the plan.** One flag more, `--split-by`, so that a script can do it too.
+
+**Reviews.** In seven rounds readers found 58 points, each round also reading the mends of the one before. The heaviest: the same patient on both sides of a long file whose ids are digits at first and hold letters later; an earlier run told to the Supervisor with a patient's number in its words, in an argument of its model or in the name of its score; "keep all, split by patient_id" refused; and a wish typed before the yes that the next run had forgotten. One point is older than this day and stands in LIMITATIONS, a few rare lines are still answered with "I could not read that" or with an offer that is then refused, and the rest are settled.
+
+**Tests.** 14,426 unit tests in 179 files, 243 more than in the PR before. Without torch 14,360 pass and 66 skip, with torch 14,425 pass and 1 skips. None fails. Every new rule was broken on purpose once, and a test fails for each.
+
+**What changes for a command that works today.** Nothing, until the line is typed or the flag is passed.
+
+**Not in it.** A prompt run, a photo run and a split of your own refuse it and say why. The split by time is v0.9. A notebook can still give other answers than the run where a cell changed the training rows in place: that is older than this day, now in LIMITATIONS.
+
 ### 2026-12-31 | Sprint 6 Day 5, PR 3 of 4 | Columns that give the answer away, numbers stored as text, rows that share a patient
 
 **Task:** The third of four PRs of v0.8's Day 5, from the plan Tony approved on Dec 30 ("approved both a"). PR 2 leaves out what nobody should learn from, by the names and the kinds of the columns, before the rows are split. This one looks at the training rows after the split. The raw hate speech file started at a perfect 1.0000, because three of its columns are the votes its label was made from, and nothing said so. Ten visits of one patient land on both sides of a split, so the score is too good for a new patient, and nothing said that either.

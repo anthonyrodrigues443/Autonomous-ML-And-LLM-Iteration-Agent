@@ -1654,6 +1654,11 @@ def test_which_lines_keep_every_column() -> None:
         ("put back count", ["count"]),
         ("bring count back", ["count"]),
         ("which authors bring count along", []),
+        ("which authors don't drop out, by count", []),
+        ("keep count, leave out Unnamed: 0, keep neither", ["count", "neither"]),
+        ("predict class, keep: count, neither", ["count", "neither"]),
+        ("predict class, keep count, because neither is filled in later", ["count"]),
+        ("predict class, keep Unnamed: 0, count and neither in the run", ["Unnamed: 0", "count", "neither"]),
         ("predict class, keep neither in the run", ["neither"]),
         ("predict class, keeping count even if it tells a lot", ["count"]),
         ("predict class, keep both count and neither", ["count", "neither"]),
@@ -1679,6 +1684,37 @@ def test_which_lines_keep_every_column() -> None:
 )
 def test_what_a_line_says_to_keep(line: str, names: list[str]) -> None:
     assert to_keep(line, choose(example(TWEETS)).names) == names
+
+
+KEEPS = ("keep", "keeping", "keep both", "keep:", "bring back", "don't drop", "never leave out")
+KEEPS_NOT = ("don't keep", "never keep", "leave out", "drop")
+BEHIND = (
+    *("", " in the run", " for the model", ", because sex comes later", " even if sex tells a lot"),
+    *(" but not sex", ", not sex", " except sex", ", leave out sex", " and leave sex out"),
+    *(" then ignore sex", ", split by sex", ", predict sex", ". drop sex"),
+)
+
+
+def test_of_two_names_that_share_a_word_a_line_holds_one() -> None:
+    names = ["Total Pay", "Pay Rate", "Rate without tax"]
+    assert to_keep("keep total pay rate without tax", names) == ["Total Pay", "Rate without tax"]
+    assert to_keep("keep pay rate and total pay", names) == ["Total Pay", "Pay Rate"]
+
+
+@pytest.mark.parametrize("front", ["", "predict pay, ", "who will leave? ", "leave out sex, "])
+def test_a_wish_to_keep_ends_where_the_next_thing_starts(front: str) -> None:
+    names = ["id", "height", "Sick Leave", "TotalPay", "Pay without tax", "Time Out", "sex"]
+    for said, its in (
+        *(("height", [1]), ("id, height and sick leave", [0, 1, 2]), ("total pay", [3])),
+        *(("height, pay without tax", [1, 4]), ("time out and sick_leave", [2, 5])),
+    ):
+        for behind in BEHIND:
+            for verb in KEEPS:
+                line = f"{front}{verb} {said}{behind}"
+                assert to_keep(line, names) == [names[n] for n in its], line
+            for verb in KEEPS_NOT:
+                line = f"{front}{verb} {said}{behind}"
+                assert to_keep(line, names) == [], line
 
 
 def test_what_gives_one_answer_away_goes_with_that_answer_alone() -> None:

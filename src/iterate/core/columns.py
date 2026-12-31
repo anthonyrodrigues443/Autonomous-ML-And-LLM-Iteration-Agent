@@ -854,28 +854,34 @@ _NOT_THAT = re.compile(
     r"\s+(.+)",
     re.I,
 )
+# What follows such a verb in the first line: up to a sign, with more names behind a comma, and no
+# question.
+_FOLLOWS = (
+    rf"[^,;.]*(?:,\s*(?!(?:{_ASKS.pattern}|{_PREDICTS}|{_SORTS}|{_TELLS})\b)\w+(?:\s+\w+){{0,3}}\s*"
+    r"(?=[,;.]|$))*"
+)
 # What the first line can say beside the column to predict. "drop their contract" and "without a
 # job" are about people, so nothing goes by it.
 _OUT_OR_IN = re.compile(
     r"\b(?:leav(?:e|ing)\s+(?:\S+\s+){0,2}?out|drop(?:ping)?(?!\s+out\b)|remov(?:e|ing)"
     r"|ignor(?:e|ing)|exclud(?:e|ing)|without|keep(?:ing)?|(?:bring|put)\s+back"
     r"|(?:don'?t|not|never)\s+(?:use|include|look\s+at|learn\s+from)"
-    r"|(?:only\s+us(?:e|ing)|us(?:e|ing)\s+only)|(?:(?<=[,;]\s)|(?<=\())(?:no|not))\b[^,;.]*"
-    # More names behind a comma, and no question.
-    rf"(?:,\s*(?!(?:{_ASKS.pattern}|{_PREDICTS}|{_SORTS}|{_TELLS})\b)\w+(?:\s+\w+){{0,3}}\s*"
-    r"(?=[,;.]|$))*",
-    re.I,
-)
-# In front of a wish it turns it round, and behind one it starts what the wish is not about.
-_NOT_SO = re.compile(r"(?:n't|\b(?:dont|not|never))\s+$", re.I)
-_BUT_FOR = re.compile(
-    r"[\s,]+(?:but|except|excluding|without|(?:other|rather)\s+than|apart\s+from|instead\s+of"
-    r"|(?:and\s+)?not)\b",
+    r"|(?:only\s+us(?:e|ing)|us(?:e|ing)\s+only)|(?:(?<=[,;]\s)|(?<=\())(?:no|not))\b"
+    + _FOLLOWS,
     re.I,
 )
 _TO_KEEP = re.compile(
     r"\b(?:keep(?:ing)?|(?:bring|put)(?:\s+back|(?=\s.+\sback\b))"
-    r"|(?:don'?t|do\s+not|never)\s+(?:leave\s+out|drop|remove|ignore))\s(?P<what>[^;.]+)",
+    r"|(?:don'?t|do\s+not|never)\s+(?:leave\s+out|drop(?!\s+out\b)|remove|ignore))\b",
+    re.I,
+)
+# In front of a wish to keep it turns it round.
+_NOT_SO = re.compile(r"(?:n't|\b(?:dont|not|never))\s+$", re.I)
+# Where such a wish ends: at what it is not about, at its reason and at the next wish.
+_KEPT_UNTIL = re.compile(
+    r"[\s,]+(?:but|except|excluding|without|(?:other|rather)\s+than|apart\s+from|instead\s+of"
+    r"|(?:and\s+)?not|because|since|so|even|as|in|for)\b"
+    rf"|(?:\s*[,;]\s*(?:(?:and|but|then|also)\s+)*|\s+(?:(?:and|but|then|also)\s+)+)(?={_A_WISH})",
     re.I,
 )
 _READ_AS = re.compile(
@@ -937,17 +943,35 @@ def mentioned(said: str, names: Sequence[str]) -> list[str]:
 
 def to_keep(line: str, names: Sequence[str]) -> list[str]:
     """The columns that a line says to keep, the ones that are in the run already too."""
-    kept = list[str]()
-    for one in _parts(_on_a_line(line), _THEN):
-        wish = _TO_KEEP.search(one)
-        if wish is None or _NOT_SO.search(one[: wish.start()]):
-            continue
-        said = _BUT_FOR.split(wish["what"])[0]
-        # "keep height out" is no wish to keep it, and a column can be called "time out".
-        away = said.lower().endswith(" out")
-        its = mentioned(said, names)
-        kept += [name for name in its if not away or _words(name)[-1:] == ["out"]]
+    (line, marks), kept, at = _marked(_on_a_line(line), names), set[str](), 0
+    while (wish := _TO_KEEP.search(line, at)) is not None:
+        what = re.match(_FOLLOWS, _KEPT_UNTIL.split(line[wish.end() :], maxsplit=1)[0], re.I)
+        said = what[0] if what else ""
+        at = wish.end() + len(said)
+        # "keep height out" is no wish to keep it.
+        if not _NOT_SO.search(line[: wish.start()]) and not said.lower().endswith(" out"):
+            kept |= {marks[mark] for mark in re.findall(r"mark\d+x", said) if mark in marks}
+            kept |= {*mentioned(said, names)}
     return [name for name in names if name in kept]
+
+
+def _marked(line: str, names: Sequence[str]) -> tuple[str, dict[str, str]]:
+    """The line with a mark in the place of each column whose name has several words, and what
+    each mark stands for: such a name can hold "leave", "without" or "out"."""
+    words = [*re.finditer(r"[^\W_]+", line)]
+    bare = [_joined(word[0]) for word in words]
+    long = {name: len(_words(name)) for name in names}
+    most, ends = max(long.values(), default=0), range(1, len(words) + 1)
+    where = {"".join(bare[a:b]): (a, b) for b in ends for a in range(max(0, b - most), b)}
+    marks, taken = dict[str, str](), dict[int, tuple[int, str]]()
+    for name in sorted(names, key=long.__getitem__, reverse=True):
+        a, b = where.get(_joined(name), (0, 0)) if long[name] > 1 else (0, 0)
+        if a < b and not any(a < end and at < b for at, (end, _) in taken.items()):
+            taken[a] = b, f"mark{len(taken)}x"
+            marks[taken[a][1]] = name
+    for a, (b, mark) in sorted(taken.items(), reverse=True):
+        line = f"{line[: words[a].start()]}{mark}{line[words[b - 1].end() :]}"
+    return line, marks
 
 
 def keeps_all(line: str) -> bool:
