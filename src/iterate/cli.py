@@ -2600,10 +2600,11 @@ def run(
     columns = passes.columns
     # What nobody was asked about is not kept as if the user had wanted every column.
     dropped, away = left_out if drop else None, None
-    said_yes = columns is not None and (columns.confirmed or passes.agreed)
-    said_yes = said_yes and bool(columns.choice.columns)
-    if said_yes:
-        dropped, away = columns.choice.drop, columns.to_remember()
+    said_yes = False
+    if columns is not None and columns.choice.columns:
+        said_yes = columns.confirmed or passes.agreed
+        if said_yes:
+            dropped, away = columns.choice.drop, columns.to_remember()
     # A run of another kind splits by single rows whatever the user wants of a table.
     split_as = held_by if a_table and (split_by is not None or said_yes) else None
     if judge is not None:
