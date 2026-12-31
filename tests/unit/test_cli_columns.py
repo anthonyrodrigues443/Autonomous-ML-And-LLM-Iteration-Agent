@@ -1744,27 +1744,23 @@ def test_drop_none_has_nobody_look_for_them(desk: _Desk, monkeypatch: pytest.Mon
 _FOUND = "written another way, as your last run found"
 
 
-def test_the_next_run_remembers_what_was_left_out_and_what_was_kept(
-    desk: _Desk, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_the_next_run_remembers_what_was_left_out_and_what_was_kept(desk: _Desk) -> None:
     _copied().to_csv("copy.csv", index=False)
     flags = ("copy.csv", "--target", "Churn")
     first = desk(*flags, typed=["yes"])
     assert first.features == ["gender", "tenure", "Contract", "rooms", "Charges"]
-    with monkeypatch.context() as patch:
-        patch.setattr(giveaway, "find", _never)
-        assert _handed(desk(*flags, typed=["yes"])) == _handed(first)
-        script = desk(*flags, "--memory", ".iterate/memory.db")
-        way = "With it in, every score can look better than it is. To leave it out, add: --drop "
-        assert script.lines[:2] == [
-            "still in the run: customerID (every row has its own). To leave it out, add: --drop "
-            "customerID",
-            f"still in the run: state, because it is Churn {_FOUND}. {way}state",
-        ]
-        kept = desk(*flags, typed=["keep state", "yes"])
-        assert f"state, because it is Churn {_FOUND}. Wrong? Type: keep state" in kept.blocks[0]
-        assert "state" in kept.features
-        again = desk(*flags, typed=["yes"])
+    assert _handed(desk(*flags, typed=["yes"])) == _handed(first)
+    script = desk(*flags, "--memory", ".iterate/memory.db")
+    way = "With it in, every score can look better than it is. To leave it out, add: --drop "
+    assert script.lines[:2] == [
+        "still in the run: customerID (every row has its own). To leave it out, add: --drop "
+        "customerID",
+        f"still in the run: state, because it is Churn written another way. {way}state",
+    ]
+    kept = desk(*flags, typed=["keep state", "yes"])
+    assert f"state, because it is Churn {_FOUND}. Wrong? Type: keep state" in kept.blocks[0]
+    assert "state" in kept.features
+    again = desk(*flags, typed=["yes"])
     assert _handed(again) == _handed(kept)
     assert "6 of the other 7 are used. Left out: customerID, because" in again.blocks[0]
     assert "Still in the run" not in again.output
@@ -1788,12 +1784,32 @@ def test_a_script_with_drop_settles_nothing_of_the_votes(desk: _Desk) -> None:
     ran = desk(*_OF_VOTES, typed=["yes"])
     assert f"count, as your last run did; {_AWAY}. Wrong?" in ran.blocks[0]
     assert ran.features == ["Unnamed: 0", "tweet"]
-    # A yes at the question does, with --drop none too.
-    kept = desk(*_OF_VOTES, "--drop", "none", typed=["yes"])
-    again = desk(*_OF_VOTES, typed=["yes"])
-    assert "All 6 others are used." in again.blocks[0]
-    assert "give class away" not in again.output
-    assert _handed(again) == _handed(kept)
+
+
+@pytest.mark.usefixtures("votes")
+def test_a_column_nobody_was_told_of_is_brought_up_the_next_time(desk: _Desk) -> None:
+    """A yes settles the columns that it was shown, and none that a run did not look for."""
+    for before in (("--drop", "none"), ("--labels-as", "numbers")):
+        assert "give class away" not in desk(*_OF_VOTES, *before, typed=["yes"]).output
+        assert _AWAY in desk(*_OF_VOTES, typed=["no"]).blocks[0]
+        assert "still in the run: neither, " in desk(*_OF_VOTES).output
+
+
+def test_next_month_s_file_is_looked_at_again(desk: _Desk) -> None:
+    _churn().assign(state=["open", "shut"] * 200).to_csv("copy.csv", index=False)
+    flags = ("copy.csv", "--target", "Churn")
+    assert desk(*flags, typed=["yes"]).exit_code == 0
+    _copied().to_csv("copy.csv", index=False)
+    assert "state, because it is Churn written another way." in desk(*flags, typed=["no"]).blocks[0]
+
+
+def test_a_printed_flag_is_not_broken_by_the_width_of_the_screen(
+    desk: _Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli_module.console, "_width", 80, raising=False)
+    _copied().rename(columns={"state": "Employment Status Text"}).to_csv("copy.csv", index=False)
+    ran = desk("copy.csv", "--target", "Churn")
+    assert "add: --drop 'Employment Status Text'" in ran.output
 
 
 @pytest.mark.usefixtures("votes")

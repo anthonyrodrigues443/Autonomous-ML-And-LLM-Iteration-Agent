@@ -48,7 +48,7 @@ def test_the_fact_names_the_column_the_unit_and_the_cells_that_are_no_number() -
     assert noticed.fact(data) == (
         "Numbers stored as text: bill (2 training cells are blank, 1 training cell is no number) "
         "and disk (in GB, 1 training cell is blank). A plain float() or astype(float) fails on "
-        "such a column, for instance on ' '. Take off a unit and the commas between thousands, "
+        "such a column, for instance on ' '. Take off a unit and what stands between thousands, "
         "make a comma before a fraction a point, then read it with pd.to_numeric(..., "
         "errors='coerce'). A holdout cell can be blank too."
     )
@@ -155,6 +155,18 @@ def test_a_file_with_row_names_is_read_by_them(tmp_path: Path) -> None:
     frame.set_axis([7, 7, *range(10, 608)]).to_csv(file, index_label=False)
     look = evals.Look(split_frame(read_table(file), "back"))
     assert noticed.lines(look, [file], "f1_macro", asks=True, told=None) == []
+
+
+def test_the_order_of_a_file_is_that_of_its_rows_and_not_of_their_names(tmp_path: Path) -> None:
+    file = tmp_path / "a.csv"
+    day = pd.date_range("2024-01-01", periods=600, freq="h").astype(str)
+    dated = _visits().drop(columns="patient_id").assign(day=day)
+    mixed = np.random.default_rng(1).permutation(600)
+    for rows, follow in ((dated.set_axis(mixed), True), (dated.iloc[mixed], False)):
+        rows.to_csv(file, index_label=False)
+        look = evals.Look(split_frame(read_table(file), "back"))
+        said = noticed.lines(look, [file], "f1_macro", asks=True, told=None)
+        assert any("The rows follow day" in line for line in said) is follow
 
 
 def test_the_rows_of_your_own_holdout_file_are_numbered_on(tmp_path: Path) -> None:

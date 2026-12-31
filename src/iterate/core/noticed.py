@@ -9,7 +9,6 @@ import logging
 import math
 from typing import TYPE_CHECKING
 
-import numpy as np
 import pandas as pd
 
 from iterate.adapters.data.tabular import read_table
@@ -53,7 +52,7 @@ def fact(dataset: TabularDataset) -> str:
         return ""
     return (
         f"Numbers stored as text: {each}. A plain float() or astype(float) fails on such a column, "
-        "for instance on ' '. Take off a unit and the commas between thousands, make a comma "
+        "for instance on ' '. Take off a unit and what stands between thousands, make a comma "
         "before a fraction a point, then read it with pd.to_numeric(..., errors='coerce'). A "
         "holdout cell can be blank too."
     )
@@ -85,7 +84,7 @@ def _rows(files: Sequence[Path]) -> pd.DataFrame:
 
 def _in_file_order(look: Look, rows: pd.DataFrame) -> pd.DataFrame:
     """The training rows alone, in the order of the file."""
-    return rows.loc[np.sort(look.dataset.train_features.index)]
+    return rows[rows.index.isin(look.dataset.train_features.index)]
 
 
 def _whose(look: Look, rows: pd.DataFrame, metric: str) -> str:

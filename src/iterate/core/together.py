@@ -61,6 +61,8 @@ _SAYS_WHOSE = re.compile(
     re.I,
 )
 _IS_ID = re.compile(rf"{_A_NUMBER}[\W\d_]*$", re.I)
+# The third child of its family, or the second person of a household.
+_IS_COUNTED = re.compile(r"(?:child|person|member)[\W_]*(?:no|nr|nbr|num|number)[\W_]*$", re.I)
 # One of a series, whose rows are nearly alike.
 _SAYS_PART = re.compile(rf"{_BEFORE}(?:{_PART}){_AN_ID}*", re.I)
 _A_DAY = re.compile(r"(?:19|20)\d\d(?:\W?\d\d){0,2}")
@@ -98,7 +100,8 @@ def owner(frame: pd.DataFrame, target: str) -> str:
     says = {name: cells for name, cells in others.items() if _says_whose(name, cells)}
     named = [name for name, cells in says.items() if _shares(cells)]
     # A few patients, where nothing else says whose: each household can number its persons from 1.
-    named = named or [n for n, cells in says.items() if _IS_ID.search(n) and _are_few(cells)]
+    few = (n for n in says if _IS_ID.search(n) and not _IS_COUNTED.search(n))
+    named = named or [name for name in few if _are_few(says[name])]
     if named:
         # Of a household and its persons the household: a new one has only new persons.
         return min(named, key=lambda name: others[name].nunique())
@@ -285,6 +288,9 @@ def in_time_order(frame: pd.DataFrame, target: str) -> str:
 
 
 def _follows(cells: pd.Series) -> bool:
+    # A day that few rows have is that of an event, not of the row.
+    if cells.notna().mean() < 0.5:
+        return False
     cells = cells.dropna()
     cells = cells[cells != cells.shift()].head(MOST_ROWS)
     # 03/04 is in March or in April. Read the wrong way no rows follow it by luck.

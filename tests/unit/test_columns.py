@@ -272,6 +272,29 @@ def test_numbers_stored_as_text_are_read_with_their_unit(
 
 
 @pytest.mark.parametrize(
+    ("cells", "written", "numbers"),
+    [
+        (["1.628 \u20ac", "290 \u20ac", "2.506 \u20ac"], "a point between thousands", [1628, 290, 2506]),
+        # A weight, not money.
+        (["1.250 kg", "2 kg", "3.125 kg"], "", [1.25, 2, 3.125]),
+        (["0.250 m", "300 m", "1.125 m"], "", [0.25, 300, 1.125]),
+        (["3,62", "4,1", "3,625"], "a comma before the fraction", [3.62, 4.1, 3.625]),
+        # One slip of the hand among prices.
+        ([*["$4,260", "$950"] * 20, "$1,2500"], "", [*[4260, 950] * 20, None]),
+    ],
+    ids=["money", "weight", "below one", "fraction", "a slip"],
+)
+def test_how_the_numbers_are_written_is_read_off_most_of_them(
+    cells: list[str], written: str, numbers: list[Any]
+) -> None:
+    read = as_number(pd.Series(cells))
+    assert read is not None
+    assert read[2] == written
+    assert read[0].tolist() == pytest.approx(numbers, nan_ok=True) or read[0].isna().any()
+    assert [None if pd.isna(x) else x for x in read[0]] == numbers
+
+
+@pytest.mark.parametrize(
     "cells",
     [
         [1.5, 2, 3],
@@ -321,7 +344,7 @@ def test_the_columns_with_numbers_stored_as_text_are_told_with_their_odd_cells()
         TextNumbers("ram", "GB", 0, 0),
         TextNumbers("term", "months", 0, 0),
         TextNumbers("nuclei", "", 0, 15),
-        TextNumbers("width", "cm", 0, 0, comma=True),
+        TextNumbers("width", "cm", 0, 0, "a comma before the fraction"),
     )
     pd.testing.assert_frame_equal(frame, before)
 

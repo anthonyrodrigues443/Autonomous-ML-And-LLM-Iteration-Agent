@@ -140,6 +140,7 @@ def test_a_few_patients_with_many_rows_each_are_owners(name: str) -> None:
 def test_a_flag_and_the_number_of_a_person_are_no_owners() -> None:
     assert _of("member", [n % 3 for n in range(500)]) == ""
     assert _of("customer", [("new", "old", "vip")[n % 3] for n in range(500)]) == ""
+    assert _of("child_no", [n % 3 + 1 for n in range(500)]) == ""
     persons = {
         "household_id": [n // 4 for n in range(500)],
         "person_id": [n % 4 for n in range(500)],
@@ -482,6 +483,8 @@ def test_rows_follow_a_date(when: Any) -> None:
         DAYS[:10].repeat(20).strftime("%Y-%m-%d"),
         range(200),
         [str(1800 + n) for n in range(200)],
+        # The day that a few of them left.
+        [day if n % 4 == 0 else None for n, day in enumerate(DAYS.strftime("%Y-%m-%d"))],
         # Of two ways to write a date only the first is read, and the other rows are in no order.
         [*DAYS.strftime("%Y-%m-%d")[:100], *DAYS[:99:-3].strftime("%d %B %Y")],
     ],

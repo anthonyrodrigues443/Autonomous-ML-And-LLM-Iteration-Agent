@@ -266,10 +266,13 @@ def _taken_apart(texts: pd.Series) -> pd.DataFrame:
     return parts.assign(unit=parts["unit"].str.strip())
 
 
-def as_number(cells: pd.Series) -> tuple[pd.Series, str, bool] | None:
-    """A column of texts as numbers, the unit or the currency they stand in, "" for none, and
-    whether a comma stands before their fraction. Empty where a cell is no number in that unit.
-    None for a column that holds anything else."""
+_COMMA, _POINT = "a comma before the fraction", "a point between thousands"
+
+
+def as_number(cells: pd.Series) -> tuple[pd.Series, str, str] | None:
+    """A column of texts as numbers, the unit or the currency they stand in, "" for none, and in
+    words how they are written where that is not as in 1,234.5. Empty where a cell is no number
+    in that unit. None for a column that holds anything else."""
     if is_numeric_dtype(cells):
         return None
     texts = cells.dropna().astype(str).str.strip()
@@ -284,24 +287,46 @@ def as_number(cells: pd.Series) -> tuple[pd.Series, str, bool] | None:
     units = parts["unit"].str.lower()
     parts = parts[units == units.mode()[0]]
     numbers = parts["number"]
-    # A comma with other than three digits behind it stands before a fraction.
-    fraction = bool(numbers.str.contains(r",(?!\d{3}(?!\d))").any())
-    read = pd.to_numeric(numbers.str.replace(",", "." if fraction else ""), errors="coerce")
+    written = _written(numbers)
+    if written == _COMMA:
+        numbers = numbers.str.replace(",", ".")
+    else:
+        numbers = numbers[~numbers.str.contains(_A_FRACTION)].str.replace(",", "")
+    if written == _POINT:
+        numbers = numbers.str.replace(".", "")
+    read = pd.to_numeric(numbers, errors="coerce")
     unit = parts["unit"].mode()[0] or parts["money"].fillna("").mode()[0]
-    return read.reindex(cells.index), str(unit), fraction
+    return read.reindex(cells.index), str(unit), written
+
+
+# A comma with other than three digits behind it.
+_A_FRACTION = r",(?!\d{3}(?!\d))"
+
+
+def _written(numbers: pd.Series) -> str:
+    """How these numbers are written, "" for the way of 1,234.5."""
+    commas = numbers[numbers.str.contains(",")]
+    if len(commas):
+        # A few can be slips, such as 1,2500 among prices.
+        return _COMMA if commas.str.contains(_A_FRACTION).mean() > 0.05 else ""
+    points = numbers.str.contains(".", regex=False)
+    # 290 beside 1.628 is money. 2 beside 1.250 is a weight.
+    thousands = numbers[points].str.fullmatch(r"[-+]?[1-9]\d{0,2}(?:\.\d{3})+").all()
+    whole = pd.to_numeric(numbers[~points], errors="coerce").abs()
+    return _POINT if points.any() and thousands and whole.median() >= 100 else ""
 
 
 @dataclass(frozen=True)
 class TextNumbers:
     """A column whose numbers are stored as text. ``blank``: its cells of nothing but spaces, on
     which float() fails; an empty cell is none of them. ``other``: its cells that hold something
-    else than a number in ``unit``. ``comma``: whether one stands before a fraction."""
+    else than a number in ``unit``. ``written``: how, where that is not as in 1,234.5."""
 
     column: str
     unit: str
     blank: int
     other: int
-    comma: bool = False
+    written: str = ""
 
 
 def text_numbers(frame: pd.DataFrame) -> tuple[TextNumbers, ...]:
@@ -311,10 +336,10 @@ def text_numbers(frame: pd.DataFrame) -> tuple[TextNumbers, ...]:
         cells = frame.iloc[:, at]
         a_name = column.kind in ("row name", "dates", "files")
         if not a_name and (read := as_number(cells)) is not None:
-            numbers, unit, comma = read
+            numbers, unit, written = read
             blank = int((cells.dropna().astype(str).str.strip() == "").sum())
             other = int(cells.notna().sum() - numbers.notna().sum()) - blank
-            out.append(TextNumbers(column.name, unit, blank, other, comma))
+            out.append(TextNumbers(column.name, unit, blank, other, written))
     return tuple(out)
 
 
@@ -329,8 +354,8 @@ def numbers_in_words(frame: pd.DataFrame, *, most: int = 4) -> str:
     said = []
     for one in text_numbers(frame):
         unit = f"in {on_one_line(one.unit)}" if one.unit else ""
-        comma = "with a comma before the fraction" if one.comma else ""
-        odd = filter(None, [unit, comma, cells(one.blank, "blank"), cells(one.other, "no number")])
+        written = f"with {one.written}" if one.written else ""
+        odd = filter(None, [unit, written, cells(one.blank, "blank"), cells(one.other, "no number")])
         its = ", ".join(odd)
         said.append(f"{on_one_line(one.column)} ({its})" if its else on_one_line(one.column))
     return _listed(said, most=most)
