@@ -1361,9 +1361,13 @@ def test_no_try_sees_the_column_that_the_rows_are_split_by() -> None:
     for said in ("split by rows, keep patient_id", "split by rows, keep all"):
         assert read(said, visits("patient_id")) == rows
         assert read(said, visits("patient_id", "patient_id")) == rows
-    for said in ("keep patient_id", "keep all"):
-        assert read(said, visits("patient_id")) == keep
-        assert read(said, visits("patient_id", "patient_id")) == keep
+    every = (
+        "No model sees patient_id where the rows are split by it (to have it in the run, type: "
+        "split by rows). Every other column is used already."
+    )
+    for said, answer in (("keep patient_id", keep), ("keep all", every)):
+        assert read(said, visits("patient_id")) == answer
+        assert read(said, visits("patient_id", "patient_id")) == answer
     assert read("keep all", visits("patient_id", "ward")) == Correction(
         "back", (), None, "patient_id"
     )
@@ -1648,6 +1652,8 @@ def test_which_lines_keep_every_column() -> None:
         ("predict class, keep neither", ["neither"]),
         ("keep hate_speech and offensive language", ["hate_speech", "offensive_language"]),
         ("put back count", ["count"]),
+        ("bring count back", ["count"]),
+        ("which authors bring count along", []),
         ("predict class, keep neither in the run", ["neither"]),
         ("predict class, keeping count even if it tells a lot", ["count"]),
         ("predict class, keep both count and neither", ["count", "neither"]),
@@ -1656,6 +1662,16 @@ def test_which_lines_keep_every_column() -> None:
         ("predict class, keep neither out", []),
         ("keep all but neither", []),
         ("keep count but not neither", ["count"]),
+        ("predict class, keep count, leave neither out", ["count"]),
+        ("predict class, keep count and leave neither out", ["count"]),
+        ("predict class, keep count, leave out neither", ["count"]),
+        ("predict class, keep all, drop neither", []),
+        ("keep count, not neither", ["count"]),
+        ("keep count instead of neither", ["count"]),
+        ("keep all columns excluding neither", []),
+        ("keep count, neither", ["count", "neither"]),
+        ("predict class, don't drop count", ["count"]),
+        ("predict class, don't leave out count or neither", ["count", "neither"]),
         ("predict class, ignore neither", []),
         ("predict class", []),
         ("", []),

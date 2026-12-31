@@ -868,7 +868,16 @@ _OUT_OR_IN = re.compile(
 )
 # In front of a wish it turns it round, and behind one it starts what the wish is not about.
 _NOT_SO = re.compile(r"(?:n't|\b(?:dont|not|never))\s+$", re.I)
-_BUT_FOR = re.compile(r"\s(?:but|except|other\s+than|apart\s+from|and\s+not)\b", re.I)
+_BUT_FOR = re.compile(
+    r"[\s,]+(?:but|except|excluding|without|(?:other|rather)\s+than|apart\s+from|instead\s+of"
+    r"|(?:and\s+)?not)\b",
+    re.I,
+)
+_TO_KEEP = re.compile(
+    r"\b(?:keep(?:ing)?|(?:bring|put)(?:\s+back|(?=\s.+\sback\b))"
+    r"|(?:don'?t|do\s+not|never)\s+(?:leave\s+out|drop|remove|ignore))\s(?P<what>[^;.]+)",
+    re.I,
+)
 _READ_AS = re.compile(
     r"\bas\s+(?:an?\s+)?(?:(numbers?)|labels?|class(?:es)?|categor(?:y|ies))\b", re.I
 )
@@ -928,13 +937,15 @@ def mentioned(said: str, names: Sequence[str]) -> list[str]:
 
 def to_keep(line: str, names: Sequence[str]) -> list[str]:
     """The columns that a line says to keep, the ones that are in the run already too."""
-    line, kept = _on_a_line(line), list[str]()
-    for wish in _OUT_OR_IN.finditer(line):
-        if not re.match(r"keep|bring|put", wish[0], re.I) or _NOT_SO.search(line[: wish.start()]):
+    kept = list[str]()
+    for one in _parts(_on_a_line(line), _THEN):
+        wish = _TO_KEEP.search(one)
+        if wish is None or _NOT_SO.search(one[: wish.start()]):
             continue
-        its = mentioned(_BUT_FOR.split(wish[0])[0], names)
+        said = _BUT_FOR.split(wish["what"])[0]
         # "keep height out" is no wish to keep it, and a column can be called "time out".
-        away = wish[0].lower().endswith(" out")
+        away = said.lower().endswith(" out")
+        its = mentioned(said, names)
         kept += [name for name in its if not away or _words(name)[-1:] == ["out"]]
     return [name for name in names if name in kept]
 
@@ -1040,10 +1051,7 @@ def read(
         first = _PREDICT.match, _SPLIT.match, _KEEP_ALL.fullmatch
         for one in sorted(each, key=lambda one: [not is_one(one) for is_one in first]):
             new = _wish(one, now, watched)
-            if isinstance(new, str) and _KEEP_ALL.fullmatch(one):
-                # Nothing is out but the one that the rows are split by.
-                held = held or new
-            elif isinstance(new, Correction):
+            if isinstance(new, Correction):
                 now = _with(now, new)
             elif new and new.endswith(" already."):
                 held = held or new
@@ -1154,7 +1162,10 @@ def _wish(line: str, choice: Choice, watched: Collection[str]) -> Correction | s
         if {*choice.drop} - {choice.split_by}:
             return replace(_as_it_is(choice), drop=())
         if choice.split_by:
-            return _kept(choice.split_by, choice, (), sure=True)
+            return (
+                f"No model sees {choice.split_by} where the rows are split by it (to have it in "
+                f"the run, type: split by {ROWS}). Every other column is used already."
+            )
         return "Every column is used already."
     if (new := _SPLIT.fullmatch(line)) is not None:
         answer = _split(new[new.lastgroup or 0], choice, sure=not new["maybe"])

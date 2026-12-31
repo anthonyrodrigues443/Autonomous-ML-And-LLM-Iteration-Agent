@@ -2603,9 +2603,10 @@ def run(
     said_yes = False
     if columns is not None and columns.choice.columns:
         said_yes = columns.confirmed or passes.agreed
-        dropped = columns.choice.drop if said_yes else dropped
-        # A yes in front came before anything was found to give the answer away.
-        away = columns.to_remember() if passes.agreed else None
+        if said_yes:
+            dropped = columns.choice.drop
+            # A yes in front came before anything was found to give the answer away.
+            away = columns.to_remember(shown=passes.agreed)
     # A run of another kind splits by single rows whatever the user wants of a table.
     split_as = held_by if a_table and (split_by is not None or said_yes) else None
     if judge is not None:
@@ -12016,12 +12017,14 @@ class _Columns:
         drop = tuple(x for x in self.choice.drop if x != name)
         return self.cannot(dataclasses.replace(self.choice, target=name, drop=drop, labels_as=None))
 
-    def to_remember(self) -> tuple[tuple[str, str], ...]:
-        """What gives the answer away, with why, for the next run on the file. What the user left
-        out is not among them, so it stays out however that run is split. What they kept is, with
-        no reason where this run found none, so it is not proposed again."""
+    def to_remember(self, *, shown: bool) -> tuple[tuple[str, str], ...]:
+        """What gives the answer away, with why, for the next run on the file, where a question
+        has ``shown`` it. What the user left out is not among them, so it stays out however that
+        run is split. What they kept is, with no reason where this run found none, so it is not
+        proposed again."""
         choice = self.choice
-        its = {name: why for name, why in choice.away or () if name not in choice.out}
+        found = choice.away or () if shown else ()
+        its = {name: why for name, why in found if name not in choice.out}
         its |= {name: "" for name in choice.kept if name not in (*its, *choice.drop)}
         return tuple(its.items())
 

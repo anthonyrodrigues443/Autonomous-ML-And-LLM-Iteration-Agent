@@ -2653,6 +2653,21 @@ def test_keep_all_holds_from_the_first_question_on_and_beside_other_wishes(desk:
     assert "Still in the run: " in ran.blocks[0]
 
 
+def test_keep_all_holds_where_nothing_else_is_out(desk: _Desk) -> None:
+    _told_by_the_height()
+    every = ["patient_id", "height", "pulse", "state", "sex"]
+    typed = ["keep state, split by patient_id", "keep all", "split by rows", "yes"]
+    ran = desk(*_BACK, "--fresh", typed=typed)
+    assert "Every other column is used already." in ran.output
+    assert ran.features == desk(*_BACK, typed=["yes"]).features == every
+    flags = ("--split-by", "patient_id", "--drop", "none")
+    desk(*_BACK, "--fresh", *flags, typed=["keep all", "yes"])
+    assert desk(*_BACK, typed=["yes"]).features == every[1:]
+    desk.agent.picks = ("back", "")
+    typed = ["split by patient_id", "keep all", "", "yes"]
+    assert desk("visits.csv", "--fresh", typed=typed).features == every[1:]
+
+
 def test_what_you_keep_after_drop_none_holds_for_the_next_run(desk: _Desk) -> None:
     _told_by_the_height()
     flags = ("--drop", "none", "--split-by", "patient_id")
@@ -2720,6 +2735,9 @@ def test_a_yes_in_front_keeps_nothing_that_was_found_after_it(desk: _Desk) -> No
     again = desk(*_BACK, typed=["yes"])
     assert again.features == ["pulse"]
     assert "Left out: sex, as your last run did; " in again.blocks[0]
+    # Your own word before that yes counts.
+    desk("visits.csv", "--fresh", "--drop", "sex", typed=["keep height", ""])
+    assert desk(*_BACK, typed=["yes"]).features == ["height", "pulse"]
 
 
 def test_a_run_that_asked_nothing_is_not_remembered_as_your_yes(
