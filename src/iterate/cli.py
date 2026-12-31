@@ -2353,6 +2353,9 @@ def run(
         if away:
             # What the user left out stays out, however the next run is split.
             away = tuple(pair for pair in away if pair[0] not in columns.choice.out)
+        if columns.gives_away and held_by in columns.choice.kept:
+            # It stands in no line of this run, and a run by rows is not to bring it up again.
+            away = (*(away or ()), (held_by, ""))
     dataset, found, metric = loaded.dataset, loaded.found, loaded.metric
     a_table, free_text = loaded.a_table, loaded.free_text
     # A run of another kind splits by single rows whatever the user wants of a table.
@@ -12421,6 +12424,9 @@ def _nothing_done(
         way = f"split by {split}" if asks else f"--split-by {shlex.quote(split)}"
         why = cannot(dataclasses.replace(choice, drop=(), split_by=by))
         ways.append(f"the split cannot be: {why}" if why else f"for the split, {does}: {way}")
+    elif whose == "line" and columns.split_by_nothing(line, choice):
+        says.append("speaks of a split")
+        ways.append(f"for one by a column, {does}: {'split by' if asks else '--split-by'} NAME")
     if says:
         return (
             f"Your {whose} also {' and '.join(says)}. Nothing was done with that; {'; '.join(ways)}"
@@ -12583,13 +12589,14 @@ def _as_asked(choice: Choice, new: Correction | None, said: str) -> Choice:
         new = columns.Correction(choice.target, choice.drop, choice.labels_as, choice.split_by)
     out = [name for name in choice.out if name in new.drop]
     its = columns.to_leave_out(said, choice.names)
-    out += [name for name in its if name in (*new.drop, new.split_by) and name not in out]
+    could = (*new.drop, new.split_by, choice.split_by)
+    out += [name for name in its if name in could and name not in out]
     kept = [*choice.kept, *columns.to_keep(said, choice.names)]
     if new.target != choice.target:
         choice = columns.settled(choice, new.target, "", "you")
     else:
         kept += [name for name in choice.drop if name not in new.drop]
-    kept = [name for name in dict.fromkeys(kept) if name not in new.drop]
+    kept = [name for name in dict.fromkeys(kept) if name not in (*new.drop, *out)]
     return dataclasses.replace(
         choice,
         drop=tuple(dict.fromkeys((*new.drop, *out))),

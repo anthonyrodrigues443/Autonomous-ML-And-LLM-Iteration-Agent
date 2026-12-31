@@ -1009,7 +1009,7 @@ def test_what_can_never_be_done_is_refused_before_anything_starts_over() -> None
     everything = "leave out total_bill, tip, smoker and land"
     assert read(everything, sizes()) == "Then no column is left to learn from."
     nothing = Choice(sizes().columns, "size")
-    assert read("keep all columns", nothing) == "No column is left out."
+    assert read("keep all columns", nothing) == "Every column is used already."
 
 
 # Lines about how a try is judged, which another reader takes.
@@ -1332,8 +1332,12 @@ def test_no_try_sees_the_column_that_the_rows_are_split_by() -> None:
     # Nothing brings it back but another split.
     keep = (
         "No model sees patient_id where the rows are split by it. To have it in the run, type: "
-        "split by rows"
+        "split by rows, keep patient_id"
     )
+    rows = Correction(visits().target, ())
+    for said in ("split by rows, keep patient_id", "split by rows, keep all"):
+        assert read(said, visits("patient_id")) == rows
+        assert read(said, visits("patient_id", "patient_id")) == rows
     for said in ("keep patient_id", "keep all"):
         assert read(said, visits("patient_id")) == keep
         assert read(said, visits("patient_id", "patient_id")) == keep

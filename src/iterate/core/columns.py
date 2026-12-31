@@ -954,6 +954,14 @@ def split_in(line: str, choice: Choice) -> str:
     return next((name for name in mentioned(wish, choice.names) if name not in its), "")
 
 
+def split_by_nothing(line: str, choice: Choice) -> bool:
+    """Whether the first line wants a split by something that is no column, such as time."""
+    wish = _apart_from_a_split(line)[1]
+    new = _wish(wish, choice, ()) if wish else None
+    said = isinstance(new, str) and not new.endswith(" already.")
+    return said and not mentioned(wish, choice.names)
+
+
 def beside(line: str, choice: Choice) -> tuple[list[str], str, bool]:
     """What the first line says that nothing is done with: the columns it names behind a verb of
     leaving out, how it wants the target read where that is not the usual way, and whether it
@@ -1125,7 +1133,7 @@ def _wish(line: str, choice: Choice, watched: Collection[str]) -> Correction | s
             return replace(_as_it_is(choice), drop=())
         if choice.split_by:
             return _kept(choice.split_by, choice, (), sure=True)
-        return "No column is left out."
+        return "Every column is used already."
     if (new := _SPLIT.fullmatch(line)) is not None:
         answer = _split(new[new.lastgroup or 0], choice, sure=not new["maybe"])
         if answer is not None:
@@ -1277,7 +1285,7 @@ def _kept(
     if choice.split_by in found:
         return (
             f"No model sees {choice.split_by} where the rows are split by it. To have it in the "
-            f"run, type: split by {ROWS}"
+            f"run, type: split by {ROWS}, keep {choice.split_by}"
         )
     if {*found} & {*choice.drop}:
         return replace(_as_it_is(choice), drop=tuple(n for n in choice.drop if n not in found))

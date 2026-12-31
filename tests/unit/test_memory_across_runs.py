@@ -432,6 +432,25 @@ def test_an_earlier_run_that_saw_the_split_column_is_told_without_its_words(memo
     assert "as many rows of the same file, with other columns" in told()[0]
 
 
+@pytest.mark.parametrize("then", ["no record", "it predicted the column"])
+def test_words_that_may_quote_a_patient_are_not_told_to_a_run_by_patients(
+    memory: Memory, then: str
+) -> None:
+    record = None if then == "no record" else _record(columns=("tenure",), target="patient_id")
+    _earlier(memory, [_experiment("a flag for P1006", 0.81)], record=record)
+    now = memory.start_run("tabular-model", _scored(0.5))
+    earlier = memory.earlier_runs("tabular-model", now)
+
+    def told(split_by: str) -> str:
+        this = _record(fingerprint="b" * 16, columns=("tenure",), split_by=split_by)
+        index = earlier_runs_index(earlier, this, "tabular-model")
+        return index + earlier_runs_read(earlier, [earlier[0].run_id[:8]], "tabular", this)
+
+    assert "0.81" in told("patient_id")
+    assert "P1006" not in told("patient_id")
+    assert "P1006" in told("")
+
+
 @pytest.mark.parametrize(
     ("column", "tried", "left"),
     [

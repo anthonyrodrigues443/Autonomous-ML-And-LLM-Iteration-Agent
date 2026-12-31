@@ -2384,7 +2384,7 @@ def test_it_goes_together_with_the_other_changes(desk: _Desk) -> None:
     assert _sides(ran) == _sides(alone)
     assert "starting over: without height" in ran.lines
     said = "No model sees patient_id where the rows are split by it. To have it in the run, type: "
-    assert f"{said}split by rows" in ran.lines
+    assert f"{said}split by rows, keep patient_id" in ran.lines
     assert "patient_id is left out already." in ran.lines
     assert ran.blocks[-1].count("Wrong? Type: keep height") == 1
 
@@ -2572,6 +2572,11 @@ def test_the_split_column_that_you_left_out_stays_out_by_rows(desk: _Desk) -> No
     ran = desk(*_BACK, "--fresh", typed=typed)
     assert not _whole_ones(ran)
     assert ran.features == ["height", "pulse", "sex"]
+    # On one line it counts in either order.
+    for line in ("leave out patient_id, split by rows", "split by rows, leave out patient_id"):
+        ran = desk(*_BACK, "--fresh", typed=["split by patient_id", line, "yes"])
+        assert ran.features == ["height", "pulse", "sex"]
+        assert "Left out: patient_id, as you said." in ran.blocks[-1]
     # What is typed at the first question counts too.
     desk.agent.picks = ("back", "")
     typed = ["split by patient_id", "leave out patient_id", "split by rows", "", "yes"]
@@ -2588,8 +2593,9 @@ def test_a_column_is_not_said_to_be_out_and_in(desk: _Desk) -> None:
     assert ran.features == ["height", "pulse", "sex"]
     again = desk(*_BACK, typed=["split by rows", "yes"])
     assert "patient_id, because the rows are split by it, as in your last run;" in again.blocks[0]
-    # The height is still one that you kept.
-    assert "height" in again.features
+    # The height is still one that you kept, and so is the number.
+    assert "Left out: state, because it is back written another way." in again.blocks[1]
+    assert {"height", "patient_id"} <= {*again.features}
 
 
 @pytest.mark.usefixtures("visits")
@@ -2611,6 +2617,12 @@ def test_a_split_in_the_first_line_is_answered(desk: _Desk) -> None:
     assert not _whole_ones(asked)
     both = desk("predict back, split by patient_id, leave out sex", "visits.csv", "--fresh")
     assert "names sex and speaks of a split by patient_id. Nothing was done with" in both.output
+    for line in ("predict back, split by shop", "predict back, split by time"):
+        ran = desk(line, "visits.csv", "--fresh")
+        said = "Your line also speaks of a split. Nothing was done with that; for one by a column, "
+        assert f"{said}add: --split-by NAME" in ran.lines
+        assert f"{said}type: split by NAME" in desk(line, *_BACK[:1], typed=["no"]).blocks[0]
+    assert "speaks of" not in desk("predict back, split by rows", "visits.csv", "--fresh").output
     # Where it is done, or cannot be, nothing else is offered.
     done = ("split by patient_id", *_BACK, "--split-by", "patient_id", "--fresh")
     assert "speaks of" not in desk(*done).output

@@ -3496,9 +3496,10 @@ _NOT_TOLD = "a try whose words are not told"
 
 def _no_words(run: EarlierRun, this: RunRecord | None) -> EarlierRun:
     """The run without the words of its agents, where they saw the column that this run is split
-    by: any of them can quote a patient, who can be in the holdout now."""
+    by or nobody knows what they saw: any of them can quote a patient, who can be in the holdout
+    now."""
     by = None if this is None else this.split_by
-    if not by or run.record is None or by not in run.record.columns:
+    if not by or (run.record and by not in (*run.record.columns, run.record.target)):
         return run
     tries = []
     for exp in run.experiments:
