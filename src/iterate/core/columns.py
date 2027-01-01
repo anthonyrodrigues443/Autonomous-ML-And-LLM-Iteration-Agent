@@ -1008,9 +1008,14 @@ def split_in(line: str, choice: Choice) -> str:
 
 def splits(line: str, choice: Choice) -> list[str]:
     """The columns that a line wants the rows split by, where a run can go by one."""
-    each = (_SPLIT.fullmatch(one) for one in _THEN.split(_on_a_line(line)))
-    said = (one[one.lastgroup or 0] for one in each if one and not one["maybe"])
-    found = (name for who in said for name in named(who, choice.names))
+    # A column can be called "split per km".
+    line, marks = _marked(_on_a_line(line), choice.names)
+    each, found = _THEN.split(line), list[str]()
+    for before, one in zip(["", *each], each, strict=False):
+        wish = _SPLIT.fullmatch(one)
+        if wish and not wish["maybe"] and not re.search(r"\bno$", before, re.I):
+            who = re.sub(r"mark\d+x", lambda m: marks.get(m[0], m[0]), wish[wish.lastgroup or 0])
+            found += named(who, choice.names)
     return [name for name in dict.fromkeys(found) if name != choice.target]
 
 
@@ -1023,15 +1028,19 @@ ONE_SPLIT = "The rows are split by one column at a time. Take the one that will 
 
 
 def asks_for_a_split(line: str, names: Sequence[str]) -> bool:
-    """Whether a line typed while a run goes wants the rows split another way. ``names``: the
-    columns of the run. One that was left out is told by a name that says id."""
-    wish = _SPLIT.fullmatch(_on_a_line(line))
-    if wish is None or wish["maybe"]:
-        return False
-    who = _split_by_what(wish[wish.lastgroup or 0])
-    if _joined(who) == _joined(ROWS) or named(who, names):
-        return True
-    return all(len(one.split()) < 3 and _says_id(one) for one in _LISTED.split(who))
+    """Whether a line typed while a run goes wants the rows split another way and nothing else.
+    "split on tenure" can be about the trees. ``names``: the columns of the run. One that was
+    left out is told by a name such as patient_id."""
+    each = _parts(_on_a_line(line), _THEN)
+    for one in each:
+        wish = _SPLIT.fullmatch(one)
+        if wish is None or wish["maybe"] or re.search(r"\bsplit\b.*?\s(?:on|per)\s", one, re.I):
+            return False
+        who = _split_by_what(wish[wish.lastgroup or 0])
+        ids = (1 < len(_words(x)) < 4 and _says_id(x) for x in _LISTED.split(who))
+        if not (_joined(who) == _joined(ROWS) or named(who, names) or all(ids)):
+            return False
+    return bool(each)
 
 
 def split_by_nothing(line: str, choice: Choice) -> bool:

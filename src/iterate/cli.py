@@ -2312,7 +2312,7 @@ def run(
                 target=target,
                 drop=drop,
                 labels_as=labels_as,
-                split_by=_one_split(split_by) if split_by else None,
+                split_by=_one_split(split_by, target, task, data) if split_by else None,
                 said=said,
                 task=task,
                 prompt_file=prompt_file,
@@ -12178,7 +12178,7 @@ def _settle_columns(
         raise typer.BadParameter(f"--target and --drop both name {target!r}")
     if split_by not in (None, _SINGLE_ROWS):
         if split_by not in every:
-            _one_split(columns.named(str(split_by), every))
+            _one_split(columns.named(str(split_by), every), target, task, data)
         by = _a_column("--split-by", str(split_by), every, where)
         if by == target:
             raise typer.BadParameter(f"--target and --split-by both name {target!r}")
@@ -12463,7 +12463,8 @@ def _nothing_done(
         says.append(f"says how to read {choice.target}")
         ways.append(f"for {how}, {does}: {f'as {how}' if asks else f'--labels-as {kind}'}")
     many = columns.splits(line, choice) if whose == "line" else []
-    if len(many) > 1 and choice.split_by not in many:
+    many = [name for name in many if name != choice.split_by]
+    if len(many) > 1:
         says.append(f"speaks of a split by {' and '.join(many)}")
         each = [f"split by {x}" if asks else f"--split-by {shlex.quote(x)}" for x in many]
         one = f"{columns.ONE_SPLIT[0].lower()}{columns.ONE_SPLIT[1:]}"
@@ -12496,13 +12497,16 @@ def _flags(names: Sequence[str]) -> str:
     return " ".join(f"--drop {shlex.quote(name)}" for name in names)
 
 
-def _one_split(names: Sequence[str]) -> str:
+def _one_split(
+    names: Sequence[str], target: str | None, task: str | None, data: Path | None
+) -> str:
     """The one column that --split-by names, refused where it names more."""
     from iterate.core import columns
 
     each = [*dict.fromkeys(names)]
     if len(each) > 1:
-        ways = " or ".join(f"--split-by {shlex.quote(name)}" for name in each)
+        _refuse_whole_ones(task=task, own_split=data is None)
+        ways = " or ".join(f"--split-by {shlex.quote(x)}" for x in each if x != target)
         raise typer.BadParameter(f"--split-by: {columns.ONE_SPLIT}: {ways}")
     return "".join(each)
 

@@ -1321,6 +1321,9 @@ def test_one_column_to_split_by_is_no_several() -> None:
         BY_PATIENT, drop=("ward",)
     )
     assert read("split by patient_id, patient_id", visits()) == BY_PATIENT
+    assert ONE_SPLIT not in str(read("no split by ward, split by patient_id", visits()))
+    km = replace(visits(), columns=tuple(cols("split per km", "km", "pulse", "back")))
+    assert read("leave out split per km, pulse", km) == Correction("back", ("split per km", "pulse"))
     # What is predicted is none to split by, so there is no choice of two.
     assert ONE_SPLIT not in str(read("split by patient_id and back", visits()))
     named = replace(visits(), columns=tuple(cols("sales and returns", "sales", "returns", "back")))
@@ -1335,10 +1338,13 @@ def test_which_lines_ask_for_a_split_while_a_run_goes() -> None:
         *("split by ward", "please split by age", "split by rows", "split by patient_id"),
         *("split by patient_id and doctor_id", "hold back whole wards", "--split-by customerID"),
         *("split the rows by patient name", "split by ward and age"),
+        *("split by patient_id and split by doctor_id", "--split-by ward --split-by age"),
     ):
         assert asks_for_a_split(said, names), said
     for said in (
         *("split the trees by gain", "split on age at 50 and build two models", "by ward"),
+        *("split on ward", "split by index", "split by key", "split by ward, use fewer trees", ""),
+        *("split by ward and leave out age", "predict age, split by ward"),
         *("split by time", "use ward", "don't split by ward", "add a split by ward to the tree"),
     ):
         assert not asks_for_a_split(said, names), said

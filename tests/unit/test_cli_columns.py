@@ -2806,6 +2806,14 @@ def test_two_columns_to_split_by_are_told_to_be_one_at_a_time(desk: _Desk) -> No
         assert both in _error(ran)
     same = desk(*_BACK, "--split-by", "patient_id", "--split-by", "patient_id")
     assert _whole_ones(same)
+    # No flag is offered that would be refused, and the column it goes by already is no second.
+    ran = desk(*_BACK, "--split-by", "patient_id", "--split-by", "back")
+    assert f"{columns.ONE_SPLIT}: --split-by patient_id" in _error(ran)
+    assert "--split-by back" not in _error(ran)
+    ran = desk(*_BACK, *_A_TASK, "--split-by", "patient_id", "--split-by", "pulse")
+    assert "a prompt run compares its prompts on single rows" in _error(ran)
+    line = ("predict back, split by patient_id and pulse", "visits.csv", "--split-by", "patient_id")
+    assert "speaks of a split by pulse. Nothing was done with that; " in desk(*line).output
     line = "predict back, split by patient_id and pulse"
     said = "Your line also speaks of a split by patient_id and pulse. Nothing was done with that; "
     ran = desk(line, "visits.csv", "--fresh")
