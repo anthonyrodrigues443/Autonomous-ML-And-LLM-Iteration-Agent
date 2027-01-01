@@ -80,6 +80,7 @@ def test_a_bar_or_one_more_group_is_taken_as_at_the_pause(typed: str) -> None:
 
 
 _LATER = "At your next run, type that before you say yes."
+_SPLIT = f"The rows were split before the first try, and that stays while a run goes. {_LATER}"
 _SCORE = f"The main score stays while a run goes, for every try was picked by it. {_LATER}"
 _NUMBERS = (
     "The groups keep their numbers while a run goes. Take them off at your next run, before you"
@@ -91,6 +92,8 @@ _NUMBERS = (
     ("before", "typed", "says"),
     [
         ("", "main is accuracy", _SCORE),
+        ("", "split by SeniorCitizen", _SPLIT),
+        ("", "split by patient_id and doctor_id", _SPLIT),
         ("", "use f1_macro.", _SCORE),
         ("", '--metric "f1 of 0"', _SCORE),
         ("", "main is rmse", _SCORE),
@@ -132,6 +135,16 @@ def test_a_line_about_the_evals_that_changes_none_is_answered(
     before: str, typed: str, says: str
 ) -> None:
     assert _judge(before).read(typed) == says
+
+
+def test_a_split_typed_while_a_run_goes_is_answered_on_a_table_alone() -> None:
+    judge, line = _judge(), "split by SeniorCitizen"
+    prompt = replace(judge, look=replace(judge.look, asked="who will leave"))
+    assert prompt.read(line) is None
+    # Your own two files cannot be split another way, so there is nothing to type next time.
+    own = replace(judge.look.dataset, user_split=True)
+    said = replace(judge, look=replace(judge.look, dataset=own)).read(line)
+    assert said == _SPLIT.removesuffix(f" {_LATER}")
 
 
 @pytest.mark.parametrize("typed", ["the other mistake is worse", "both are as bad"])

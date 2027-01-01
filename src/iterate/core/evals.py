@@ -1263,7 +1263,8 @@ class Judge:
         held, whole = self.dataset.test_features, self.dataset.train_features
         rows = answered(old, new)
         held, truth, old, new = held[rows], self._truth[rows], old[rows], new[rows]
-        return weak_spots.who_paid(held, truth, list(old), list(new), watched, whole)
+        owners = self.dataset.owners_of(held)
+        return weak_spots.who_paid(held, truth, list(old), list(new), watched, whole, owners)
 
     def what_it_gets_wrong(self, tried: Experiment) -> list[str]:
         """Which classes the network of a photo run's try gets wrong, by its session's counts.
@@ -1316,8 +1317,13 @@ class Judge:
     def read(self, typed: str) -> Evals | str | None:
         """What a line typed while the run goes makes of the evals: other bars or one more
         group, a line back, or None where it is not about them."""
-        evals, look = self.evals, self.look
+        from iterate.core import columns
+
+        evals, look, data = self.evals, self.look, self.look.dataset
+        names = [*map(str, data.features), *filter(None, [data.owner])]
         for text in _readings(typed):
+            if not look.by_names and columns.asks_for_a_split(text, names):
+                return _SPLIT_STAYS if data.user_split else f"{_SPLIT_STAYS} {_LATER}"
             if text.lower() == "undo":
                 return self.before[-1] if self.before else "There is nothing to undo."
             named = split_name(_main_named(text, look) or "")[0] in REGISTRY
@@ -1429,16 +1435,19 @@ class Judge:
         if bar.floor is not None:
             # 7 in 100 of 100 records is 7.000000000000001 of them.
             return verdict if verdict.found < bar.floor * records - 1e-9 else None
-        won, lost = int((new & ~old).sum()), int((old & ~new).sum())
-        spread = math.sqrt(max(1.0, won + lost - (won - lost) ** 2 / records))
-        if (lost - won) / spread <= SURE:
+        lost = int(old.sum() - new.sum())
+        if lost / weak_spots.spread_by_luck(old.astype(float) - new, self._owners(rows)) <= SURE:
             return None
         if not bar.lenient:
             return verdict
         others = (self._truth != bar.label) & both
         saved = int((start[others] == bar.label).sum() - (said[others] == bar.label).sum())
         # As many as it loses: its misses and false alarms are then no more than the base's.
-        return None if saved >= lost - won else replace(verdict, saved=saved)
+        return None if saved >= lost else replace(verdict, saved=saved)
+
+    def _owners(self, rows: np.ndarray) -> np.ndarray | None:
+        owners = self.dataset.owners_of(self.dataset.test_features)
+        return None if owners is None else owners[rows]
 
     def _further_off(self, bar: Bar, said: np.ndarray) -> Verdict | None:
         assert self._base is not None
@@ -1458,7 +1467,9 @@ class Judge:
         assert against is not None
         new, old = off(said), off(against)
         more = new - old
-        if float(more.mean()) <= SURE * float(more.std(ddof=1)) / math.sqrt(records):
+        if (owners := self._owners(rows)) is not None:
+            more = np.bincount(pd.factorize(owners)[0], more)
+        if len(more) < 2 or more.mean() <= SURE * more.std(ddof=1) / math.sqrt(len(more)):
             return None
         target = self.look.target
         return Verdict(bar, float(new.mean()), records, float(old.mean()), target, whose)
@@ -1470,6 +1481,7 @@ class Judge:
 CHANGES_NOTHING = "That changes nothing."
 _LATER = "At your next run, type that before you say yes."
 _MAIN_STAYS = f"The main score stays while a run goes, for every try was picked by it. {_LATER}"
+_SPLIT_STAYS = "The rows were split before the first try, and that stays while a run goes."
 _NUMBERS_STAY = "The groups keep their numbers while a run goes. "
 _TAKEN_OFF_LATER = (
     "Take them off at your next run, before you say yes, by the numbers they have there."
@@ -2134,7 +2146,7 @@ _OR_TYPE = "   or: "
 # Where a line of the screen that is too wide is broken first: before what it says to type.
 SEAMS = (
     *(" Wrong? Type: ", _OR_TYPE, " To add one, type: ", " To stop that, type: "),
-    " You can ask for a number, such as: ",
+    *(" You can ask for a number, such as: ", " Will you ask about "),
 )
 _USE = re.compile(r"(?:i|we)\s+use\s+(?:it|this)\s+(?:to|for)\b(?P<use>.*)", re.I)
 _MEANS = re.compile(r"\s+(?:means|stands\s+for)\b\s*|\s*=+\s*", re.I)

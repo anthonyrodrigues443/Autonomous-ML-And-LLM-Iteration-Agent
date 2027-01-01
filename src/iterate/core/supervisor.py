@@ -3485,10 +3485,35 @@ def earlier_runs_index(runs: Sequence[EarlierRun], this: RunRecord | None, name:
     what won it, how many experiments it ran, whether it trained on this run's rows, and
     the columns this run adds or drops. Nothing more of a run is read until the
     Supervisor names it."""
-    lines = [_earlier_line(run, this, name) for run in runs[:_EARLIER_SHOWN]]
+    lines = [_earlier_line(_no_words(run, this), this, name) for run in runs[:_EARLIER_SHOWN]]
     if len(runs) > _EARLIER_SHOWN:
         lines.append(f"- and {len(runs) - _EARLIER_SHOWN} older runs, not listed")
     return _unnamed("\n".join(lines), runs, this)
+
+
+_NOT_TOLD = "a try whose words are not told"
+
+
+def _no_words(run: EarlierRun, this: RunRecord | None) -> EarlierRun:
+    """The run without the words of its agents, where they saw the column that this run is split
+    by or nobody knows what they saw: any of them can quote a patient, who can be in the holdout
+    now. The label that a score is of can be one too."""
+    by = None if this is None else this.split_by
+    if not by or (run.record and by not in (*run.record.columns, run.record.target)):
+        return run
+    tries = []
+    for exp in run.experiments:
+        its = exp.candidate.model_copy(update={"description": _NOT_TOLD})
+        tries.append(exp.model_copy(update={"candidate": its}))
+    record, baseline, metrics = run.record, run.baseline, run.baseline.metrics
+    if record is not None and record.target == by:
+        record = replace(record, metric=record.metric.partition(" of ")[0])
+    if record is None and metrics is not None:
+        name = metrics.primary.partition(" of ")[0]
+        bare = {"primary": name, "values": {name: metrics.primary_value}}
+        metrics = metrics.model_copy(update=bare)
+        baseline = baseline.model_copy(update={"metrics": metrics})
+    return replace(run, record=record, baseline=baseline, experiments=tuple(tries))
 
 
 def _unnamed(text: str, runs: Sequence[EarlierRun], this: RunRecord | None) -> str:
@@ -3523,7 +3548,8 @@ def earlier_runs_read(
     most three: its data, its baseline, what won and how, and what it tried with every
     score and digest, all marked as measured on that run's data. A record longer than
     `_EARLIER_RECORD_CHARS` keeps each try's line and next idea, then the lines alone."""
-    read = "\n\n".join(_earlier_record(run, family) for run in earlier_runs_chosen(runs, asked))
+    chosen = earlier_runs_chosen(runs, asked)
+    read = "\n\n".join(_earlier_record(_no_words(run, this), family) for run in chosen)
     return _unnamed(read, runs, this)
 
 
@@ -3550,11 +3576,12 @@ def _earlier_line(run: EarlierRun, this: RunRecord | None, name: str) -> str:
         out = [c for c in then if c not in now and c in (this.dropped or ())]
         lost = [c for c in then if c not in now and c not in out]
         # The fingerprint is one of the rows with their columns.
-        alike = (run.record.data_file, run.record.rows, run.record.holdout_rows) == (
-            this.data_file,
-            this.rows,
-            this.holdout_rows,
-        )
+        alike = (
+            run.record.data_file,
+            run.record.rows,
+            run.record.holdout_rows,
+            run.record.split_by or "",
+        ) == (this.data_file, this.rows, this.holdout_rows, this.split_by or "")
         if run.record.fingerprint == this.fingerprint:
             line += "; same training rows as this run"
         elif alike and {*then} != {*now}:
@@ -3580,7 +3607,8 @@ def _earlier_record(run: EarlierRun, family: str) -> str:
         f"its baseline: {equals(metric, base.primary_value)}" if base else "its baseline: no score",
         _earlier_winner(run, metric, family),
     ]
-    tried = _format_history(list(run.experiments[-_HISTORY_LIMIT:]), metric, family, earlier=True)
+    told = [exp for exp in run.experiments if exp.candidate.description != _NOT_TOLD]
+    tried = _format_history(told[-_HISTORY_LIMIT:], metric, family, earlier=True)
     for dropped in ((), _DIGEST_LINES, (*_DIGEST_LINES, "    next-idea:")):
         kept = [line for line in tried if not line.startswith(dropped)]
         text = "\n".join([*lines, *(["what it tried:", *kept] if kept else [])])
@@ -3663,7 +3691,11 @@ def _winning_recipe(won: Experiment, family: str) -> str:
         model = changes.get("model")
         return f" (model: {model})" if isinstance(model, str) else ""
     parts = []
-    if config := _carried_config(code):
+    config = _carried_config(code)
+    if config and won.candidate.description == _NOT_TOLD:
+        # An argument can quote a patient, and behind it the line can be of two models.
+        config = "" if " or " in config else re.split(r"[(,]", config)[0]
+    if config:
         parts.append(f"final model: {_named_model(config)}")
     if used := _submit_components(code)[:4]:
         parts.append("used: " + ", ".join(used))

@@ -11,6 +11,7 @@ import os
 import sqlite3
 import threading
 import time
+from dataclasses import replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
@@ -18,6 +19,7 @@ import pytest
 
 from iterate.core.memory import (
     InMemoryMemory,
+    LastRun,
     Memory,
     ProposerFailure,
     RunRecord,
@@ -26,6 +28,7 @@ from iterate.core.memory import (
     record_stop,
     saved_columns,
     saved_evals,
+    saved_split,
 )
 from iterate.schemas.experiment import Candidate, Experiment, ExperimentResult, Metrics
 
@@ -649,14 +652,14 @@ def test_the_next_run_on_a_file_reads_what_the_last_one_predicted_and_left_out(
     away = (("customerID", "it gives Churn away"),)
     last = _ran(db, _record(away=away))
     before = db.read_bytes()
-    assert saved_columns(db, "churn.csv", NAMES[::-1]) == (last, "Churn", ("customerID",), away)
+    assert saved_columns(db, "churn.csv", NAMES[::-1]) == (last, "Churn", ("customerID",), away, "")
     assert db.read_bytes() == before
 
 
 def test_a_user_who_kept_every_column_is_remembered_too(tmp_path: Path) -> None:
     db = tmp_path / "m.db"
     when = _ran(db, _record(columns=("customerID", "tenure", "plan"), dropped=()))
-    assert saved_columns(db, "churn.csv", NAMES) == (when, "Churn", (), None)
+    assert saved_columns(db, "churn.csv", NAMES) == (when, "Churn", (), None, "")
 
 
 def test_a_run_from_before_day_5_never_looks_as_if_every_column_was_kept(tmp_path: Path) -> None:
@@ -666,7 +669,7 @@ def test_a_run_from_before_day_5_never_looks_as_if_every_column_was_kept(tmp_pat
     assert saved_columns(db, "churn.csv", NAMES) is None
     when = _ran(db, _record())
     _ran(db, every, before_day_5=True)
-    assert saved_columns(db, "churn.csv", NAMES) == (when, "Churn", ("customerID",), None)
+    assert saved_columns(db, "churn.csv", NAMES) == (when, "Churn", ("customerID",), None, "")
 
 
 def test_a_run_on_another_file_or_on_other_columns_tells_nothing(tmp_path: Path) -> None:
@@ -677,6 +680,53 @@ def test_a_run_on_another_file_or_on_other_columns_tells_nothing(tmp_path: Path)
     assert saved_columns(db, "churn.csv", NAMES[1:]) is None
 
 
+def test_the_next_run_on_a_file_reads_how_the_last_one_was_split(tmp_path: Path) -> None:
+    db = tmp_path / "m.db"
+    names = [*NAMES, "patient_id"]
+    assert saved_split(db, "churn.csv", names) == ""
+    by_patient = _record(split_by="patient_id")
+    assert RunRecord.from_json(by_patient.to_json()) == by_patient
+    when = _ran(db, by_patient)
+    # The column is no feature of such a run, and still one of the file.
+    assert saved_split(db, "churn.csv", names) == "patient_id"
+    last = (when, "Churn", ("customerID",), None, "patient_id")
+    assert saved_columns(db, "churn.csv", names) == last
+    assert saved_split(db, "churn.csv", NAMES) == saved_split(db, "sales.csv", names) == ""
+    # One that says nothing of the split changes nothing of it, and one by single rows does.
+    every = _record(columns=("tenure", "plan", "patient_id"))
+    _ran(db, every)
+    _ran(db, every, before_day_5=True)
+    assert saved_split(db, "churn.csv", names) == "patient_id"
+    _ran(db, replace(every, split_by=""))
+    assert saved_split(db, "churn.csv", names) == ""
+    # A flag alone says how to split and nothing of what to leave out.
+    left = _record(columns=("customerID", "tenure", "plan"), dropped=None, split_by="patient_id")
+    _ran(db, left)
+    assert saved_split(db, "churn.csv", names) == "patient_id"
+    before = saved_columns(db, "churn.csv", names)
+    assert before is not None
+    assert (before.dropped, before.split_by) == (("customerID",), "")
+
+
+def test_on_rows_split_another_way_what_gave_the_answer_away_is_open_again() -> None:
+    now = datetime(2026, 12, 31)
+    away = (("state", "it is Churn written another way"), ("age", "it gives Churn away"))
+    last = LastRun(now, "Churn", ("customerID", "age"), away)
+    # A person kept the state, and nobody asks them about it again.
+    assert last.on_other_rows() == (now, "Churn", ("customerID",), away[:1], "")
+    nobody = last._replace(away=None)
+    assert nobody.on_other_rows() == nobody
+
+
+@pytest.mark.parametrize("split_by", [7, 0, ["patient_id"], []])
+def test_a_record_whose_split_cannot_be_read_is_none(split_by: Any) -> None:
+    kept = json.loads(_record().to_json())
+    assert kept["split_by"] is None
+    assert RunRecord.from_json(json.dumps({**kept, "split_by": split_by})) is None
+    del kept["split_by"]
+    assert RunRecord.from_json(json.dumps(kept)) == _record()
+
+
 def test_a_db_that_cannot_be_read_tells_nothing(tmp_path: Path) -> None:
     words, folder, old = tmp_path / "words.db", tmp_path / "folder", tmp_path / "old.db"
     words.write_text("text and more text. " * 100)
@@ -684,4 +734,5 @@ def test_a_db_that_cannot_be_read_tells_nothing(tmp_path: Path) -> None:
     sqlite3.connect(old).executescript("CREATE TABLE runs (id TEXT)")
     for db in (words, folder, old, tmp_path / "none.db"):
         assert saved_columns(db, "churn.csv", NAMES) is None
+        assert saved_split(db, "churn.csv", NAMES) == ""
     assert not (tmp_path / "none.db").exists()

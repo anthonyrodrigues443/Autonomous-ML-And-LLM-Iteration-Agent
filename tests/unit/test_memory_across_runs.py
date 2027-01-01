@@ -406,6 +406,81 @@ def test_an_earlier_run_does_not_name_a_column_that_is_left_out_now(memory: Memo
     assert re.search(r"\bgender\b", index + read) is None
 
 
+def test_an_earlier_run_that_saw_the_split_column_is_told_without_its_words(memory: Memory) -> None:
+    digest = ExperimentDigest(what_helped=["a flag for P1006"], takeaway="an encoding of P1006")
+    tries = [_experiment("a flag for P1006", 0.81, digest=digest), _experiment("P1006 out", None)]
+    _earlier(memory, tries, record=_record(columns=("tenure", "patient_id")))
+    now = memory.start_run("tabular-model", _scored(0.5))
+    earlier = memory.earlier_runs("tabular-model", now)
+
+    def told(**this: Any) -> tuple[str, str]:
+        mine = _record(fingerprint="b" * 16, **{"columns": ("tenure",), **this})
+        read = earlier_runs_read(earlier, [earlier[0].run_id[:8]], "tabular", mine)
+        return earlier_runs_index(earlier, mine, "tabular-model"), read
+
+    index, read = told(split_by="patient_id")
+
+    assert "P1006" not in index + read
+    assert "best f1 0.8100" in index
+    assert "; 2 experiments; other training rows; this run drops 1 column: patient_id" in index
+    assert "final model: HistGradientBoostingClassifier" in read
+    # A run by rows, and one whose earlier run never saw the column, are told all of it.
+    for this in ({}, {"split_by": "ward"}):
+        index, read = told(**this)
+        assert index.count("P1006") == 1
+        assert read.count("P1006") == 5
+    assert "as many rows of the same file, with other columns" in told()[0]
+
+
+@pytest.mark.parametrize("then", ["no record", "it predicted the column"])
+def test_an_earlier_model_is_told_to_a_run_by_patients_without_its_arguments(
+    memory: Memory, then: str
+) -> None:
+    code = """
+import pandas as pd
+from sklearn.ensemble import HistGradientBoostingClassifier
+m = HistGradientBoostingClassifier(max_iter=90, class_weight={"P1006": 3.0})
+m.fit(X_train, y_train)
+pd.DataFrame({"prediction": m.predict(X_holdout)}).to_csv("predictions.csv", index=False)
+"""
+    record = _record(columns=("tenure",), target="patient_id", metric="f1 of P1006")
+    tried = _experiment("a flag", 0.81, code=code, metric="f1 of P1006")
+    _earlier(memory, [tried], record=None if then == "no record" else record)
+    now = memory.start_run("tabular-model", _scored(0.5))
+    earlier = memory.earlier_runs("tabular-model", now)
+
+    def told(split_by: str) -> str:
+        this = _record(fingerprint="b" * 16, columns=("tenure",), split_by=split_by)
+        index = earlier_runs_index(earlier, this, "tabular-model")
+        return index + earlier_runs_read(earlier, [earlier[0].run_id[:8]], "tabular", this)
+
+    mine = told("patient_id")
+    assert "P1006" not in mine
+    assert "final model: HistGradientBoostingClassifier; used" in mine
+    assert "best f1 0.8100" in mine
+    assert "P1006" in told("")
+    assert "class_weight" in told("")
+
+
+@pytest.mark.parametrize("then", ["no record", "it predicted the column"])
+def test_words_that_may_quote_a_patient_are_not_told_to_a_run_by_patients(
+    memory: Memory, then: str
+) -> None:
+    record = None if then == "no record" else _record(columns=("tenure",), target="patient_id")
+    _earlier(memory, [_experiment("a flag for P1006", 0.81)], record=record)
+    now = memory.start_run("tabular-model", _scored(0.5))
+    earlier = memory.earlier_runs("tabular-model", now)
+
+    def told(split_by: str) -> str:
+        this = _record(fingerprint="b" * 16, columns=("tenure",), split_by=split_by)
+        index = earlier_runs_index(earlier, this, "tabular-model")
+        return index + earlier_runs_read(earlier, [earlier[0].run_id[:8]], "tabular", this)
+
+    assert "0.81" in told("patient_id")
+    assert "P1006" not in told("patient_id")
+    assert "P1006" in told("")
+
+
 @pytest.mark.parametrize(
     ("column", "tried", "left"),
     [

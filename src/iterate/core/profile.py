@@ -79,9 +79,13 @@ def study(dataset: TabularDataset) -> Study:
     rows = np.arange(len(x)) if labels else np.flatnonzero(y.notna())
     if len(rows) > MOST_ROWS:
         rows = np.sort(np.random.default_rng(SEED).choice(rows, MOST_ROWS, replace=False))
-    told = {}
+    told, whose = {}, dataset.owners_of(dataset.train_features)
+    if whose is not None:
+        whose = pd.factorize(whose[rows])[0]
     if not free_text:
-        told = {c: _strength(x[c].iloc[rows], y.iloc[rows], labels, len(asked)) for c in asked}
+        told = {
+            c: _strength(x[c].iloc[rows], y.iloc[rows], labels, len(asked), whose) for c in asked
+        }
     tells = sorted(told.items(), key=lambda pair: -pair[1])
     empty = dataset.train_features.isna().sum().sort_values(ascending=False)
     return Study(
@@ -112,14 +116,19 @@ def _binned(cells: pd.Series) -> pd.Series:
     return groups.where(cells.notna(), "")
 
 
-def _strength(cells: pd.Series, y: pd.Series, labels: bool, asked: int) -> float:
+def _strength(
+    cells: pd.Series, y: pd.Series, labels: bool, asked: int, whose: np.ndarray | None = None
+) -> float:
     """How well the column alone puts the rows in order, by the usual target of its groups
     in the other folds: 0 as good as chance, 1 perfect. The best label's, on many labels.
-    What luck gives the best of the ``asked`` columns, on any label, counts as nothing."""
+    What luck gives the best of the ``asked`` columns, on any label, counts as nothing.
+    ``whose``: a number for the owner of each row, where the split holds whole ones back."""
     from scipy.stats import rankdata
 
     groups = _binned(cells)
     fold = np.random.default_rng(SEED).integers(0, FOLDS, len(groups))
+    if whose is not None:
+        fold = fold[whose]
     texts = y.astype(str) if labels else y
     wanted = texts.value_counts().index[:MOST_VALUES] if labels else [None]
     if labels and len(wanted) == 2:
@@ -145,6 +154,11 @@ def _strength(cells: pd.Series, y: pd.Series, labels: bool, asked: int) -> float
             error = 1 / math.sqrt(len(truth) - 1)
         else:
             continue
+        if whose is not None:
+            # Of the rows in order, what those of each owner add. Luck draws an owner.
+            place, size = rankdata(guess), truth if labels else rankdata(truth)
+            each = np.bincount(whose, (place - place.mean()) * (size - size.mean()))
+            error = max(error, told * math.sqrt((each**2).sum()) / each.sum()) if told > 0 else 1
         if told > sure * error:
             best = max(best, told)
     return best

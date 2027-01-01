@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any
 
 from iterate.core import codegen
 from iterate.core.dossier import data_facts_from_cells, error_line
+from iterate.core.groups import on_one_line
 from iterate.core.scoring import (
     PICTURE_NUMBER_EXTRAS,
     direction,
@@ -439,6 +440,7 @@ class CodingAgent:
         self._keep_model = keep_model
         self._watched: set[str] = set()
         self._train: Any = None
+        self._owner = ""
         self._broke = False
         # The finished session's cells, answers and data, where its model can still be asked.
         self._finished: tuple[list[Cell], bytes, TabularDataset] | None = None
@@ -454,7 +456,9 @@ class CodingAgent:
         return (prefix(self._work) if callable(prefix) else prefix) + code
 
     def _session_preamble(self) -> str:
-        return self._preamble if self._preamble is not None else codegen.session_preamble()
+        if self._preamble is not None:
+            return self._preamble
+        return codegen.session_preamble(self._owner)
 
     def _summary(self, dataset: TabularDataset) -> str:
         from iterate.core.proposer import summarize_dataset
@@ -492,7 +496,7 @@ class CodingAgent:
             inputs.update(self._extra_inputs)
         if starting_files:
             inputs.update(starting_files)
-        self._train = dataset.train_target
+        self._train, self._owner = dataset.train_target, on_one_line(dataset.owner)
         if self._keep_model is not None:
             self._keep_model.unlink(missing_ok=True)
         self._broke, self._finished = False, None
@@ -515,6 +519,7 @@ class CodingAgent:
                 family=self._family,
                 starting_recipe=starting_recipe,
                 labels=codegen.session_labels(inputs[codegen.TRAIN_CSV], dataset.target),
+                owner=self._owner,
             )
             self._drive(
                 messages,
@@ -797,6 +802,7 @@ class CodingAgent:
         inputs = codegen.build_inputs(dataset)
         if self._extra_inputs:
             inputs.update(self._extra_inputs)
+        self._owner = on_one_line(dataset.owner)
         try:
             self._kernel.start(inputs)
             pre = self._session_preamble()
@@ -1541,8 +1547,9 @@ def _build_messages(
     family: str = "tabular",
     starting_recipe: dict[str, Any] | None = None,
     labels: Sequence[Any] = (),
+    owner: str = "",
 ) -> list[Message]:
-    """The session's opening messages.
+    """The session's opening messages. ``owner``: what the rows are held back whole by.
 
     The prompt family gets its own pair rather than a shared message with a few
     swapped words. The tabular system message is dense with advice about dtype
@@ -1572,13 +1579,15 @@ def _build_messages(
     else:
         val_import, val_call = own_call(metric, labels)
         example = _PROMPTS["example"][task_for_metric(metric)]
+        whole = "owners" if owner else "rows"
         system = _PROMPTS["system"].format(
             metric=metric,
             direction=direction,
             predictions_csv=codegen.PREDICTIONS_CSV,
             proba_requirement=_proba_requirement(metric),
             metric_note=metric_guidance(metric),
-            stratify=example["stratify"],
+            split=_PROMPTS["split"][whole].format(stratify=example["stratify"]),
+            split_rule=_PROMPTS["split_rule"][whole].format(owner=owner),
             side=example["side"].format(better=better),
             model=example["model"],
             val_module=metric_module(metric),

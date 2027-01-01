@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import io
 import json
 import re
 import shlex
@@ -21,17 +22,19 @@ import numpy as np
 import pandas as pd
 import pytest
 import typer
+from rich.console import Console
 from typer.testing import CliRunner
 
 from iterate import cli as cli_module
 from iterate import userconfig
 from iterate.adapters.compute import deps
+from iterate.adapters.data import tabular
 from iterate.adapters.data.tabular import read_table, split_frame, train_fingerprint
 from iterate.cli import app
 from iterate.core import agent_loop, columns, eval_builder, evals, giveaway, together
 from iterate.core.orchestrator import RunResult
 from iterate.llm import factory
-from iterate.schemas.experiment import ExperimentResult
+from iterate.schemas.experiment import Candidate, Experiment, ExperimentResult, Metrics
 from iterate.schemas.llm import ChatResponse, ToolCall
 from tests.unit.image_fixtures import class_tree, png, stub_image_run
 from tests.unit.test_cli_eval_builder import _Asked, _writes
@@ -222,6 +225,8 @@ def _loop(doors: list[dict[str, Any]]) -> Callable[..., RunResult]:
 def desk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Desk]:
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(signal, "signal", lambda *args: None)
+    # On a busy machine the line about a slow look would come at any time.
+    monkeypatch.setattr(cli_module, "_SLOW_LOOK", 600.0)
     cli_module.get_settings.cache_clear()
     _churn().to_csv("churn.csv", index=False)
     doors = stub_image_run(monkeypatch, tmp_path)
@@ -235,6 +240,11 @@ def _error(ran: _Ran) -> str:
     return " ".join(ran.output.replace("│", "").split())
 
 
+def _all_of_the_record(ran: _Ran) -> dict[str, Any]:
+    assert ran.door is not None, ran.output
+    return dict(json.loads(ran.door["run_record"].to_json()))
+
+
 def _handed(ran: _Ran) -> dict[str, Any]:
     """All that says which run the loop is handed."""
     assert ran.door is not None, ran.output
@@ -244,12 +254,15 @@ def _handed(ran: _Ran) -> dict[str, Any]:
     if judged and "eval_builder" in judged:
         # The groups it tested first do not go along where a column goes.
         del judged["eval_builder"]["seen"]
+    record = json.loads(record.to_json())
+    # What was typed back in is for the next run alone.
+    record["away"] = record["away"] and [[name, why] for name, why in record["away"] if why]
     return {
         "train": train_fingerprint(data),
         "rows": (data.n_train, data.n_test, [*data.train_features.index[:20]]),
         "holdout": data.test_features.to_csv(index=False) + data.test_target.to_csv(index=False),
         "features": data.features,
-        "record": json.loads(record.to_json()),
+        "record": record,
         "summary": ran.door["data_summary"],
         "judged by": judged,
         "kept for": None if judge is None else judge.kept_for,
@@ -1504,6 +1517,8 @@ def test_one_yes_in_front_is_enough_where_nothing_else_is_proposed(desk: _Desk) 
     _churn().drop(columns="customerID").to_csv("plain.csv", index=False)
     ran = desk("plain.csv", typed=[""])
     assert (ran.exit_code, ran.target, ran.blocks) == (0, "Churn", [])
+    # It counts for the next run too.
+    assert _handed(ran)["record"]["dropped"] == []
 
 
 def _keyboard(monkeypatch: pytest.MonkeyPatch, *keys: str) -> None:
@@ -1869,9 +1884,10 @@ def test_read_as_labels_the_columns_are_looked_at_again(desk: _Desk) -> None:
     assert "Left out: twice and code, because each is grade written" in ran.blocks[1]
     as_typed = desk(*flags, "--labels-as", "classes", typed=["yes"])
     assert ran.features == as_typed.features == ["age", "pay"]
-    # What was typed back in stays, and an undo goes back over the look too.
+    # Everything is what is found later too, and an undo goes back over the look too.
     ran = desk(*flags, typed=["keep everything", "as labels", "yes"])
-    assert ran.features == ["age", "pay", "twice"]
+    assert ran.features == ["age", "pay", "code", "twice"]
+    assert "Still in the run: twice and code, because each is grade" in ran.blocks[-1]
     assert desk(*flags, typed=["as labels", "undo", "yes"]).features == ["age", "pay", "code"]
 
 
@@ -2077,16 +2093,17 @@ def test_rows_that_share_a_patient_get_a_line_with_both_scores(desk: _Desk) -> N
     _visits().to_csv("visits.csv", index=False)
     flags = ("visits.csv", "--target", "back")
     ran = desk(*flags, typed=["yes"])
-    said = re.compile(
+    both = (
         r"patient_id repeats: 600 rows are about 120 of them\. The first model gets f1 of no "
         r"(0\.\d\d) on one it has seen other rows of, and (0\.\d\d) on a new one\."
     )
-    (seen, new) = map(float, said.findall(ran.blocks[0])[0])
+    asks = rf"{both} Will you ask about new ones\? Type: split by patient_id$"
+    (seen, new) = map(float, re.findall(asks, ran.blocks[0])[0])
     assert seen > new + 0.1
     assert ran.features == ["patient_id", "height", "pulse"]
-    assert "split by" not in ran.output
     # A script has it as one line, and it stands where the column itself is left out.
     script = desk(*flags, "--fresh")
+    said = re.compile(rf"{both} If you will ask about new ones, add: --split-by patient_id")
     assert sum(said.fullmatch(line) is not None for line in script.lines) == 1
     assert "patient_id repeats: 600 rows" in desk(*flags, "--drop", "patient_id").output
     # No agent is told of it, since the holdout is counted too.
@@ -2248,6 +2265,878 @@ def test_a_file_with_none_of_it_gets_no_line_more(desk: _Desk) -> None:
     assert ran.blocks[0].endswith("columns All 5 others are used. ") or ran.blocks[0].endswith(
         "columns All 5 others are used."
     )
+
+
+# ─── whole patients held back ────────────────────────────────────────────────
+
+
+@pytest.fixture
+def visits(desk: _Desk) -> None:
+    sex = np.random.default_rng(5).choice(["f", "m"], 600)
+    _visits().assign(sex=sex).to_csv("visits.csv", index=False)
+
+
+_BACK = ("visits.csv", "--target", "back")
+
+
+def _sides(ran: _Ran, file: str = "visits.csv", column: str = "patient_id") -> list[set[Any]]:
+    """The patients of the training rows and those of the holdout, by the user's own file."""
+    assert ran.door is not None, ran.output
+    whose, data = pd.read_csv(file)[column], ran.door["dataset"]
+    return [{*whose[side.index]} for side in (data.train_features, data.test_features)]
+
+
+def _whole_ones(ran: _Ran) -> bool:
+    train, held = _sides(ran)
+    assert len(train | held) == 120
+    return not train & held
+
+
+@pytest.mark.usefixtures("visits")
+@pytest.mark.parametrize("line", ["split by patient_id", "split by patient", "by patient_id"])
+def test_one_line_holds_whole_patients_back_as_the_flag_does(desk: _Desk, line: str) -> None:
+    ran = desk(*_BACK, "--fresh", typed=[line, "yes"])
+    assert ran.exit_code == 0, ran.output
+    assert _whole_ones(ran)
+    assert len(_sides(ran)[1]) == 24
+    assert ran.features == ["height", "pulse", "sex"]
+    said = "starting over: split by patient_id, so how every try is judged is worked out anew"
+    assert said in ran.lines
+    now = re.compile(
+        r"columns 3 of the other 4 are used\. Left out: patient_id, because the rows are split by "
+        r"it\. The rows are split by patient_id: 24 of its 120 are held back whole, and no "
+        r"training row is about them\. The first model gets f1_macro (0\.\d\d) on a new one, and "
+        r"(0\.\d\d) on one it has seen other rows of\. Will you ask about the same ones again\? "
+        r"Type: split by rows$"
+    )
+    (new, seen) = map(float, now.findall(ran.blocks[1])[0])
+    assert seen > new + 0.1
+
+    flag = desk(*_BACK, "--fresh", "--split-by", "patient_id", typed=["yes"])
+
+    assert "starting over" not in flag.output
+    assert _handed(flag) == _handed(ran)
+    assert _handed(ran)["record"]["split_by"] == "patient_id"
+
+
+@pytest.mark.usefixtures("visits")
+def test_nobody_is_held_back_whole_without_the_line_or_the_flag(desk: _Desk) -> None:
+    """Neither by a plain yes nor by --yes, whatever the screen says of patients."""
+    for typed, flags in ((["yes"], ()), (None, ()), ((), ("--yes",))):
+        ran = desk(*_BACK, "--fresh", *flags, typed=typed)
+        assert "patient_id repeats: " in ran.output
+        assert not _whole_ones(ran)
+        assert ran.features == ["patient_id", "height", "pulse", "sex"]
+        assert _handed(ran)["record"]["split_by"] == ("" if typed else None)
+    assert ran.lines.count(next(x for x in ran.lines if x.endswith(" --split-by patient_id"))) == 1
+
+
+@pytest.mark.usefixtures("visits")
+@pytest.mark.parametrize("typed", [None, ()], ids=["no terminal", "--yes at one"])
+def test_the_flag_does_it_in_a_script(desk: _Desk, typed: Sequence[str] | None) -> None:
+    flags = (*(() if typed is None else ("--yes",)), "--fresh", "--split-by")
+    ran = desk(*_BACK, *flags, "patient_id", typed=typed)
+    assert ran.exit_code == 0, ran.output
+    assert _whole_ones(ran)
+    assert ran.output.count("Will you ask about the same ones again? Leave --split-by out") == 1
+    assert "patient_id repeats" not in ran.output
+    rows = desk(*_BACK, *flags, "rows", typed=typed)
+    assert not _whole_ones(rows)
+    assert _handed(rows)["record"]["split_by"] == ""
+
+
+@pytest.mark.usefixtures("visits")
+def test_the_flag_holds_where_the_look_at_the_columns_fails(
+    desk: _Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fails(frame: Any) -> Any:
+        raise RuntimeError("no look")
+
+    monkeypatch.setattr(columns, "look", fails)
+    ran = desk(*_BACK, "--split-by", "patient_id")
+    assert _whole_ones(ran)
+    assert "patient_id" not in ran.features
+
+
+@pytest.mark.usefixtures("visits")
+def test_the_flag_holds_where_the_first_look_cannot_read_the_file(
+    desk: _Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked = list[Any]()
+
+    def once(path: Any, **how: Any) -> pd.DataFrame:
+        asked.append(path)
+        if len(asked) == 1:
+            raise ValueError("not yet")
+        return read_table(path, **how)
+
+    monkeypatch.setattr(tabular, "read_table", once)
+    ran = desk(*_BACK, "--split-by", "patient_id")
+    assert _whole_ones(ran)
+    assert "patient_id" not in ran.features
+
+
+@pytest.mark.usefixtures("visits")
+@pytest.mark.parametrize("back", ["split by rows", "undo", "by rows"])
+def test_it_goes_back_to_single_rows(desk: _Desk, back: str) -> None:
+    before = _handed(desk(*_BACK, "--fresh", typed=["yes"]))
+    ran = desk(*_BACK, "--fresh", typed=["split by patient_id", back, "yes"])
+    assert ran.lines[[*map(str.strip, ran.lines)].index(f"{_YES}{back}") + 1].startswith(
+        "starting over: split by rows"
+    )
+    assert _handed(ran) == before
+    assert ran.blocks[2] == ran.blocks[0]
+
+
+@pytest.mark.usefixtures("visits")
+def test_it_goes_together_with_the_other_changes(desk: _Desk) -> None:
+    alone = desk(*_BACK, "--fresh", typed=["split by patient_id", "yes"])
+    typed = ["split by patient_id", "leave out height", "keep patient_id", "leave out patient_id"]
+    ran = desk(*_BACK, "--fresh", typed=[*typed, "yes"])
+    assert ran.features == ["pulse", "sex"]
+    assert _sides(ran) == _sides(alone)
+    assert "starting over: without height" in ran.lines
+    said = "No model sees patient_id where the rows are split by it. To have it in the run, type: "
+    assert f"{said}split by rows, keep patient_id" in ran.lines
+    assert "patient_id is left out already." in ran.lines
+    assert ran.blocks[-1].count("Wrong? Type: keep height") == 1
+
+    ran = desk(*_BACK, "--fresh", typed=["leave out sex, split by patient", "undo", "no"])
+    assert "starting over: split by patient_id and without sex, so how" in ran.output
+    assert "starting over: split by rows and with sex" in ran.output
+
+    # What was left out before stays out after it.
+    typed = ["leave out patient_id", "split by patient_id", "split by rows", "yes"]
+    ran = desk(*_BACK, "--fresh", typed=typed)
+    assert ran.features == ["height", "pulse", "sex"]
+    assert not _whole_ones(ran)
+
+    # It holds for another answer too, and one can still be what the rows were split by.
+    ran = desk(*_BACK, "--fresh", typed=["split by patient_id", "predict pulse", "yes"])
+    assert (ran.target, _whole_ones(ran)) == ("pulse", True)
+    ran = desk(*_BACK, "--fresh", typed=["split by patient_id", "predict patient_id", "yes"])
+    assert (ran.target, _whole_ones(ran)) == ("patient_id", False)
+
+
+def test_with_whole_ones_held_back_the_screen_goes_by_the_columns_that_are_left(
+    desk: _Desk,
+) -> None:
+    said = [f"visit {n} went as the ones before it did" for n in range(600)]
+    _visits()[["patient_id", "back"]].assign(note=said).to_csv("visits.csv", index=False)
+    ran = desk(*_BACK, typed=["split by patient_id", "hm hm", "no"])
+    assert "long texts" not in ran.blocks[0]
+    assert "note holds long texts, and this run builds a model for tables." in ran.blocks[1]
+
+
+@pytest.mark.usefixtures("visits")
+def test_what_to_type_is_not_broken_by_the_width_of_the_screen(desk: _Desk) -> None:
+    ran = desk(*_BACK, typed=["split by patient_id", "no"])
+    ways = ("Will you ask about new ones? Type: split by patient_id",)
+    ways += ("Will you ask about the same ones again? Type: split by rows",)
+    for block, way in zip(ran.blocks, ways, strict=True):
+        for width in (80, 100, 120):
+            narrow = Console(width=width, file=io.StringIO())
+            for part in cli_module._screen_parts([("columns", [block])], width):
+                narrow.print(part)
+            assert way in map(str.strip, narrow.file.getvalue().splitlines())  # type: ignore[attr-defined]
+
+
+@pytest.mark.usefixtures("visits")
+def test_help_names_the_line_that_goes_back(desk: _Desk) -> None:
+    ran = desk(*_BACK, typed=["help", "split by patient_id", "help", "no"])
+    first, then = (line for line in ran.lines if line.startswith("Of the columns: "))
+    assert "split by" not in first
+    assert then.endswith(", split by rows.")
+
+
+@pytest.mark.usefixtures("visits")
+def test_no_word_on_the_rows_that_are_held_back_now_goes_along(desk: _Desk) -> None:
+    """The agent saw some of the rows that are the holdout after the line."""
+    seen: list[Any] = []
+    write = desk.agent.write
+
+    def writes(self: Any, look: evals.Look, code: evals.Evals, told: Any = None) -> evals.Evals:
+        seen.append((look.dataset, told))
+        return write(self, look, code, told)
+
+    desk.agent.write = writes
+    typed = ["back = no must not get worse", "split by patient_id", "yes"]
+    ran = desk(*_BACK, typed=typed)
+    assert "is worked out anew, without what you typed about it" in ran.output
+    (before, _), (after, told) = seen
+    assert told is None
+    held = {*_handed(ran)["holdout"].splitlines()}
+    assert held
+    assert {*before.train_features.index} & {*after.test_features.index}
+    assert not {*after.train_features.index} & {*after.test_features.index}
+    assert ran.door is not None
+    assert not ran.door["judge"].evals.bars
+
+    # Nor do the evals of an earlier run by rows, and those of this one come back.
+    seen.clear()
+    desk(*_BACK, "--fresh", typed=["yes"])
+    ran = desk(*_BACK, "--split-by", "patient_id", typed=["yes"])
+    assert len(seen) == 2
+    assert desk(*_BACK, typed=["yes"]).door is not None
+    assert len(seen) == 2
+
+
+def test_a_column_that_gives_the_answer_away_stays_out_of_such_a_run(
+    desk: _Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    frame = _visits()
+    frame.assign(state=frame["back"].map({"yes": "shut", "no": "open"})).to_csv(
+        "visits.csv", index=False
+    )
+    asked: list[Any] = []
+    find = giveaway.find
+    monkeypatch.setattr(giveaway, "find", lambda data: asked.append(data) or find(data))
+    ran = desk(*_BACK, "--fresh", typed=["split by patient_id", "yes"])
+    assert ran.features == ["height", "pulse"]
+    assert _whole_ones(ran)
+    assert ran.door is not None
+    # It is looked for anew, on the rows that are learned from now.
+    assert [*asked[-1].train_target.index] == [*ran.door["dataset"].train_target.index]
+    ran = desk(*_BACK, "--fresh", typed=["keep state", "split by patient_id", "yes"])
+    assert (ran.features, _whole_ones(ran)) == (["height", "pulse", "state"], True)
+    # With --drop none is proposed, so one that is out is a person's word.
+    typed = ["leave out state", "split by patient_id", "yes"]
+    assert desk(*_BACK, "--fresh", "--drop", "height", typed=typed).features == ["pulse"]
+
+
+def _told_by_the_height() -> None:
+    """25 patients of fifty visits, each with a label and a height of their own: by rows a height
+    gives the label away."""
+    rng, who = np.random.default_rng(0), np.repeat(np.arange(25), 50)
+    sick = np.where(rng.random(25) < 0.5, "yes", "no")[who]
+    frame = pd.DataFrame({"patient_id": who, "height": rng.normal(170, 10, 25).round(2)[who]})
+    frame["pulse"] = rng.normal(size=len(who)).round(3) + (sick == "yes")
+    frame["state"] = np.where(sick == "yes", "shut", "open")
+    frame.assign(sex=rng.choice(["f", "m"], len(who)), back=sick).to_csv("visits.csv", index=False)
+
+
+def test_what_only_tells_which_patient_it_is_comes_back_with_whole_ones(desk: _Desk) -> None:
+    _told_by_the_height()
+    typed = ["leave out sex", "split by patient_id", "yes"]
+    ran = desk(*_BACK, "--fresh", typed=typed)
+    assert "patient_id and height, because each gives back away" in ran.blocks[1]
+    assert "starting over: split by patient_id, so how every try" in ran.output
+    assert ran.features == ["height", "pulse"]
+    assert "Left out: patient_id, because the rows are split by it; sex, as you said; " in (
+        ran.blocks[2]
+    )
+    assert "state, because it is back written another way" in ran.blocks[2]
+    # Back by rows they are found again, and what a person kept stays in either way.
+    typed = ["split by patient_id", "split by rows", "keep height", "split by patient_id", "yes"]
+    ran = desk(*_BACK, "--fresh", typed=typed)
+    assert "patient_id and height, because each gives back away" in ran.blocks[2]
+    assert ran.features == ["height", "pulse", "sex"]
+
+    # A run by rows says nothing of the next one, which is split by whole ones: with the flag, by
+    # a line at the first question, or because a script was.
+    first = desk(*_BACK, "--fresh", typed=["leave out sex", "yes"])
+    assert first.features == ["pulse"]
+    ran = desk(*_BACK, "--split-by", "patient_id", typed=["no"])
+    assert "patient_id, because the rows are split by it; sex, as your last run did; state, " in (
+        ran.blocks[0]
+    )
+    assert "height" not in ran.blocks[0]
+    desk.agent.picks = ("back", "")
+    ran = desk("who comes", "visits.csv", typed=["split by patient_id", "", "no"])
+    assert "height" not in ran.blocks[0]
+    desk(*_BACK, "--split-by", "patient_id")
+    ran = desk(*_BACK, typed=["yes"])
+    assert ran.features == ["height", "pulse"]
+    assert "sex, as your last run did" in ran.blocks[0]
+
+
+@pytest.mark.parametrize(
+    "typed",
+    [
+        ["leave out height", "split by patient_id"],
+        ["leave out height, split by patient_id"],
+        ["keep height", "leave out height", "split by patient_id"],
+        ["leave out height", "split by patient_id", "split by rows", "split by patient_id"],
+    ],
+    ids=["out already", "on one line", "kept first", "there and back"],
+)
+def test_what_you_left_out_stays_out_when_the_split_changes(desk: _Desk, typed: list[str]) -> None:
+    """Code proposes it by rows and would not by patients, so it is out by your word alone."""
+    _told_by_the_height()
+    ran = desk(*_BACK, "--fresh", typed=[*typed, "yes"])
+    assert _sides(ran)[0].isdisjoint(_sides(ran)[1])
+    assert ran.features == ["pulse", "sex"]
+    assert "height, as you said" in ran.blocks[-1]
+
+
+def test_what_you_left_out_stays_out_in_the_next_run_and_for_another_answer(desk: _Desk) -> None:
+    _told_by_the_height()
+    desk(*_BACK, typed=["keep height", "leave out height", "yes"])
+    for flags, typed in ((("--split-by", "patient_id"), []), ((), ["split by rows"])):
+        assert "height" not in desk(*_BACK, *flags, typed=[*typed, "yes"]).features
+    ran = desk(*_BACK, "--fresh", typed=["leave out height", "predict pulse", "yes"])
+    # What gives the first answer away is no reason any more. Your word is.
+    assert ran.features == ["patient_id", "state", "sex", "back"]
+
+
+@pytest.mark.usefixtures("visits")
+def test_the_split_column_that_you_left_out_stays_out_by_rows(desk: _Desk) -> None:
+    typed = ["split by patient_id", "leave out patient_id", "split by rows", "yes"]
+    ran = desk(*_BACK, "--fresh", typed=typed)
+    assert not _whole_ones(ran)
+    assert ran.features == ["height", "pulse", "sex"]
+    # On one line it counts in either order.
+    for line in ("leave out patient_id, split by rows", "split by rows, leave out patient_id"):
+        ran = desk(*_BACK, "--fresh", typed=["split by patient_id", line, "yes"])
+        assert ran.features == ["height", "pulse", "sex"]
+        assert "Left out: patient_id, as you said." in ran.blocks[-1]
+    # What is typed at the first question counts too.
+    desk.agent.picks = ("back", "")
+    typed = ["split by patient_id", "leave out patient_id", "split by rows", "", "yes"]
+    assert "patient_id" not in desk("visits.csv", "--fresh", typed=typed).features
+
+
+def test_a_column_is_not_said_to_be_out_and_in(desk: _Desk) -> None:
+    """By rows the number and the height of a patient give the label away, and you kept both."""
+    _told_by_the_height()
+    typed = ["keep patient_id, height", "split by patient_id", "yes"]
+    ran = desk(*_BACK, typed=typed)
+    assert "Left out: patient_id, because the rows are split by it; " in ran.blocks[-1]
+    assert "Still in the run" not in ran.blocks[-1]
+    assert ran.features == ["height", "pulse", "sex"]
+    again = desk(*_BACK, typed=["split by rows", "yes"])
+    assert "patient_id, because the rows are split by it, as in your last run;" in again.blocks[0]
+    # The height is still one that you kept, and so is the number.
+    assert "Left out: state, because it is back written another way." in again.blocks[1]
+    assert {"height", "patient_id"} <= {*again.features}
+
+
+@pytest.mark.parametrize("evals", [True, False], ids=["evals", "no evals"])
+def test_what_was_so_already_when_you_typed_it_holds_for_the_next_run(
+    desk: _Desk, request: pytest.FixtureRequest, evals: bool
+) -> None:
+    """No start over comes of such a line, so nothing but the yes carries it on."""
+    _told_by_the_height()
+    if not evals:
+        request.getfixturevalue("no_evals")
+    typed = ["split by patient_id", "leave out patient_id", "keep height", "yes"]
+    ran = desk(*_BACK, typed=typed)
+    assert "patient_id is left out already." in ran.output
+    assert "height is used already." in ran.output
+    assert ran.features == ["height", "pulse", "sex"]
+    # By rows both give the label away, and only one of them is one you kept.
+    again = desk(*_BACK, typed=["split by rows", "yes"])
+    assert again.features == ["height", "pulse", "sex"]
+    assert not _sides(again)[0].isdisjoint(_sides(again)[1])
+
+
+@pytest.mark.parametrize("line", ["split by rows, keep all", "keep every column and split by rows"])
+def test_a_line_that_keeps_every_column_keeps_what_is_found_after_it_too(
+    desk: _Desk, line: str
+) -> None:
+    _told_by_the_height()
+    ran = desk(*_BACK, typed=["split by patient_id", line, "yes"])
+    every = ["patient_id", "height", "pulse", "state", "sex"]
+    assert ran.features == every
+    assert "Left out" not in ran.blocks[-1]
+    assert desk(*_BACK, typed=["yes"]).features == every
+
+
+def test_keep_all_holds_from_the_first_question_on_and_beside_other_wishes(desk: _Desk) -> None:
+    _told_by_the_height()
+    ran = desk(*_BACK, "--fresh", typed=["keep all, split by patient_id", "yes"])
+    assert _sides(ran)[0].isdisjoint(_sides(ran)[1])
+    assert ran.features == ["height", "pulse", "state", "sex"]
+    ran = desk(*_BACK, "--fresh", typed=["leave out sex, keep all", "yes"])
+    assert ran.features == ["patient_id", "height", "pulse", "state"]
+    desk.agent.picks = ("back", "")
+    ran = desk("visits.csv", "--fresh", typed=["keep all", "", "yes"])
+    assert ran.features == ["patient_id", "height", "pulse", "state", "sex"]
+    assert "Still in the run: " in ran.blocks[0]
+
+
+def test_keep_all_holds_where_nothing_else_is_out(desk: _Desk) -> None:
+    _told_by_the_height()
+    every = ["patient_id", "height", "pulse", "state", "sex"]
+    typed = ["keep state, split by patient_id", "keep all", "split by rows", "yes"]
+    ran = desk(*_BACK, "--fresh", typed=typed)
+    assert "Every other column is used already." in ran.output
+    assert ran.features == desk(*_BACK, typed=["yes"]).features == every
+    flags = ("--split-by", "patient_id", "--drop", "none")
+    desk(*_BACK, "--fresh", *flags, typed=["keep all", "yes"])
+    assert desk(*_BACK, typed=["yes"]).features == every[1:]
+    desk.agent.picks = ("back", "")
+    typed = ["split by patient_id", "keep all", "", "yes"]
+    assert desk("visits.csv", "--fresh", typed=typed).features == every[1:]
+
+
+def test_what_you_keep_after_drop_none_holds_for_the_next_run(desk: _Desk) -> None:
+    _told_by_the_height()
+    flags = ("--drop", "none", "--split-by", "patient_id")
+    desk(*_BACK, *flags, typed=["keep height", "leave out patient_id", "yes"])
+    again = desk(*_BACK, typed=["split by rows", "yes"])
+    assert again.features == ["height", "pulse", "sex"]
+    # You kept it before anything spoke against it, so now you are told.
+    assert "Still in the run: height, because it gives back away" in again.blocks[1]
+
+
+@pytest.mark.parametrize("evals", [True, False], ids=["evals", "no evals"])
+def test_an_undo_takes_back_a_line_that_was_so_already(
+    desk: _Desk, request: pytest.FixtureRequest, evals: bool
+) -> None:
+    _told_by_the_height()
+    if not evals:
+        request.getfixturevalue("no_evals")
+    typed = ["split by patient_id", "keep height", "undo", "yes"]
+    ran = desk(*_BACK, typed=typed)
+    assert "Noted: your last line does not count." in ran.lines
+    assert _sides(ran)[0].isdisjoint(_sides(ran)[1])
+    assert desk(*_BACK, typed=["split by rows", "yes"]).features == ["pulse", "sex"]
+    # The last line goes first, whatever it was about.
+    lines = ["main is recall", "keep height"]
+    for two in (lines, lines[::-1]) if evals else ():
+        ran = desk(*_BACK, "--fresh", typed=["split by patient_id", *two, "undo", "yes"])
+        assert ran.door is not None
+        assert ("recall" in ran.door["judge"].evals.main) is (two == lines)
+        assert (["height", ""] in _all_of_the_record(ran)["away"]) is (two != lines)
+    # Behind a start over the undo is of that one.
+    typed = ["keep pulse", "leave out sex", "undo", "yes"]
+    assert desk(*_BACK, "--fresh", typed=typed).features == ["pulse", "sex"]
+
+
+def test_an_undo_in_front_takes_back_a_line_that_was_so_already(desk: _Desk) -> None:
+    _told_by_the_height()
+    desk.agent.picks = ("back", "")
+    ran = desk("visits.csv", "--fresh", typed=["keep height", "undo", "", "yes"])
+    assert "Noted: your last line does not count." in ran.lines
+    assert ran.features == ["pulse", "sex"]
+    typed = ["keep height", "", "yes"]
+    assert desk("visits.csv", "--fresh", typed=typed).features == ["height", "pulse", "sex"]
+
+
+def test_a_line_that_is_refused_keeps_nothing(desk: _Desk) -> None:
+    _told_by_the_height()
+    typed = ["split by patient_id", "keep all, split by foo", "split by rows", "yes"]
+    ran = desk(*_BACK, "--fresh", typed=typed)
+    assert "There is no column 'foo'." in ran.output
+    assert ran.features == ["pulse", "sex"]
+
+
+def test_keep_all_is_about_the_column_you_predicted_too(desk: _Desk) -> None:
+    _told_by_the_height()
+    ran = desk(*_BACK, "--fresh", typed=["keep all", "predict state", "yes"])
+    assert ran.features == ["patient_id", "height", "pulse", "sex", "back"]
+
+
+@pytest.mark.usefixtures("no_evals")
+def test_a_yes_in_front_keeps_nothing_that_was_found_after_it(desk: _Desk) -> None:
+    _told_by_the_height()
+    desk.agent.picks = ("back", "")
+    ran = desk("visits.csv", "--drop", "sex", typed=[""])
+    assert (ran.blocks, ran.features) == ([], ["patient_id", "height", "pulse", "state"])
+    again = desk(*_BACK, typed=["yes"])
+    assert again.features == ["pulse"]
+    assert "Left out: sex, as your last run did; " in again.blocks[0]
+    # Your own word before that yes counts.
+    desk("visits.csv", "--fresh", "--drop", "sex", typed=["keep height", ""])
+    assert desk(*_BACK, typed=["yes"]).features == ["height", "pulse"]
+
+
+def test_a_run_that_asked_nothing_is_not_remembered_as_your_yes(
+    desk: _Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _told_by_the_height()
+    kept = desk(*_BACK, typed=["keep all", "yes"]).features
+    assert len(kept) == 5
+
+    def fails(*_: Any) -> Any:
+        raise MemoryError("too many rows")
+
+    with monkeypatch.context() as now:
+        now.setattr(evals, "look_at", fails)
+        quiet = desk(*_BACK, typed=[])
+        assert (quiet.blocks, quiet.features) == ([], kept)
+        record = _handed(quiet)["record"]
+        assert [record[x] for x in ("dropped", "away", "split_by")] == [None, None, None]
+    assert desk(*_BACK, typed=["yes"]).features == kept
+
+
+@pytest.mark.usefixtures("visits")
+def test_a_split_that_the_same_line_takes_back_is_not_said_to_be(desk: _Desk) -> None:
+    ran = desk(*_BACK, "--fresh", typed=["split by patient_id, keep patient_id", "yes"])
+    said = "Nothing changed. No model sees patient_id where the rows are split by it."
+    assert any(line.startswith(said) for line in ran.lines)
+    assert not _whole_ones(ran)
+
+
+@pytest.mark.usefixtures("visits")
+def test_a_split_in_the_first_line_is_answered(desk: _Desk) -> None:
+    also = "Your line also speaks of a split by patient_id. Nothing was done with that; "
+    script = desk("predict back, split by patient_id", "visits.csv", "--fresh")
+    assert f"{also}for the split, add: --split-by patient_id" in script.lines
+    assert not _whole_ones(script)
+    asked = desk("predict back, split by patient_id", "visits.csv", "--fresh", typed=["yes"])
+    assert f"{also}for the split, type: split by patient_id" in asked.blocks[0]
+    assert not _whole_ones(asked)
+    both = desk("predict back, split by patient_id, leave out sex", "visits.csv", "--fresh")
+    assert "names sex and speaks of a split by patient_id. Nothing was done with" in both.output
+    for line in ("predict back, split by shop", "predict back, split by time"):
+        ran = desk(line, "visits.csv", "--fresh")
+        said = "Your line also speaks of a split. Nothing was done with that; for one by a column, "
+        assert f"{said}add: --split-by NAME" in ran.lines
+        assert f"{said}type: split by NAME" in desk(line, *_BACK[:1], typed=["no"]).blocks[0]
+    assert "speaks of" not in desk("predict back, split by rows", "visits.csv", "--fresh").output
+    # Where it is done, or cannot be, nothing else is offered.
+    done = ("split by patient_id", *_BACK, "--split-by", "patient_id", "--fresh")
+    assert "speaks of" not in desk(*done).output
+    never = desk("predict back, split by sex", "visits.csv", "--fresh").output
+    assert "the split cannot be: only 2 values of 'sex' stand on more than one row" in never
+    assert "--split-by sex" not in never
+
+
+@pytest.mark.usefixtures("visits")
+def test_two_columns_to_split_by_are_told_to_be_one_at_a_time(desk: _Desk) -> None:
+    both = f"{columns.ONE_SPLIT}: --split-by patient_id or --split-by pulse"
+    for flags in (
+        ("--split-by", "patient_id", "--split-by", "pulse"),
+        ("--split-by", "patient_id and pulse"),
+    ):
+        ran = desk(*_BACK, *flags)
+        assert (ran.exit_code, ran.door) == (2, None)
+        assert both in _error(ran)
+    same = desk(*_BACK, "--split-by", "patient_id", "--split-by", "patient_id")
+    assert _whole_ones(same)
+    # No flag is offered that would be refused, and the column it goes by already is no second.
+    ran = desk(*_BACK, "--split-by", "patient_id", "--split-by", "back")
+    assert f"{columns.ONE_SPLIT}: --split-by patient_id" in _error(ran)
+    assert "--split-by back" not in _error(ran)
+    ran = desk(*_BACK, *_A_TASK, "--split-by", "patient_id", "--split-by", "pulse")
+    assert "a prompt run compares its prompts on single rows" in _error(ran)
+    line = ("predict back, split by patient_id and pulse", "visits.csv", "--split-by", "patient_id")
+    assert "speaks of a split by pulse. Nothing was done with that; " in desk(*line).output
+    line = "predict back, split by patient_id and pulse"
+    said = "Your line also speaks of a split by patient_id and pulse. Nothing was done with that; "
+    ran = desk(line, "visits.csv", "--fresh")
+    assert said in ran.output
+    assert "add: --split-by patient_id   or: --split-by pulse" in ran.output
+    asked = desk(line, "visits.csv", "--fresh", typed=["split by patient_id and pulse", "yes"])
+    assert "type: split by patient_id or: split by pulse" in asked.blocks[0]
+    assert f"{columns.ONE_SPLIT}. Type: split by patient_id" in asked.output
+    assert not _whole_ones(asked)
+
+
+@pytest.mark.usefixtures("visits")
+def test_a_split_by_nothing_is_offered_no_flag_where_no_column_can_do_it(desk: _Desk) -> None:
+    frame = pd.read_csv("visits.csv")
+    frame[:450].to_csv("one.csv", index=False)
+    frame[450:].to_csv("two.csv", index=False)
+    ran = desk("predict back, split by time", "--train", "one.csv", "--holdout", "two.csv")
+    assert "Your line also speaks of a split. Nothing was done with that; the split cannot be: " in (
+        ran.output
+    )
+    assert "It works with --data" in ran.output
+    assert "--split-by" not in ran.output
+    _photo_list(desk.folder)
+    pd.read_csv("pets.csv")[["image", "label"]].to_csv("bare.csv", index=False)
+    for file in ("pets.csv", "bare.csv"):
+        ran = desk("predict label, split by time", file, "--fresh")
+        assert "the split cannot be: a photo run compares its networks on single" in ran.output
+        assert "--split-by" not in ran.output
+
+
+def test_ids_that_are_not_there_are_not_counted_as_patients(desk: _Desk) -> None:
+    frame = _visits().assign(patient_id=lambda x: "P" + x["patient_id"].astype(str))
+    frame.loc[::10, "patient_id"] = None
+    frame.to_csv("visits.csv", index=False)
+    known = frame["patient_id"].nunique()
+    ran = desk(*_BACK, "--fresh", typed=["split by patient_id", "yes"])
+    assert f"patient_id repeats: 540 rows are about {known} of them." in ran.blocks[0]
+    held = _sides(ran)[1] - {np.nan}
+    assert f"split by patient_id: {len(held)} of its {known} are held back whole" in ran.blocks[1]
+    none = "Rows that name none: 60. Each can be about one on the other side."
+    assert none in ran.blocks[1]
+
+
+@pytest.mark.usefixtures("visits")
+@pytest.mark.parametrize(
+    ("line", "said"),
+    [
+        ("split by sex", "I cannot split by sex: only 2 values of 'sex' stand on more than one"),
+        ("split by back", "I cannot split by back: 'back' is the column to predict, so no split"),
+        ("split by doctor", "There is no column 'doctor'. The columns: patient_id, height, pulse"),
+        ("split by rows", "The rows are split one by one already."),
+    ],
+)
+def test_a_split_that_cannot_be_is_refused_at_the_question_and_nothing_is_lost(
+    desk: _Desk, line: str, said: str
+) -> None:
+    mine = "back = no must not get worse"
+    before = desk(*_BACK, "--fresh", typed=[mine, "yes"])
+    ran = desk(*_BACK, "--fresh", typed=[mine, line, "yes"])
+    assert said in ran.output
+    assert "starting over" not in ran.output
+    assert _handed(ran) == _handed(before)
+
+
+def test_a_label_that_only_one_patient_has_is_refused_there_and_not_offered(desk: _Desk) -> None:
+    frame = _visits()
+    frame.loc[frame["patient_id"] == 1003, "back"] = "never"
+    frame.to_csv("visits.csv", index=False)
+    ran = desk(*_BACK, typed=["split by patient_id", "yes"])
+    said = "I cannot split by patient_id: only 1 of patient_id has back = never, so a split that "
+    assert said in ran.output
+    assert not _whole_ones(ran)
+    assert "patient_id repeats: 600 rows" in ran.output
+    assert "Type: split by" not in ran.output
+    script = desk(*_BACK, "--split-by", "patient_id", "--fresh")
+    assert (script.exit_code, script.door) == (2, None)
+    assert "--split-by: only 1 of patient_id has back = never" in _error(script)
+    assert "--split-by" not in desk(*_BACK, "--fresh").output
+
+
+_A_TASK = ("--task", "say whether they come back", *_IRONY[2:])
+
+
+def _runs_without_whole_ones(folder: Path) -> dict[str, tuple[str, ...]]:
+    """Runs whose rows nothing holds back whole, each on rows of patients."""
+    frame = _visits().sort_values("patient_id", kind="stable")
+    frame[:450].to_csv("fit.csv", index=False)
+    frame[440:].to_csv("held.csv", index=False)
+    _photo_list(folder)
+    pets = pd.read_csv("pets.csv").drop(columns="camera").assign(patient_id=np.arange(60) % 15)
+    pets.to_csv("pets.csv", index=False)
+    return {
+        "own split": (*_SPLIT, "--target", "back"),
+        "prompt": (*_BACK, *_A_TASK),
+        "photos": ("pets.csv", "--target", "label"),
+    }
+
+
+@pytest.mark.usefixtures("visits")
+@pytest.mark.parametrize(
+    ("run", "why"),
+    [
+        ("own split", "the rows stay on the side where your two files have them. It works with "),
+        ("prompt", "a prompt run compares its prompts on single rows. It works on a table alone"),
+        ("photos", "a photo run compares its networks on single photos. It works on a table alone"),
+    ],
+)
+def test_where_nothing_would_go_by_whole_ones_the_line_and_the_flag_are_refused(
+    desk: _Desk, run: str, why: str
+) -> None:
+    words = _runs_without_whole_ones(desk.folder)[run]
+    before = desk(*words, "--fresh", typed=["yes"])
+    assert before.exit_code == 0, before.output
+    assert "split by" not in before.output
+    ran = desk(*words, "--fresh", typed=["split by patient_id", "yes"])
+    assert f"I cannot split by patient_id: {why}" in ran.output
+    assert _handed(ran) == _handed(before)
+    desk.jobs.clear()
+    flag = desk(*words[:-2] if run == "own split" else words, "--split-by", "patient_id")
+    assert (flag.exit_code, flag.door, desk.jobs) == (2, None, [])
+    assert f"--split-by: {why}" in _error(flag)
+    assert "--split-by" not in desk(*words, "--fresh").output
+
+
+@pytest.mark.usefixtures("visits")
+@pytest.mark.parametrize(
+    ("flags", "said"),
+    [
+        (("--split-by", "sex"), "--split-by: only 2 values of 'sex' stand on more than one row"),
+        (("--split-by", "patient"), "--split-by: there is no column 'patient' in visits.csv. Did"),
+        (("--target", "back", "--split-by", "back"), "--target and --split-by both name 'back'"),
+    ],
+)
+def test_a_flag_that_cannot_be_is_refused_before_the_model_is_asked(
+    desk: _Desk, flags: tuple[str, ...], said: str
+) -> None:
+    for typed in (None, ["yes", "yes"]):
+        ran = desk("visits.csv", *flags, typed=typed)
+        assert (ran.exit_code, ran.door, desk.jobs) == (2, None, [])
+        assert said in _error(ran)
+
+
+def test_a_wrong_guess_at_the_target_is_not_held_against_the_split(desk: _Desk) -> None:
+    tip = np.where(np.arange(600) % 7, np.arange(600) / 10, np.nan)
+    _visits().rename(columns={"back": "again"}).assign(tip=tip).to_csv("visits.csv", index=False)
+    ran = desk("visits.csv", "--split-by", "patient_id")
+    assert (ran.exit_code, ran.door) == (2, None)
+    commands = [line for line in ran.lines if line.startswith("  iterate run ")]
+    assert commands[0].endswith("--split-by patient_id --target again")
+
+
+def test_a_folder_has_no_column_to_split_by(desk: _Desk) -> None:
+    class_tree(desk.folder / "pets", per_class=8)
+    ran = desk("pets", "--split-by", "patient_id")
+    assert ran.exit_code == 2
+    assert "--split-by names a column of a CSV, and a folder of images has none." in _error(ran)
+
+
+def test_the_rows_are_told_apart_by_the_names_that_the_file_gives_them(desk: _Desk) -> None:
+    """Its header is one name short, so the first column names the rows. Two can have one name."""
+    frame = _visits().sample(frac=1, random_state=3)
+    frame.to_csv("visits.csv", index_label=False)
+    ran = desk(*_BACK, typed=["split by patient_id", "yes"])
+    assert _whole_ones(ran)
+    assert "patient_id repeats: 600 rows" in ran.blocks[0]
+    frame.set_axis([7, 7, *range(10, 608)]).to_csv("visits.csv", index_label=False)
+    ran = desk(*_BACK, "--fresh", typed=["split by patient_id", "yes"])
+    assert ran.door is not None
+    data = ran.door["dataset"]
+    whose = frame["patient_id"].to_numpy()
+    train, held = ({*whose[side.index]} for side in (data.train_features, data.test_features))
+    assert (len(held), train & held) == (24, set())
+    assert "24 of its 120 are held back whole" in ran.blocks[1]
+
+
+def test_whose_a_row_is_can_stand_inside_an_id(desk: _Desk) -> None:
+    frame = _visits()
+    each = frame.groupby("patient_id").cumcount().astype(str)
+    storm = "hig_" + frame["patient_id"].astype(str)
+    frame.assign(**{"Image ID": storm + "_" + each}).drop(columns="patient_id").to_csv(
+        "storms.csv", index=False
+    )
+    flags = ("storms.csv", "--target", "back")
+    ran = desk(*flags, typed=["no"])
+    offer = "Will you ask about new ones? Type: split by the start of Image ID"
+    assert ran.blocks[0].endswith(offer)
+    # The id is proposed to be left out, and is read for the split all the same.
+    assert "Left out: Image ID, because every row has its own." in ran.blocks[0]
+    ran = desk(*flags, typed=["split by the start of Image ID", "yes"])
+    assert ran.door is not None
+    data = ran.door["dataset"]
+    train, held = ({*storm[x.index]} for x in (data.train_features, data.test_features))
+    assert (len(held), train & held) == (24, set())
+    assert ran.features == ["height", "pulse"]
+    assert "The rows are split by the start of Image ID: 24 of its 120 are held" in ran.blocks[1]
+    script = desk(*flags, "--fresh")
+    assert "If you will ask about new ones, add: --split-by 'Image ID'" in script.output
+    script = desk(*flags, "--split-by", "Image ID", "--fresh")
+    assert script.features == ["height", "pulse"]
+    assert "still in the run" not in script.output
+
+
+@pytest.mark.usefixtures("visits")
+def test_the_agents_are_told_of_such_a_split_alone(desk: _Desk) -> None:
+    def told(*flags: str) -> str:
+        ran = desk(*_BACK, *flags)
+        assert ran.door is not None, ran.output
+        return str(ran.door["data_summary"])
+
+    fact = "Data checks: Rows that share patient_id belong together, and there is no column for it."
+    assert "belong together" not in told()
+    whole = told("--split-by", "patient_id")
+    assert whole.count(fact) == 1
+    assert "VAL marks whole ones" in whole
+
+
+@pytest.mark.usefixtures("visits")
+def test_the_line_in_front_and_the_flag_there(desk: _Desk) -> None:
+    desk.agent.picks = ("back", "it says who came back")
+    ran = desk("visits.csv", typed=["split by sex", "split by patient_id", "", "yes"])
+    assert "I cannot split by sex: only 2 values" in ran.output
+    assert "Noted: split by patient_id." in ran.lines
+    assert (ran.target, _whole_ones(ran)) == ("back", True)
+    desk.jobs.clear()
+    ran = desk("visits.csv", "--split-by", "patient_id", "--fresh", typed=["", "yes"])
+    assert desk.jobs[0] == ("pick", "", ["height", "pulse", "back", "sex"])
+    assert _whole_ones(ran)
+    # Where no evals can be made, what was typed there still waits for the yes.
+    assert "Left out: patient_id, because the rows are split by it" in ran.blocks[0]
+
+
+@pytest.mark.usefixtures("visits", "no_evals")
+def test_a_remembered_split_waits_for_a_yes_where_there_are_no_evals(desk: _Desk) -> None:
+    desk(*_BACK, "--split-by", "patient_id")
+    ran = desk(*_BACK, typed=["yes"])
+    assert "Left out: patient_id, because the rows are split by it" in ran.blocks[0]
+    assert _whole_ones(ran)
+    assert desk(*_BACK, typed=["split by rows", "yes"]).features[0] == "patient_id"
+
+
+@pytest.mark.usefixtures("visits", "no_evals")
+def test_the_split_column_stays_out_by_rows_where_there_are_no_evals_too(desk: _Desk) -> None:
+    typed = ["split by patient_id", "leave out patient_id", "split by rows", "yes"]
+    ran = desk("predict back", "visits.csv", "--fresh", typed=typed)
+    assert (len(ran.blocks), ran.features) == (3, ["height", "pulse", "sex"])
+
+
+@pytest.mark.usefixtures("visits")
+def test_the_next_run_is_split_as_you_said_and_a_script_is_not(desk: _Desk) -> None:
+    first = desk(*_BACK, typed=["split by patient_id", "yes"])
+    again = desk(*_BACK, typed=["yes"])
+    assert _handed(again) == _handed(first)
+    assert "because the rows are split by it, as in your last run." in again.blocks[0]
+    script = desk(*_BACK)
+    assert (_whole_ones(script), _handed(script)["record"]["split_by"]) == (False, None)
+    # It is told how, and so is one that stops.
+    stops = desk("visits.csv")
+    commands = [line for line in stops.lines if line.startswith("  iterate run ")]
+    assert commands[0].endswith("--target back --split-by patient_id")
+    # A prompt run on the file settles nothing of it.
+    desk(*_BACK, *_A_TASK, typed=["leave out sex", "yes"])
+    assert _whole_ones(desk(*_BACK, typed=["split by rows", "yes"])) is False
+    after = desk(*_BACK, typed=["yes"])
+    assert not _whole_ones(after)
+    assert "patient_id" in after.features
+    # A flag counts as said too, also without --drop.
+    desk(*_BACK, "--split-by", "patient_id")
+    assert _whole_ones(desk(*_BACK, typed=["yes"]))
+    assert not _whole_ones(desk(*_BACK, "--split-by", "rows", typed=["yes"]))
+
+
+def test_a_script_is_told_that_the_last_run_was_split_by_another_column(desk: _Desk) -> None:
+    """No name says that a store is one a model can be asked about for the first time."""
+    _visits().rename(columns={"patient_id": "store_id"}).to_csv("visits.csv", index=False)
+    desk(*_BACK, typed=["split by store_id", "yes"])
+    said = (
+        "your last run was split by store_id, and this one by single rows. To hold whole ones back "
+        "again, add: --split-by store_id"
+    )
+    ran = desk(*_BACK)
+    assert ran.lines.count(said) == 1
+    assert "store_id" in ran.features
+    for flags in (("--split-by", "rows"), ("--split-by", "store_id"), ("--fresh",)):
+        assert "your last run was split" not in desk(*_BACK, *flags).output
+
+
+@pytest.mark.usefixtures("visits")
+def test_a_script_that_stops_offers_the_last_split_only_where_it_can_be(desk: _Desk) -> None:
+    desk(*_BACK, typed=["split by patient_id", "yes"])
+
+    def offered(*flags: str) -> list[str]:
+        ran = desk("visits.csv", *flags)
+        return [line for line in ran.lines if line.startswith("  iterate run ")]
+
+    assert offered()[0].endswith("--target back --split-by patient_id")
+    rows = offered("--split-by", "rows")
+    assert rows
+    assert not any("--split-by patient_id" in line for line in rows)
+    frame = pd.read_csv("visits.csv")
+    frame.assign(patient_id=np.arange(600) * 7 + 5).to_csv("visits.csv", index=False)
+    assert offered()
+    assert not any("--split-by" in line for line in offered())
+
+
+@pytest.mark.usefixtures("visits")
+def test_a_prompt_run_between_two_runs_on_a_table_forgets_no_split(desk: _Desk) -> None:
+    desk(*_BACK, typed=["split by patient_id", "yes"])
+    ran = desk(*_BACK, *_A_TASK, typed=["keep sex", "leave out sex", "yes"])
+    assert ran.exit_code == 0, ran.output
+    assert "your last run was split" not in ran.output
+    assert _whole_ones(desk(*_BACK, typed=["yes"]))
+
+
+@pytest.mark.usefixtures("visits")
+def test_a_split_that_the_file_no_longer_allows_is_told_and_not_made(desk: _Desk) -> None:
+    desk(*_BACK, typed=["split by patient_id", "yes"])
+    frame = pd.read_csv("visits.csv")
+    frame.assign(patient_id=np.arange(600) * 7 + 5).to_csv("visits.csv", index=False)
+    ran = desk(*_BACK, typed=["yes"])
+    assert ran.exit_code == 0, ran.output
+    said = "your last run was split by patient_id, which cannot be done here: no value of "
+    assert said in ran.output
+    assert _handed(ran)["record"]["split_by"] == ""
 
 
 # ─── the next run ────────────────────────────────────────────────────────────
@@ -2485,6 +3374,8 @@ def test_a_yes_to_the_install_is_given_once_and_for_these_columns(
     monkeypatch.setattr(evals, "look_by_names", None)
     ran = desk(*flags, typed=["yes"])
     assert (_family(ran), done, len(ran.blocks)) == ("DLModelTarget", [True], 1)
+    # The next run knows of that yes.
+    assert _handed(ran)["record"]["dropped"] is not None
 
 
 def test_a_prompt_run_settles_its_columns_first(desk: _Desk) -> None:
@@ -2639,6 +3530,123 @@ def _through(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, models: Any, *flag
     monkeypatch.setattr(runs.runner, "invoke", without_the_flag)
     typed = "drop group 1\nleave out secret_kind\nyes\n"
     return _whole(tmp_path, monkeypatch, models, *flags, typed=typed)
+
+
+def _visits_by_name() -> pd.DataFrame:
+    """Visits with a name for each patient that stands nowhere else in what a run writes. The
+    pulse decides the most, so that a try can win."""
+    frame = _visits(0.3).rename(columns={"back": "y"})
+    return frame.assign(patient_id="PATIENT-" + frame["patient_id"].astype(str))
+
+
+_FITS = "LogisticRegression().fit(X_train[~VAL][['pulse']], y_train[~VAL])"
+_LEARNS = [
+    "VAL.sum()",
+    "from sklearn.linear_model import LogisticRegression\nX_train['pulse'] *= 2",
+    f"model = {_FITS}\nprint('val', model.score(X_train[VAL][['pulse']], y_train[VAL]))",
+    "pd.Series(model.predict(X_holdout[['pulse']]))"
+    ".to_csv('predictions.csv', index=False, header=False)",
+]
+
+
+@pytest.mark.parametrize("lane", ["--code", "--spec"])
+@pytest.mark.parametrize("how", ["typed", "the flag"])
+def test_a_whole_run_by_patients_names_none_and_its_notebook_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lane: str, how: str
+) -> None:
+    from iterate.adapters.compute.kernel import LocalKernel
+
+    monkeypatch.setattr(factory, "harness_refusal", lambda *args, **kwargs: None)
+    frame = _visits_by_name()
+    frame.to_csv(tmp_path / "d.csv", index=False)
+    typed = "split by patient_id\nyes\n" if how == "typed" else None
+    if typed:
+        from tests.unit.test_cli_run_evals import _terminal
+
+        _terminal(monkeypatch)
+    models = _Asked("sklearn.linear_model.LogisticRegression" if lane == "--spec" else _LEARNS)
+    monkeypatch.setattr(cli_module, "_eval_builder", lambda *args, **kwargs: None)
+    flags = ("--data", "d.csv", lane, *(() if typed else ("--split-by", "patient_id")))
+    result = _whole(tmp_path, monkeypatch, models, *flags, typed=typed)
+
+    assert result.exit_code == 0, result.output
+    (folder,) = (tmp_path / ".iterate" / "runs").iterdir()
+    held = {path.name: path.read_text() for path in folder.rglob("*") if path.suffix != ".joblib"}
+    best = json.loads(held["best.json"])
+    assert (best["split_by"], best["score"] is not None) == ("patient_id", True)
+    db = (tmp_path / ".iterate" / "memory.db").read_bytes()
+    everything = [json.dumps(models.asked), result.output, str(db), *held.values()]
+    assert not any("PATIENT-" in text for text in everything)
+    # The Coder's session has the rows to validate on, and --spec has no session.
+    asked = " ".join(text for _, text in models.asked)
+    assert ("VAL" in asked) == (lane == "--code")
+    assert "Rows that share patient_id belong together" in asked
+
+    notebook = nbformat.reads(held["best.ipynb"], as_version=4)
+    assert "**Split by patient_id:**" in notebook.cells[0].source
+    cells = [cell.source for cell in notebook.cells if cell.cell_type == "code"]
+    if lane == "--code":
+        kernel = LocalKernel()
+        kernel.start({p.name: p.read_bytes() for p in folder.iterdir() if p.suffix != ".ipynb"})
+        try:
+            for cell in cells:
+                ran = kernel.run_cell(cell, timeout=60)
+                assert ran.ok, ran.error
+            assert kernel.read_output("predictions.csv") is not None
+        finally:
+            kernel.close()
+        return
+    # This one reads the user's own file again, which no cell of a run may.
+    names: dict[str, Any] = {}
+    with contextlib.redirect_stdout(io.StringIO()):
+        for cell in cells:
+            exec(cell, names)
+    train, holdout = ({*frame["patient_id"][names[x].index]} for x in ("X_train", "X_holdout"))
+    assert (len(train), len(holdout), train & holdout) == (96, 24, set())
+
+
+@pytest.mark.parametrize("lane", ["--code", "--spec"])
+def test_what_a_run_leaves_says_the_column_and_whose_the_rows_are(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lane: str
+) -> None:
+    """The notebook of a try that was thrown out does too."""
+    monkeypatch.setattr(factory, "harness_refusal", lambda *args, **kwargs: None)
+    monkeypatch.setattr(cli_module, "_eval_builder", lambda *args, **kwargs: None)
+    monkeypatch.setattr(cli_module, "_thrown_out", lambda result, judge: result.history[:1])
+    frame = _visits_by_name()
+    each = frame.groupby("patient_id").cumcount().astype(str)
+    frame["Image ID"] = frame.pop("patient_id") + "_" + each
+    frame.to_csv(tmp_path / "d.csv", index=False)
+    models = _Asked("sklearn.linear_model.LogisticRegression" if lane == "--spec" else _LEARNS)
+    flags = ("--data", "d.csv", lane, "--split-by", "Image ID")
+    result = _whole(tmp_path, monkeypatch, models, *flags)
+    assert result.exit_code == 0, result.output
+    (folder,) = (tmp_path / ".iterate" / "runs").iterdir()
+    assert json.loads((folder / "best.json").read_text())["split_by"] == "Image ID"
+    for name in ("best.ipynb", "thrown-out.ipynb"):
+        node = nbformat.read(folder / name, as_version=4)
+        assert "**Split by the start of Image ID:**" in node.cells[0].source
+        if lane == "--spec":
+            assert "split_by='Image ID'" in "".join(cell.source for cell in node.cells)
+
+
+@pytest.mark.usefixtures("visits")
+def test_the_notebooks_written_while_the_run_goes_say_the_split(desk: _Desk) -> None:
+    door = desk(*_BACK, "--split-by", "patient_id").door
+    assert door is not None
+    scores = Metrics(values={"f1": 0.7}, primary="f1", direction="maximize", n_samples=100)
+    result = ExperimentResult(experiment_id="r", metrics=scores)
+    spec = {"model": "sklearn.linear_model.LogisticRegression", "params": {}}
+    said = Candidate(description="a try", changes=spec, rationale="r")
+    tried = Experiment(target="back", hypothesis="h", iteration=1, candidate=said, result=result)
+    best = desk.folder / ".iterate" / "runs" / "r" / "best.ipynb"
+    for hook, its in (("on_experiment", "experiment"), ("on_best_moved", "best")):
+        more = {"is_best": True} if its == "experiment" else {}
+        door[hook](**{its: tried}, baseline=result, run_id="r", **more)
+        node = nbformat.read(best, as_version=4)
+        assert "**Split by patient_id:**" in node.cells[0].source
+        assert "split_by='patient_id'" in "".join(cell.source for cell in node.cells)
+        best.unlink()
 
 
 # ─── the line editor ─────────────────────────────────────────────────────────

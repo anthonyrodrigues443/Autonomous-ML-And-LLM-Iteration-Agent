@@ -221,15 +221,23 @@ del _iterate_watch
 """
 
 
-def session_preamble() -> str:
+def session_preamble(owner: str = "") -> str:
     """The trusted first cell of a session: loads ``X_train`` / ``y_train`` /
-    ``X_holdout`` (features only) and prints the shapes.
+    ``X_holdout`` (features only) and prints the shapes. ``owner``: what the rows are held
+    back whole by, where the session gets ``VAL`` too.
 
     It also defines a ``finish()`` shim so a model that calls the tool as a
     function does not fail the cell, snapshots the inputs so the harness can
     restore them before every agent cell, and seeds the global RNGs so the
     rendered notebook re-executes to the same score. The thread caps come FIRST,
     before any import loads a BLAS runtime."""
+    # Read-only, for nothing puts it back in front of the next cell.
+    val = (
+        "VAL = np.array(_meta['val'], dtype=bool)\n"
+        "VAL.setflags(write=False)\n"
+        "print('VAL is True on the', int(VAL.sum()), 'rows of X_train to validate on; rows that "
+        f"share', {owner!r}, 'are all on one side of it')\n"
+    )
     return (
         "import os\n"
         "for _v in ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS', "
@@ -250,6 +258,7 @@ def session_preamble() -> str:
         "    print('finish is a tool call, not a Python function. This cell still ran; "
         "now invoke the finish tool to end the session.')\n"
         "print('loaded:', X_train.shape, 'train /', X_holdout.shape, 'holdout; target:', _target)\n"
+        + (val if owner else "")
         + IMPORT_WATCH
     )
 
@@ -1421,11 +1430,15 @@ def build_inputs(dataset: TabularDataset) -> dict[str, bytes]:
     The holdout target is never written — it stays host-side for scoring, so the
     sealed holdout cannot leak through the sandbox boundary.
     """
+    from iterate.core import together
+
     meta = {
         "target": dataset.target,
         "task": task_for_metric_safe(dataset),
         "features": list(dataset.features),
     }
+    if (val := together.to_validate(dataset)) is not None:
+        meta["val"] = val.astype(int).tolist()
     return {
         TRAIN_CSV: _train_csv(dataset),
         HOLDOUT_CSV: dataset.test_features.to_csv(index=False).encode(),
@@ -2316,7 +2329,7 @@ def _never_made(parts: Sequence[ast.stmt]) -> set[str]:
 
 
 def _given_to_a_session() -> set[str]:
-    return changes(session_preamble()) | _FRAMES | set(dir(builtins))
+    return changes(session_preamble("owner")) | _FRAMES | set(dir(builtins))
 
 
 _JOINS_MODELS = re.compile(r"Voting|Stacking|Bagging")

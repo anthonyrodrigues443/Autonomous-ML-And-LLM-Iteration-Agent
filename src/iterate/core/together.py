@@ -2,8 +2,8 @@
 
 Ten visits of one patient stand on both sides of a split by single rows, so a score says how well
 a model knows the patients it has seen. Code finds whose a row is by a column's name and by its
-repeats. Whether a model will be asked about new ones only the user knows: nothing here changes
-the data."""
+repeats. Whether a model will be asked about new ones only the user knows, and only their word
+holds whole owners back."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from iterate.adapters.data.tabular import looks_like_classification
 from iterate.core import columns, weak_spots
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable
 
     from iterate.adapters.data.tabular import TabularDataset
     from iterate.adapters.models.registry import Task
@@ -32,6 +32,8 @@ log = logging.getLogger(__name__)
 
 # Fewer owners than this cannot be dealt into folds as whole ones.
 FEWEST = 10
+# More owners than this are dealt in so many bundles of whole ones, for each takes its time.
+MOST_DEALT = 2_000
 # Of the rows, the part that has to share a value, and the most that one value may hold.
 SHARED, LARGEST = 0.2, 0.2
 # The first model is asked for its two scores on so many rows at most, and a date is read on so
@@ -115,13 +117,16 @@ def owner(frame: pd.DataFrame, target: str) -> str:
 
 def owners(frame: pd.DataFrame, column: str) -> pd.Series:
     """Whose each row is, as a number under the index of the row. An empty cell is nobody's, so
-    each stands alone. The name of the series is what a screen calls it. ``frame``: as for
-    ``owner``. Where the user split the rows it is both files in one, the training rows first and
-    the rows numbered on, as the dataset has them."""
+    each stands alone, with a number below 0. The name of the series is what a screen calls it.
+    ``frame``: as for ``owner``. Where the user split the rows it is both files in one, the
+    training rows first and the rows numbered on, as the dataset has them."""
     cells = frame[column]
     series = _series(column, cells)
-    codes, values = pd.factorize(cells if series is None else series)
-    whose = np.where(codes < 0, len(values) + np.arange(len(codes)), codes)
+    if series is None and not is_numeric_dtype(cells):
+        texts = cells.astype(str).str.strip()
+        cells = texts.where(cells.notna() & (texts != ""))
+    codes = pd.factorize(cells if series is None else series)[0]
+    whose = np.where(codes < 0, -1 - np.arange(len(codes)), codes)
     name = column if series is None else f"the start of {column}"
     return pd.Series(whose, frame.index, name=name)
 
@@ -139,7 +144,86 @@ class Shared(NamedTuple):
 def shared(dataset: TabularDataset, owners: pd.Series) -> Shared:
     train, held = (owners.loc[x.index] for x in (dataset.train_features, dataset.test_features))
     every = pd.concat([train, held])
+    every = every[every >= 0]
     return Shared(int(every.nunique()), len(every), int(held.isin(train).sum()))
+
+
+# ─── Whole owners on one side ──────────────────────────────────────────────
+
+
+def dealt(
+    owners: np.ndarray, target: pd.Series, labels: bool, *, parts: int, seed: int
+) -> np.ndarray:
+    """The part each row is in, where the rows are dealt into parts of like size and like labels
+    and all rows of an owner are in one."""
+    from sklearn.model_selection import StratifiedGroupKFold
+
+    kinds = _kinds(target, labels)
+    if np.bincount(kinds).max() < parts:
+        kinds = np.zeros(len(kinds), dtype=int)
+    codes = pd.factorize(owners)[0]
+    # The shuffle of scikit-learn before 1.8 loses the labels, so the owners are mixed here.
+    mixed = np.random.default_rng(seed).permutation(codes.max() + 1) % MOST_DEALT
+    out = np.empty(len(codes), dtype=int)
+    with warnings.catch_warnings():
+        # A label on fewer rows than there are parts.
+        warnings.simplefilter("ignore")
+        folds = StratifiedGroupKFold(parts).split(kinds, kinds, mixed[codes])
+        for number, (_, rows) in enumerate(folds):
+            out[rows] = number
+    return out
+
+
+def held_back(
+    owners: np.ndarray, target: pd.Series, labels: bool, *, share: float = 0.2, seed: int
+) -> np.ndarray:
+    """Which rows to hold back: whole owners with about this share of the rows and of each
+    label. An owner more goes with them for a label that none of them has."""
+    part = dealt(owners, target, labels, parts=max(2, round(1 / share)), seed=seed)
+    kinds, codes = _kinds(target, labels), pd.factorize(owners)[0]
+    there = pd.crosstab(part, kinds, normalize="columns")
+    held = np.zeros(codes.max() + 1, dtype=bool)
+    held[codes[part == (there - share).abs().mean(axis=1).idxmin()]] = True
+    has, rows = np.zeros((len(held), kinds.max() + 1), dtype=bool), np.bincount(codes)
+    has[codes, kinds] = True
+    for kind in np.flatnonzero(~has[held].any(axis=0)):
+        # Not one who is the last to have a label among those that stay.
+        others = has[~held].sum(axis=0) > 1
+        can = np.flatnonzero(~held & has[:, kind] & (others | ~has).all(axis=1))
+        if len(can):
+            held[can[np.argmin(rows[can])]] = True
+    return np.asarray(held[codes])
+
+
+def to_validate(dataset: TabularDataset) -> np.ndarray | None:
+    """The training rows that a session holds back to compare its models on, held back as the
+    holdout was. None where the split goes by single rows."""
+    if (whose := dataset.owners_of(dataset.train_features)) is None:
+        return None
+    return held_back(
+        whose, dataset.train_target, dataset.task == "classification", seed=dataset.seed
+    )
+
+
+def of_some(owners: np.ndarray, most: int) -> np.ndarray:
+    """Which rows are of some owners, drawn by luck, each with all its rows: as many owners as
+    come to ``most`` rows together, and one at least."""
+    many = pd.Series(owners).value_counts()
+    order = np.random.default_rng(weak_spots.SEED).permutation(pd.unique(owners))
+    drawn = many.loc[order].cumsum()
+    return np.isin(owners, order[: max(1, int((drawn <= most).sum()))])
+
+
+def _kinds(target: pd.Series, labels: bool) -> np.ndarray:
+    """A code for each label, or for each fifth of a number. An empty one is a kind too."""
+    if not labels:
+        place = pd.to_numeric(target, errors="coerce").rank(method="first")
+        target = (place - 1) * 5 // max(1, place.count())
+    codes: np.ndarray = pd.factorize(target, use_na_sentinel=False)[0]
+    return codes
+
+
+# ─── By name and by repeats ────────────────────────────────────────────────
 
 
 def _says_whose(name: str, cells: pd.Series) -> bool:
@@ -202,7 +286,7 @@ def two_scores(
     same rows with their owner held back whole, behind the name of the score. ``metric``: the main
     score of the question, else the one code mostly picks. ``first``: its answers where the caller
     has them. None where whole owners cannot be dealt so that each fold has every label."""
-    from sklearn.model_selection import KFold, StratifiedGroupKFold, StratifiedKFold
+    from sklearn.model_selection import KFold, StratifiedKFold
 
     from iterate.core.scoring import requires_proba, score
 
@@ -217,7 +301,7 @@ def two_scores(
     if len(np.unique(whose)) < FEWEST or min(np.bincount(kinds)) < weak_spots.FOLDS:
         return None
     how = {"n_splits": weak_spots.FOLDS, "shuffle": True, "random_state": weak_spots.SEED}
-    whole = list(StratifiedGroupKFold(**how).split(x, kinds, whose))
+    whole = weak_spots.whole_folds(whose, y, labels)
     if any(len(np.unique(kinds[held])) < (many if labels else 1) for _, held in whole):
         return None
     # In the folds of ``first`` an owner whose rows were all in one of them was new there too.
@@ -235,41 +319,12 @@ def two_scores(
         return score(task, truth, asked.said[known], y_proba=odds, include=(metric,))[metric]
 
     first = weak_spots.first_answers(dataset) if first is None else first
-    return metric, of(first), of(_from_folds(whole, dataset, first))
-
-
-def _from_folds(
-    folds: Iterable[tuple[np.ndarray, np.ndarray]], dataset: TabularDataset, first: First
-) -> First:
-    """What the first model answers from these folds. ``first``: its answers from its own."""
-    from iterate.targets.model import ModelTarget
-
-    x, y = dataset.train_features, dataset.train_target
-    names = [] if first.odds is None else list(first.odds.columns)
-    model = weak_spots.FOREST if len(names) > weak_spots.MOST_BOOSTED else {}
-    said, odds = np.empty_like(first.said), np.zeros((len(x), len(names)))
-    for fit, held in folds:
-        fold = replace(
-            dataset,
-            train_features=x.iloc[fit],
-            train_target=y.iloc[fit],
-            test_features=x.iloc[held],
-            test_target=y.iloc[held],
-        )
-        target = ModelTarget(fold, metric="accuracy" if names else "rmse")
-        answers, chances, _ = target.answer(model, least=weak_spots.LEAST_ROWS)
-        said[held] = [str(v) for v in answers] if names else answers
-        if names:
-            odds[held] = chances
-    return replace(first, said=said, odds=pd.DataFrame(odds, columns=names) if names else None)
+    return metric, of(first), of(weak_spots.answers_from(whole, dataset))
 
 
 def _some(dataset: TabularDataset, owners: pd.Series, most: int) -> TabularDataset:
     """The training rows of some owners, all that each of them has."""
-    whose = owners.loc[dataset.train_features.index]
-    order = np.random.default_rng(weak_spots.SEED).permutation(whose.unique())
-    rows = whose.value_counts().loc[order].cumsum()
-    kept = whose.isin(rows.index[rows <= most]).to_numpy()
+    kept = of_some(owners.loc[dataset.train_features.index].to_numpy(), most)
     x, y = dataset.train_features[kept], dataset.train_target[kept]
     return replace(dataset, train_features=x, train_target=y)
 

@@ -8,13 +8,16 @@ import re
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import numpy as np
 import pandas as pd
 import pytest
+from sklearn.model_selection import train_test_split
 
 from iterate.adapters.data import tabular
 from iterate.adapters.data.tabular import (
     ExcelFileError,
     OwnAnswersError,
+    SplitByError,
     TabularDataset,
     dataset_from_frames,
     load_csv,
@@ -22,7 +25,9 @@ from iterate.adapters.data.tabular import (
     no_numbers,
     read_table,
     split_frame,
+    train_fingerprint,
     why_not_labels,
+    with_smaller_holdout,
 )
 
 if TYPE_CHECKING:
@@ -933,3 +938,205 @@ def test_what_cannot_be_left_out_is_refused(tmp_path: Path, drop: list[str], sai
         load_csv(_make_csv(tmp_path), target="churn", drop=drop)
     with pytest.raises(ValueError, match=re.escape(said)):
         load_split(*_make_split(tmp_path), target="churn", drop=drop)
+
+
+# ─── whole patients held back ────────────────────────────────────────────
+
+
+def _visits(people: int = 60, each: int = 6, *, seed: int = 0) -> pd.DataFrame:
+    """Visits in the order of the patients, some of whom came more often than others."""
+    rng = np.random.default_rng(seed)
+    who = np.repeat(np.arange(people), 1 + rng.poisson(each - 1, people))
+    return pd.DataFrame(
+        {
+            "patient_id": who + 7000,
+            "pulse": rng.normal(size=len(who)).round(3),
+            "back": np.where(rng.random(len(who)) < 0.3, "yes", "no"),
+            "cost": rng.gamma(2, 50, len(who)).round(2),
+        }
+    )
+
+
+def _patients(ds: TabularDataset, frame: pd.DataFrame, column: str = "patient_id") -> list[set]:
+    """Whose the training rows are and whose the holdout's, by the user's own table."""
+    return [{*frame.loc[x.index, column]} for x in (ds.train_features, ds.test_features)]
+
+
+@pytest.mark.parametrize("target", ["back", "cost"])
+def test_no_patient_is_on_both_sides_of_a_split_by_patients(target: str) -> None:
+    frame = _visits(300)
+    before = frame.copy()
+    ds = split_frame(frame, target, split_by="patient_id")
+    pd.testing.assert_frame_equal(frame, before)
+    learned, held = _patients(ds, frame)
+    assert not learned & held
+    assert len(learned | held) == 300
+    both = pd.concat([ds.train_target, ds.test_target])
+    pd.testing.assert_series_equal(both.sort_index(), frame[target])
+    assert ds.n_test == pytest.approx(len(frame) / 5, rel=0.03)
+    # As common on both sides, and a number as high.
+    high = frame[target] == "yes" if target == "back" else frame[target] > frame[target].median()
+    assert high[ds.test_target.index].mean() == pytest.approx(high.mean(), abs=0.02)
+    # In no order, or the rows would tell whose they are.
+    assert not ds.train_features.index.is_monotonic_increasing
+    assert ds.test_features.index.to_series().diff().abs().median() > 10
+
+
+def test_the_column_that_says_whose_a_row_is_is_no_feature_and_its_values_go_nowhere() -> None:
+    frame = _visits()
+    ds = split_frame(frame, "back", split_by="patient_id")
+    assert ds.features == [*ds.train_features] == [*ds.test_features] == ["pulse", "cost"]
+    assert ds.owner == "patient_id"
+    assert ds.owners is not None
+    assert not {*ds.owners} & {*frame["patient_id"]}
+    assert frame.groupby(ds.owners)["patient_id"].nunique().eq(1).all()
+    assert ds.owners.nunique() == 60
+    whose = ds.owners_of(ds.test_features)
+    assert whose is not None
+    assert {*(whose + 7000)} == _patients(ds, frame)[1]
+
+
+def test_a_split_by_patients_is_the_same_each_time_and_another_with_another_seed() -> None:
+    frame = _visits()
+    one, same, other = (
+        split_frame(frame, "back", split_by="patient_id", seed=seed) for seed in (42, 42, 7)
+    )
+    pd.testing.assert_frame_equal(one.train_features, same.train_features)
+    pd.testing.assert_series_equal(one.test_target, same.test_target)
+    assert _patients(one, frame)[1] != _patients(other, frame)[1]
+
+
+@pytest.mark.parametrize("target", ["back", "cost"])
+def test_a_split_by_rows_stays_the_one_it_was(target: str) -> None:
+    frame = _visits()
+    ds, whole = split_frame(frame, target), split_frame(frame, target, split_by="patient_id")
+    y = frame[target]
+    x, held, y_x, y_held = train_test_split(
+        frame.drop(columns=target),
+        y,
+        test_size=0.2,
+        random_state=42,
+        stratify=y if target == "back" else None,
+    )
+    pd.testing.assert_frame_equal(ds.train_features, x)
+    pd.testing.assert_frame_equal(ds.test_features, held)
+    pd.testing.assert_series_equal(ds.train_target, y_x)
+    pd.testing.assert_series_equal(ds.test_target, y_held)
+    assert (ds.owner, ds.owners, ds.owners_of(held)) == ("", None, None)
+    assert ds.data_hash == whole.data_hash
+    assert train_fingerprint(ds) != train_fingerprint(whole)
+
+
+def test_an_id_that_is_left_out_can_say_whose_a_row_is(tmp_path: Path) -> None:
+    storms = [a + b + c for a in "abc" for b in "def" for c in "ghi"]
+    frame = pd.DataFrame(
+        {
+            "Image ID": [f"{storm}_{n:03d}" for storm in storms for n in range(20)],
+            "month": np.resize(range(12), 540),
+            "wind": np.random.default_rng(0).normal(size=540),
+        }
+    )
+    path = tmp_path / "storms.csv"
+    frame.to_csv(path, index=False)
+    ds = load_csv(path, target="wind", drop=["Image ID"], split_by="Image ID")
+    assert (ds.features, ds.owner) == (["month"], "the start of Image ID")
+    learned, held = _patients(ds, frame.assign(storm=frame["Image ID"].str[:3]), "storm")
+    assert not learned & held
+    assert learned | held == {*storms}
+
+
+def test_other_columns_can_be_left_out_of_a_split_by_patients(tmp_path: Path) -> None:
+    path = tmp_path / "visits.csv"
+    _visits().to_csv(path, index=False)
+    ds, whole = (
+        load_csv(path, target="back", drop=drop, split_by="patient_id") for drop in (["cost"], [])
+    )
+    assert ds.features == ["pulse"]
+    assert [*ds.test_features.index] == [*whole.test_features.index]
+    with pytest.raises(SplitByError, match="beside 'patient_id' no column is left to learn from"):
+        load_csv(path, target="back", drop=["cost", "pulse"], split_by="patient_id")
+
+
+def test_a_file_can_name_its_rows_and_give_two_of_them_one_name(tmp_path: Path) -> None:
+    frame = _visits().assign(pulse=lambda x: x.index)
+    # A header with a cell less than the rows: pandas takes the first cells as names.
+    names = [f"row {n}" for n in range(len(frame))]
+    for each in (names, [*names[:-1], names[0]]):
+        path = tmp_path / "named.csv"
+        rows = frame.set_axis(each).to_csv(header=False)
+        path.write_text(",".join(frame.columns) + "\n" + rows, encoding="utf-8")
+        ds = load_csv(path, target="back", split_by="patient_id")
+        assert ds.owners is not None
+        assert ds.n_train + ds.n_test == len(ds.owners) == len(frame)
+        whose = [ds.owners_of(x) for x in (ds.train_features, ds.test_features)]
+        assert not {*whose[0]} & {*whose[1]}
+        pulse = pd.concat([ds.train_features, ds.test_features])["pulse"].to_numpy()
+        of = dict(zip(frame["pulse"], frame["patient_id"], strict=True))
+        told = pd.Series([of[one] for one in pulse])
+        assert told.groupby(np.concatenate(whose)).nunique().eq(1).all()
+
+
+def test_a_label_that_two_patients_have_is_on_both_sides() -> None:
+    """Each patient has one label for good, and most labels only a few patients."""
+    for seed in range(20):
+        rng = np.random.default_rng(seed)
+        kinds = np.r_[np.repeat(np.arange(8), 2), rng.integers(0, 3, 34)]
+        who = np.repeat(np.arange(50), 4)
+        frame = pd.DataFrame({"patient_id": who, "x": range(200), "kind": kinds[who].astype(str)})
+        ds = split_frame(frame, "kind", split_by="patient_id")
+        assert ds.same_labels
+        learned, held = _patients(ds, frame)
+        assert not learned & held
+        assert 0.15 < ds.n_test / 200 < 0.3
+
+
+FEW = "stand on more than one row, and to hold whole ones back takes 10"
+
+
+@pytest.mark.parametrize(
+    ("change", "split_by", "said"),
+    [
+        ({}, "patient", "there is no column 'patient' to split by; the columns are ['patient_id'"),
+        ({}, "back", "'back' is the column to predict, so no split can go by it"),
+        ({"few": lambda x: x.index % 9}, "few", f"only 9 values of 'few' {FEW}"),
+        (
+            {"one": lambda x: x.index.where(x.index > 1, 0)},
+            "one",
+            f"only 1 value of 'one' {FEW.replace('stand', 'stands')}",
+        ),
+        ({"own": lambda x: x.index}, "own", f"no value of 'own' {FEW.replace('stand', 'stands')}"),
+        (
+            {"back": lambda x: x["back"].mask(x["patient_id"] == 7003, "a\nvery rare thing " * 3)},
+            "patient_id",
+            "only 1 of patient_id has back = a very rare thing a very rare , so a split that holds "
+            "whole ones back would lack it on one side",
+        ),
+    ],
+)
+def test_what_no_split_can_go_by_is_refused(
+    change: dict[str, Callable[[pd.DataFrame], object]], split_by: str, said: str
+) -> None:
+    frame = _visits().assign(**change)
+    with pytest.raises(SplitByError, match=re.escape(said)):
+        split_frame(frame, "back", split_by=split_by)
+
+
+def test_ten_values_that_repeat_are_enough() -> None:
+    frame = _visits().assign(ten=lambda x: x.index % 10)
+    learned, held = _patients(split_frame(frame, "back", split_by="ten"), frame, "ten")
+    assert (len(learned), len(held)) == (8, 2)
+
+
+@pytest.mark.parametrize("n", [1, 40, 60])
+def test_the_part_of_the_holdout_a_loop_scores_on_has_whole_patients(n: int) -> None:
+    frame = _visits(100)
+    ds = split_frame(frame, "back", split_by="patient_id")
+    part = with_smaller_holdout(ds, n)
+    whose, kept = ds.owners_of(ds.test_features), part.owners_of(part.test_features)
+    assert np.array_equal(whose[np.isin(whose, kept)], kept)
+    assert [*part.test_target.index] == [*part.test_features.index]
+    assert len({*kept}) == 1 if n == 1 else n - 10 <= part.n_test <= n
+    assert with_smaller_holdout(ds, n).test_features.equals(part.test_features)
+    # Not the ones that came first in the file.
+    assert n == 1 or max(kept) > np.median(whose)
+    assert with_smaller_holdout(ds, ds.n_test) is ds
