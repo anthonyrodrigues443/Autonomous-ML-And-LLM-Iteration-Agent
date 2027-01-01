@@ -2795,6 +2795,29 @@ def test_a_split_in_the_first_line_is_answered(desk: _Desk) -> None:
 
 
 @pytest.mark.usefixtures("visits")
+def test_two_columns_to_split_by_are_told_to_be_one_at_a_time(desk: _Desk) -> None:
+    both = f"{columns.ONE_SPLIT}: --split-by patient_id or --split-by pulse"
+    for flags in (
+        ("--split-by", "patient_id", "--split-by", "pulse"),
+        ("--split-by", "patient_id and pulse"),
+    ):
+        ran = desk(*_BACK, *flags)
+        assert (ran.exit_code, ran.door) == (2, None)
+        assert both in _error(ran)
+    same = desk(*_BACK, "--split-by", "patient_id", "--split-by", "patient_id")
+    assert _whole_ones(same)
+    line = "predict back, split by patient_id and pulse"
+    said = "Your line also speaks of a split by patient_id and pulse. Nothing was done with that; "
+    ran = desk(line, "visits.csv", "--fresh")
+    assert said in ran.output
+    assert "add: --split-by patient_id   or: --split-by pulse" in ran.output
+    asked = desk(line, "visits.csv", "--fresh", typed=["split by patient_id and pulse", "yes"])
+    assert "type: split by patient_id or: split by pulse" in asked.blocks[0]
+    assert f"{columns.ONE_SPLIT}. Type: split by patient_id" in asked.output
+    assert not _whole_ones(asked)
+
+
+@pytest.mark.usefixtures("visits")
 def test_a_split_by_nothing_is_offered_no_flag_where_no_column_can_do_it(desk: _Desk) -> None:
     frame = pd.read_csv("visits.csv")
     frame[:450].to_csv("one.csv", index=False)

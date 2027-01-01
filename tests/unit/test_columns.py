@@ -17,6 +17,7 @@ import pytest
 
 from iterate.adapters.data.tabular import read_table
 from iterate.core.columns import (
+    ONE_SPLIT,
     OWN,
     TRIED,
     Choice,
@@ -24,6 +25,7 @@ from iterate.core.columns import (
     Correction,
     TextNumbers,
     as_number,
+    asks_for_a_split,
     beside,
     beside_photos,
     choose,
@@ -1298,6 +1300,48 @@ def test_a_split_by_no_one_column_says_what_to_type(said: str, back: str) -> Non
     names = replace(visits(), columns=tuple(cols("ward name", "ward head", "back")))
     which = "Which one? Type: split by ward name   or: split by ward head"
     assert read("split by ward", names) == read("by ward", names) == which
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        *("split by patient_id and ward", "split by patient_id, ward", "split by patient_id & ward"),
+        *("split by patient_id and split by ward", "--split-by patient_id --split-by ward"),
+        *("hold back whole patient_id and ward", "leave out Image ID, split by patient_id and ward"),
+    ],
+)
+def test_the_rows_are_split_by_one_column_at_a_time(said: str) -> None:
+    back = f"{ONE_SPLIT}. Type: split by patient_id   or: split by ward"
+    assert read(said, visits()) == back
+    assert read(said, visits("patient_id")) == back
+
+
+def test_one_column_to_split_by_is_no_several() -> None:
+    assert read("split by patient_id and leave out ward", visits()) == replace(
+        BY_PATIENT, drop=("ward",)
+    )
+    assert read("split by patient_id, patient_id", visits()) == BY_PATIENT
+    # What is predicted is none to split by, so there is no choice of two.
+    assert ONE_SPLIT not in str(read("split by patient_id and back", visits()))
+    named = replace(visits(), columns=tuple(cols("sales and returns", "sales", "returns", "back")))
+    assert read("split by sales and returns", named) == replace(
+        BY_PATIENT, split_by="sales and returns"
+    )
+
+
+def test_which_lines_ask_for_a_split_while_a_run_goes() -> None:
+    names = ["ward", "age", "patient name"]
+    for said in (
+        *("split by ward", "please split by age", "split by rows", "split by patient_id"),
+        *("split by patient_id and doctor_id", "hold back whole wards", "--split-by customerID"),
+        *("split the rows by patient name", "split by ward and age"),
+    ):
+        assert asks_for_a_split(said, names), said
+    for said in (
+        *("split the trees by gain", "split on age at 50 and build two models", "by ward"),
+        *("split by time", "use ward", "don't split by ward", "add a split by ward to the tree"),
+    ):
+        assert not asks_for_a_split(said, names), said
 
 
 def test_a_line_that_only_sounds_like_a_split_is_left_to_the_evals() -> None:

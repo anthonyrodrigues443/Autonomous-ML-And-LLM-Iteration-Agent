@@ -104,7 +104,7 @@ What happens in a run:
 - **You get the winner as a notebook that runs again**, or as `prompts.yaml` on a prompt run.
 - **The agents run on a free local model or a paid API.** The tweet and EuroSAT runs above used gemma4:12b on my Mac, and the plant runs used Claude.
 
-14,426 unit tests across 179 files; 66 of them need torch, a few need a Mac, and CI runs the rest on every pull request and every push to main.
+14,439 unit tests across 179 files; 66 of them need torch, a few need a Mac, and CI runs the rest on every pull request and every push to main.
 
 | v0.7 today | On the roadmap |
 |---|---|
@@ -318,6 +318,8 @@ These go by patients then: the holdout, the rows the Coder compares its models o
 **It makes the score honest, not the model better.** On 24 made-up tables of 300 patients the holdout gave a roc_auc of 0.76 by single rows, and the same model got 0.60 on 4,000 new patients. By whole patients the two were 0.59 and 0.60. The model itself was as good either way (f1_macro 0.56 on the new patients). If the same patients come back, as customers do every month, stay with single rows. With few patients one score still moves a lot with who is held back. A row without a patient_id stands alone, and nobody can say whose it is: the screen counts such rows.
 
 The first time, nothing is held back whole without that line or the flag, `--split-by patient_id`. The next run at a terminal starts from the split you last typed or gave with the flag, says so above the question and waits for your yes. With `--yes` or in a script only the flag does it: such a run splits by single rows as before, and its line names the flag, also where your last run was split by whole ones. `--split-by rows` goes back to single rows. The run offers the line for a column whose name says whose a row is, and you can type any other column whose values repeat, such as `split by ward`. The owner can also stand inside an id: `hig_168` is a picture of the storm `hig`, and the line is then `split by the start of Image ID`.
+
+The rows are split by one column at a time. Where one lies inside the other, as persons in households, take the bigger one: whole households hold whole persons. Where patients see several doctors, take the one that will be new to the model; `split by patient_id and doctor_id` says so and offers each. Type it before the yes: a line such as `split by patient_id` while a run goes is answered and changes nothing, for the tries so far were scored on other rows.
 
 Refused right there, with nothing lost: a column that is not in the file, one with fewer than 10 values that repeat, and a split that would leave one side without a label. It works on a table in one CSV, with `--spec` too. A prompt run, a photo run and a split of your own (`--train` and `--holdout`) refuse it and say why.
 

@@ -1317,8 +1317,13 @@ class Judge:
     def read(self, typed: str) -> Evals | str | None:
         """What a line typed while the run goes makes of the evals: other bars or one more
         group, a line back, or None where it is not about them."""
-        evals, look = self.evals, self.look
+        from iterate.core import columns
+
+        evals, look, data = self.evals, self.look, self.look.dataset
+        names = [*map(str, data.features), *filter(None, [data.owner])]
         for text in _readings(typed):
+            if not look.by_names and columns.asks_for_a_split(text, names):
+                return _SPLIT_STAYS if data.user_split else f"{_SPLIT_STAYS} {_LATER}"
             if text.lower() == "undo":
                 return self.before[-1] if self.before else "There is nothing to undo."
             named = split_name(_main_named(text, look) or "")[0] in REGISTRY
@@ -1476,6 +1481,7 @@ class Judge:
 CHANGES_NOTHING = "That changes nothing."
 _LATER = "At your next run, type that before you say yes."
 _MAIN_STAYS = f"The main score stays while a run goes, for every try was picked by it. {_LATER}"
+_SPLIT_STAYS = "The rows were split before the first try, and that stays while a run goes."
 _NUMBERS_STAY = "The groups keep their numbers while a run goes. "
 _TAKEN_OFF_LATER = (
     "Take them off at your next run, before you say yes, by the numbers they have there."

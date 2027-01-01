@@ -1605,7 +1605,7 @@ def run(
         "and no agent sees such a column. Without the flag the run proposes the columns itself "
         "and asks you; with --yes or no terminal none is left out. --drop none keeps them all.",
     ),
-    split_by: str | None = typer.Option(
+    split_by: list[str] | None = typer.Option(
         None,
         "--split-by",
         help="The column that says whose a row is, such as patient_id, where a model will be asked "
@@ -2312,7 +2312,7 @@ def run(
                 target=target,
                 drop=drop,
                 labels_as=labels_as,
-                split_by=split_by,
+                split_by=_one_split(split_by) if split_by else None,
                 said=said,
                 task=task,
                 prompt_file=prompt_file,
@@ -12177,6 +12177,8 @@ def _settle_columns(
     if typed and target in typed:
         raise typer.BadParameter(f"--target and --drop both name {target!r}")
     if split_by not in (None, _SINGLE_ROWS):
+        if split_by not in every:
+            _one_split(columns.named(str(split_by), every))
         by = _a_column("--split-by", str(split_by), every, where)
         if by == target:
             raise typer.BadParameter(f"--target and --split-by both name {target!r}")
@@ -12460,7 +12462,14 @@ def _nothing_done(
         how = "numbers" if kind == "numbers" else "labels"
         says.append(f"says how to read {choice.target}")
         ways.append(f"for {how}, {does}: {f'as {how}' if asks else f'--labels-as {kind}'}")
-    if split := columns.split_in(line, choice) if whose == "line" else "":
+    many = columns.splits(line, choice) if whose == "line" else []
+    if len(many) > 1 and choice.split_by not in many:
+        says.append(f"speaks of a split by {' and '.join(many)}")
+        each = [f"split by {x}" if asks else f"--split-by {shlex.quote(x)}" for x in many]
+        one = f"{columns.ONE_SPLIT[0].lower()}{columns.ONE_SPLIT[1:]}"
+        way = f"{one}, {does}: {'   or: '.join(each)}"
+        ways.append(f"the split cannot be: {why}" if (why := no_split()) else way)
+    elif split := columns.split_in(line, choice) if whose == "line" and len(many) < 2 else "":
         says.append(f"speaks of a split by {split}")
         by = "" if split == columns.ROWS else split
         way = f"split by {split}" if asks else f"--split-by {shlex.quote(split)}"
@@ -12485,6 +12494,17 @@ def _nothing_done(
 
 def _flags(names: Sequence[str]) -> str:
     return " ".join(f"--drop {shlex.quote(name)}" for name in names)
+
+
+def _one_split(names: Sequence[str]) -> str:
+    """The one column that --split-by names, refused where it names more."""
+    from iterate.core import columns
+
+    each = [*dict.fromkeys(names)]
+    if len(each) > 1:
+        ways = " or ".join(f"--split-by {shlex.quote(name)}" for name in each)
+        raise typer.BadParameter(f"--split-by: {columns.ONE_SPLIT}: {ways}")
+    return "".join(each)
 
 
 def _typed_drop(drop: list[str] | None, names: Sequence[str], where: str) -> tuple[str, ...] | None:
@@ -12864,7 +12884,8 @@ def _typed_again(ctx: typer.Context, data: Path | None, **new: Any) -> str:
         if isinstance(value, bool):
             words.append((param.opts if value else param.secondary_opts)[0])
             continue
-        words += [param.opts[0], str(value)]
+        for one in value if isinstance(value, (list, tuple)) else [value]:
+            words += [param.opts[0], str(one)]
     for name, value in new.items():
         for one in [value] if isinstance(value, str) else value:
             words += [f"--{name.replace('_', '-')}", str(one)]

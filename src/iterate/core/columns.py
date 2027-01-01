@@ -1006,6 +1006,34 @@ def split_in(line: str, choice: Choice) -> str:
     return next((name for name in mentioned(wish, choice.names) if name not in its), "")
 
 
+def splits(line: str, choice: Choice) -> list[str]:
+    """The columns that a line wants the rows split by, where a run can go by one."""
+    each = (_SPLIT.fullmatch(one) for one in _THEN.split(_on_a_line(line)))
+    said = (one[one.lastgroup or 0] for one in each if one and not one["maybe"])
+    found = (name for who in said for name in named(who, choice.names))
+    return [name for name in dict.fromkeys(found) if name != choice.target]
+
+
+def named(said: str, names: Sequence[str]) -> list[str]:
+    """The columns that the words behind "split by" name, [] where one of them names none."""
+    return _several(_split_by_what(said), names)[0]
+
+
+ONE_SPLIT = "The rows are split by one column at a time. Take the one that will be new to the model"
+
+
+def asks_for_a_split(line: str, names: Sequence[str]) -> bool:
+    """Whether a line typed while a run goes wants the rows split another way. ``names``: the
+    columns of the run. One that was left out is told by a name that says id."""
+    wish = _SPLIT.fullmatch(_on_a_line(line))
+    if wish is None or wish["maybe"]:
+        return False
+    who = _split_by_what(wish[wish.lastgroup or 0])
+    if _joined(who) == _joined(ROWS) or named(who, names):
+        return True
+    return all(len(one.split()) < 3 and _says_id(one) for one in _LISTED.split(who))
+
+
 def split_by_nothing(line: str, choice: Choice) -> bool:
     """Whether the first line wants a split by something that is no column, such as time."""
     wish = _apart_from_a_split(line, choice.names)[1]
@@ -1061,6 +1089,8 @@ def read(
         if re.search(r"(?:^|\W)(?:can|could)\s+you\b", line, re.I) is None:
             return None
         line = line.rstrip(" ?")
+    if len(many := splits(line, choice)) > 1:
+        return f"{ONE_SPLIT}. Type: {'   or: '.join(f'split by {name}' for name in many)}"
     each = _THEN.split(line)
     stay = [x for x in each if not (no := _NOT_THAT.fullmatch(x)) or not nearest(no[1], names)]
     if len(stay) < len(each) and any(map(_PREDICT.match, stay)):
@@ -1247,10 +1277,14 @@ def _several(said: str, names: Sequence[str], *, whole: bool = False) -> tuple[l
     return [], wrong
 
 
+def _split_by_what(said: str) -> str:
+    return _AROUND_IT.sub("", _BEHIND_A_NAME.sub("", _ITS_REASON.sub("", said)))
+
+
 def _split(said: str, choice: Choice, *, sure: bool) -> Correction | str | None:
     """The run with whole ones of a column held back, or by single rows again. ``sure``: whether
     the line says split: "by accuracy" is about the evals, and "by tenure" can be."""
-    who = _AROUND_IT.sub("", _BEHIND_A_NAME.sub("", _ITS_REASON.sub("", said)))
+    who = _split_by_what(said)
     if _joined(who) == _joined(ROWS):
         if choice.split_by:
             return replace(_as_it_is(choice), split_by="")
