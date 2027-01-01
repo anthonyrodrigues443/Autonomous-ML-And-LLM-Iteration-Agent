@@ -1522,6 +1522,8 @@ def test_in_front_words_that_name_no_column_get_the_names() -> None:
             ["gender", "Partner", "MonthlyCharges"],
         ),
         ("ignore gender, who will leave us and drop their contract", ["gender", "Contract"]),
+        ("predict churn, don't leave out gender", []),
+        ("predict churn, never drop gender but ignore partner", ["Partner"]),
         ("predict churn for people without internet service", ["InternetService"]),
         ("predict churn and drop rows without totalcharges", ["TotalCharges"]),
         # A column to go by is no wish, and what the run would leave out is on the screen.

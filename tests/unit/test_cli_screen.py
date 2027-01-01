@@ -1410,7 +1410,7 @@ def test_a_pinned_run_prints_what_it_printed_before_but_its_memory_name(
     )
     text = _plain(result.output).replace(str(tmp_path), "<tmp>")
     # A newer typer puts dots behind it.
-    text = text.replace("FILE]...", "FILE]")
+    text = text.replace("LINK]...", "LINK]")
     text = re.sub(r"\d{8}-\d{6}", "<stamp>", text)
     text = re.sub(r"runs/[0-9a-z_-]+", "runs/<id>", text)
     text = re.sub(r"by code in \d+ s", "by code in <n> s", text)

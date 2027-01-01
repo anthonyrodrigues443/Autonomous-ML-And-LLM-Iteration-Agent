@@ -7,7 +7,6 @@ from __future__ import annotations
 import functools
 import logging
 import math
-import shlex
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -17,6 +16,7 @@ import pandas as pd
 from iterate.adapters.data.tabular import read_table
 from iterate.core import columns, giveaway, together
 from iterate.core.groups import on_one_line
+from iterate.utils.shell import for_a_shell
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Sequence
@@ -140,7 +140,7 @@ def _whose(
     if can_split(column):
         way = f" Will you ask about new ones? Type: split by {name}"
         if not asks:
-            way = f" If you will ask about new ones, add: --split-by {shlex.quote(column)}"
+            way = f" If you will ask about new ones, add: --split-by {for_a_shell(column)}"
     scores = None
     if look.first is not None:
         scores = together.two_scores(dataset, owners, metric, first=look.first)

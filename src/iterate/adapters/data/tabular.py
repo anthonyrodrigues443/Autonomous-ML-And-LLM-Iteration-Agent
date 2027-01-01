@@ -352,7 +352,7 @@ def split_frame(
         # Whose a row is is looked up by its name, and a file can give two rows one name.
         frame = frame if frame.index.is_unique else frame.reset_index(drop=True)
         owners = _owners(frame, target, split_by)
-    features = [col for col in frame.columns if col not in (target, split_by)]
+    features = _features(frame, target, split_by)
     feature_frame = frame[features]
     target_col = frame[target]
     resolved = _resolve_task(target_col, task, labels_as)
@@ -393,6 +393,14 @@ def split_frame(
         owner="" if owners is None else str(owners.name),
         owners=owners,
     )
+
+
+def _features(frame: pd.DataFrame, target: str, split_by: str = "") -> list[str]:
+    """The columns to learn from."""
+    features = [col for col in frame.columns if col not in (target, split_by)]
+    if not features:
+        raise ValueError(f"beside {target!r} no column is left to learn from")
+    return features
 
 
 def _owners(frame: pd.DataFrame, target: str, split_by: str) -> pd.Series:
@@ -512,6 +520,16 @@ def _in_one_type(train: pd.Series, holdout: pd.Series) -> tuple[pd.Series, pd.Se
     return cast if bool((cast == train).all()) else train, holdout
 
 
+def words_for_numbers(train: pd.DataFrame, holdout: pd.DataFrame) -> dict[str, str]:
+    """The columns with numbers to learn from and a word in the holdout, each with that word. A
+    table model that has learned numbers stops there."""
+    words = {}
+    for name in train.select_dtypes("number"):
+        if name in holdout and not pd.api.types.is_numeric_dtype(holdout[name]):
+            words[name] = next((x for x in holdout[name].dropna() if _number(x) is None), "")
+    return {name: word for name, word in words.items() if word}
+
+
 def dataset_from_frames(
     train: pd.DataFrame,
     holdout: pd.DataFrame,
@@ -542,7 +560,7 @@ def dataset_from_frames(
                 f"the {name} file has {empty} empty {target!r} value(s); take them out and start "
                 f"again{words}"
             )
-    features = [col for col in train.columns if col != target]
+    features = _features(train, target)
     missing = sorted(set(features) - set(holdout.columns))
     extra = sorted(set(holdout.columns) - set(train.columns))
     if missing or extra:
@@ -694,4 +712,5 @@ __all__ = [
     "train_fingerprint",
     "why_not_labels",
     "with_smaller_holdout",
+    "words_for_numbers",
 ]

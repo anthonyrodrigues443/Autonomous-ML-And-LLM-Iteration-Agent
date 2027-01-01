@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import dataclasses
+import difflib
 import functools
 import glob
 import importlib
@@ -44,6 +45,7 @@ from rich.text import Text
 from iterate import __version__, userconfig
 from iterate.config import as_ollama_reads_it, get_settings
 from iterate.deliver import saved_model
+from iterate.utils.shell import for_a_shell, harmless
 
 # NOTE: the heavy stack (pandas, scikit-learn, joblib, the orchestrator/model
 # chain) is imported lazily inside `run()` — not at module load — so `iterate
@@ -54,11 +56,16 @@ if TYPE_CHECKING:
     import io
     from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 
+    from rich.console import ConsoleOptions, RenderableType
+    from rich.segment import Segment
     from rich.table import Table
 
     from iterate.adapters.compute.kernel import StatefulKernel
     from iterate.adapters.data.images import OutsideDataError
+    from iterate.adapters.data.kaggle import Link
     from iterate.adapters.data.linking import Inventory, LinkedFrames, LinkError
+    from iterate.adapters.data.unpacked import Picked, Several
+    from iterate.adapters.data.unpacked import Table as DataTable
     from iterate.adapters.data.workspace import Sides
     from iterate.core.agent_loop import TuningTopUp
     from iterate.core.api_prices import NoLivePrice, Tiers
@@ -114,8 +121,20 @@ app = typer.Typer(
     no_args_is_help=True,
 )
 
+
+class _Screen(Console):
+    """The terminal. A name or a label in a stranger's file can hold signs that it obeys, and none
+    of them gets there. Those of rich itself are added later."""
+
+    def render(
+        self, renderable: RenderableType, options: ConsoleOptions | None = None
+    ) -> Iterator[Segment]:
+        for part in super().render(renderable, options):
+            yield part if part.control else part._replace(text=harmless(part.text))
+
+
 # A label may be ':joy:', and a command the run prints has to work when pasted.
-console = Console(emoji=False)
+console = _Screen(emoji=False)
 
 
 @app.callback()
@@ -1332,6 +1351,8 @@ def _starts_over(command: Callable[..., None]) -> Callable[..., None]:
             except _Anew as new:
                 passes.columns, passes.kept = new.columns, new.kept
             except typer.BadParameter as refused:
+                # It can quote a name, and typer prints it on a console of its own.
+                refused.message = harmless(refused.message)
                 now = passes.columns
                 if passes.asking or now is None or now.before is None:
                     raise
@@ -1393,6 +1414,7 @@ def _load(
         no_answer,
         no_numbers,
         why_not_labels,
+        words_for_numbers,
     )
     from iterate.core import setup as run_setup_mod
     from iterate.core.scoring import requires_proba, task_for_metric
@@ -1403,7 +1425,8 @@ def _load(
             "be left out. Take it out of the prompt first"
         )
     if split_by:
-        _refuse_whole_ones(task=task, own_split=data is None)
+        _refuse_whole_ones(task=task, own_split=None if data else train)
+    way = functools.partial(_way_on, data, train)
     # An explicit metric or --labels-as names the task; only without either does the
     # loader guess.
     named_task = task_for_metric(metric) if metric is not None else None
@@ -1445,12 +1468,14 @@ def _load(
             instead += ", and --allow-free-text, as each answer has to match word for word"
         if exc.without or (exc.numbers and task is None):
             instead = f"{_for_a_number(metric, labels_as, exc.without)}; for labels {instead}"
+        instead += way(str(exc), flag=not exc.without)
         raise typer.BadParameter(
             f"the data could not be split as given: {exc}; {instead}"
         ) from None
     except ValueError as exc:
         # A split that cannot be made is a message, not a scikit-learn traceback.
-        raise typer.BadParameter(f"the data could not be split as given: {exc}") from None
+        how = way(str(exc), flag="no column is left" in str(exc))
+        raise typer.BadParameter(f"the data could not be split as given: {exc}{how}") from None
     try:
         found = image_column(dataset)
     except OutsideDataError as exc:
@@ -1473,6 +1498,13 @@ def _load(
             f"{describe_target(dataset.train_target)}"
         )
     a_table = task is None and found is None
+    if a_table and (odd := words_for_numbers(dataset.train_features, dataset.test_features)):
+        name, word = next(iter(odd.items()))
+        held = "numbers" if dataset.train_features[name].notna().any() else "nothing"
+        raise typer.BadParameter(
+            f"{name!r} holds {held} in the train file and {word!r} in the holdout file. Write it "
+            f"one way in both or leave it out{way('holdout')}"
+        )
     as_labels = a_table and dataset.task == "classification"
     if as_labels and (why := why_not_labels(dataset.train_target, dataset.test_target)):
         said = f"{target!r} is read as labels ({describe_target(dataset.train_target)})"
@@ -1480,15 +1512,19 @@ def _load(
             said = f"--metric: {metric} scores labels"
         elif labels_as is not None:
             said = "--labels-as: classes repeat from row to row"
-        raise typer.BadParameter(f"{said}, and {why}; {_for_a_number(metric, labels_as, words)}")
+        other = _for_a_number(metric, labels_as, words)
+        raise typer.BadParameter(f"{said}, and {why}; {other}{way(why, flag=True)}")
     empty = int(dataset.train_target.isna().sum() + dataset.test_target.isna().sum())
     # A prompt is scored on the holdout rows alone.
     if empty and (a_table or (found is None and dataset.test_target.hasnans)):
-        raise typer.BadParameter(no_answer(target, empty, rows))
+        why = no_answer(target, empty, rows)
+        raise typer.BadParameter(f"{why}{way(why)}")
     if words and dataset.task == "regression":
+        at_fault = "" if no_numbers(sides[0], learned=in_text) else "holdout"
         raise typer.BadParameter(
             f"{target!r} is not a number in {words:,} of the {rows:,} rows, and no model can learn "
             "from such a row or be scored on it; correct each or take it out, and start again"
+            f"{way(at_fault)}"
         )
     free_text = run_setup_mod.is_free_text(dataset)
     try:
@@ -1518,7 +1554,7 @@ def _load(
                 prompt=task is not None,
             )
     except ValueError as exc:
-        raise typer.BadParameter(f"--metric: {exc}") from None
+        raise typer.BadParameter(f"--metric: {exc}{way(str(exc), flag=True)}") from None
     if found is not None:
         if not folders:
             _refuse_for_images(compute=compute, task=task, code=code)
@@ -1531,15 +1567,43 @@ def _load(
     return _Loaded(dataset, found, metric, a_table, free_text)
 
 
+def _way_on(data: Path | None, train: Path | None, why: str, *, flag: bool = False) -> str:
+    """What to do where rows that came by a link stand in the way of a run, "" for files of the
+    user's own. ``why``: what is wrong. A holdout that is at fault can be left out. ``flag``: where
+    it is not, a flag is at fault and no other file helps."""
+    from iterate.adapters.data.kaggle import short
+
+    file = data or train
+    if file is None or not (pick := _to_pick(file)):
+        return ""
+    if data is None and "holdout" in why:
+        return f". To split {file.name} here instead, {pick}"
+    if flag:
+        return ""
+    return f". The file is {short(file)}: pass a corrected copy of it in place of the link"
+
+
+def _to_pick(file: Path) -> str:
+    """How to take this file alone of those that a link brought, "" for one of the user's own."""
+    from iterate.adapters.data.kaggle import source_of
+
+    # Not the whole link: a box around a message breaks it in two.
+    _, mark, pick = source_of(file).partition("?")
+    return f"put ?{pick} behind the link, all in quotes" if mark else ""
+
+
 def _refuse_whole_ones(
-    *, task: str | None = None, own_split: bool = False, photos: bool = False
+    *, task: str | None = None, own_split: Path | None = None, photos: bool = False
 ) -> None:
-    """Refuse a split by a column where nothing would go by it."""
+    """Refuse a split by a column where nothing would go by it. ``own_split``: the training file,
+    where the holdout has one of its own."""
     why = ""
-    if own_split:
-        why = "the rows stay on the side where your two files have them. It works with --data"
-    elif task is not None:
+    if task is not None:
         why = "a prompt run compares its prompts on single rows. It works on a table alone"
+    elif own_split is not None:
+        why = "the rows stay on the side where your two files have them. It works with --data"
+        if pick := _to_pick(own_split):
+            why = f"the rows stay on the side where its two files have them. To split one, {pick}"
     elif photos:
         why = "a photo run compares its networks on single photos. It works on a table alone"
     if why:
@@ -1556,39 +1620,72 @@ def _named_in(prompt_file: Path | None, drop: Collection[str]) -> str:
     return next((x for x in drop if x != ALL_INPUTS and f"{{{x}}}" in template), "")
 
 
+def _a_path_or_link(word: str) -> Path | Link:
+    """What --data names. A file or a folder that is called like a link wins."""
+    from iterate.adapters.data import kaggle
+
+    if not os.path.exists(word):
+        try:
+            if (link := kaggle.link_of(word.replace(" ", "%20"))) is not None:
+                return link
+        except kaggle.KaggleError as why:
+            raise typer.BadParameter(str(why)) from None
+        raise typer.BadParameter(f"path {word!r} does not exist.")
+    if not os.access(word, os.R_OK):
+        raise typer.BadParameter(f"path {word!r} is not readable.")
+    return Path(word)
+
+
+def _a_path(word: str) -> Path:
+    """What --train and --holdout name."""
+    named = _a_path_or_link(word)
+    if not isinstance(named, Path):
+        raise typer.BadParameter(
+            "--train and --holdout take files of your own, no link. A link to a dataset on Kaggle "
+            "goes behind --data, and the run takes the split that it comes with"
+        )
+    return named
+
+
 @app.command()
 @_starts_over
 def run(
     ctx: typer.Context,
     words: list[str] | None = typer.Argument(
         None,
-        metavar="WHAT TO PREDICT, FILE",
+        metavar="WHAT TO PREDICT, FILE OR LINK",
         show_default=False,
         help='What you want to know, in your own words: "which customers are about to leave us". '
-        "It helps to find the column to predict. Your CSV or folder can stand here too, in the "
-        "place of --data. A prompt run's line is --task.",
+        "It helps to find the column to predict. Your CSV or folder, or the link to a dataset on "
+        "Kaggle, can stand here too, in the place of --data. A prompt run's line is --task.",
     ),
-    data: Path | None = typer.Option(
+    # A link is no path, and no type of typer's takes both.
+    data: Any = typer.Option(
         None,
         "--data",
+        metavar="PATH|LINK",
         help="Your CSV, or a folder of images with their labels inside laid out however "
         "they came. Split here, 80/20, stratified on a classification target, and the "
-        "holdout is sealed. To bring your own split, pass --train and --holdout instead.",
-        exists=True,
+        "holdout is sealed. To bring your own split, pass --train and --holdout instead. "
+        "The link to a public dataset with tables on Kaggle works too: it is downloaded once and "
+        "kept in ~/.cache/iterate/kaggle, and needs no account.",
+        parser=_a_path_or_link,
     ),
     train: Path | None = typer.Option(
         None,
         "--train",
+        metavar="PATH",
         help="Your training CSV or folder, when you split the data yourself. Needs "
         "--holdout; cannot be combined with --data.",
-        exists=True,
+        parser=_a_path,
     ),
     holdout: Path | None = typer.Option(
         None,
         "--holdout",
+        metavar="PATH",
         help="Your holdout CSV or folder, sealed exactly as given: its labels never enter "
         "the kernel and nothing is reshuffled. Needs --train.",
-        exists=True,
+        parser=_a_path,
     ),
     target: str | None = typer.Option(
         None,
@@ -1931,7 +2028,7 @@ def run(
     """Run the agent on a table, an LLM prompt or a folder of images."""
     passes: _Passes = ctx.obj
     # Needs only the flags, so it comes before a saved install or the setup can run.
-    said, data = _the_line(words, data, own_split=train is not None or holdout is not None)
+    said, data, link = _the_line(words, data, own_split=train is not None or holdout is not None)
     if said and task is not None:
         raise typer.BadParameter(
             f"--task is the line of a prompt run, so {said!r} is one too many. Put all you want to "
@@ -1978,12 +2075,14 @@ def run(
     from iterate.targets.model import ModelTarget
 
     # ─── One input split here, or two inputs the user split ────────────────
-    if data is None and (train is None or holdout is None):
+    one_input = data is not None or link is not None
+    if not one_input and (train is None or holdout is None):
         raise typer.BadParameter(
-            "name your file, as in: iterate run churn.csv. --data churn.csv does the same. For "
-            "a split you made yourself pass both --train and --holdout"
+            "name your file, as in: iterate run churn.csv. --data churn.csv does the same, and "
+            "the link to a dataset on Kaggle can stand in its place. For a split you made "
+            "yourself pass both --train and --holdout"
         )
-    if data is not None and (train is not None or holdout is not None):
+    if one_input and (train is not None or holdout is not None):
         raise typer.BadParameter(
             "--data is split here; --train and --holdout are your own split. Pass one "
             "form, not both"
@@ -1994,7 +2093,7 @@ def run(
     given = [p for p in (data, train, holdout) if p is not None]
     folders = [p for p in given if p.is_dir()]
     # A folder pair on --spec gets the image refusal below, which says what --spec is.
-    if data is None and not code and not folders:
+    if not one_input and not code and not folders:
         raise typer.BadParameter(
             "--train and --holdout are not supported on the --spec fast lane; pass --data"
         )
@@ -2272,9 +2371,27 @@ def run(
         passes.builder = _eval_builder(client, tally, protected=None)
         return None if passes.builder is None else passes.builder.pick(task or said, seen)
 
+    # ─── e2b compute? API key required. ────────────────────────────────────
+    e2b_api_key = cfg.get("e2b_api_key") or settings.e2b_api_key
+    if compute == "e2b" and not e2b_api_key:
+        raise typer.BadParameter(
+            "--compute e2b needs an E2B API key: run 'iterate setup' or set E2B_API_KEY "
+            "(get a free key at e2b.dev)."
+        )
+
     # ─── What it predicts and what it leaves out ───────────────────────────
     answer_cache = (Path(settings.iterate_runs_dir).parent / "prompt-answers.db").resolve()
     asks = interactive_tty and sys.stdout.isatty() and not yes
+    brought: Picked | None = None
+    if link is not None:
+        # Once: a run that the user corrects starts over, and neither downloads nor asks again.
+        get = functools.partial(
+            _from_kaggle, ctx, link, said, target=target, asks=asks, spec=not code
+        )
+        brought = passes.once("kaggle", get)
+        assert brought is not None
+        data, train, holdout = brought.data, brought.train, brought.holdout
+        given = [p for p in (data, train, holdout) if p is not None]
     load = functools.partial(
         _load,
         data=data,
@@ -2312,12 +2429,14 @@ def run(
                 target=target,
                 drop=drop,
                 labels_as=labels_as,
-                split_by=_one_split(split_by, target, task, data) if split_by else None,
+                split_by=_one_split(split_by, target, task, train) if split_by else None,
                 said=said,
                 task=task,
                 prompt_file=prompt_file,
                 asks=asks,
                 data=data,
+                link=link,
+                brought=brought,
                 memory=None if fresh or source is not None else resolved_memory_path,
                 answers=answer_cache,
                 photos=code and task is None and compute == "local",
@@ -2534,14 +2653,6 @@ def run(
             budget=tuning_budget,
             no_live_price=no_live_price,
             tiers=live_tiers,
-        )
-
-    # ─── e2b compute? API key required. ────────────────────────────────────
-    e2b_api_key = cfg.get("e2b_api_key") or settings.e2b_api_key
-    if compute == "e2b" and not e2b_api_key:
-        raise typer.BadParameter(
-            "--compute e2b needs an E2B API key: run 'iterate setup' or set E2B_API_KEY "
-            "(get a free key at e2b.dev)."
         )
 
     # ─── The metric, chosen above the archive ──────────────────────────────
@@ -12097,30 +12208,155 @@ class _Kept(NamedTuple):
 
 
 def _the_line(
-    words: list[str] | None, data: Path | None, *, own_split: bool
-) -> tuple[str, Path | None]:
-    """The user's sentence behind `run`, and the data: a word that is a file is it where no flag
-    names one. A second file, or one that is not there, would else be read as the sentence."""
+    words: list[str] | None, data: Path | Link | None, *, own_split: bool
+) -> tuple[str, Path | None, Link | None]:
+    """The user's sentence behind `run`, and the data, a file or a link: a word that is one is it
+    where no flag names any. A second one, or a file that is not there, would else be read as the
+    sentence."""
     words = [word for word in words or [] if word.strip()]
     given = data is not None or own_split
     files = [word for word in words if os.path.isfile(word)]
-    if not files and not given:
-        files = [word for word in words if os.path.isdir(word)]
-    if len(files) > (0 if given else 1):
-        raise typer.BadParameter(
-            f"a run takes one file, and {files[-1]!r} is one more. For a split of your own pass "
-            "--train and --holdout"
-        )
+    each = [_without_links(word) for word in words if word not in files]
+    links = [link for _, found, _ in each for link in found]
+    words = [word for word, _, _ in each if word]
+    if not (files or given):
+        # Beside a link `predict tenure` is no folder, and `./photos` is.
+        files = [word for word in words if os.path.isdir(word) and (not links or os.sep in word)]
+    both = [*files, *(link.address for link in links)]
+    if len(both) > (0 if given else 1):
+        way = "" if links else ". For a split of your own pass --train and --holdout"
+        raise typer.BadParameter(f"a run takes one file or link, and {both[-1]!r} is one more{way}")
+    # Any other address is a word like the rest, and only where nothing else is, it is the data.
+    other = {} if both or given else {word: why for word, _, why in each if why}
     for word in words:
-        # With a file at hand, a word with a space in it is the sentence.
-        a_file = Path(word).suffix.lower() in _DATA_FILES and not (" " in word and (files or given))
-        if word not in files and a_file:
+        # With the data at hand, a word with a space in it is the sentence.
+        a_file = Path(word).suffix.lower() in _DATA_FILES and not (" " in word and (both or given))
+        if word not in files and word not in other and a_file:
             last, way = word.split()[-1], ""
             if last != word and os.path.isfile(last):
                 way = f'. Put {last} on its own, as in: iterate run "predict churn" {last}'
             raise typer.BadParameter(f"there is no file {word!r} here{way}")
+    for why in other.values():
+        raise typer.BadParameter(why)
     said = " ".join(" ".join(word for word in words if word not in files).split())
-    return said, Path(files[0]) if files else data
+    named = Path(files[0]) if files else links[0] if links else data
+    return (said, named, None) if named is None or isinstance(named, Path) else (said, None, named)
+
+
+def _without_links(said: str) -> tuple[str, list[Link], str]:
+    """What the user typed without the links to data in it, those links, and why another web
+    address in it is none, "" where it has no other."""
+    from iterate.adapters.data import kaggle
+
+    links: list[Link] = []
+    rest, other = [], ""
+    for part in said.split():
+        link = None
+        try:
+            if not os.path.exists(part):
+                # As it stands in a sentence: in brackets, or with the end of it behind.
+                link = kaggle.link_of(part.strip("()[]<>\"'.,;:!?"))
+        except kaggle.KaggleError as why:
+            other = other or str(why)
+        if link is None:
+            rest.append(part)
+        else:
+            links.append(link)
+    return " ".join(rest) if links else said, links, other
+
+
+def _from_kaggle(
+    ctx: typer.Context, link: Link, said: str, *, target: str | None, asks: bool, spec: bool
+) -> Picked:
+    """The table that a link leads to, or the train and the test file, downloaded where they are
+    not here. What the names of the files rule out is refused before that. ``spec``: a --spec run,
+    which takes no split of two files."""
+    from iterate.adapters.data import kaggle, unpacked
+
+    def which(several: Several) -> DataTable | None:
+        if target is not None:
+            every = dict.fromkeys(name for one in several.tables for name in one.columns)
+            _a_column("--target", target, [*every], f"any of its tables{several.left_out}")
+        if not asks:
+            _stop_with_tables(ctx, link, said, several)
+        return _which_table(link, several)
+
+    try:
+        found = kaggle.look(link)
+        unpacked.expect_a_table((name for name, _ in found.files), file=link.file)
+        home = kaggle.fetch(found, say=_in_one_piece)
+        picked = unpacked.choose(home, file=link.file, target=target or "", ask=which)
+    except kaggle.KaggleError as why:
+        raise typer.BadParameter(str(why)) from None
+    except unpacked.NoTable as why:
+        raise typer.BadParameter(f"{link.slug}: {why}") from None
+    if picked is None:
+        raise typer.Exit(code=1)
+    train, holdout = picked.train, picked.holdout
+    if spec and train is not None and holdout is not None:
+        one = dataclasses.replace(link, file=train.relative_to(home).as_posix())
+        _stop_and_say_what_to_type(
+            ctx,
+            f"{link.slug} comes with a split of its own, {train.name} and {holdout.name}, and "
+            f"--spec takes one table, so no run was started. To split {train.name} here, type:",
+            [_typed_again(ctx, one.address, said=said)],
+        )
+    _say(picked.told)
+    return picked
+
+
+# How many tables of a dataset the question lists, and a script gets a command for.
+_TABLES = 30
+
+
+def _which_table(link: Link, several: Several) -> DataTable | None:
+    """The table of a dataset that the user picks by its number or its name, None for stop."""
+    from rich.table import Table
+
+    tables = several.tables
+    last = min(len(tables), _TABLES)
+    shown = Table.grid(padding=(0, 2))
+    shown.add_column(justify="right", width=4)
+    shown.add_column(overflow="fold")
+    for number, one in enumerate(tables[:last], 1):
+        shown.add_row(str(number), Text(f"{_unbroken(one.name)}: {one.size}"))
+        shown.add_row("", Text(_listed(one.columns, most=6), "dim"))
+    console.print()
+    _say(f"{link.slug}: {several}.")
+    console.print(shown)
+    if last < len(tables):
+        _say(f"and {len(tables) - last} more, each to be picked by its name")
+    _forget_typed_ahead()
+    one_alone = len(tables) == 1
+    while True:
+        its = "yes to use it" if one_alone else "the number or the name of the one to use"
+        said = _a_line(f"Type {its}, or no to stop")
+        bare = said.strip(" .!\"'").lower()
+        if bare in _NO:
+            return None
+        if one_alone and bare in _YES:
+            return tables[0]
+        if bare.isdecimal() and 0 < int(bare) <= last:
+            return tables[int(bare) - 1]
+        names = [Path(one.name) for one in tables]
+        for each in (map(str, names), (x.name for x in names), (x.stem for x in names)):
+            same = [one for one, name in zip(tables, each, strict=True) if name.lower() == bare]
+            if len(same) == 1:
+                return same[0]
+        ways = "yes" if one_alone else f"its number, 1 to {last}"
+        _say(f"I cannot tell which one {said!r} is. Type {ways}, or no to stop")
+        _forget_typed_ahead()
+
+
+def _stop_with_tables(ctx: typer.Context, link: Link, said: str, several: Several) -> NoReturn:
+    """End a run that has nobody to ask which table of a dataset it should take."""
+    each = [dataclasses.replace(link, file=one.name).address for one in several.tables[:_TABLES]]
+    _stop_and_say_what_to_type(
+        ctx,
+        f"{link.slug}: {several}. No run was started. Type the one you mean:",
+        [_typed_again(ctx, address, said=said) for address in each],
+        *["or the same with another file behind ?select="][len(each) == len(several.tables) :],
+    )
 
 
 def _settle_columns(
@@ -12136,6 +12372,8 @@ def _settle_columns(
     prompt_file: Path | None,
     asks: bool,
     data: Path | None,
+    link: Link | None,
+    brought: Picked | None,
     memory: Path | None,
     answers: Path,
     photos: bool,
@@ -12150,10 +12388,10 @@ def _settle_columns(
     nobody to ask, a run whose target nobody named stops with the commands to type, and one that
     starts leaves out only what --drop names. Whole ones of a column are held back where
     --split-by says so and, where the user is asked, as in their last run. Without a look at the
-    columns nothing is proposed or asked. ``numbers``: whether the score that was typed takes
-    numbers alone."""
+    columns nothing is proposed or asked. ``link``: the one that the user typed, and ``brought``
+    what it led to. ``numbers``: whether the score that was typed takes numbers alone."""
     from iterate.adapters.data.images import photo_column
-    from iterate.adapters.data.tabular import ExcelFileError, read_table
+    from iterate.adapters.data.tabular import ExcelFileError, read_table, words_for_numbers
     from iterate.core import columns
     from iterate.core.memory import saved_columns, saved_split
 
@@ -12178,10 +12416,12 @@ def _settle_columns(
         raise typer.BadParameter(f"--target and --drop both name {target!r}")
     if split_by not in (None, _SINGLE_ROWS):
         if split_by not in every:
-            _one_split(columns.named(str(split_by), every), target, task, data)
+            _one_split(columns.named(str(split_by), every), target, task, None if data else file)
         by = _a_column("--split-by", str(split_by), every, where)
         if by == target:
             raise typer.BadParameter(f"--target and --split-by both name {target!r}")
+    if target is not None:
+        _a_column("--target", target, every, where)
     _refuse_a_stray_name(said, every, target, typed)
     if said and " " not in said and not columns.nearest(said, held[0]):
         raise typer.BadParameter(
@@ -12189,10 +12429,11 @@ def _settle_columns(
             'to know in quotes: iterate run "which customers will leave" --data churn.csv'
         )
     line = task or said
+    missing, because = ((), "") if brought is None else (brought.missing, brought.because)
     try:
-        seen = columns.look(frames[0])
+        seen = columns.beside_a_test_file(columns.look(frames[0]), missing)
         could = [column for column in seen if column.name not in (*(typed or ()), by)]
-        choice = columns.choose(could, line)
+        choice = columns.choose(could, line, missing=missing, because=because)
     except Exception:
         if target is None:
             raise
@@ -12218,6 +12459,9 @@ def _settle_columns(
             f"{_flags(differ)}"
         )
     in_vain = {c.name for c in seen if (numbers and not c.number) or (task is None and c.refused)}
+    if task is None and len(frames) > 1:
+        # The one column that such a word does not refuse is the one that has it.
+        in_vain.update(words_for_numbers(frames[0], frames[1]))
     others = tuple(name for name in choice.others if name not in in_vain)
     to_keep = tuple(columns.to_keep(said, every))
     choice = dataclasses.replace(choice, others=others, labels_as=labels_as, kept=to_keep)
@@ -12250,7 +12494,8 @@ def _settle_columns(
             _dim(f"your last run was split by {was}, which cannot be done here: {why}")
             choice = dataclasses.replace(choice, split_by="", last=())
     guessed = asks and not choice.sure
-    if guessed and (picked := picks(could)) is not None:
+    # What a test file lacks tells more than the names that the model goes by.
+    if guessed and choice.by != "file" and (picked := picks(could)) is not None:
         choice = columns.settled(choice, *picked, "model")
     if last not in ("", choice.target) and target is None:
         others = tuple(name for name in choice.others if name != last)
@@ -12260,7 +12505,8 @@ def _settle_columns(
         out = columns.proposed(choice.columns, choice.target)
         if kept is not None and kept[1] == choice.target:
             out = kept[2]
-        return tuple(name for name in out if not _named_in(prompt_file, [name]))
+        stay = {name for name in out if name in to_keep or _named_in(prompt_file, [name])}
+        return tuple(name for name in out if name not in stay)
 
     stays = {} if kept is None else {n: why for n, why in kept[3] or () if n not in kept[2]}
     stay, stay_so = tuple(stays), tuple(name for name, why in stays.items() if why)
@@ -12286,7 +12532,7 @@ def _settle_columns(
         alone = photos and len(seen) < 3 and photo_column(frames[0], file) is not None
         try:
             _refuse_whole_ones(
-                own_split=data is None, photos=alone or (bool(listed) and not no_torch)
+                own_split=None if data else file, photos=alone or (bool(listed) and not no_torch)
             )
         except typer.BadParameter as refused:
             return refused.message
@@ -12305,7 +12551,8 @@ def _settle_columns(
             more = functools.partial(note, said_of)
             now = _Columns(choice, cannot)
             again = was if split_by is None else ""
-            _stop_with_commands(ctx, now, out, typed, kept, more, data=data, split_by=again)
+            typed_data = data if link is None else link.address
+            _stop_with_commands(ctx, now, out, typed, kept, more, data=typed_data, split_by=again)
         if choice.by == "line":
             _dim(f"the run predicts {_its(choice)}, because {choice.why}")
         apart = (choice.target, *choice.drop)
@@ -12327,7 +12574,7 @@ def _settle_columns(
         if was and split_by is None and not cannot(dataclasses.replace(choice, split_by=was)):
             _in_one_piece(
                 f"your last run was split by {was}, and this one by single rows. To hold whole ones "
-                f"back again, add: --split-by {shlex.quote(was)}"
+                f"back again, add: --split-by {for_a_shell(was)}"
             )
         return _Columns(
             choice, cannot, gives_away=gives_away, kept_for=kept_for, kept_then=stay_so
@@ -12434,7 +12681,6 @@ def _without_the_answer(
         if asks:
             now = dataclasses.replace(now, noticed=(line,))
         else:
-            # As it is, for a name with a line break has to go with its flag.
             _in_one_piece(line, "yellow")
     return now, loaded
 
@@ -12466,14 +12712,14 @@ def _nothing_done(
     many = [name for name in many if name != choice.split_by]
     if len(many) > 1:
         says.append(f"speaks of a split by {' and '.join(many)}")
-        each = [f"split by {x}" if asks else f"--split-by {shlex.quote(x)}" for x in many]
+        each = [f"split by {x}" if asks else f"--split-by {for_a_shell(x)}" for x in many]
         one = f"{columns.ONE_SPLIT[0].lower()}{columns.ONE_SPLIT[1:]}"
         way = f"{one}, {does}: {'   or: '.join(each)}"
         ways.append(f"the split cannot be: {why}" if (why := no_split()) else way)
     elif split := columns.split_in(line, choice) if whose == "line" and len(many) < 2 else "":
         says.append(f"speaks of a split by {split}")
         by = "" if split == columns.ROWS else split
-        way = f"split by {split}" if asks else f"--split-by {shlex.quote(split)}"
+        way = f"split by {split}" if asks else f"--split-by {for_a_shell(split)}"
         why = cannot(dataclasses.replace(choice, drop=(), split_by=by))
         ways.append(f"the split cannot be: {why}" if why else f"for the split, {does}: {way}")
     elif whose == "line" and columns.split_by_nothing(line, choice):
@@ -12494,19 +12740,19 @@ def _nothing_done(
 
 
 def _flags(names: Sequence[str]) -> str:
-    return " ".join(f"--drop {shlex.quote(name)}" for name in names)
+    return " ".join(f"--drop {for_a_shell(name)}" for name in names)
 
 
 def _one_split(
-    names: Sequence[str], target: str | None, task: str | None, data: Path | None
+    names: Sequence[str], target: str | None, task: str | None, own_split: Path | None = None
 ) -> str:
     """The one column that --split-by names, refused where it names more."""
     from iterate.core import columns
 
     each = [*dict.fromkeys(names)]
     if len(each) > 1:
-        _refuse_whole_ones(task=task, own_split=data is None)
-        ways = " or ".join(f"--split-by {shlex.quote(x)}" for x in each if x != target)
+        _refuse_whole_ones(task=task, own_split=own_split)
+        ways = " or ".join(f"--split-by {for_a_shell(x)}" for x in each if x != target)
         raise typer.BadParameter(f"--split-by: {columns.ONE_SPLIT}: {ways}")
     return "".join(each)
 
@@ -12526,8 +12772,12 @@ def _a_column(flag: str, name: str, names: Sequence[str], where: str) -> str:
 
     if name in names:
         return name
-    near = columns.nearest(name, names)[:3]
-    meant = f"Did you mean {' or '.join(near)}?" if near else f"The columns: {_listed(names)}"
+    found = columns.nearest(name, names)
+    if not found:  # a slip of the fingers
+        each = {one.lower(): one for one in names}
+        found = [each[one] for one in difflib.get_close_matches(name.lower(), each)]
+    near = " or ".join(map(for_a_shell, found[:3]))
+    meant = f"Did you mean {near}?" if near else f"The columns: {_listed(names)}"
     raise typer.BadParameter(f"{flag}: there is no column {name!r} in {where}. {meant}")
 
 
@@ -12554,7 +12804,7 @@ def _refuse_a_stray_name(
             f"--target names the column to predict already, so {said!r} is one too many. To leave "
             f"it out, add: {_flags(named)}"
         )
-    or_that = "" if target else f". To predict it, type: --target {shlex.quote(named[0])}"
+    or_that = "" if target else f". To predict it, type: --target {for_a_shell(named[0])}"
     raise typer.BadParameter(
         f"{said!r} stands there without a flag. --drop takes one column each: "
         f"{_flags(list(dict.fromkeys([*drop, *named])))}{or_that}"
@@ -12595,7 +12845,8 @@ def _without_examples(choice: Choice) -> Choice:
 
 
 def _its(choice: Choice) -> str:
-    return f"{choice.target} ({_without_examples(choice).of(choice.target).holds})"
+    holds = _without_examples(choice).of(choice.target).holds
+    return _unbroken(f"{choice.target} ({holds})")
 
 
 def _only_texts(choice: Choice) -> str:
@@ -12818,7 +13069,7 @@ def _stop_with_commands(
     kept: LastRun | None,
     note: Callable[[], str],
     *,
-    data: Path | None,
+    data: Path | str | None,
     split_by: str,
 ) -> NoReturn:
     """End a run that has nobody to ask which column it should predict. ``out``: what it would
@@ -12832,15 +13083,16 @@ def _stop_with_commands(
     others = [name for name in choice.others if name not in (typed or ())]
     each = [choice.target, *others[: columns.TRIED]]
     for one in each:
-        drop = typed or ()
+        new = dataclasses.replace(choice, target=one, drop=typed or ())
         if typed is None and kept is not None and kept[1] == one:
-            drop = kept[2]
-        new = dataclasses.replace(choice, target=one, drop=drop)
-        if not now.cannot(new):
-            flags: dict[str, Any] = {"drop": [_NO_COLUMN] if typed == () else drop}
-            if split_by and not now.cannot(dataclasses.replace(new, split_by=split_by)):
-                flags["split_by"] = split_by
-            commands[one] = _typed_again(ctx, data, target=one, **flags)
+            as_then = dataclasses.replace(new, drop=kept[2])
+            new = new if now.cannot(as_then) else as_then
+        if now.cannot(new):
+            continue
+        flags: dict[str, Any] = {"drop": [_NO_COLUMN] if typed == () else new.drop}
+        if split_by and not now.cannot(dataclasses.replace(new, split_by=split_by)):
+            flags["split_by"] = split_by
+        commands[one] = _typed_again(ctx, data, target=one, **flags)
         if len(commands) == _COMMANDS:
             break
     more = len(others) > columns.TRIED
@@ -12848,16 +13100,28 @@ def _stop_with_commands(
         way = ". Another one can still be named with --target" if more else ""
         why = f"{choice.target} cannot be predicted: {now.cannot(choice)}"
         raise typer.BadParameter(f"no --target was given, and {why}{way}")
-    console.print()
-    _say("No --target was given, so no run was started. Type the one you mean:")
-    for command in commands.values():
-        console.print(f"  {command}", soft_wrap=True, highlight=False, markup=False)
+    lines = []
     if more or len(each) > len(commands) == _COMMANDS:
-        _say("or the same with another column behind --target")
-    if out and typed is None and (kept is None or kept[1] != choice.target):
+        lines.append("or the same with another column behind --target")
+    if choice.target not in commands:
+        lines.append(f"{choice.target} cannot be predicted: {now.cannot(choice)}")
+    elif out and typed is None and (kept is None or kept[1] != choice.target):
         said, how = _to_leave_out(choice, out)
-        _say(f"Of little use to a model: {said}. {how}")
-    _say(note())
+        lines.append(f"For --target {for_a_shell(choice.target)}, better left out: {said}. {how}")
+    head = "No --target was given, so no run was started. Type the one you mean:"
+    _stop_and_say_what_to_type(ctx, head, [*commands.values()], *lines, note())
+
+
+def _stop_and_say_what_to_type(
+    ctx: typer.Context, head: str, commands: Sequence[str], *lines: str
+) -> NoReturn:
+    """End a run that cannot start as it was typed, with the commands that can."""
+    console.print()
+    _say(head)
+    for command in commands:
+        console.print(f"  {command}", soft_wrap=True, highlight=False, markup=False)
+    for line in lines:
+        _say(line)
     if hidden := [flag for flag, is_one in _hidden(ctx) if is_one]:
         _say(f"Not shown above, so type it again: {', '.join(hidden)}")
     raise typer.Exit(code=2)
@@ -12873,10 +13137,11 @@ def _hidden(ctx: typer.Context) -> Iterator[tuple[str, bool]]:
         yield f"--{name.replace('_', '-')}", factory.shown(url).rstrip("/") != url.rstrip("/")
 
 
-def _typed_again(ctx: typer.Context, data: Path | None, **new: Any) -> str:
-    """The command as it was typed, with these flags in the place of the sentence."""
+def _typed_again(ctx: typer.Context, data: Path | str | None, *, said: str = "", **new: Any) -> str:
+    """The command as it was typed, with these flags in the place of the sentence, or with the
+    sentence where that is ``said``."""
     hidden = {flag for flag, value in _hidden(ctx) if value}
-    words = ["iterate", "run"]
+    words = ["iterate", "run", *filter(None, [said])]
     if data is not None:
         words += ["--data", str(data)]
     for param in ctx.command.params:
@@ -12893,7 +13158,7 @@ def _typed_again(ctx: typer.Context, data: Path | None, **new: Any) -> str:
     for name, value in new.items():
         for one in [value] if isinstance(value, str) else value:
             words += [f"--{name.replace('_', '-')}", str(one)]
-    return shlex.join(words)
+    return " ".join(map(for_a_shell, words))
 
 
 @contextlib.contextmanager
@@ -13426,8 +13691,9 @@ def _say(line: str) -> None:
 
 
 def _unbroken(line: str) -> str:
-    """The line with no break and no tab in it: a column's name can hold one."""
-    return re.sub(r"\s*[\r\n\t\v\f]\s*", " ", line)
+    """The line with no break, no tab and no other sign in it that a terminal obeys: a column's
+    name can hold one."""
+    return harmless(re.sub(r"\s*[\r\n\t\v\f]\s*", " ", line))
 
 
 def _stopped(exc: Exception) -> str:
@@ -13989,6 +14255,7 @@ def _run_record(
     rows' fingerprint, the columns and the target, the task, the metric, the row counts, and
     the columns the user left out, those that give the answer away and the one the rows are
     split by, None where nobody was asked."""
+    from iterate.adapters.data.kaggle import source_of
     from iterate.adapters.data.tabular import train_fingerprint
     from iterate.core.memory import RunRecord
 
@@ -14005,6 +14272,7 @@ def _run_record(
         dropped=dropped,
         away=away,
         split_by=split_by,
+        link=source_of(*given),
     )
 
 
@@ -14271,6 +14539,7 @@ def _render_experiment(
     not `is_best`, because the winner also gets a journey copy under `notebooks/`.
 
     `split` is the column whose rows were held back whole, and what a screen calls that."""
+    from iterate.adapters.data.kaggle import source_of
     from iterate.core import codegen
     from iterate.deliver.notebook import build_notebook, build_session_notebook
 
@@ -14305,7 +14574,7 @@ def _render_experiment(
             out = f"thrown out, so it could not win: it {told}"
             note = f"{out}; {note}" if note else out
         started_from = exp.candidate.changes.get("started_from")
-        return build_session_notebook(
+        notebook = build_session_notebook(
             cells,
             title=title,
             metric=metric,
@@ -14325,20 +14594,24 @@ def _render_experiment(
             switch=switched,
             owner=split[1],
         )
-    return build_notebook(
-        exp,
-        data_path=data_path,
-        holdout_path=holdout_path,
-        target=target,
-        metric=metric,
-        baseline_score=baseline_score,
-        is_best=is_best,
-        leaderboard=leaderboard,
-        task=data_task,
-        drop=drop,
-        split_by=split[0],
-        owner=split[1],
-    )
+    else:
+        notebook = build_notebook(
+            exp,
+            data_path=data_path,
+            holdout_path=holdout_path,
+            target=target,
+            metric=metric,
+            baseline_score=baseline_score,
+            is_best=is_best,
+            leaderboard=leaderboard,
+            task=data_task,
+            drop=drop,
+            split_by=split[0],
+            owner=split[1],
+        )
+    if came_from := source_of(*map(Path, filter(None, [data_path, holdout_path]))):
+        notebook.cells[0].source += f"\n\n**Data:** <{came_from}>"
+    return notebook
 
 
 def _host_cell(code: str, source: str) -> dict[str, Any]:

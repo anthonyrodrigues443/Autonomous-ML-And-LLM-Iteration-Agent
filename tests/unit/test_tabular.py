@@ -28,7 +28,9 @@ from iterate.adapters.data.tabular import (
     train_fingerprint,
     why_not_labels,
     with_smaller_holdout,
+    words_for_numbers,
 )
+from iterate.targets.model import ModelTarget
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator
@@ -264,6 +266,59 @@ def test_load_split_rejects_a_column_mismatch(tmp_path: Path) -> None:
     frame.to_csv(holdout, index=False)
     with pytest.raises(ValueError, match=r"missing \['f2'\] and has extra \['f3'\]"):
         load_split(train, holdout, target="churn")
+
+
+def _written(tmp_path: Path, train: list[str], holdout: list[str]) -> tuple[Path, Path]:
+    """A split of the user's own, with these cells of a column ``size`` over and over."""
+    both = tmp_path / "train.csv", tmp_path / "holdout.csv"
+    for file, cells in zip(both, (train, holdout), strict=True):
+        rows = (f'"{cells[n % len(cells)]}",{n},{n % 2}\n' for n in range(30))
+        file.write_text("size,age,left\n" + "".join(rows), encoding="utf-8")
+    return both
+
+
+def _words_for_numbers(dataset: TabularDataset) -> dict[str, str]:
+    return words_for_numbers(dataset.train_features, dataset.test_features)
+
+
+@pytest.mark.parametrize("word", [" ", "T1", "1,234"])
+def test_a_word_in_the_holdout_where_the_train_file_has_numbers_is_found(
+    tmp_path: Path, word: str
+) -> None:
+    dataset = load_split(*_written(tmp_path, ["1", "2.5", ""], ["3", "", word]), "left")
+    assert _words_for_numbers(dataset) == {"size": word}
+    with pytest.raises(ValueError, match="non-numeric"):
+        ModelTarget(dataset, metric="accuracy").baseline()
+
+
+def test_only_columns_of_both_files_are_looked_at_for_words() -> None:
+    train = pd.DataFrame({"size": [1, 2], "age": [3, 4]})
+    assert words_for_numbers(train, pd.DataFrame({"size": ["S", "M"]})) == {"size": "S"}
+
+
+@pytest.mark.parametrize(
+    ("train", "holdout"),
+    [
+        (["1", "2.5"], ["1_000", "\xa05", ""]),
+        (["1", "0"], ["True", ""]),
+        (["True", "False"], ["True", "no"]),
+        (["S", "2"], ["3", "4"]),
+    ],
+)
+def test_a_holdout_that_the_base_model_can_read_has_no_such_word(
+    tmp_path: Path, train: list[str], holdout: list[str]
+) -> None:
+    dataset = load_split(*_written(tmp_path, train, holdout), "left")
+    assert not _words_for_numbers(dataset)
+    assert ModelTarget(dataset, metric="accuracy").baseline().error is None
+
+
+def test_a_column_to_predict_alone_is_no_table_to_learn_from(tmp_path: Path) -> None:
+    (tmp_path / "answers.csv").write_text("left\n" + "0\n1\n" * 20)
+    answers = tmp_path / "answers.csv"
+    for load in (lambda: load_csv(answers, "left"), lambda: load_split(answers, answers, "left")):
+        with pytest.raises(ValueError, match=r"^beside 'left' no column is left to learn from$"):
+            load()
 
 
 def test_load_split_rejects_a_missing_target_in_either_file(tmp_path: Path) -> None:

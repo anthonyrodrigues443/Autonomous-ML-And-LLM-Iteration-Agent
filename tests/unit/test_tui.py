@@ -13,7 +13,7 @@ import time
 import pytest
 from rich.text import Text
 from textual import events
-from textual.widgets import Input, RichLog
+from textual.widgets import Input, RichLog, Static
 
 from iterate import cli
 from iterate.core import evals
@@ -89,6 +89,29 @@ async def test_a_screen_drawn_for_the_log_stands_in_it_whole(wide: int) -> None:
         "labels verdict = ironic: 65 of 101 right verdict = not ironic: 80 of 99 right groups"
         f" Every try is counted on this one: 1 {group}"
     )
+
+
+@pytest.mark.asyncio
+async def test_no_sign_that_a_terminal_obeys_gets_onto_the_screen() -> None:
+    """A column, a label or a file can be called like one that writes a window's title."""
+    name = "left\x1b]0;mine\x07\x9b2J"
+    release = threading.Event()
+    app = IterateTUI(lambda: release.wait(timeout=10), RunController(), title=f"target={name}")
+    score = {"iteration": 1, "metric": f"f1 of {name}", "score": 0.5}
+    cell = {"code": f"df[{name!r}]; df['{name}']", "ok": True, "status": "ok", "index": 1}
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        app.post_line(Text(f"it predicts {name}", "dim"))
+        app.render_event("score", score)
+        app.render_event("cell", cell)
+        app.render_event("screen", {"parts": [*cli._screen_parts([("labels", [name])], 80)]})
+        await pilot.pause()
+        log = app.query_one(RichLog)
+        shown = [log.render_line(y).text for y in range(log.size.height)]
+        shown.append(str(app.query_one("#status", Static).render()))
+        release.set()
+    assert sum("left]0;mine2J" in line for line in shown) == 5
+    assert all(line.isprintable() for line in shown)
 
 
 @pytest.mark.asyncio

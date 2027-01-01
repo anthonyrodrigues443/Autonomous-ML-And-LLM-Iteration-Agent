@@ -41,6 +41,7 @@ from tests.unit.test_cli_eval_builder import _Asked, _writes
 from tests.unit.test_cli_run import _submits
 from tests.unit.test_cli_run_evals import _no_paper_is_fetched, _Papers
 from tests.unit.test_cli_run_evals import _run as _whole
+from tests.unit.test_shell import read_back
 from tests.unit.test_together import _visits
 
 if TYPE_CHECKING:
@@ -378,11 +379,17 @@ def test_a_holdout_that_cannot_be_read_is_refused_before_the_model_is_asked(desk
     assert "held.csv is an Excel file" in _error(ran)
 
 
+_ONE_MORE = (
+    "a run takes one file or link, and 'more.csv' is one more. For a split of your own pass "
+    "--train and --holdout"
+)
+
+
 @pytest.mark.parametrize(
     ("words", "said"),
     [
-        (("churn.csv", "more.csv"), "a run takes one file, and 'more.csv' is one more"),
-        (("--data", "churn.csv", "more.csv"), "a run takes one file, and 'more.csv' is one more"),
+        (("churn.csv", "more.csv"), _ONE_MORE),
+        (("--data", "churn.csv", "more.csv"), _ONE_MORE),
         (("chrun.csv",), "there is no file 'chrun.csv' here"),
         (("my churn.csv",), "there is no file 'my churn.csv' here"),
         (
@@ -459,20 +466,18 @@ def test_a_script_stops_where_nobody_named_the_column(
     assert not desk.db.exists()
     head = "No --target was given, so no run was started. Type the one you mean:"
     at = ran.lines.index(head)
-    commands = [x for x in ran.lines[at + 1 :] if x.startswith("  iterate run ")]
-    assert len(commands) == 4
-    named = [shlex.split(command)[-1] for command in commands]
-    assert len({*named} - {"customerID"}) == 4
+    commands = _commands(ran)
+    named = [command[-1] for command in commands]
+    assert len({*named} - {"customerID"}) == len(commands) == 4
     assert ran.lines[at + 5] == "or the same with another column behind --target"
     assert ran.lines[-1] == (
-        "Of little use to a model: customerID (every row has its own). To leave it out, add: "
-        "--drop customerID"
+        f"For --target {named[0]}, better left out: customerID (every row has its own). To leave "
+        "it out, add: --drop customerID"
     )
     # What it prints starts the run, and leaves nothing out.
-    again = shlex.split(commands[0])[2:]
-    assert again[:2] == ["--data", "churn.csv"]
-    assert "--until 8h" in commands[0]
-    started = desk(*again)
+    assert commands[0][:2] == ["--data", "churn.csv"]
+    assert "--until 8h" in ran.lines[at + 1]
+    started = desk(*commands[0])
     assert (started.target, len(started.features)) == (named[0], 6)
 
 
@@ -515,7 +520,8 @@ def test_a_script_with_a_target_says_one_line_more_and_leaves_nothing_out(desk: 
 
 
 def _commands(ran: _Ran) -> list[list[str]]:
-    return [shlex.split(line)[2:] for line in ran.lines if line.startswith("  iterate run ")]
+    """The printed commands, as a shell hands them on."""
+    return [read_back(line)[2:] for line in ran.lines if line.startswith("  iterate run ")]
 
 
 @pytest.mark.parametrize("flags", [(), ("--metric", "rmse")])
@@ -748,7 +754,7 @@ def test_the_printed_command_can_be_pasted_and_holds_no_secret(desk: _Desk) -> N
     assert "sk-secret" not in ran.output
     assert "me:pass" not in ran.output
     assert "Not shown above, so type it again: --api-key, --base-url" in ran.lines
-    commands = [shlex.split(line)[2:] for line in ran.lines if line.startswith("  iterate run ")]
+    commands = _commands(ran)
     assert [c[c.index("--target") + 1] for c in commands if "it's gone" in c] == ["it's gone"]
     for command in commands:
         assert command[:2] == ["--data", "my file.csv"]
@@ -978,6 +984,24 @@ def test_a_drop_that_cannot_be_is_refused(desk: _Desk, drop: list[str], said: st
     ran = desk("churn.csv", "--target", "Churn", *(w for x in drop for w in ("--drop", x)))
     assert (ran.exit_code, ran.door) == (2, None)
     assert said in _error(ran)
+
+
+@pytest.mark.parametrize(
+    ("target", "said"),
+    [
+        ("churn", "Did you mean Churn?"),
+        ("Chrun", "Did you mean Churn?"),
+        ("contarct", "Did you mean Contract?"),
+        ("nothing", "The columns: customerID, gender, tenure"),
+    ],
+)
+def test_a_target_that_is_not_there_is_refused_with_the_names_that_are(
+    desk: _Desk, target: str, said: str
+) -> None:
+    for typed in (None, ["yes"]):
+        ran = desk("churn.csv", "--target", target, typed=typed)
+        assert (ran.exit_code, ran.door, desk.jobs) == (2, None, [])
+        assert f"--target: there is no column '{target}' in churn.csv. {said}" in _error(ran)
 
 
 def test_no_offer_names_a_column_that_cannot_be_predicted(desk: _Desk) -> None:
@@ -1906,18 +1930,37 @@ def test_the_flag_a_script_prints_for_an_odd_name_can_be_copied(desk: _Desk, nam
     copied = _copied().drop(columns="customerID").rename(columns={"state": name})
     copied.to_csv("copy.csv", index=False)
     flags = ("copy.csv", "--target", "Churn")
-    said = desk(*flags).output.partition("your data")[0]
-    assert f"still in the run: {' '.join(name.split())}, because it is Churn" in said
-    typed = shlex.split(said.partition("add: ")[2])[:2]
+    (said,) = [line for line in desk(*flags).lines if line.startswith("still in the run: ")]
+    assert said.startswith(f"still in the run: {' '.join(name.split())}, because it is Churn")
+    typed = read_back(said.partition("add: ")[2])
     assert typed == ["--drop", name]
     assert name not in desk(*flags, *typed).features
 
 
 def test_the_flag_for_a_strong_column_with_a_line_break_can_be_copied(desk: _Desk) -> None:
     _smell().rename(columns={"smell": "its\nsmell"}).to_csv("smell.csv", index=False)
-    said = desk("smell.csv", "--target", "Churn").output
-    head = "its smell alone tells nearly everything about Churn. If you only know it afterwards"
-    assert f"{head}, add: --drop 'its\nsmell'\n" in said
+    head = "its smell alone tells nearly everything about Churn. If you only know it afterwards, "
+    (said,) = [x for x in desk("smell.csv", "--target", "Churn").lines if x.startswith(head)]
+    assert read_back(said.removeprefix(f"{head}add: ")) == ["--drop", "its\nsmell"]
+
+
+def test_each_flag_that_a_script_is_told_names_an_odd_column_as_it_is(desk: _Desk) -> None:
+    who, rate = "patient\x1b id", "pulse\x1b rate"
+    odd = _visits().rename(columns={"patient_id": who, "pulse": rate})
+    odd.to_csv("odd.csv", index=False)
+    back = ("--target", "back")
+    assert desk("odd.csv", *back, typed=["split by patient id", "yes"]).exit_code == 0
+    told = {
+        back: [who, who],  # the split of the last run, and a column that repeats
+        ("--fresh", "predict back, split by patient id"): [who, who],
+        ("--fresh", "predict back, split by patient id and pulse rate"): [who, rate, who],
+        (*back, "--split-by", who, "--split-by", rate): [who, rate],
+        ("--drop", "height", who): [who, who],
+    }
+    for words, names in told.items():
+        said = _error(desk("odd.csv", *words))
+        flags = re.findall(r"--(?:split-by|drop|target) (\$'.*?')", said)
+        assert read_back(" ".join(flags)) == names, words
 
 
 @pytest.mark.usefixtures("votes")
@@ -3160,7 +3203,24 @@ def test_the_next_run_remembers_the_target_and_the_columns(desk: _Desk) -> None:
     commands = [line for line in script.lines if line.startswith("  iterate run ")]
     assert commands[0].endswith("--target Churn --drop customerID --drop gender")
     assert "--drop" not in commands[1]
-    assert "Of little use" not in script.output
+    assert "better left out" not in script.output
+
+
+def test_what_the_last_run_left_out_is_in_no_command_that_cannot_be(desk: _Desk) -> None:
+    """The last run left pulse out, and beside the patient it is all there is to learn from."""
+    _visits()[["patient_id", "pulse", "back"]].to_csv("visits.csv", index=False)
+    desk("visits.csv", "--target", "back", typed=["leave out pulse", "yes"])
+    script = desk("visits.csv", "--split-by", "patient_id")
+    assert "cannot be predicted" not in script.output
+    first = _commands(script)[0]
+    assert ("back" in first, "--drop" in first) == (True, False)
+    assert desk(*first).target == "back"
+
+
+def test_what_to_leave_out_is_told_of_the_column_as_a_shell_reads_it(desk: _Desk) -> None:
+    _churn().rename(columns={"Churn": "has churned"}).to_csv("churn.csv", index=False)
+    script = desk("churn.csv")
+    assert "For --target 'has churned', better left out: customerID" in script.lines[-1]
 
 
 def test_a_column_that_was_kept_is_not_proposed_again(desk: _Desk) -> None:
@@ -3671,7 +3731,7 @@ def test_enter_alone_is_an_answer_only_where_it_may_be_one(
 def test_the_help_names_the_line_the_file_and_the_flag() -> None:
     shown = CliRunner(env={"COLUMNS": "200"}).invoke(app, ["run", "--help"])
     assert shown.exit_code == 0
-    assert "[WHAT TO PREDICT, FILE]" in shown.output
+    assert "[WHAT TO PREDICT, FILE OR LINK]" in shown.output
     assert "--drop" in shown.output
 
 

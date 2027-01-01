@@ -9,7 +9,6 @@ input must not add a way for a run to fail to start.
 from __future__ import annotations
 
 import re
-import subprocess
 from typing import TYPE_CHECKING, Any
 
 import pandas as pd
@@ -34,6 +33,7 @@ from iterate.core.setup import (
 )
 from tests.unit.evals_fixtures import with_no_evals
 from tests.unit.image_fixtures import png
+from tests.unit.test_shell import read_back
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -381,9 +381,13 @@ def test_a_label_missing_on_one_side_is_refused(
 
 
 @pytest.mark.parametrize(
-    "label", ["$0 to $50", '13" screen', "a `echo ran` b", "it's $5", "C:\\new", "wow!", "it's"]
+    ("label", "quote"),
+    [
+        *((x, "'") for x in ("$0 to $50", '13" screen', "a `echo ran` b", "it's $5", "C:\\new")),
+        *(("wow!", "'"), ("it's", '"'), ("x\x1b[2K", "$'")),
+    ],
 )
-def test_a_command_in_a_message_picks_its_label_when_pasted(label: str) -> None:
+def test_a_command_in_a_message_picks_its_label_when_pasted(label: str, quote: str) -> None:
     two, three = [label, f"{label} 2"], [label, f"{label} 2", f"{label} 3"]
     whole = _sides(three * 6, three * 2)
     said = [
@@ -399,14 +403,10 @@ def test_a_command_in_a_message_picks_its_label_when_pasted(label: str) -> None:
             ask()
         said.append(str(refused.value))
     for line in said:
-        command = "--metric" + line.partition("--metric")[2]
-        read = subprocess.run(
-            ["sh", "-c", f"printf '%s\\n' {command}"], capture_output=True, text=True, check=True
-        )
-        flag, metric = read.stdout.splitlines()
+        flag, metric = read_back("--metric" + line.partition("--metric")[2])
         assert flag == "--metric"
         assert metric in {f"f1 of {name}" for name in three}
-        assert ("--metric 'f1" in line) == (label != "it's")
+        assert f"--metric {quote}f1" in line
 
 
 @pytest.mark.parametrize(

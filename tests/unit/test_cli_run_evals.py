@@ -1216,7 +1216,8 @@ def test_a_row_without_a_number_is_refused_before_the_question(
     """``rows``: how many hold none, or None where the column is one of text."""
     _terminal(monkeypatch)
     asked = _at_each_question(monkeypatch)
-    files = _files(tmp_path, *_counted(train, held))
+    # A word in a column of numbers to learn from would be refused first.
+    files = _files(tmp_path, *_counted(train, held), said=[0] * len(held))
     before = _everything(tmp_path)
     models = _Roles([_submits("a")])
 

@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import logging
 import math
-import shlex
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
@@ -20,6 +19,7 @@ from iterate.adapters.data.tabular import mostly_unique
 from iterate.core import profile, together, weak_spots
 from iterate.core.columns import as_number
 from iterate.core.groups import on_one_line
+from iterate.utils.shell import for_a_shell
 
 if TYPE_CHECKING:
     from collections.abc import Collection
@@ -100,7 +100,7 @@ def strong(
     if most < STRONG or most - after < AHEAD:
         return ""
     name = on_one_line(column)
-    way = f"type: leave out {name}" if asks else f"add: --drop {shlex.quote(column)}"
+    way = f"type: leave out {name}" if asks else f"add: --drop {for_a_shell(column)}"
     return (
         f"{name} alone tells nearly everything about {on_one_line(str(dataset.target))}. If you "
         f"only know it afterwards, {way}"
