@@ -106,7 +106,7 @@ What happens in a run:
 - **You get the winner as a notebook that runs again**, or as `prompts.yaml` on a prompt run.
 - **The agents run on a free local model or a paid API.** The tweet and EuroSAT runs above used gemma4:12b on my Mac, and the plant runs used Claude.
 
-14,859 unit tests across 183 files; 66 of them need torch, a few need a Mac, and CI runs the rest on every pull request and every push to main.
+14,953 unit tests across 184 files; 66 of them need torch, a few need a Mac, and CI runs the rest on every pull request and every push to main.
 
 | v0.7 today | On the roadmap |
 |---|---|
@@ -159,7 +159,7 @@ After v1.0 no new agent features are planned. The work turns to the product: a r
 
 ## What it does
 
-You give it a prepared CSV and the target column; a metric is optional (leave it out and the run picks one from your data and says why: [how every try is judged](#how-every-try-is-judged)). `--data` takes a CSV or a folder on this machine or, since v0.8, [the address of a public Kaggle dataset](#a-kaggle-link-in-the-place-of-a-file). Any other link is refused, so download that data first and pass the file. The agent does the rest: builds its own baseline, then runs one briefed experiment per iteration, cell by cell, against a sealed holdout it gets without the answers. The split is yours if you want it to be: pass `--train` and `--holdout` instead of `--data` and the holdout is sealed exactly as you gave it, its rows shuffled once so their order cannot carry a label. Since v0.6 the data can be images too: a folder laid out however it came, a CSV of image paths, or your own `--train` and `--holdout` pair goes through the same loop, from a plain CNN baseline to fine-tuned pretrained backbones and the agent's own torch code ([What v0.6 adds](#what-v06-adds-images-same-loop)).
+You give it a prepared CSV and the target column; a metric is optional (leave it out and the run picks one from your data and says why: [how every try is judged](#how-every-try-is-judged)). `--data` takes a CSV or a folder on this machine or, since v0.8, [the address of a dataset or a competition on Kaggle](#a-kaggle-link-in-the-place-of-a-file). Any other link is refused, so download that data first and pass the file. The agent does the rest: builds its own baseline, then runs one briefed experiment per iteration, cell by cell, against a sealed holdout it gets without the answers. The split is yours if you want it to be: pass `--train` and `--holdout` instead of `--data` and the holdout is sealed exactly as you gave it, its rows shuffled once so their order cannot carry a label. Since v0.6 the data can be images too: a folder laid out however it came, a CSV of image paths, or your own `--train` and `--holdout` pair goes through the same loop, from a plain CNN baseline to fine-tuned pretrained backbones and the agent's own torch code ([What v0.6 adds](#what-v06-adds-images-same-loop)).
 
 What a live run looks like, in a few of the lines a run on the churn example printed on 2026-12-27, on the v0.8 code (three iterations, 36 minutes, a local gemma4:12b on an Apple M5). The tries' roc_auc, average_precision, log_loss and brier were added a day later, by playing the same cells again. The screen it starts with, before that yes, is under [How every try is judged](#how-every-try-is-judged).
 
@@ -227,7 +227,7 @@ The two tables are the whole run: the winner finds 47 more of the 374 customers 
 
 ### A Kaggle link in the place of a file
 
-Since v0.8 the address of a public Kaggle dataset can stand where your file does. It needs no account and no key:
+Since v0.8 the address of a dataset or a competition on Kaggle can stand where your file does. A public dataset needs no account and no key:
 
 ```bash
 iterate run "which customers will leave" https://www.kaggle.com/datasets/blastchar/telco-customer-churn
@@ -252,7 +252,36 @@ It joins no tables yet, and asks where the answers seem to lie in a file of thei
 
 The data stays in `~/.cache/iterate/kaggle` until you delete it. A stopped download goes on where it stopped. The next run downloads nothing and keeps the version it had, so its scores can be compared, and a line says when Kaggle has a newer one. The agents are not told where the data came from. `best.ipynb`, the notebooks of the tries and the run's memory in `.iterate/memory.db` name the link with its version.
 
-Not yet: competitions, photos, private datasets, Excel and JSON. Such a link stops with a line that says what to do instead.
+**A competition** needs two things from you: that you join it on Kaggle and accept its rules, once for each competition, and a key, once for all of them. The run says where, and asks for the key:
+
+```bash
+iterate run "who survived" https://www.kaggle.com/competitions/titanic
+```
+
+```
+titanic is a competition. Kaggle gives its files only to people who joined it, with a key.
+  1. Join it and accept its rules: https://www.kaggle.com/competitions/titanic/rules
+  2. Make a key, "Generate New Token": https://www.kaggle.com/settings/api
+Paste the key (it stays hidden, and is saved once Kaggle takes it), or Enter to stop:
+Kaggle took the key. It is saved in ~/.config/iterate/config.toml
+titanic: 35 KB to download, 94 KB on disk, kept in ~/.cache/iterate/kaggle
+using train.csv: 891 rows, 12 columns. test.csv has no column Survived and gender_submission.csv has no true answers, so they are left out
+```
+
+The file with the key can be read by you alone. A key that you have already is found: `KAGGLE_API_TOKEN` in the environment or the project's `.env`, an older `KAGGLE_USERNAME` with `KAGGLE_KEY`, and `access_token` or `kaggle.json` in `~/.kaggle`, where Kaggle's own tools keep one. If the run finds several, it uses the first one that Kaggle accepts. A script cannot be asked: without a key it stops and says how to get one. The same key opens a private dataset of yours. For that one the run does not ask: set the key as `KAGGLE_API_TOKEN`.
+
+The key goes to www.kaggle.com and nowhere else, and no agent is given it. On Linux and WSL2 the code that an agent writes could still read the file it is saved in, as with every saved key.
+
+The screen before the first try also says how Kaggle judges the competition:
+
+```
+kaggle      Kaggle's score for this competition is called Categorization Accuracy. To judge the tries by it, type: main is accuracy.
+            A score here is on rows that this run holds back, not your score on Kaggle.
+```
+
+A run makes no submission file. It says where the files lie, `test.csv` among them. Kaggle does not number the versions of a competition's data, so the run cannot tell you when it has changed. To download it again, delete its folder in `~/.cache/iterate/kaggle/competitions`.
+
+Not yet: photos, Excel and JSON. Such a link stops with a line that says what to do instead.
 
 ### What it predicts and what it leaves out
 
@@ -775,7 +804,7 @@ Run All on an image `best.ipynb` trains the recipe again and writes its own netw
 
 You can ask for one mid-run. Type `try conv(32) pool conv(64) pool linear(256)` or `use a head of linear(512) dropout(0.5)` into a running image session and the harness reads the stack itself, tells you what it understood, and opens that lever for the next experiment. An ask buys one experiment; after that the run's own evidence decides again. A "no" word anywhere in the ask ("never build from scratch") opens nothing, because a ban is not a request, and prose that merely says the word ("try a custom CNN") opens nothing either: only `name(number)` counts.
 
-**Safety.** A run reads only the data you name (`--data`, or `--train` and `--holdout`, plus a `--labels` or `--prompt-file` file, and with `--spec` a `--source` file), and `--source` is read as text, never run. With a Kaggle link that data is a copy in `~/.cache/iterate/kaggle`, and the run asks nobody but Kaggle and its storage host for it. An image path, or a symlink in your folder, that leads outside what you named is refused before any file opens. A refusal names the link a path leaves through, and for a folder or a CSV of relative paths it prints a quoted copy command to paste; a CSV row that leaves by `..` or an absolute path is told to move the images under the CSV's folder or drop the rows, and a link that leads nowhere or goes round in a loop is told to remove the link. On a Mac every local cell runs in the macOS sandbox: it opens its own folder, the files the run hands it, its Python and model weights under `~/.cache/iterate/weights`, and nothing else of yours. Your other terminals, your clipboard and your settings are closed to it too, and it cannot start an app. The network stays open so weights and packages can download. Linux and WSL2 have no sandbox yet: the run says its cells are not confined, and `--compute e2b` runs a table run's cells isolated. No API key is passed into a cell's environment except the one a prompt run's model needs and HF_TOKEN: a variable is left out when its name holds KEY, TOKEN, SECRET, PASSWORD, PWD, PAT, CREDENTIALS or WEBHOOK as a whole word. A cell that prints the key it was handed shows `[key hidden]` in its output and in the files the run reads back, which stops an accident, not a cell that sets out to hide it. Where cells are not confined, a cell can still read saved keys such as `~/.config/iterate/config.toml` or a project `.env`. A cell never installs anything. On a local run, with your consent (`--install`), the harness installs a missing import one of four ways, picked by a dry run: install it, restart the kernel with it, save it for the next run, or refuse and say why; torch and torchvision never change mid-run, and every install carries a constraints file. On e2b the harness installs into its disposable sandbox. The holdout labels are never handed to the kernel.
+**Safety.** A run reads only the data you name (`--data`, or `--train` and `--holdout`, plus a `--labels` or `--prompt-file` file, and with `--spec` a `--source` file), and `--source` is read as text, never run. With a Kaggle link that data is a copy in `~/.cache/iterate/kaggle`, and the run asks nobody but Kaggle and its storage host for it. A Kaggle key goes to www.kaggle.com alone, not to the storage host either. An image path, or a symlink in your folder, that leads outside what you named is refused before any file opens. A refusal names the link a path leaves through, and for a folder or a CSV of relative paths it prints a quoted copy command to paste; a CSV row that leaves by `..` or an absolute path is told to move the images under the CSV's folder or drop the rows, and a link that leads nowhere or goes round in a loop is told to remove the link. On a Mac every local cell runs in the macOS sandbox: it opens its own folder, the files the run hands it, its Python and model weights under `~/.cache/iterate/weights`, and nothing else of yours. Your other terminals, your clipboard and your settings are closed to it too, and it cannot start an app. The network stays open so weights and packages can download. Linux and WSL2 have no sandbox yet: the run says its cells are not confined, and `--compute e2b` runs a table run's cells isolated. No API key is passed into a cell's environment except the one a prompt run's model needs and HF_TOKEN: a variable is left out when its name holds KEY, TOKEN, SECRET, PASSWORD, PWD, PAT, CREDENTIALS or WEBHOOK as a whole word. A cell that prints the key it was handed shows `[key hidden]` in its output and in the files the run reads back, which stops an accident, not a cell that sets out to hide it. Where cells are not confined, a cell can still read saved keys such as `~/.config/iterate/config.toml` or a project `.env`. A cell never installs anything. On a local run, with your consent (`--install`), the harness installs a missing import one of four ways, picked by a dry run: install it, restart the kernel with it, save it for the next run, or refuse and say why; torch and torchvision never change mid-run, and every install carries a constraints file. On e2b the harness installs into its disposable sandbox. The holdout labels are never handed to the kernel.
 
 > **Note on the one-line form.** The `iterate "improve our churn baseline"` experience,
 > where the agent discovers the data, baseline, and metric itself, is the **v1.0 vision**,
@@ -799,7 +828,7 @@ All three meet one contract, `BenchmarkTarget`. Same iteration loop, different e
 
 ## Pluggable data + tools via MCP (v0.9)
 
-`iterate` will use **Model Context Protocol (MCP)** servers as its discovery layer, filesystem and Postgres first, so adding a data source is config, not code. Notion and GitHub servers are on the backlog. The discovery workflow (agent introspects your tables, past experiments, and notebooks, then pauses for your gap-fill) lands at v0.9. Today the data interface is a prepared CSV or a folder of images on this machine and, since v0.8, a link to a public Kaggle dataset: the loop had to be proven before the input surface grows.
+`iterate` will use **Model Context Protocol (MCP)** servers as its discovery layer, filesystem and Postgres first, so adding a data source is config, not code. Notion and GitHub servers are on the backlog. The discovery workflow (agent introspects your tables, past experiments, and notebooks, then pauses for your gap-fill) lands at v0.9. Today the data interface is a prepared CSV or a folder of images on this machine and, since v0.8, a link to a dataset or a competition on Kaggle: the loop had to be proven before the input surface grows.
 
 ---
 

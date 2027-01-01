@@ -4,7 +4,8 @@
 brings it: one archive, checked, unpacked beside its place and renamed in one step, so half a
 download is never used. Only the interface behind Kaggle's own tools is asked, never a page of the
 site. It answers a download with a signed address at Google's storage. Whoever has that address can
-read the data, so it gets into no message, no log and no file.
+read the data, so it gets into no message, no log and no file. A competition opens with a key of
+Kaggle alone. That one goes to www.kaggle.com and nowhere else, not to the storage either.
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ import base64
 import contextlib
 import errno
 import hashlib
+import json
 import logging
 import math
 import os
@@ -24,7 +26,7 @@ import time
 import zipfile
 import zlib
 from collections import Counter
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import parse_qs, quote, urlsplit
@@ -32,6 +34,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 import httpx
 
 from iterate import userconfig
+from iterate.config import get_settings
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
@@ -69,10 +72,24 @@ _PAGES = {
 # What comes after the name of a person on the tabs of a profile.
 _TABS = {"code", "competitions", "datasets", "discussion", "followers", "models", "notebooks"}
 _STORAGE = "Google's storage, where Kaggle keeps its data,"
+# Where a user makes a key.
+KEYS = f"{SITE}/settings/api"
 
 
 class KaggleError(ValueError):
-    """Why a link gave no data, in words for the user. Never a signed address."""
+    """Why a link gave no data, in words for the user. Never a signed address, never a key."""
+
+
+class _ClosedError(KaggleError):
+    """Kaggle does not open it to whoever asks."""
+
+
+@dataclass(frozen=True)
+class Key:
+    """What is sent with a question to Kaggle, and where it was found."""
+
+    sent: str = field(repr=False)
+    where: str
 
 
 @dataclass(frozen=True)
@@ -99,24 +116,35 @@ class Link:
         """The address to type again, with the version and the file it picks."""
         version = f"/versions/{self.version}" if self.version else ""
         file = f"?select={quote(self.file, safe='')}" if self.file else ""
+        if file and self.kind == "competitions":
+            file = f"/data{file}"
         return f"{self.page}{version}{file}"
 
 
 @dataclass(frozen=True)
 class Found:
-    """What is behind a link, known before anything big is downloaded. ``files`` are the names and
-    the bytes, by Kaggle's list or, where the data is ``here``, from the disk. ``newer`` is a
-    version that came out since. ``md5``: of the archive."""
+    """What is behind a link. ``files`` are the names and the bytes, by Kaggle's list or, where
+    the data is ``here``, from the disk. ``newer`` is a version that came out since. ``score``:
+    how Kaggle judges a competition, in its words. ``key``: what opened it, None for what is open
+    to everybody. ``download`` and ``md5`` are of the archive, and only ``fetch`` asks for it."""
 
     link: Link
     version: int
     files: tuple[tuple[str, int], ...]
-    download: int
     unpacked: int
     home: Path
     here: bool
-    newer: int | None
+    newer: int | None = None
+    score: str = ""
+    key: Key | None = None
+    download: int = 0
     md5: str = ""
+
+    @property
+    def called(self) -> str:
+        """Of a competition's data Kaggle tells no version."""
+        version = "" if self.link.kind == "competitions" else f", version {self.version}"
+        return f"{self.link.slug}{version}"
 
 
 def link_of(word: str) -> Link | None:
@@ -154,34 +182,36 @@ def link_of(word: str) -> Link | None:
             return Link("competitions", slug, file)
     kind = _PAGES.get(parts[0], "a profile") if parts else "a page"
     raise KaggleError(
-        f"this link leads to {kind} on Kaggle, not to a dataset. Open the dataset and copy its "
-        "address"
+        f"this link leads to {kind} on Kaggle, not to a dataset or a competition. Open that one "
+        "and copy its address"
     )
 
 
-def look(link: Link, *, root: Path | None = None) -> Found:
+def look(
+    link: Link,
+    *,
+    root: Path | None = None,
+    ask: Callable[[str], str] | None = None,
+    say: Callable[[str], None] = lambda _: None,
+) -> Found:
     """What is behind a link, names and sizes only. Data that is here is used as it is and needs
-    no network. Raises KaggleError for all that can be known before the download."""
-    if link.kind == "competitions":
-        raise KaggleError(
-            f"{link.slug} is a competition, and Kaggle gives its files only with a key. iterate "
-            "does not take a competition from a link yet. Download the data on Kaggle, unpack it "
-            "and pass the table to learn from, such as train.csv, or the folder where it is photos"
-        )
+    no network and no key. ``ask``: gets a key from the user, told what was wrong with the last
+    one. Kaggle has to take it before it is saved, and ``say`` gets the line on that. Raises
+    KaggleError where there is no way to the list of files."""
     root = root or _root()
     if version := link.version or _latest(root, link):
         home = _home(root, link, version)
         if files := _held(home):
             size = sum(size for _, size in files)
-            return Found(link, version, files, 0, size, home, True, _newer(link, version))
+            newer, score = _news(link, version)
+            return Found(link, version, files, size, home, True, newer, score)
     with _asking() as client:
-        files = _files(client, link)
-        version = link.version or _newest(client, link)
-        download, md5 = _archive(client, _address(client, link, version))
-    # Kaggle's own sizes can be far too small, and no archive holds less than it weighs.
-    unpacked = max(sum(size for _, size in files), download)
-    home = _home(root, link, version)
-    return Found(link, version, files, download, unpacked, home, False, None, md5)
+        # The name first: nobody makes a key for one that is not there.
+        score = _score(client, link, say) if link.kind == "competitions" else ""
+        files, key = _opened(client, link, ask, say)
+        version = link.version or _newest(client, link, key)
+    size, home = sum(size for _, size in files), _home(root, link, version)
+    return Found(link, version, files, size, home, False, score=score, key=key)
 
 
 def fetch(found: Found, *, say: Callable[[str], None]) -> Path:
@@ -191,12 +221,17 @@ def fetch(found: Found, *, say: Callable[[str], None]) -> Path:
     home, slug = found.home, found.link.slug
     if found.here:
         _clear(home)
-        say(f"{slug}, version {found.version}: here from an earlier run, in {short(home)}")
+        say(f"{found.called}: here from an earlier run, in {short(home)}")
         if found.newer:
             new = replace(found.link, version=found.newer).address
             way = f"To use it, take this link: {shlex.quote(new)}"
             say(f"Kaggle has version {found.newer} by now. {way}")
         return home
+    with _asking() as client:
+        download, md5 = _archive(client, _address(client, found.link, found.version, found.key))
+    # Kaggle's own sizes can be far too small, and no archive holds less than it weighs.
+    size = max(found.unpacked, download)
+    found = replace(found, download=download, md5=md5, unpacked=size)
     try:
         home.parent.mkdir(parents=True, exist_ok=True)
         with _part(home).open("a+b") as part:
@@ -228,9 +263,11 @@ def source_of(*files: Path) -> str:
     file. "" for files from anywhere else, and for one that was written since."""
     with contextlib.suppress(ValueError, IndexError, OSError):
         paths = [file.resolve() for file in files]
-        _, owner, version, slug, *path = paths[0].relative_to(_root().resolve()).parts
+        kind, owner, version, slug, *path = paths[0].relative_to(_root().resolve()).parts
         if all(one.is_dir() or not one.stat().st_mtime_ns % HOUR for one in paths):
             file = "/".join(path) if len(files) == 1 else ""
+            if kind == "competitions":
+                return Link("competitions", slug, file).address
             return Link("datasets", f"{owner}/{slug}", file, int(version[1:])).address
     return ""
 
@@ -241,8 +278,8 @@ def _root() -> Path:
 
 def _home(root: Path, link: Link, version: int) -> Path:
     # The slug comes last: the name of the folder gets into a run's records.
-    owner, slug = link.ref.split("/")
-    return root / link.kind / owner / f"v{version}" / slug
+    owner = link.ref.split("/")[0]
+    return root / link.kind / owner / f"v{version}" / link.slug
 
 
 def _part(home: Path) -> Path:
@@ -266,14 +303,114 @@ def _latest(root: Path, link: Link) -> int | None:
     return max((int(one) for one in versions if one.isdecimal()), default=None)
 
 
-def _newer(link: Link, version: int) -> int | None:
-    """The newest version on Kaggle, where it is not the one that is here. A link that names a
-    version wants that one, and no answer is no reason to stop."""
-    newest = version
+def _news(link: Link, version: int) -> tuple[int | None, str]:
+    """Of data that is here: the newest version on Kaggle, where it is another one, and how Kaggle
+    judges a competition. A link that names a version wants that one, and no answer is no reason
+    to stop."""
+    newest, score = version, ""
     if link.version is None:
         with contextlib.suppress(Exception), _asking(SHORT) as client:
-            newest = _newest(client, link)
-    return newest if newest > version else None
+            if link.kind == "competitions":
+                score = _score(client, link)
+            else:
+                for key in [None, *keys_here()]:
+                    with contextlib.suppress(_ClosedError):
+                        newest = _newest(client, link, key)
+                        break
+    return newest if newest > version else None, score
+
+
+# ─── the key ──────────────────────────────────────────────────────────────
+
+
+def keys_here() -> list[Key]:
+    """Every key of Kaggle that is here, in the order they are tried."""
+    now = get_settings()
+    user = now.kaggle_username or ""
+    found: list[tuple[Any, str, str]] = [
+        (now.kaggle_api_token, "KAGGLE_API_TOKEN", ""),
+        (now.kaggle_key if user else None, "KAGGLE_KEY", user),
+    ]
+    with contextlib.suppress(userconfig.ConfigError):
+        saved = userconfig.load_user_config().get(userconfig.KAGGLE_KEY)
+        found.append((saved, short(userconfig.config_path()), ""))
+    # Where Kaggle's own tools keep one, the last place on Linux.
+    home = Path.home() / ".kaggle"
+    new, other = home / "access_token", os.environ.get("KAGGLE_CONFIG_DIR")
+    with contextlib.suppress(OSError, ValueError):
+        found.append((new.read_text(encoding="utf-8"), short(new), ""))
+    for folder in dict.fromkeys(
+        (Path(other or home), userconfig.config_dir().with_name("kaggle"))
+    ):
+        old = folder / "kaggle.json"
+        with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+            held = json.loads(old.read_text(encoding="utf-8"))
+            found.append((held["key"], short(old), str(held["username"])))
+    # One that came out of a file can have the end of its line.
+    each = [(str(token or "").strip(), where, user.strip()) for token, where, user in found]
+    return [_key(token, where, user=user) for token, where, user in each if _fits(token)]
+
+
+def _key(token: str, where: str, *, user: str = "") -> Key:
+    """A key made today goes alone, an older one with the name of its user."""
+    if user:
+        return Key(f"Basic {base64.b64encode(f'{user}:{token}'.encode()).decode()}", where)
+    return Key(f"Bearer {token}", where)
+
+
+def _fits(token: str) -> bool:
+    """Whether this can be a key: one word of plain letters, or no header takes it."""
+    return re.fullmatch(r"[\x21-\x7e]+", token) is not None
+
+
+def _opened(
+    client: httpx.Client,
+    link: Link,
+    ask: Callable[[str], str] | None,
+    say: Callable[[str], None],
+) -> tuple[tuple[tuple[str, int], ...], Key | None]:
+    """The list of files, and the key that opens it. A dataset is asked for without one first."""
+    public, found = link.kind == "datasets", keys_here()
+    for key in [*([None] if public else []), *found]:
+        with contextlib.suppress(_ClosedError):
+            return _files(client, link, key), key
+    where = " or ".join(key.where for key in found)
+    if public:
+        yours = f"make a key on {KEYS} and set it as KAGGLE_API_TOKEN"
+        if found:
+            yours = f"see that it is open to the key in {where}, or make a new one on {KEYS}"
+        raise KaggleError(
+            f"Kaggle does not open {link.page}. The link is wrong or the dataset is private, "
+            f"Kaggle does not say which. If it is yours, {yours}"
+        )
+    why = f"Kaggle does not open {link.slug} with the key in {where}" if found else ""
+    if ask is None:
+        needs = (
+            f"{link.slug} is a competition, and Kaggle gives its files only with a key, to people "
+            "who joined it"
+        )
+        raise KaggleError(
+            f"{why or needs}. Join it on {link.page}/rules, make a key on {KEYS} and set it as "
+            "KAGGLE_API_TOKEN. Then type the same command again"
+        )
+    where = short(userconfig.config_path())
+    while True:
+        pasted = ask(why).strip()
+        # Kaggle shows a new key in a line for the shell.
+        new = re.search(r"KGAT_\w+", pasted)
+        token = new[0] if new else pasted
+        key = _key(token, where)
+        with contextlib.suppress(_ClosedError):
+            if _fits(token):
+                files = _files(client, link, key)
+                try:
+                    userconfig.save_kaggle_key(token)
+                    say(f"Kaggle took the key. It is saved in {where}")
+                except (OSError, ValueError):
+                    no = f"It cannot be saved in {where}, so the next run asks for it again"
+                    say(f"Kaggle took the key. {no}")
+                return files, key
+        why = f"Kaggle does not open {link.slug} with that key"
 
 
 # ─── what Kaggle and its storage host are asked ───────────────────────────
@@ -299,11 +436,14 @@ def _asking(timeout: httpx.Timeout = TIMEOUT) -> Generator[httpx.Client, None, N
             one.setLevel(level)
 
 
-def _ask(client: httpx.Client, link: Link, path: str, **params: int | str) -> httpx.Response:
+def _ask(
+    client: httpx.Client, link: Link, path: str, key: Key | None = None, **params: int | str
+) -> httpx.Response:
     """What Kaggle answers. A redirect is an answer and is not followed."""
-    # The one place for a key, on the call: on the client it would go to the storage host too.
+    # On this call alone: on the client the key would go to the storage host too.
+    head = {"Authorization": key.sent} if key else {}
     try:
-        answer = client.get(f"{API}/{path}", params=params)
+        answer = client.get(f"{API}/{path}", params=params, headers=head)
     except httpx.HTTPError as exc:
         raise _silent("Kaggle", exc) from None
     status = answer.status_code
@@ -319,10 +459,23 @@ def _ask(client: httpx.Client, link: Link, path: str, **params: int | str) -> ht
             f"{link.slug} has no version {link.version}. Take the link without it to get the "
             f"newest one: {link.page}"
         )
-    if status in (401, 403, 404):
+    if status == 404 and path.startswith("competitions/get/"):
         raise KaggleError(
-            f"Kaggle does not open {link.page}. The link is wrong or the dataset is private, "
-            "Kaggle does not say which. If it is yours, download it there and pass the file"
+            f"Kaggle has no competition called {link.slug}. Open it there and copy its address"
+        )
+    if status == 403 and "/download-all/" in path:
+        sure = "" if "rules" in answer.text else "most likely "
+        whose = ""
+        if key is not None and len(keys_here()) > 1:
+            whose = f" with the account of the key in {key.where}"
+        raise KaggleError(
+            f"{sure}you have not joined {link.slug} yet{whose}. Open {link.page}/rules, join it "
+            "and accept its rules. Then type the same command again"
+        )
+    if status in (401, 403, 404):
+        raise _ClosedError(
+            f"Kaggle does not give out the files of {link.slug} (HTTP {status}). See on "
+            f"{link.page} whether they can be downloaded, and pass the one you need"
         )
     raise _failed("Kaggle", status)
 
@@ -361,18 +514,21 @@ def _read(answer: httpx.Response, pick: Callable[[Any], Any]) -> Any:
     """What ``pick`` takes from an answer."""
     try:
         return pick(answer.json())
-    except (KeyError, TypeError, ValueError):
+    except (AttributeError, KeyError, TypeError, ValueError):
         raise _unreadable() from None
 
 
-def _files(client: httpx.Client, link: Link) -> tuple[tuple[str, int], ...]:
+def _files(
+    client: httpx.Client, link: Link, key: Key | None = None
+) -> tuple[tuple[str, int], ...]:
     """The name and the bytes of every file."""
     found: list[tuple[str, int]] = []
     more: dict[str, int | str] = {"pageSize": PAGE}
     if link.version:
         more["datasetVersionNumber"] = link.version
+    what = "data/list" if link.kind == "competitions" else "list"
     for _ in range(PAGES):
-        answer = _ask(client, link, f"datasets/list/{link.ref}", **more)
+        answer = _ask(client, link, f"{link.kind}/{what}/{link.ref}", key, **more)
         files, more["pageToken"] = _read(answer, _names)
         found += files
         if not more["pageToken"]:
@@ -384,28 +540,54 @@ def _files(client: httpx.Client, link: Link) -> tuple[tuple[str, int], ...]:
             "folder where it is photos"
         )
     if not found:
-        raise KaggleError(
-            f"{link.slug} holds no files, it can only be queried on Kaggle. Query it there, save "
-            "the rows you need as a CSV and pass that file"
+        query = (
+            ", it can only be queried on Kaggle. Query it there, save the rows you need as a CSV "
+            "and pass that file"
         )
+        raise KaggleError(f"{link.slug} holds no files{query if link.kind == 'datasets' else ''}")
     return tuple(found)
 
 
 def _names(page: Any) -> tuple[list[tuple[str, int]], str]:
     """One page of a list, and how to ask for the next one, "" where there is none."""
-    files = [(str(one["name"]), int(one.get("totalBytes") or 0)) for one in page["datasetFiles"]]
-    return files, page.get("nextPageToken") or ""
+    files = page["datasetFiles"] if "datasetFiles" in page else page["files"]
+    found = [(str(one["name"]), int(one.get("totalBytes") or 0)) for one in files]
+    return found, page.get("nextPageToken") or ""
 
 
-def _newest(client: httpx.Client, link: Link) -> int:
-    answer = _ask(client, link, f"datasets/view/{link.ref}")
+def _newest(client: httpx.Client, link: Link, key: Key | None = None) -> int:
+    """The version that is the newest one now, 1 for a competition, which has none."""
+    if link.kind == "competitions":
+        return 1
+    answer = _ask(client, link, f"datasets/view/{link.ref}", key)
     newest: int = _read(answer, lambda page: int(page["currentVersionNumber"]))
     return newest
 
 
-def _address(client: httpx.Client, link: Link, version: int) -> str:
+def _score(
+    client: httpx.Client, link: Link, say: Callable[[str], None] = lambda _: None
+) -> str:
+    """How Kaggle judges a competition, in its words. It tells that to everybody, but for a
+    private one: that gives "" where no key here opens it, and ``say`` gets a line, for many a
+    slip in a name leads to one. Raises where there is none so called."""
+    for key in [None, *keys_here()]:
+        with contextlib.suppress(_ClosedError):
+            answer = _ask(client, link, f"competitions/get/{link.ref}", key)
+            return str(_read(answer, lambda page: page.get("evaluationMetric") or ""))
+    say(
+        f"{link.slug} is open to nobody but its members. If you mean another one, open that on "
+        "Kaggle and copy its address"
+    )
+    return ""
+
+
+def _address(client: httpx.Client, link: Link, version: int, key: Key | None = None) -> str:
     """The signed address of the archive. It is for the next call only: never show or keep it."""
-    answer = _ask(client, link, f"datasets/download/{link.ref}", datasetVersionNumber=version)
+    if link.kind == "competitions":
+        answer = _ask(client, link, f"competitions/data/download-all/{link.ref}", key)
+    else:
+        path = f"datasets/download/{link.ref}"
+        answer = _ask(client, link, path, key, datasetVersionNumber=version)
     address = str(answer.headers.get("location", ""))
     if "://" not in address:
         raise _unreadable()
@@ -458,13 +640,12 @@ def _download(found: Found, part: BufferedRandom, say: Callable[[str], None]) ->
         )
     amount = f"{_size(missing)} of {size} still" if have else size
     say(
-        f"{slug}, version {found.version}: {amount} to download, {_size(found.unpacked)} on disk, "
-        f"kept in {root}"
+        f"{found.called}: {amount} to download, {_size(found.unpacked)} on disk, kept in {root}"
     )
     try:
         if missing:
             with _asking() as client:
-                address = _address(client, found.link, found.version)
+                address = _address(client, found.link, found.version, found.key)
                 _append(client, address, found.download, part, say)
     except httpx.HTTPError as exc:
         came = _size(part.seek(0, os.SEEK_END))
@@ -536,7 +717,8 @@ def _put_in_place(found: Found, archive: BufferedRandom, say: Callable[[str], No
     try:
         left = _unpack(archive, new, say)
         if not _held(new):
-            raise zipfile.BadZipFile("it holds no table and no photos")
+            only = f", only {_counts(left)}" if left else ""
+            raise zipfile.BadZipFile(f"it holds no table and no photos{only}")
         if not _held(home):  # the other one can have been faster
             new.rename(home)
     except (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError, ValueError) as exc:
@@ -566,14 +748,15 @@ def _unpack(
     usual = (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
     wanted: list[zipfile.ZipInfo] = []
     left: Counter[str] = Counter()
-    # Kaggle writes names in UTF-8 and does not say so, and Python then reads other signs.
-    with zipfile.ZipFile(archive, metadata_encoding="utf-8") as held:
+    with _zip(archive) as held:
         for one in held.infolist():
             # What a Mac or an editor adds: hidden files, and the folder __MACOSX.
             if one.is_dir() or re.search(r"(^|/)(__MACOSX/|\.[^/])", one.filename):
                 continue
             ending = PurePosixPath(one.filename).suffix.lower()
-            if ending in used and one.compress_type in usual:
+            if one.flag_bits & 1:
+                left["with a password"] += 1
+            elif ending in used and one.compress_type in usual:
                 wanted.append(one)
             else:
                 left[ending if re.fullmatch(r"\.\w{1,12}", ending) else "without an ending"] += 1
@@ -589,12 +772,25 @@ def _unpack(
                 os.utime(to, ns=(hour, hour))
             done += one.file_size
             tell(done)
-            if to.suffix.lower() == ".zip":
+            if to.suffix.lower() != ".zip":
+                continue
+            if zipfile.is_zipfile(to):
                 folder = Path(re.sub(r"(\.[ct]sv)?\.zip$", "", str(to), flags=re.IGNORECASE))
                 folder.mkdir(exist_ok=True)
                 left += _unpack(to, folder, say, zips=False)
-                to.unlink()
+            else:
+                left[".zip"] += 1
+            to.unlink()
     return left
+
+
+def _zip(archive: BufferedRandom | Path) -> zipfile.ZipFile:
+    """Kaggle writes names in UTF-8 and does not say so, and Python then reads other signs. A .zip
+    in its archive was made by anybody, and its names can be in any old encoding."""
+    try:
+        return zipfile.ZipFile(archive, metadata_encoding="utf-8")
+    except UnicodeDecodeError:
+        return zipfile.ZipFile(archive)
 
 
 # ─── for the screen ───────────────────────────────────────────────────────
@@ -632,4 +828,16 @@ def short(path: Path) -> str:
     return f"~{os.sep}{text.removeprefix(home)}" if text.startswith(home) else text
 
 
-__all__ = ["Found", "KaggleError", "Link", "fetch", "link_of", "look", "short", "source_of"]
+__all__ = [
+    "KEYS",
+    "Found",
+    "KaggleError",
+    "Key",
+    "Link",
+    "fetch",
+    "keys_here",
+    "link_of",
+    "look",
+    "short",
+    "source_of",
+]

@@ -86,6 +86,8 @@ def site(desk: _Desk, monkeypatch: pytest.MonkeyPatch) -> Kaggle:
     monkeypatch.setattr(shutil, "disk_usage", lambda folder: SimpleNamespace(free=made.free))
     monkeypatch.setenv("HOME", str(desk.folder))
     monkeypatch.delenv("XDG_CACHE_HOME")
+    for name in ("KAGGLE_API_TOKEN", "KAGGLE_USERNAME", "KAGGLE_KEY", "KAGGLE_CONFIG_DIR"):
+        monkeypatch.delenv(name, raising=False)
     made.holds({"telco.csv": _csv(_churn())})
     return made
 
@@ -248,8 +250,7 @@ def test_your_own_split_takes_no_link(desk: _Desk, site: Kaggle, flags: tuple[st
     assert _nothing_came(ran, site)
     assert (
         f"Invalid value for '{flags[0]}': --train and --holdout take files of your own, no link. A "
-        "link to a dataset on Kaggle goes behind --data, and the run takes the split that it comes "
-        "with"
+        "link to Kaggle goes behind --data"
     ) in _error(ran)
     shutil.copy("churn.csv", "fit.csv")
     ran = desk("--data", LINK, "--train", "fit.csv", "--holdout", "churn.csv")
@@ -334,7 +335,7 @@ def test_the_help_says_that_a_link_works() -> None:
     shown = CliRunner(env={"COLUMNS": "300"}).invoke(app, ["run", "--help"]).output
     assert "[WHAT TO PREDICT, FILE OR LINK]" in shown
     assert "PATH|LINK" in shown
-    assert "The link to a public dataset with tables on Kaggle works too" in " ".join(
+    assert "The link to a dataset or a competition with tables on Kaggle works too" in " ".join(
         "".join(sign for sign in shown if sign not in "│╭╰─╮╯").split()
     )
 
@@ -837,17 +838,12 @@ def test_a_corrected_run_downloads_and_asks_for_the_table_once(desk: _Desk, site
 # ─── before a download ───────────────────────────────────────────────────────
 
 
-def test_photos_and_a_competition_stop_a_run_before_the_download(desk: _Desk, site: Kaggle) -> None:
+def test_photos_stop_a_run_before_the_download(desk: _Desk, site: Kaggle) -> None:
     site.names = [(f"cats/{n}.jpg", 900) for n in range(40)]
     for typed in (None, ["yes"]):
         ran = desk("which cat is it", LINK, typed=typed)
         assert _nothing_came(ran, site)
         assert "churn: it holds 40 photos, and iterate takes no photos from a link" in _error(ran)
-    site.asked.clear()
-    ran = desk("who survived", "https://www.kaggle.com/c/titanic")
-    assert _nothing_came(ran, site)
-    assert "titanic is a competition, and Kaggle gives its files only with a key" in _error(ran)
-    assert site.asked == []
 
 
 @pytest.mark.parametrize(
@@ -930,7 +926,7 @@ def test_without_a_network_a_run_goes_on_with_what_is_here(desk: _Desk, site: Ka
     ran = desk("predict churn", LINK)
     assert _nothing_came(ran, site)
     assert (
-        "Invalid value: Kaggle did not answer (ConnectError). Check the network and type the same "
+        "Kaggle did not answer (ConnectError). Check the network and type the same "
         "command again"
     ) in _error(ran)
     site.instead.clear()
@@ -947,7 +943,7 @@ def test_a_dataset_that_kaggle_does_not_open_is_refused_like_a_flag(
     site.instead["ann/churn"] = httpx.Response(403, json=DENIED)
     ran = desk(LINK, typed=["yes"])
     assert _nothing_came(ran, site)
-    assert f"Invalid value: Kaggle does not open {LINK}. The link is wrong or the" in _error(ran)
+    assert f"Kaggle does not open {LINK}. The link is wrong or the dataset is" in _error(ran)
 
 
 def test_ctrl_c_keeps_what_came_and_the_same_command_goes_on(desk: _Desk, site: Kaggle) -> None:

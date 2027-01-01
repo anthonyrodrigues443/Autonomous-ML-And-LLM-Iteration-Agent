@@ -119,6 +119,8 @@ app = typer.Typer(
         "See https://github.com/anthonyrodrigues443/Autonomous-ML-And-LLM-Iteration-Agent"
     ),
     no_args_is_help=True,
+    # Before 0.23 typer shows them after a crash, and a run holds the saved keys.
+    pretty_exceptions_show_locals=False,
 )
 
 
@@ -232,6 +234,11 @@ def config() -> None:
         if gcp_key
         else f"  gcp key:     none, so GCP prices are {gcp_now}; {prices_mod.GCP_LIVE_HOW}"
     )
+    from iterate.adapters.data import kaggle
+
+    where = " or ".join(key.where for key in kaggle.keys_here())
+    typer.echo("")
+    typer.echo(f"kaggle key: {f'from {where}' if where else 'none, a competition asks for one'}")
     path = userconfig.config_path()
     typer.echo(
         f"\nsaved in {path}" if path.exists() else "\nnothing saved yet: run `iterate setup`"
@@ -1641,8 +1648,8 @@ def _a_path(word: str) -> Path:
     named = _a_path_or_link(word)
     if not isinstance(named, Path):
         raise typer.BadParameter(
-            "--train and --holdout take files of your own, no link. A link to a dataset on Kaggle "
-            "goes behind --data, and the run takes the split that it comes with"
+            "--train and --holdout take files of your own, no link. A link to Kaggle goes behind "
+            "--data"
         )
     return named
 
@@ -1656,8 +1663,9 @@ def run(
         metavar="WHAT TO PREDICT, FILE OR LINK",
         show_default=False,
         help='What you want to know, in your own words: "which customers are about to leave us". '
-        "It helps to find the column to predict. Your CSV or folder, or the link to a dataset on "
-        "Kaggle, can stand here too, in the place of --data. A prompt run's line is --task.",
+        "It helps to find the column to predict. Your CSV or folder, or the link to a dataset or a "
+        "competition on Kaggle, can stand here too, in the place of --data. A prompt run's line is "
+        "--task.",
     ),
     # A link is no path, and no type of typer's takes both.
     data: Any = typer.Option(
@@ -1667,8 +1675,9 @@ def run(
         help="Your CSV, or a folder of images with their labels inside laid out however "
         "they came. Split here, 80/20, stratified on a classification target, and the "
         "holdout is sealed. To bring your own split, pass --train and --holdout instead. "
-        "The link to a public dataset with tables on Kaggle works too: it is downloaded once and "
-        "kept in ~/.cache/iterate/kaggle, and needs no account.",
+        "The link to a dataset or a competition with tables on Kaggle works too: it is downloaded "
+        "once and kept in ~/.cache/iterate/kaggle. A public dataset needs no account, and for a "
+        "competition the run asks for your Kaggle key.",
         parser=_a_path_or_link,
     ),
     train: Path | None = typer.Option(
@@ -2705,6 +2714,10 @@ def run(
             photos=_photos_folder(given) if prepared is not None else None,
             columns=columns,
             files=given,
+            # It is about the column that the competition asks for, and about no other one.
+            kaggle=brought.judged
+            if brought is not None and target in (brought.missing or (target,))
+            else ("", ""),
             kept=passes.kept,
             agreed=agreed,
         )
@@ -12266,12 +12279,19 @@ def _without_links(said: str) -> tuple[str, list[Link], str]:
 
 
 def _from_kaggle(
-    ctx: typer.Context, link: Link, said: str, *, target: str | None, asks: bool, spec: bool
+    ctx: typer.Context,
+    link: Link,
+    said: str,
+    *,
+    target: str | None,
+    asks: bool,
+    spec: bool,
 ) -> Picked:
     """The table that a link leads to, or the train and the test file, downloaded where they are
     not here. What the names of the files rule out is refused before that. ``spec``: a --spec run,
     which takes no split of two files."""
     from iterate.adapters.data import kaggle, unpacked
+    from iterate.core.scoring import known_as
 
     def which(several: Several) -> DataTable | None:
         if target is not None:
@@ -12282,12 +12302,15 @@ def _from_kaggle(
         return _which_table(link, several)
 
     try:
-        found = kaggle.look(link)
+        ask = functools.partial(_ask_kaggle_key, link) if asks else None
+        found = kaggle.look(link, ask=ask, say=_in_one_piece)
         unpacked.expect_a_table((name for name, _ in found.files), file=link.file)
         home = kaggle.fetch(found, say=_in_one_piece)
         picked = unpacked.choose(home, file=link.file, target=target or "", ask=which)
     except kaggle.KaggleError as why:
-        raise typer.BadParameter(str(why)) from None
+        # A box around it would break an address in two, and it could not be opened.
+        typer.secho(harmless(f"{why}."), fg="red", err=True)
+        raise typer.Exit(code=2) from None
     except unpacked.NoTable as why:
         raise typer.BadParameter(f"{link.slug}: {why}") from None
     if picked is None:
@@ -12302,7 +12325,57 @@ def _from_kaggle(
             [_typed_again(ctx, one.address, said=said)],
         )
     _say(picked.told)
-    return picked
+    if link.kind == "competitions":
+        _in_one_piece(f"its files lie in {kaggle.short(home)}")
+    return dataclasses.replace(picked, judged=(found.score, known_as(found.score)))
+
+
+def _ask_kaggle_key(link: Link, why: str) -> str:
+    """The key that a competition opens with, pasted by the user. ``why``: what is wrong with the
+    one there is."""
+    from iterate.adapters.data.kaggle import KEYS
+
+    console.print()
+    needs = f"{link.slug} is a competition. Kaggle gives its files only to people who joined it"
+    _say(f"{why or f'{needs}, with a key'}.")
+    _in_one_piece(f"  1. Join it and accept its rules: {link.page}/rules", "")
+    _in_one_piece(f'  2. Make a key, "Generate New Token": {KEYS}', "")
+    # What was typed before it does not count: a hidden question throws that away by itself.
+    kept = "it stays hidden, and is saved once Kaggle takes it"
+    if not (token := _ask_secret(f"Paste the key ({kept}), or Enter to stop").strip()):
+        raise typer.Exit(code=1)
+    return token
+
+
+def _on_kaggle(judged: tuple[str, str], evals: Evals, look: Look, *, asks: bool) -> list[str]:
+    """How Kaggle judges the competition that the data comes from, and how to have the tries judged
+    so, [] for other data. ``judged``: Kaggle's words for the score, and its name here or ""."""
+    from iterate.adapters.data.tabular import describe_target
+    from iterate.core import evals as ev
+    from iterate.core.scoring import known_as, requires_proba, task_for_metric
+
+    words, name = judged
+    if not words:
+        return []
+    said, flag = f"Kaggle's score for this competition is called {words}", f"add: --metric {name}"
+    whole = "integer" in describe_target(look.dataset.train_target)
+    if look.asked is not None and name and requires_proba(name):
+        whole = False  # no reading of the column helps a prompt run
+    try:
+        if not name:
+            said += ", and iterate does not know which of its own that is"
+        elif whole and task_for_metric(name) != look.dataset.task:
+            # Whole numbers can be read both ways, and the score says which way Kaggle reads them.
+            way = f"as {'labels' if look.numbers else 'numbers'}"
+            said += f", which takes {look.target} {way}. For that, {f'type: {way}' if asks else flag}"
+        elif ev.main_score(name, look)[0] in (evals.main, known_as(evals.main)):
+            said += ", and this run goes by it too"
+        else:
+            said += f". To judge the tries by it, {f'type: main is {name}' if asks else flag}"
+    except ValueError as no:
+        said += f", and this run cannot go by it: {str(no).rstrip('.')}"
+    own = f"A score here is on {look.rows} that this run holds back, not your score on Kaggle"
+    return [said, own]
 
 
 # How many tables of a dataset the question lists, and a script gets a command for.
@@ -13192,6 +13265,7 @@ def _settle_evals(
     photos: str | None = None,
     columns: _Columns | None = None,
     files: Sequence[Path] = (),
+    kaggle: tuple[str, str] = ("", ""),
     kept: _Kept | None = None,
     agreed: Callable[[_Columns], None] = lambda _: None,
 ) -> Judge | None:
@@ -13200,6 +13274,7 @@ def _settle_evals(
     ``memory``: where an earlier run on the same rows left its evals, None for a fresh start.
     ``task``: what a prompt run asks for each row. ``photos``: the name of a photo run's folder.
     ``columns``: what it predicts and leaves out, None on a folder. ``files``: the user's own.
+    ``kaggle``: how the competition that they come from is judged, as ``_on_kaggle`` takes it.
     ``kept``: the evals of the question that a run started over from. ``agreed``: gets the columns
     with all that was typed about them before the yes.
     None where they cannot be worked out: the run then goes on by its main score alone."""
@@ -13234,7 +13309,7 @@ def _settle_evals(
             columns = dataclasses.replace(columns, noticed=(*columns.noticed, *its))
             for line in () if asks else its:
                 _in_one_piece(line)
-        pause.columns = columns
+        pause.columns, pause.kaggle = columns, kaggle
         pause.show(asks=asks, typing=terminal, yes=yes)
     except typer.BadParameter:
         raise
@@ -13410,6 +13485,7 @@ class _Pause:
     ahead: list[str] = field(default_factory=list)
     # None on a folder, whose labels were found by the link.
     columns: _Columns | None = None
+    kaggle: tuple[str, str] = ("", "")
 
     def show(self, *, asks: bool, typing: bool, yes: bool) -> None:
         """The first screen. ``asks``: a question follows. ``typing``: a line can be typed
@@ -13420,14 +13496,24 @@ class _Pause:
         if asks:
             if self.columns is not None and self.columns.choice.columns:
                 _show_screen("What this run predicts", self.columns.lines(look))
-            _show_evals(self.now.head, ev.lines(evals, look))
+            _show_evals(self.now.head, self._rows(evals))
             return
         _show_evals(self.now.head, ev.lines_unasked(evals, look, typing=typing))
         says = "Nobody can be asked here, so the run starts. At a terminal it waits for your yes."
         if yes:
             says = "--yes starts the run as it stands. At a terminal, leave it out to change that."
         console.print()
+        for line in _on_kaggle(self.kaggle, evals, look, asks=False):
+            _in_one_piece(line)
         _dim(says)
+
+    def _rows(self, evals: Evals) -> _Rows:
+        """The screen above the question."""
+        from iterate.core import evals as ev
+
+        look = self.judge.look
+        told = [f"{line}." for line in _on_kaggle(self.kaggle, evals, look, asks=True)]
+        return [*ev.lines(evals, look), *([("kaggle", told)] if told else [])]
 
     def ask(self) -> None:
         """Ask until the user says yes. A line that cannot be read, or whose screen cannot be
@@ -13596,9 +13682,7 @@ class _Pause:
         return found
 
     def _show(self, new: _Shown) -> None:
-        from iterate.core import evals as ev
-
-        _show_evals(new.head, ev.lines(new.evals, self.judge.look))
+        _show_evals(new.head, self._rows(new.evals))
         console.print()
         self.before.append(self.now)
         self.now, self.judge.evals = new, new.evals
@@ -13726,7 +13810,9 @@ def _forget_typed_ahead(counts: Callable[[str], bool] = lambda _: False) -> list
             if counts(early):
                 kept.append(early)
             else:
-                _say(f"Typed too early, so it does not count: {early}")
+                # A key of Kaggle that was pasted twice.
+                what = "" if "KGAT_" in early else f": {early}"
+                _say(f"Typed too early, so it does not count{what}")
     return kept
 
 

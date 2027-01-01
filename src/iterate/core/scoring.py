@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import inspect
 import math
+import re
 from collections import Counter
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal
@@ -390,6 +391,37 @@ LABEL_METRICS = frozenset(
     name for name, spec in PANEL.items() if spec.task == "classification" and not spec.needs_proba
 )
 PANEL_METRICS = frozenset(PANEL)
+
+
+# Kaggle's words for a score, where they are not the name that scikit-learn's function has here.
+_ON_KAGGLE = {
+    "area_under_receiver_operating_characteristic_curve": "roc_auc",
+    "categorization_accuracy": "accuracy",
+    "f1": "",  # it does not say of which labels
+    "f_score_macro": "f1_macro",
+    "f_score_micro": "f1_micro",
+    "jaccard": "",  # of the words in a text
+    "matthews_correlation_coefficient": "matthews_corrcoef",
+    "mean_absolute_error": "mae",
+    # Most pages of such competitions say the root of it, and that puts models in the same order.
+    "mean_squared_error": "rmse",
+    "mean_squared_log_error": "root_mean_squared_log_error",
+    "mse": "rmse",
+    "multiclass_loss": "log_loss",
+    "pearsoncorrelationcoefficient": "pearson",
+    "r_2_score_coefficient_of_determination": "r2",
+    "root_mean_squared_error": "rmse",
+    "root_mean_squared_logarithmic_error": "root_mean_squared_log_error",
+    "spearmanr": "spearman",
+}
+
+
+def known_as(words: str) -> str:
+    """The name here of a score that a competition on Kaggle is judged by, "" where it has none."""
+    name = re.sub(r"[^a-z0-9]+", "_", words.lower()).strip("_")
+    name = _ON_KAGGLE.get(name, name.removeprefix("sklearn_").removesuffix("_score"))
+    name = _ON_KAGGLE.get(name, name)
+    return name if name in REGISTRY else ""
 
 
 def split_name(metric: str) -> tuple[str, str | None]:

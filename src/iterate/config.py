@@ -43,6 +43,8 @@ class Settings(BaseSettings):
 
     # ─── Sandbox + dataset access ──────────────────────────────────
     e2b_api_key: str | None = None
+    kaggle_api_token: str | None = None
+    # An older key comes with the name of its user.
     kaggle_username: str | None = None
     kaggle_key: str | None = None
 
