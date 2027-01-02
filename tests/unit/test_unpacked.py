@@ -14,12 +14,13 @@ from iterate.adapters.data import unpacked
 from iterate.adapters.data.tabular import read_table
 from iterate.adapters.data.unpacked import (
     NoTable,
-    Photos,
     Picked,
     Several,
     Table,
+    are_photos,
     choose,
     expect_a_table,
+    to_pick,
 )
 
 if TYPE_CHECKING:
@@ -659,28 +660,43 @@ def test_a_file_no_run_can_use_is_never_taken_and_named(
 @pytest.mark.parametrize(
     ("photos", "tables", "which"), [(20, 1, True), (19, 1, False), (21, 20, True), (20, 20, False)]
 )
-def test_photos_are_told_from_a_table_with_pictures(
-    tmp_path: Path, photos: int, tables: int, which: bool
-) -> None:
+def test_photos_are_told_from_a_table_with_pictures(photos: int, tables: int, which: bool) -> None:
     files = [*(f"in/{n}.JPG" for n in range(photos)), *(f"{n}.csv" for n in range(tables))]
-    home = put(tmp_path, {name: f"a,b\n{name},1\n" for name in files})
-    for look in (lambda: choose(home, ask=the("0.csv")), lambda: expect_a_table(files)):
-        if which:
-            with pytest.raises(Photos, match=rf"^it holds {photos} photos, .* \?select=0\.csv$"):
-                look()
-        else:
-            look()
-    # A table that a link names is one all the same.
-    assert names(home, took(home, file="0.csv"))[0] == "0.csv"
+    assert are_photos(files) is which
+    # A table that a link names is one all the same, and a photo that was open names nothing.
+    assert not are_photos(files, file="0.csv")
+    assert not are_photos(files, file="0.csv.zip")
+    assert are_photos(files, file="in/0.JPG") is which
 
 
-def test_photos_come_with_the_way_to_a_table_beside_them() -> None:
-    photos = [f"{n}.png" for n in range(20)]
-    way = "Download it, unpack it and pass the folder with --data"
-    with pytest.raises(Photos, match=rf" photos from a link yet\. {way}$"):
-        expect_a_table(photos)
-    with pytest.raises(Photos, match=rf"{way}, or name .*, as in \?select=b%2Ftrain%20set\.csv$"):
-        expect_a_table([*photos, "b/test set.csv", "b/train set.csv", "b/zoo.csv"])
+def test_a_link_to_a_folder_with_photos_is_for_photos_whatever_lies_beside_it() -> None:
+    files = [*(f"photos/{n}.jpg" for n in range(20)), *(f"tables/{n}.csv" for n in range(30))]
+    assert not are_photos(files)
+    assert are_photos(files, file="photos")
+    assert not are_photos(files, file="tables")
+
+
+def test_a_few_photos_alone_are_too_few_for_a_run(tmp_path: Path) -> None:
+    home = put(tmp_path, {f"{n}.png": b"x" for n in range(18)})
+    way = r"A link needs 20 photos\. Download it and pass its folder with --data$"
+    with pytest.raises(NoTable, match=rf"only 18 \.png\. {way}"):
+        choose(home)
+
+
+def test_what_a_mac_adds_to_an_archive_is_no_photo() -> None:
+    assert not are_photos([f"__MACOSX/{n}.jpg" for n in range(30)])
+    assert to_pick(["__MACOSX/._plants.csv", "a/test.csv", "b/plants.csv"]) == "b/plants.csv"
+    assert to_pick(["__MACOSX/._plants.csv", "sample_submission.csv", "1.jpg"]) == ""
+
+
+def test_a_link_is_told_a_table_that_can_be_read_where_it_is_here(tmp_path: Path) -> None:
+    held = {"a.csv": "", "b.csv": "one\n1\n", "c.csv": "a,b\n1,2\n1,2,3\n", "d.csv": "a,b\n1,2\n"}
+    held["test.csv"] = "image\n1.jpg\n"  # a list of the test photos
+    for name, text in held.items():
+        (tmp_path / name).write_text(text)
+    assert to_pick(held) == "a.csv"
+    assert to_pick(held, tmp_path) == "d.csv"
+    assert to_pick(["a.csv", "b.csv", "test.csv"], tmp_path) == ""
 
 
 # ─── In front of the download ──────────────────────────────────────────────
@@ -689,8 +705,6 @@ def test_photos_come_with_the_way_to_a_table_beside_them() -> None:
 def test_what_a_zip_holds_is_not_known_before_the_download() -> None:
     expect_a_table(["train.csv.zip", "readme.md"])
     expect_a_table(["train.csv.zip", "a.csv"], file="train.csv")
-    with pytest.raises(Photos):
-        expect_a_table(["more.zip", *(f"{n}.png" for n in range(20))])
 
 
 def test_what_a_system_leaves_in_a_folder_is_no_file_of_it(tmp_path: Path) -> None:

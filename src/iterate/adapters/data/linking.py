@@ -17,20 +17,21 @@ import functools
 import logging
 import os
 import posixpath
+import re
 import unicodedata
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
 import pandas as pd
 
+from iterate.adapters.data import tabular
 from iterate.adapters.data.inside import Paths, copy_command
-from iterate.adapters.data.tabular import looks_like_classification
 from iterate.schemas.link import KeyMethod, LinkPlan, Shape, Source, Task
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterable, Sequence
 
 log = logging.getLogger(__name__)
 
@@ -52,6 +53,11 @@ HOLDOUT_NAMES = (
     "evaluation",
     "dev",
 )
+# For each of them the names that mean the same side, itself first: val is not test.
+_ALIKE = {
+    side: sorted((x for x in (*TRAIN_NAMES, *HOLDOUT_NAMES) if x[:3] == side[:3]), key=side.__ne__)
+    for side in (*TRAIN_NAMES, *HOLDOUT_NAMES)
+}
 SPLIT_COLUMNS = frozenset(
     {"split", "subset", "set", "partition", "is_train", "is_training", "fold"}
 )
@@ -68,7 +74,7 @@ KEY_NAMES = (
     "id",
     "name",
 )
-TARGET_NAMES = (
+CLASS_NAMES = (
     "label",
     "labels",
     "class",
@@ -81,13 +87,12 @@ TARGET_NAMES = (
     "breed",
     "dx",
     "diagnosis",
-    "y",
-    "score",
-    "rating",
-    "age",
-    "price",
-    "count",
 )
+AMOUNT_NAMES = ("score", "rating", "age", "price", "count")
+TARGET_NAMES = (*CLASS_NAMES, "y", *AMOUNT_NAMES)
+# A column that is called so has the names of the images. One called id or name can have others.
+_SAYS_OTHER = re.compile(r"mask|thumb")  # a picture of its own for each image
+_SAYS_IMAGE = re.compile(r"(?<![a-z])(?:image|img|photo|pic|file|path)")
 KEY_METHODS: tuple[KeyMethod, ...] = ("path", "basename", "stem", "stem_int")
 HOW: dict[KeyMethod, str] = {
     "path": "a path",
@@ -98,7 +103,11 @@ HOW: dict[KeyMethod, str] = {
 ACCEPT = 0.98
 PAUSE = 0.90
 MAX_DEPTH = 6
-LINK_VERSION = "2"  # bump when a rung or a check changes, so remembered plans are looked at again
+# How a notebook on Kaggle calls the folder of a dataset.
+ON_KAGGLE = re.compile(r"^(?:/kaggle|(?:\.\./)*\.\.)/input/[^/]+/")
+# A new word starts here in fraudTrain and in KDDTest.
+_APART = re.compile(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+LINK_VERSION = "3"  # bump when a rung or a check changes, so remembered plans are looked at again
 
 
 class LinkError(ValueError):
@@ -129,6 +138,14 @@ class Inventory:
     split_pair: tuple[Path, Path] | None = None
     collapsed: list[str] = field(default_factory=list)
     ignored: list[str] = field(default_factory=list)
+    _last: tuple[Path, Index] | None = field(default=None, repr=False, compare=False)
+
+    def index(self, folder: Path) -> Index:
+        """The images by what a table in this folder can call them. The last one is kept, because a
+        dataset can have a table for each photo."""
+        if self._last is None or self._last[0] != folder:
+            self._last = folder, _index(self.images, self.root, folder)
+        return self._last[1]
 
 
 @dataclass(frozen=True)
@@ -303,7 +320,26 @@ def inventory(folder: str | Path) -> Inventory:
     return inv
 
 
+@functools.lru_cache(10_000)
+def side_of(name: str) -> str:
+    """The word in the name of a file or a folder that says train or test, "" for none of them and
+    for both."""
+    said = [word for word in words_of(name) if word in (*TRAIN_NAMES, *HOLDOUT_NAMES)]
+    return said[0] if len({word in TRAIN_NAMES for word in said}) == 1 else ""
+
+
+def words_of(name: str) -> list[str]:
+    """The words in the name of a file or a folder, without the ending of an image or a table:
+    testdata, test_data and TestSet all start with test."""
+    own = PurePosixPath(name)
+    ends = own.suffix.lower() in IMAGE_SUFFIXES | TABLE_SUFFIXES  # a folder can be called 1.Train
+    words = re.findall(r"[^\W\d_]+", _APART.sub(" ", own.stem if ends else own.name).lower())
+    return [re.sub(r"(?<=.)(?:data|set)$", "", word) for word in words]
+
+
 # ─── the key index ────────────────────────────────────────────────────────
+
+Index = dict[KeyMethod, dict[str, list[Path]]]
 
 
 def _keys_for(image: Path, root: Path, table_dir: Path) -> dict[KeyMethod, set[str]]:
@@ -319,15 +355,13 @@ def _keys_for(image: Path, root: Path, table_dir: Path) -> dict[KeyMethod, set[s
         "stem": {image.stem, image.stem.lower()},
         "stem_int": set(),
     }
-    if image.stem.isdigit():
+    if image.stem.isdecimal():
         keys["stem_int"].add(str(int(image.stem)))
     return keys
 
 
-def _index(
-    images: Sequence[Path], root: Path, table_dir: Path
-) -> dict[KeyMethod, dict[str, list[Path]]]:
-    index: dict[KeyMethod, dict[str, list[Path]]] = {m: {} for m in KEY_METHODS}
+def _index(images: Sequence[Path], root: Path, table_dir: Path) -> Index:
+    index: Index = {m: {} for m in KEY_METHODS}
     for image in images:
         for method, keys in _keys_for(image, root, table_dir).items():
             for key in keys:
@@ -335,7 +369,7 @@ def _index(
     return index
 
 
-def _key_strings(values: pd.Series) -> list[str]:
+def key_strings(values: pd.Series) -> list[str]:
     """Cell text to look up; blank cells give an empty string, integral floats give
     the integer, because one blank in an id column turns the whole column float."""
     if pd.api.types.is_float_dtype(values):
@@ -352,19 +386,102 @@ def _claimed(
     absolute key is also looked up with its folder's links followed, since the index
     holds each image under the folder's physical path."""
     out: list[Path | None] = []
+    there = set[Path]()
+    left: dict[int, str] = {}
     real_dir = functools.cache(os.path.realpath)
-    for v in _key_strings(values):
+    for v in key_strings(values):
         candidates = (index.get(v) or index.get(v.lower()) or []) if v else []
-        if method == "stem_int" and v.isdigit():
+        if method == "stem_int" and v.isdecimal():
             candidates = index.get(str(int(v))) or candidates
+        if method == "stem" and not candidates and v.lower().endswith(tuple(IMAGE_SUFFIXES)):
+            # The images can have come with another ending than the table says.
+            stem = v.rpartition(".")[0]
+            candidates = index.get(stem) or index.get(stem.lower()) or []
         if method == "path" and v and not candidates:
             key = posixpath.normpath(v.replace("\\", "/"))
             candidates = index.get(key) or index.get(key.lstrip("/")) or []
             if not candidates and posixpath.isabs(key):
                 head, name = posixpath.split(key)
                 candidates = index.get(posixpath.join(real_dir(head), name)) or []
+            if not candidates:
+                left[len(out)] = key
         out.append(candidates[0] if len(candidates) == 1 else None)
+        if method == "path" and out[-1] and _names_the_folder(v.replace("\\", "/"), out[-1]):
+            there.add(out[-1].parent)
+    # An image that a row names by its whole path belongs to no other row.
+    taken = {*out}
+    # Once for each folder: on a Mac every look at something under /home takes long.
+    here = functools.cache(os.path.isdir)
+    found: dict[int, Path] = {}
+    for at, key in left.items():
+        if posixpath.isabs(key) and here(posixpath.dirname(key)) and os.path.exists(key):
+            continue  # an image of this computer, and of another folder
+        image = _from_further_up(key, index)
+        if image is not None and image not in taken:
+            found[at] = image
+    # Where some of them name the folder of an image, one of another folder is another image.
+    near = {at for at, one in found.items() if _names_the_folder(left[at], one)}
+    there |= {found[at].parent for at in near}
+    for at, one in found.items():
+        out[at] = one if at in near or one.parent not in there else None
     return out
+
+
+def _names_the_folder(key: str, image: Path) -> bool:
+    """Whether a path goes through the folder of an image, or through one for the same side."""
+    own = image.parent.name
+    same = {own.lower(), *_ALIKE.get(side_of(own), [])} - {""}
+    return any({one.lower(), side_of(one)} & same for one in key.split("/")[:-1])
+
+
+def _named_here(values: pd.Series, index: Index, *, files: bool = False) -> float:
+    """The share of the cells that are names of images, also where no rule can say of which one.
+    ``files``: only of those with the ending of an image, which no number has by chance."""
+    names = [v.replace("\\", "/").rpartition("/")[2].lower() for v in key_strings(values)]
+    ends = tuple(IMAGE_SUFFIXES)
+    stems = [n.rpartition(".")[0] for n in names if n.endswith(ends)]
+    stems += [n for n in names if not (files or n.endswith(ends))]
+    known = {*index["stem"], *index["stem_int"]}
+    return sum(one in known for one in stems) / max(1, len(names))
+
+
+def _agree(names: pd.Series, images: Sequence[Path | None]) -> bool:
+    """Whether the images that another column finds are called as these cells say."""
+    cells = [PurePosixPath(v.replace("\\", "/")).stem.lower() for v in key_strings(names)]
+    both = [
+        (v.lstrip("0"), image.stem.lower().lstrip("0"))
+        for v, image in zip(cells, images, strict=True)
+        if v and image is not None
+    ]
+    return sum(v == own for v, own in both) >= PAUSE * max(1, len(both))
+
+
+def found_by_path(cells: Iterable[str], places: Iterable[str], folder: str = "") -> int:
+    """How many of these cells name an image by its path, in a table that lies in ``folder`` beside
+    images at these places. Nothing of it has to lie there yet."""
+    index: dict[str, list[Path]] = {}
+    for place in places:
+        own = {posixpath.relpath(place, folder)} if folder else set()
+        for key in {place, place.lower()} | own:
+            index.setdefault(key, []).append(Path(place))
+    claimed = _claimed(pd.Series([*cells], dtype=str), index, "path")
+    return sum(one is not None for one in _unshared(claimed))
+
+
+def _from_further_up(key: str, index: dict[str, list[Path]]) -> Path | None:
+    """The image of a path that begins further up than the images that came, as on the computer of
+    another. Test_Set can be called test there, and a test image is looked for on its side alone."""
+    parts = ON_KAGGLE.sub("", key).split("/")
+    up = "../" * parts.count("..")  # they can only come first
+    parts = parts[parts.count("..") :]
+    for n in range(len(parts)):
+        rest, gone = "/".join(parts[n:]), [side_of(one) for one in parts[:n]]
+        test = next((one for one in gone if one in HOLDOUT_NAMES), "")
+        sides = _ALIKE.get(test or next(filter(None, gone), ""), [])
+        for place in [*(f"{side}/{rest}" for side in sides), *[rest] * (not test)]:
+            if found := index.get(f"{up}{place}") or index.get(f"{up}{place}".lower()):
+                return found[0] if len(found) == 1 else None
+    return None
 
 
 def _unshared(claimed: list[Path | None]) -> list[Path | None]:
@@ -409,7 +526,7 @@ def table_rows(
     """The one way a table becomes rows: ``apply`` reads through here, and so do the
     monitor's table checks, so both see the same images and the same labels."""
     frame = read_table(table)
-    index = _index(inv.images, inv.root, table.parent)[key_to_file]
+    index = inv.index(table.parent)[key_to_file]
     claimed = _claimed(frame[key_column], index, key_to_file)
     label: pd.Series | None = None
     if onehot_columns:
@@ -417,19 +534,31 @@ def table_rows(
         label = frame[block].idxmax(axis=1).where(frame[block].notna().all(axis=1))
     elif target_column is not None:
         label = frame[target_column]
-    return TableRows(frame, _key_strings(frame[key_column]), claimed, _unshared(claimed), label)
+    return TableRows(frame, key_strings(frame[key_column]), claimed, _unshared(claimed), label)
 
 
 # ─── the ladder ───────────────────────────────────────────────────────────
 
 
 def read_table(path: Path) -> pd.DataFrame:
-    sep = "\t" if path.suffix.lower() == ".tsv" else ","
-    return pd.read_csv(path, sep=sep, encoding_errors="replace")
+    """The rows of a table, as a run on a table alone reads them."""
+    try:
+        return tabular.read_table(path)
+    except tabular.ExcelFileError as exc:
+        raise LinkError(str(exc)) from exc
+    except pd.errors.EmptyDataError as exc:
+        raise LinkError(f"{path.name} is empty") from exc
+    except OSError as exc:
+        raise LinkError(f"{path.name} cannot be read: {exc.strerror or exc}") from exc
+    except ValueError as exc:
+        why = " ".join(str(exc).split())
+        if ragged := re.search(r"Expected (\d+) fields in line (\d+), saw (\d+)", why):
+            why = "line {1} has {2} cells, and there are {0} columns".format(*ragged.groups())
+        raise LinkError(f"{path.name} cannot be read as a table: {why}") from exc
 
 
 def _task_of(values: pd.Series) -> Task:
-    return "classification" if looks_like_classification(values) else "regression"
+    return "classification" if tabular.looks_like_classification(values) else "regression"
 
 
 def _onehot_block(frame: pd.DataFrame, exclude: set[str]) -> list[str]:
@@ -446,16 +575,34 @@ def _onehot_block(frame: pd.DataFrame, exclude: set[str]) -> list[str]:
     return binary if bool((frame[binary].sum(axis=1) == 1).all()) else []
 
 
-def _pick_target(frame: pd.DataFrame, exclude: set[str]) -> tuple[str | None, list[str]]:
+def pick_target(frame: pd.DataFrame, exclude: set[str]) -> tuple[str | None, list[str]]:
+    """The column that holds the label by its name, a one-hot block, or the only column left."""
     lowered = {str(c).lower(): str(c) for c in frame.columns if c not in exclude}
+    if "x" in lowered:  # then y is a place in the photo
+        lowered.pop("y", None)
     for name in TARGET_NAMES:
         if name in lowered:
             return lowered[name], []
     block = _onehot_block(frame, exclude)
     if block:
         return None, block
+    # Which side of a split a photo is on is not its label.
+    exclude = {*exclude, *(c for c in frame.columns if str(c).lower() in SPLIT_COLUMNS)}
     rest = [str(c) for c in frame.columns if c not in exclude]
-    return (rest[0], []) if len(rest) == 1 else (None, [])
+    return (rest[0], []) if len(rest) == 1 and not all_apart(frame[rest[0]]) else (None, [])
+
+
+def counts_rows(values: pd.Series) -> bool:
+    """Whether it can be the numbers of the rows, which pandas writes as a column without a name.
+    They come in any order, as the rows do."""
+    return bool(pd.api.types.is_integer_dtype(values)) and str(values.name).startswith("Unnamed: ")
+
+
+def all_apart(values: pd.Series) -> bool:
+    """Whether it is a text that is another one in each row, as a checksum or an address. No model
+    learns a class from one image."""
+    texts = values.dropna()
+    return not pd.api.types.is_numeric_dtype(texts) and len(texts) > 2 and texts.is_unique
 
 
 def _names_the_split(frame: pd.DataFrame, column: str) -> bool:
@@ -486,14 +633,27 @@ def _split_column(frame: pd.DataFrame) -> str | None:
     return None
 
 
+def has_split(frame: pd.DataFrame) -> bool:
+    """Whether a column of a table says which images are held back."""
+    try:
+        return _split_column(frame) is not None
+    except LinkError:  # it has more than two sides
+        return False
+
+
 def _looks_like_a_label_table(table: Path) -> bool:
     """A table with a label-looking column claims the labels, even when no key resolves."""
     try:
         frame = read_table(table)
     except (OSError, ValueError):
         return False
-    lowered = {str(c).lower() for c in frame.columns}
-    return bool(lowered & set(TARGET_NAMES)) or bool(_onehot_block(frame, set()))
+    return bool(named_targets(frame)) or bool(_onehot_block(frame, set()))
+
+
+def named_targets(frame: pd.DataFrame) -> list[str]:
+    """The columns that are called like a label."""
+    lowered = {str(c).lower(): str(c) for c in frame.columns}
+    return [lowered[n] for n in TARGET_NAMES if n in lowered and not (n == "y" and "x" in lowered)]
 
 
 def _key_dtype_ok(series: pd.Series) -> bool:
@@ -581,23 +741,29 @@ def _plan_from_table(
     target: str | None,
     source: Source,
 ) -> LinkPlan | None:
-    frame = read_table(table)
+    try:
+        frame = read_table(table)
+    except LinkError as exc:
+        if isinstance(exc.__cause__, tabular.ExcelFileError):
+            return None  # the folders can say the labels all the same
+        raise
     if len(frame) < 2:
         return None
     if key is not None and key not in frame.columns:
         raise LinkError(f"{table.name} has no column {key!r}; columns are {list(frame.columns)}")
     if target is not None and target not in frame.columns:
         raise LinkError(f"{table.name} has no column {target!r}; columns are {list(frame.columns)}")
-    index = _index(inv.images, inv.root, table.parent)
+    index = inv.index(table.parent)
     named = [c for c in frame.columns if str(c).lower() in KEY_NAMES]
-    columns = [key] if key else named + [c for c in frame.columns if c not in named]
+    rest = [c for c in frame.columns if c not in named]
+    columns = [key] if key else named + rest
     if target is not None:
         columns = [c for c in columns if c != target]
     candidates: list[_Candidate] = []
     for column in columns:
         if not _key_dtype_ok(frame[column]):
             continue
-        chosen, block = (target, []) if target else _pick_target(frame, {column})
+        chosen, block = (target, []) if target else pick_target(frame, {column})
         if chosen is None and not block:
             continue
         for method in KEY_METHODS:
@@ -623,6 +789,41 @@ def _plan_from_table(
                 )
             )
             break
+    if candidates and key is None:
+        # Numbers can find images by chance, as those of the rows or of the patients do.
+        texts = [c for c in frame.columns if c != target and not _SAYS_OTHER.search(str(c).lower())]
+        sure = [c for c in texts if _SAYS_IMAGE.search(str(c).lower())]
+        holds = [c for c in texts if _named_here(frame[c], index, files=c not in sure) >= 1 - PAUSE]
+        counted = [c for c in candidates if counts_rows(frame[c.plan.key_column])]
+        its = (counted or candidates)[0].plan
+        if holds:
+            # So where a column has the names they have to say the same as it, also where no rule
+            # can join that one: its images did not come, or two rows have the same name.
+            good = [
+                c.plan.key_column
+                for c in candidates
+                if c.plan.key_column in holds or any(_agree(frame[x], c.resolved) for x in holds)
+            ]
+            known = (*good, *named) if good else ()
+            candidates = [c for c in candidates if c.plan.key_column in known]
+        elif counted:
+            # One called id or name can hold something else. Of two columns of numbers the one that
+            # counts in order has those of the rows, and if it finds more nobody can tell.
+            others = [c for c in candidates if c.plan.key_column in named]
+            in_order = frame[its.key_column].is_monotonic_increasing
+            if in_order and any(c.plan.coverage >= its.coverage for c in others):
+                candidates = others
+            elif len(candidates) == 1:
+                ids = [c for c in texts if c in named]
+                by_id = any(_named_here(frame[c], index) >= PAUSE for c in ids)
+                candidates = [] if by_id else candidates
+        if not candidates:
+            raise LinkError(
+                f"{table.name}: a column names the images, but no rule can join at least "
+                f"{PAUSE:.0%} of its rows, and {its.key_column!r} finds them by chance; pass "
+                "--key to say which",
+                ambiguous=True,
+            )
     if not candidates:
         return None
     best = max(candidates, key=lambda c: c.plan.coverage)
@@ -662,11 +863,13 @@ def _plan_class_folders(inv: Inventory) -> LinkPlan | None:
         dirs = _class_dirs(r)
         if len(dirs) < 2:
             return None
+        members: dict[str | None, list[Path]] = defaultdict(list)
+        for p in inv.images:
+            members[class_of(p, r)].append(p)
         for d in dirs:
-            members = [p for p in inv.images if class_of(p, r) == d.name]
-            if not members:
+            if not members[d.name]:
                 return None
-            if any(p.parent != d for p in members):
+            if any(p.parent != d for p in members[d.name]):
                 raise LinkError(
                     f"{d}: a class folder with folders inside; flatten it, or pass --labels",
                     ambiguous=bool(inv.tables),
@@ -709,6 +912,13 @@ def plan(
 
     if labels is not None:
         found = _plan_from_table(inv, labels.resolve(), key=key, target=target, source="flags")
+        frame = read_table(labels)
+        sees = named_targets(frame) or _onehot_block(frame, set())
+        if found is None and target is None and not sees and len(frame.columns) > 2:
+            raise LinkError(
+                f"{labels.name}: no column is called like a label. Name the one that holds it with "
+                f"--target; columns are {list(frame.columns)}"
+            )
         if found is None:
             raise LinkError(
                 f"{labels.name}: no column resolves at least {PAUSE:.0%} of its rows to an "
@@ -722,19 +932,24 @@ def plan(
         if found is not None:
             fits.append((table, found))
     if fits:
+        # One with a column called like a label goes before a list of something else.
+        says = [p.onehot_columns or str(p.target_column).lower() in TARGET_NAMES for _, p in fits]
+        fits = [one for one, sure in zip(fits, says, strict=True) if sure] or fits
         top = max(p.coverage for _, p in fits)
-        tied = [t.name for t, p in fits if p.coverage == top]
-        if len(tied) > 1:
+        fits = [(t, p) for t, p in fits if p.coverage == top]
+        said = [_said(inv, p) for _, p in fits] if len(fits) > 1 else []
+        if any(one != said[0] for one in said):
+            tied = [t.name for t, _ in fits]
             raise LinkError(
-                f"{inv.root}: {' and '.join(tied)} both link the images equally well; pass "
-                "--labels to say which one holds the labels",
+                f"{inv.root}: {_some(tied, ' and ')}{' both' * (len(tied) == 2)} link the images "
+                "equally well; pass --labels to say which one holds the labels",
                 ambiguous=True,
             )
-        return next(p for _, p in fits if p.coverage == top)
+        return fits[0][1]
     claimants = [t.name for t in inv.tables if _looks_like_a_label_table(t)]
     if claimants:
         raise LinkError(
-            f"{inv.root}: {', '.join(claimants)} looks like the label table but no column "
+            f"{inv.root}: {_some(claimants)} looks like the label table but no column "
             f"resolves at least {PAUSE:.0%} of its rows to an image. Pass --labels <csv> "
             "with --key <column> and --target <column> to say how",
             ambiguous=True,
@@ -750,6 +965,30 @@ def plan(
     )
 
 
+def _said(inv: Inventory, plan_: LinkPlan) -> dict[Path, str]:
+    """The label of each image as a table plan reads it."""
+    assert plan_.labels_file  # the schema
+    assert plan_.key_column
+    assert plan_.key_to_file
+    rows = table_rows(
+        inv,
+        Path(plan_.labels_file),
+        plan_.key_column,
+        plan_.key_to_file,
+        target_column=plan_.target_column,
+        onehot_columns=plan_.onehot_columns,
+    )
+    assert rows.label is not None  # the schema: a target column or a one-hot block
+    both = zip(rows.resolved, key_strings(rows.label), strict=True)
+    return {image: label for image, label in both if image is not None}
+
+
+def _some(names: Sequence[str], between: str = ", ") -> str:
+    """The first four by name: a dataset can have a table for each photo."""
+    more = f" and {len(names) - 4:,} more" if len(names) > 4 else ""
+    return between.join(names[:4]) + more
+
+
 # ─── a plan from named picks ──────────────────────────────────────────────
 
 
@@ -757,7 +996,7 @@ def join_rates(inv: Inventory, table: Path) -> dict[str, tuple[KeyMethod, float]
     """For each column that could name a file, the reading that resolves the most rows
     to an image and that share. Shown to the Linker so it picks from measured joins."""
     frame = read_table(table)
-    index = _index(inv.images, inv.root, table.parent)
+    index = inv.index(table.parent)
     out: dict[str, tuple[KeyMethod, float]] = {}
     for column in frame.columns:
         if not _key_dtype_ok(frame[column]):
@@ -811,7 +1050,7 @@ def plan_from_choice(
             f"{table.name}: column {split_column!r} does not hold train and test values"
         )
     method = key_to_file
-    index = _index(inv.images, inv.root, table.parent)[method]
+    index = inv.index(table.parent)[method]
     linked, unlabelled, coverage = _link_rows(frame, key_column, index, method, target_column, [])
     if coverage < PAUSE:
         raise LinkError(
@@ -909,15 +1148,28 @@ def _checked(frames: LinkedFrames, plan_: LinkPlan, inv: Inventory) -> LinkedFra
         raise LinkError(f"{inv.root}: the link leaves no training rows")
     if frames.holdout is not None and frames.holdout.empty:
         where = plan_.split_column or (inv.split_pair[1].name if inv.split_pair else "holdout")
+        table = Path(plan_.labels_file or "the table").name
         raise LinkError(
-            f"{inv.root}: the split leaves no holdout rows; nothing in the table reaches {where!r}"
+            f"{inv.root}: the split leaves no holdout rows; nothing in {table} reaches {where!r}"
         )
     return frames
 
 
-def render(plan_: LinkPlan, inv: Inventory, frames: LinkedFrames, *, dropped: int = 0) -> str:
+def _classes(frames: LinkedFrames) -> str:
+    """Every class with its photos, the biggest twelve by name."""
+    both = [frames.train["label"], *([] if frames.holdout is None else [frames.holdout["label"]])]
+    counts = Counter(pd.concat(both).astype(str))
+    first = sorted(counts.items(), key=lambda one: (-one[1], one[0]))[:12]
+    said = ", ".join(f"{name} ({many:,})" for name, many in first)
+    return said + (f" and {len(counts) - 12:,} more" if len(counts) > 12 else "")
+
+
+def render(
+    plan_: LinkPlan, inv: Inventory, frames: LinkedFrames, *, dropped: int = 0, own: bool = True
+) -> str:
     """The block a person reads before saying yes. ``dropped`` is how many holdout
-    images our split left out as byte copies of a training image."""
+    images our split left out as byte copies of a training image. ``own``: whether the folder is the
+    user's, and so its split."""
     where = f"data: {inv.root}"
     if inv.collapsed:
         where += f" (inside {'/'.join(inv.collapsed)})"
@@ -940,15 +1192,15 @@ def render(plan_: LinkPlan, inv: Inventory, frames: LinkedFrames, *, dropped: in
         ours += f", {len(frames.train)} train / {n_hold} holdout"
         if dropped:
             ours += f" ({dropped} left out as byte copies of a training image)"
+    whose, counts = "yours" if own else "its own", f"{len(frames.train)} train / {n_hold} holdout"
     split = {
         "ours": ours,
-        "folders": f"split: yours, from the folders, {len(frames.train)} train / {n_hold} holdout",
-        "column": (
-            f"split: yours, from column {plan_.split_column!r}, "
-            f"{len(frames.train)} train / {n_hold} holdout"
-        ),
+        "folders": f"split: {whose}, from the folders, {counts}",
+        "column": f"split: {whose}, from column {plan_.split_column!r}, {counts}",
     }[plan_.split]
     lines = [where, labels, f"task: {plan_.task}", split]
+    if plan_.task == "classification":
+        lines.insert(2, f"classes: {_classes(frames)}")
     if plan_.shape == "class_folders":
         lines.append(f"images: {len(inv.images)}")
     else:
@@ -961,12 +1213,15 @@ def render(plan_: LinkPlan, inv: Inventory, frames: LinkedFrames, *, dropped: in
 
 __all__ = [
     "ACCEPT",
+    "AMOUNT_NAMES",
+    "CLASS_NAMES",
     "CONTAINER_SUFFIXES",
     "HOW",
     "IMAGE_SUFFIXES",
     "KEY_METHODS",
     "LINK_VERSION",
     "MAX_DEPTH",
+    "ON_KAGGLE",
     "PAUSE",
     "SKIP_DIRS",
     "TABLE_SUFFIXES",
@@ -974,14 +1229,22 @@ __all__ = [
     "LinkError",
     "LinkedFrames",
     "TableRows",
+    "all_apart",
     "apply",
     "class_of",
     "confine",
+    "counts_rows",
+    "found_by_path",
+    "has_split",
     "inventory",
     "join_rates",
+    "named_targets",
+    "pick_target",
     "plan",
     "plan_from_choice",
     "read_table",
     "render",
+    "side_of",
     "table_rows",
+    "words_of",
 ]

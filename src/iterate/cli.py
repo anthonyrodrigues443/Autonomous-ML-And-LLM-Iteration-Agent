@@ -54,7 +54,7 @@ from iterate.utils.shell import for_a_shell, harmless
 
 if TYPE_CHECKING:
     import io
-    from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+    from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 
     from rich.console import ConsoleOptions, RenderableType
     from rich.segment import Segment
@@ -784,7 +784,9 @@ def _side(
     if hint is not None:
         moved = _transfer(hint, inv)
         if moved is not None:
-            return moved, None, refusal
+            # What the rules saw in one folder holds for the same columns in the other.
+            sure = hint.source == "rules" and moved.coverage >= linking.ACCEPT
+            return moved, None, "" if sure else refusal
     proposal = linker().propose(inv, refusal=refusal, previous=hint)
     if proposal.plan is None:
         raise typer.BadParameter(
@@ -1002,6 +1004,7 @@ def _link_folder(
     metric: str | None = None,
     average: str | None = None,
     before_copy: Callable[[], None] | None = None,
+    always_ask: bool = False,
 ) -> Any:
     """Link a folder of images to its labels before the run: rules first, a plan
     remembered from an earlier yes, the Linker where the rules could only say "one
@@ -1014,12 +1017,14 @@ def _link_folder(
     before the block. Labels ``metric`` and ``average`` cannot score are checked under
     the block whenever its rows change: refused at once where nothing said at the pause
     could change them, and otherwise said there, with a yes to them refused.
-    ``before_copy`` runs last before the copy. Returns the workspace."""
+    ``before_copy`` runs last before the copy. ``always_ask``: the folder was laid out by rules
+    that can take two kinds of photos for two classes, so it takes a yes each time. Returns the
+    workspace."""
     from iterate.adapters.data import linking, monitor, workspace
+    from iterate.adapters.data.kaggle import unpacked_in
     from iterate.core.linker import MAX_ROUNDS
 
-    if (key or target) and labels is None:
-        raise typer.BadParameter("--key and --target describe --labels; pass --labels too")
+    _refuse_without_labels(labels, key, target)
     if labels is not None and data is None:
         raise typer.BadParameter(
             "--labels goes with --data: put both folders under one folder as train/ and "
@@ -1051,6 +1056,8 @@ def _link_folder(
         inventories = [linking.inventory(s) for s in sources]
     except linking.LinkError as exc:
         raise _refused(exc) from exc
+    there = dataclasses.replace(inventories[0], root=unpacked_in(inventories[0].root))
+    own = there.root == inventories[0].root
 
     remembered = None if labels is not None else workspace.recall_plan(sources, out=out_root)
     plans = _revalidated(remembered, inventories) if remembered else None
@@ -1103,9 +1110,9 @@ def _link_folder(
         seen = _read_as(shown, read_as)
         console.print(
             escape(
-                linking.render(seen, inventories[0], frames)
+                linking.render(seen, there, frames, own=own)
                 if both is None
-                else linking.render(seen, inventories[0], both.frames, dropped=len(both.dropped))
+                else linking.render(seen, there, both.frames, dropped=len(both.dropped), own=own)
             )
         )
         for why in whys:
@@ -1139,6 +1146,7 @@ def _link_folder(
             raise typer.BadParameter(refused_split)
         proven = shown.source != "agent" and shown.coverage >= linking.ACCEPT and not any(refusals)
         settled = (proven or recalled) and report is not None and not report.needs_a_look
+        settled = settled and not always_ask
         if yes or settled:
             if both is None:
                 raise typer.BadParameter(refused_split)
@@ -1152,23 +1160,26 @@ def _link_folder(
                 )
             elif shown.coverage < linking.ACCEPT:
                 why_ask = f"coverage is {shown.coverage:.1%}, under {linking.ACCEPT:.0%}"
+            elif always_ask and report is not None and not report.needs_a_look:
+                why_ask = "these labels were found for photos that came by a link, so look at them"
             else:
                 why_ask = "the checks found something worth a look"
-            raise typer.BadParameter(
-                f"{why_ask}; re-run with --yes to accept it, or settle it with --labels, --key "
-                "and --target"
-            )
+            way = ", or settle it with --labels, --key and --target" * (labels is None)
+            raise typer.BadParameter(f"{why_ask}; re-run with --yes to accept it{way}")
         twins = None
         if report is not None:
             twins = next(
                 (f for f in report.findings if f.check == "twins" and f.severity == "warn"), None
             )
-        ask = "no to stop, or say what to change"
+        ways = ["yes to continue"] * (unscorable is None) + ["no to stop"]
         if twins is not None:
-            ask = "no to stop, drop to take the twins out of your holdout, or say what to change"
-        if unscorable is None:
-            ask = "yes to continue, " + ask
+            ways.append("drop to take the twins out of your holdout")
+        if any(refusals) or not always_ask:
+            ways.append("say what to change")
+        ask = f"{', '.join(ways[:-1])}, or {ways[-1]}"
         answer = ""
+        if always_ask:
+            _forget_typed_ahead()  # while it was downloaded
         while not answer:
             answer = typer.prompt(ask, default="", show_default=False).strip()
         word = answer.lower().rstrip(" .!")
@@ -1205,10 +1216,8 @@ def _link_folder(
         if not any(refusals) or recalled:
             # The rules proved every folder here; a change of mind is a job for the flags,
             # not for the model.
-            console.print(
-                "[dim]this plan came from the rules; answer yes or no, or settle it with "
-                "--labels, --key and --target[/dim]"
-            )
+            way = ", or settle it with --labels, --key and --target" * (labels is None)
+            console.print(f"[dim]answer yes or no{way}[/dim]")
             continue
         if rounds >= MAX_ROUNDS:
             raise typer.BadParameter(
@@ -1250,7 +1259,8 @@ def _link_folder(
     found = sum(f.severity != "pass" for f in report.findings)
     dropped = f", {len(both.dropped)} holdout images dropped" if both.dropped else ""
     console.print(
-        f"\nlinked: {escape(str(ws.root))}\n  raw_files/  a copy of what you gave\n"
+        f"\nlinked: {escape(str(ws.root))}\n"
+        f"  raw_files/  a copy of {'what you gave' if own else 'these photos'}\n"
         f"  train/      {n_train} images\n  holdout/    {n_holdout} images, sealed\n"
         f"  train.csv, holdout.csv, link.json\n"
         f"  monitor.json  {found} finding(s){dropped}"
@@ -1675,9 +1685,9 @@ def run(
         help="Your CSV, or a folder of images with their labels inside laid out however "
         "they came. Split here, 80/20, stratified on a classification target, and the "
         "holdout is sealed. To bring your own split, pass --train and --holdout instead. "
-        "The link to a dataset or a competition with tables on Kaggle works too: it is downloaded "
-        "once and kept in ~/.cache/iterate/kaggle. A public dataset needs no account, and for a "
-        "competition the run asks for your Kaggle key.",
+        "The link to a dataset or a competition on Kaggle, with tables or photos, works too: it is "
+        "downloaded once and kept in ~/.cache/iterate/kaggle. A public dataset needs no account, "
+        "and for a competition the run asks for your Kaggle key.",
         parser=_a_path_or_link,
     ),
     train: Path | None = typer.Option(
@@ -1724,20 +1734,22 @@ def run(
     labels: Path | None = typer.Option(
         None,
         "--labels",
-        help="Folders only: the table that holds the labels, when the rules should not pick one.",
+        help="Folders and photos behind a Kaggle link: the table that holds the labels, when the "
+        "rules should not pick one.",
         exists=True,
         dir_okay=False,
     ),
     key: str | None = typer.Option(
-        None, "--key", help="Folders only: the column in --labels that names each image."
+        None, "--key", help="The column in --labels that names each image."
     ),
     yes: bool = typer.Option(
         False,
         "--yes",
         help="Start without asking: how every try will be judged is shown and stands as it is, "
-        "no column is left out that --drop does not name, and on folders a link the rules could "
-        "not fully prove, or one the Linker proposed, is accepted. Every such plan was measured "
-        "first.",
+        "no column is left out that --drop does not name, and on folders labels that the rules "
+        "could not fully prove, or that the Linker proposed, are accepted. Each of them was "
+        "measured first. A script needs it for photos behind a Kaggle link whose labels were found "
+        "for it.",
     ),
     metric: str | None = typer.Option(
         None,
@@ -2108,16 +2120,10 @@ def run(
         )
     if folders and len(folders) != len(given):
         raise typer.BadParameter("give folders for every input, or files for every input")
-    if not folders and (labels is not None or key is not None):
-        raise typer.BadParameter("--labels and --key describe a folder of images")
-    if folders and drop:
-        raise typer.BadParameter(
-            "--drop names a column of a CSV, and a folder of images has none. Drop --drop"
-        )
-    if folders and split_by is not None:
-        raise typer.BadParameter(
-            "--split-by names a column of a CSV, and a folder of images has none. Drop --split-by"
-        )
+    if link is None:
+        _refuse_labels_for_tables(folders, labels, key)
+    if folders:
+        _refuse_for_a_folder(drop=drop, split_by=split_by)
     if folders and said:
         raise typer.BadParameter(
             f"the labels of a folder are found for you, so a line is not read. Leave {said!r} out"
@@ -2297,6 +2303,56 @@ def run(
     )
     passes.once("closes", lambda: ctx.call_on_close(tally.close))
 
+    # Interactivity needs FOREGROUND tty ownership: a backgrounded job reading its tty gets
+    # SIGTTIN and the whole process is suspended.
+    interactive_tty = _stdin_owns_tty()
+    asks = interactive_tty and sys.stdout.isatty() and not yes
+
+    # ─── e2b compute? API key required. ────────────────────────────────────
+    e2b_api_key = cfg.get("e2b_api_key") or settings.e2b_api_key
+    if compute == "e2b" and not e2b_api_key:
+        raise typer.BadParameter(
+            "--compute e2b needs an E2B API key: run 'iterate setup' or set E2B_API_KEY "
+            "(get a free key at e2b.dev)."
+        )
+
+    # ─── A link is downloaded, and turns into a table or into a folder ─────
+    brought: Picked | None = None
+    table = labels
+    if link is not None:
+
+        def takes(photos: bool) -> None:
+            """Refuse, before the download where that can be, what no run on photos takes, or on a
+            table."""
+            if not photos:
+                return _refuse_labels_for_tables((), labels, key)
+            _refuse_for_a_folder(drop=drop, split_by=split_by)
+            _refuse_for_images(compute=compute, task=task, code=code)
+            _refuse_without_labels(labels, key, target)
+            _refuse_without_torch(install)
+
+        # Once: a run that the user corrects starts over, and neither downloads nor asks again.
+        brought = passes.once(
+            "kaggle",
+            functools.partial(
+                _from_kaggle,
+                ctx,
+                link,
+                said,
+                labels=labels,
+                key=key,
+                target=target,
+                asks=asks,
+                spec=not code,
+                takes=takes,
+            ),
+        )
+        assert brought is not None
+        data, train, holdout = brought.data, brought.train, brought.holdout
+        table = brought.labels or labels
+        given = [p for p in (data, train, holdout) if p is not None]
+        folders = [p for p in given if p.is_dir()]
+
     # ─── A folder of images is linked first and shown before anything runs ──
     # Rules alone where they can prove it; the Linker only where they could not,
     # so linking a rules-only folder calls no model.
@@ -2315,20 +2371,32 @@ def run(
                 )
             )
 
-        ws = _link_folder(
-            data=data,
-            train=train,
-            holdout=holdout,
-            labels=labels,
-            key=key,
-            target=target,
-            yes=yes,
-            make_linker=_make_linker,
-            labels_as=labels_as,
-            metric=metric,
-            average=average,
-            before_copy=lambda: _ensure_torch(install),
-        )
+        try:
+            ws = _link_folder(
+                data=data,
+                train=train,
+                holdout=holdout,
+                labels=table,
+                key=key,
+                target=target,
+                yes=yes,
+                make_linker=_make_linker,
+                labels_as=labels_as,
+                metric=metric,
+                average=average,
+                before_copy=lambda: _ensure_torch(install),
+                always_ask=link is not None and labels is None,
+            )
+        except typer.BadParameter as refused:
+            if link is None or data is None:
+                raise
+            from iterate.adapters.data.kaggle import unpacked_in
+            from iterate.adapters.data.laid_out import files_in
+
+            its = unpacked_in(data.resolve())
+            _say_where_it_lies(link, its, files_in(its))
+            why = refused.message.replace(str(data.resolve()), its.name)
+            raise typer.BadParameter(why) from None
         # The linker's plan decided the task; re-reading numbered class folders as a
         # frame would lose it.
         linked_task = json.loads(ws.plan_file.read_text(encoding="utf-8"))["plan"]["task"]
@@ -2337,9 +2405,7 @@ def run(
     tally.set_memory_path(resolved_memory_path)
 
     # The TUI installs its own log handler; a stdout handler would vanish into the
-    # alternate screen. Interactivity needs FOREGROUND tty ownership: a backgrounded
-    # job reading its tty gets SIGTTIN and the whole process is suspended.
-    interactive_tty = _stdin_owns_tty()
+    # alternate screen.
     use_tui = code and not plain and interactive_tty and sys.stdout.isatty()
     if not use_tui:
         _configure_logging()
@@ -2380,27 +2446,8 @@ def run(
         passes.builder = _eval_builder(client, tally, protected=None)
         return None if passes.builder is None else passes.builder.pick(task or said, seen)
 
-    # ─── e2b compute? API key required. ────────────────────────────────────
-    e2b_api_key = cfg.get("e2b_api_key") or settings.e2b_api_key
-    if compute == "e2b" and not e2b_api_key:
-        raise typer.BadParameter(
-            "--compute e2b needs an E2B API key: run 'iterate setup' or set E2B_API_KEY "
-            "(get a free key at e2b.dev)."
-        )
-
     # ─── What it predicts and what it leaves out ───────────────────────────
     answer_cache = (Path(settings.iterate_runs_dir).parent / "prompt-answers.db").resolve()
-    asks = interactive_tty and sys.stdout.isatty() and not yes
-    brought: Picked | None = None
-    if link is not None:
-        # Once: a run that the user corrects starts over, and neither downloads nor asks again.
-        get = functools.partial(
-            _from_kaggle, ctx, link, said, target=target, asks=asks, spec=not code
-        )
-        brought = passes.once("kaggle", get)
-        assert brought is not None
-        data, train, holdout = brought.data, brought.train, brought.holdout
-        given = [p for p in (data, train, holdout) if p is not None]
     load = functools.partial(
         _load,
         data=data,
@@ -4549,6 +4596,32 @@ def _for_a_number(metric: str | None, labels_as: str | None, without: int = 0) -
         hold = "row that holds" if without == 1 else "rows that hold"
         use = f"correct the {without:,} {hold} none and {use}"
     return f"for a number {use}"
+
+
+def _refuse_labels_for_tables(
+    folders: Sequence[Path], labels: Path | None, key: str | None
+) -> None:
+    if not folders and (labels is not None or key is not None):
+        raise typer.BadParameter("--labels and --key describe a folder of images")
+
+
+def _refuse_without_labels(labels: Path | None, key: str | None, target: str | None) -> None:
+    if labels is None and (key or target):
+        raise typer.BadParameter(
+            "--key and --target describe --labels; pass --labels too, or leave them out: the "
+            "labels are found for you"
+        )
+
+
+def _refuse_for_a_folder(
+    *, drop: Sequence[str] | None, split_by: Sequence[str] | None
+) -> None:
+    """The flags that name a column, which a folder of images has not."""
+    for flag, value in (("--drop", drop), ("--split-by", split_by)):
+        if value:
+            raise typer.BadParameter(
+                f"{flag} names a column of a CSV, and a folder of images has none. Drop {flag}"
+            )
 
 
 def _refuse_for_images(*, compute: str, task: str | None, code: bool) -> None:
@@ -12278,19 +12351,28 @@ def _without_links(said: str) -> tuple[str, list[Link], str]:
     return " ".join(rest) if links else said, links, other
 
 
+# To lay out more photos than these takes some seconds, and a line says what is going on.
+MANY_FILES = 5_000
+
+
 def _from_kaggle(
     ctx: typer.Context,
     link: Link,
     said: str,
     *,
+    labels: Path | None,
+    key: str | None,
     target: str | None,
     asks: bool,
     spec: bool,
+    takes: Callable[[bool], None],
 ) -> Picked:
-    """The table that a link leads to, or the train and the test file, downloaded where they are
-    not here. What the names of the files rule out is refused before that. ``spec``: a --spec run,
-    which takes no split of two files."""
+    """The table that a link leads to, or the train and the test file, or the folder where it is
+    photos, downloaded where they are not here. What the names of the files rule out is refused
+    before that. ``spec``: a --spec run, which takes no split of two files. ``takes``: refuses what
+    a run does not take, told whether it is one on photos."""
     from iterate.adapters.data import kaggle, unpacked
+    from iterate.adapters.data.laid_out import files_in, lay_out
     from iterate.core.scoring import known_as
 
     def which(several: Several) -> DataTable | None:
@@ -12301,12 +12383,81 @@ def _from_kaggle(
             _stop_with_tables(ctx, link, said, several)
         return _which_table(link, several)
 
+    def as_photos(names: Sequence[str], home: Path | None = None) -> None:
+        """Say what a run on photos does not take, and how to get a table among them instead."""
+        try:
+            takes(True)
+        except typer.BadParameter:
+            _say_how_to_a_table(link, names, home)
+            raise
+        if said:
+            _in_one_piece("the labels of photos are found for you, so your line is not read")
+            _say_how_to_a_table(link, names, home)
+
+    def beside_photos(names: Sequence[str]) -> bool:
+        """Say that there are photos too, where the link names a table among them."""
+        if there := unpacked.are_photos(names):
+            _in_one_piece(
+                f"your link names {link.file}, so the run goes by that table alone. For a run on all "
+                "of its photos take the link without ?select="
+            )
+        return there
+
     try:
         ask = functools.partial(_ask_kaggle_key, link) if asks else None
         found = kaggle.look(link, ask=ask, say=_in_one_piece)
-        unpacked.expect_a_table((name for name, _ in found.files), file=link.file)
+        names = [name for name, _ in found.files]
+        if found.cut:  # what a Mac adds can come first, and stands for a file further down
+            names = [re.sub(r"(^|/)\._", r"\1", one.replace("__MACOSX/", "")) for one in names]
+        photos = unpacked.are_photos(names, file=link.file)
+        warned = not photos and beside_photos(names)
+        if photos:
+            as_photos(names)
+            # The run copies them into its own folder, and again under names made of their bytes.
+            found = dataclasses.replace(found, copies=2)
+        elif not found.cut:
+            unpacked.expect_a_table(names, file=link.file)
+            if not any(name.lower().endswith(".zip") for name in names):
+                takes(False)
+        elif not link.file and unpacked.to_pick(names):
+            _say_how_to_a_table(link, names)
+            raise unpacked.NoTable(
+                f"it holds more than {len(names):,} files. Name the table you need in the link, or "
+                "the folder with the photos"
+            )
+        elif not link.file:
+            first = f"its first {len(names):,} files hold no table and too few photos for a run"
+            _in_one_piece(f"{first}. The others are seen once all of it is here")
         home = kaggle.fetch(found, say=_in_one_piece)
-        picked = unpacked.choose(home, file=link.file, target=target or "", ask=which)
+        names = [*files_in(home)]
+        if not photos:
+            # A .zip in it can hold them, and so can the end of a very long list.
+            if photos := unpacked.are_photos(names, file=link.file):
+                as_photos(names, home)
+            else:
+                if not warned:
+                    beside_photos(names)
+                takes(False)
+        if photos:
+            if len(names) > MANY_FILES:
+                _in_one_piece(f"looking for the labels in its {len(names):,} files")
+            try:
+                laid = lay_out(home, labels=labels, key=key, target=target)
+            except unpacked.NoTable:
+                _say_where_it_lies(link, home, names)
+                raise
+            except OSError as why:
+                no = f"its photos cannot be laid out beside it: {why.strerror or why}"
+                raise unpacked.NoTable(no) from None
+            picked: Picked | None = unpacked.Picked(
+                laid.folder, None, None, laid.told, labels=laid.labels
+            )
+            if link.file and (home / link.file).is_dir():
+                _in_one_piece(
+                    f"your link names the folder {link.file}, and the run takes the whole dataset"
+                )
+        else:
+            picked = unpacked.choose(home, file=link.file, target=target or "", ask=which)
     except kaggle.KaggleError as why:
         # A box around it would break an address in two, and it could not be opened.
         typer.secho(harmless(f"{why}."), fg="red", err=True)
@@ -12328,6 +12479,27 @@ def _from_kaggle(
     if link.kind == "competitions":
         _in_one_piece(f"its files lie in {kaggle.short(home)}")
     return dataclasses.replace(picked, judged=(found.score, known_as(found.score)))
+
+
+def _say_where_it_lies(link: Link, home: Path, names: Iterable[str]) -> None:
+    """In front of a refusal, whose box would break the path in two."""
+    from iterate.adapters.data.kaggle import short
+
+    _in_one_piece(
+        f"the dataset lies in {short(home)}. A folder of it can go behind --data, and the table with "
+        "the labels behind --labels"
+    )
+    _say_how_to_a_table(link, names, home)
+
+
+def _say_how_to_a_table(link: Link, names: Iterable[str], home: Path | None = None) -> None:
+    """How a link starts a run on a table that lies among photos, where there is one. ``home``: the
+    dataset, where it is here already."""
+    from iterate.adapters.data.unpacked import to_pick
+
+    if table := to_pick(names, home):
+        address = dataclasses.replace(link, file=table).address
+        _in_one_piece(f"for a run on a table in it: iterate run {for_a_shell(address)}")
 
 
 def _ask_kaggle_key(link: Link, why: str) -> str:
@@ -12367,7 +12539,8 @@ def _on_kaggle(judged: tuple[str, str], evals: Evals, look: Look, *, asks: bool)
         elif whole and task_for_metric(name) != look.dataset.task:
             # Whole numbers can be read both ways, and the score says which way Kaggle reads them.
             way = f"as {'labels' if look.numbers else 'numbers'}"
-            said += f", which takes {look.target} {way}. For that, {f'type: {way}' if asks else flag}"
+            typed = asks and look.photos is None  # what photos are learned as is settled by then
+            said += f", which takes {look.target} {way}. For that, {f'type: {way}' if typed else flag}"
         elif ev.main_score(name, look)[0] in (evals.main, known_as(evals.main)):
             said += ", and this run goes by it too"
         else:
@@ -14599,6 +14772,20 @@ def _absolute(path: Path | None) -> str:
     return str(path.resolve()) if path is not None else ""
 
 
+def _came_from(*files: str | None) -> str:
+    """The link that brought the data of a run, "" for the user's own. The rows of photos lie in a
+    folder of the run, and its plan says where the photos were."""
+    from iterate.adapters.data.kaggle import source_of
+    from iterate.adapters.data.workspace import PLAN_JSON
+
+    paths = [Path(one) for one in files if one]
+    if paths and (plan := paths[0].with_name(PLAN_JSON)).is_file():
+        # A file of that name can also be another program's.
+        with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+            paths = [Path(one) for one in json.loads(plan.read_text(encoding="utf-8"))["sources"]]
+    return source_of(*paths)
+
+
 def _render_experiment(
     exp: Experiment,
     *,
@@ -14625,7 +14812,6 @@ def _render_experiment(
     not `is_best`, because the winner also gets a journey copy under `notebooks/`.
 
     `split` is the column whose rows were held back whole, and what a screen calls that."""
-    from iterate.adapters.data.kaggle import source_of
     from iterate.core import codegen
     from iterate.deliver.notebook import build_notebook, build_session_notebook
 
@@ -14695,7 +14881,7 @@ def _render_experiment(
             split_by=split[0],
             owner=split[1],
         )
-    if came_from := source_of(*map(Path, filter(None, [data_path, holdout_path]))):
+    if came_from := _came_from(data_path, holdout_path):
         notebook.cells[0].source += f"\n\n**Data:** <{came_from}>"
     return notebook
 

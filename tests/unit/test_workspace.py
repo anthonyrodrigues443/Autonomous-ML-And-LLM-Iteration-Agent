@@ -215,6 +215,13 @@ def test_a_class_with_one_image_is_refused_before_anything_is_copied(tmp_path: P
     with pytest.raises(LinkError, match=r"single image cannot be split: \['lonely'\]"):
         workspace.write(plan(inv), apply(plan(inv), inv), sources=[root], out=tmp_path / "out")
     assert not (tmp_path / "out").exists()
+    # People as classes can be thousands.
+    for many, said in ((11, r"'z10'\]; drop them"), (20, r"'z10'\] and 9 more; drop them, add")):
+        for n in range(many):
+            _png(root / f"z{n:02}" / "only.png", n)
+        inv = inventory(root)
+        with pytest.raises(LinkError, match=said):
+            workspace.write(plan(inv), apply(plan(inv), inv), sources=[root], out=tmp_path / "out")
 
 
 def test_an_output_inside_the_data_folder_is_refused(tmp_path: Path) -> None:

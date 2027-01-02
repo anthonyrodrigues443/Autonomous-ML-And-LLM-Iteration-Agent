@@ -170,8 +170,9 @@ def _readme(root: Path) -> str | None:
 
 def listing(inv: Inventory) -> Listing:
     """The folder as the Linker sees it, within `MAX_LISTING_CHARS`: fewer sample rows
-    first, then a hard cut."""
-    where = str(inv.root) + (f"  (inside {'/'.join(inv.collapsed)})" if inv.collapsed else "")
+    first, then a hard cut. Of its path it sees the last name alone: the rest tells where the data
+    comes from, and who runs this."""
+    where = inv.root.name + (f"  (inside {'/'.join(inv.collapsed)})" if inv.collapsed else "")
     head = [f"folder: {where}", "", "layout:", *_tree(inv)]
     if inv.split_pair:
         head += [
@@ -271,6 +272,7 @@ class Linker:
     ) -> Proposal:
         """One proposal for this folder. Never raises into the run."""
         shown = listing(inv)
+        refusal = refusal.replace(str(inv.root), inv.root.name)
         messages = [
             Message(role="system", content=_PROMPTS["system"]),
             Message(

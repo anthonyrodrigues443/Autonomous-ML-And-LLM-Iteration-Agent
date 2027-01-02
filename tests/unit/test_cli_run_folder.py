@@ -167,6 +167,15 @@ def _partial(tmp_path: Path) -> Path:
     return root
 
 
+def test_a_table_that_cannot_be_read_ends_in_one_line_with_its_name(tmp_path: Path) -> None:
+    root = _class_tree(tmp_path / "pets")
+    (root / "notes.csv").write_text("a,b\n1,2\n1,2,3\n")
+    result = runner.invoke(app, ["run", "--data", str(root)])
+    assert result.exit_code == 2
+    said = "notes.csv cannot be read as a table: line 3 has 3 cells, and there are 2 columns"
+    assert said in _plain(result.output)
+
+
 def test_partial_coverage_needs_yes_without_a_terminal(tmp_path: Path) -> None:
     root = _partial(tmp_path)
     refused = runner.invoke(app, ["run", "--data", str(root)])
@@ -198,6 +207,8 @@ def test_the_pause_asks_on_a_terminal_and_a_no_stops(
 ) -> None:
     root = _partial(tmp_path)
     asked = _answers(monkeypatch, ["no"])
+    # Lines that were pasted behind the command are the answers.
+    monkeypatch.setattr("iterate.cli._forget_typed_ahead", lambda: pytest.fail("thrown away"))
     result = runner.invoke(app, ["run", "--data", str(root)])
     assert result.exit_code == 1
     assert asked == ["yes to continue, no to stop, or say what to change"]
@@ -296,6 +307,7 @@ def test_a_structural_refusal_never_calls_the_linker(
     result = runner.invoke(app, ["run", "--data", str(tmp_path)])
     assert result.exit_code != 0
     assert "unpack it to images first" in _plain(result.output)
+    assert "The dataset lies in" not in _plain(result.output)
 
 
 def test_an_ambiguous_folder_goes_to_the_linker_and_needs_a_yes_in_a_script(
@@ -711,10 +723,34 @@ def test_a_plan_the_rules_proved_takes_only_yes_or_no_at_the_pause(
         ],
     )
     assert result.exit_code == 0, result.output
-    assert "this plan came from the rules; answer yes or no" in _plain(result.output)
-    _answers(monkeypatch, ["NO."])
+    assert "answer yes or no" in _plain(result.output)
+    assert "settle it with" not in _plain(result.output)
+    _answers(monkeypatch, ["hmm", "NO."])
     result = runner.invoke(app, ["run", "--data", str(root)])
     assert result.exit_code == 1
+    assert "answer yes or no, or settle it with --labels, --key and" in _plain(result.output)
+
+
+@pytest.mark.parametrize("gone", [0, 1])
+def test_a_holdout_with_one_photo_of_each_class_needs_no_yes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gone: int
+) -> None:
+    """There each label is another text, as a checksum is, but the train folder says what it is.
+    Where a row in twenty finds no photo it has to be looked at all the same, and can be changed."""
+    monkeypatch.setattr("iterate.core.linker.Linker", _NeverBuilt)
+    for side, rows in (("a", 60), ("b", 20)):
+        for n in range(rows - gone * (side == "b")):
+            png(tmp_path / side / f"{side}{n}.png", n + 60 * (side == "b"))
+        names = [f"{side}{n}.png" for n in range(rows)]
+        table = pd.DataFrame({"file": names, "plant": [f"plant {n % 20}" for n in range(rows)]})
+        table.to_csv(tmp_path / side / "list.csv", index=False)
+    both = ["--train", str(tmp_path / "a"), "--holdout", str(tmp_path / "b")]
+    result = runner.invoke(app, ["run", *both])
+    assert result.exit_code == 2 * gone, result.output
+    if gone:
+        asked = _answers(monkeypatch, ["no"])
+        runner.invoke(app, ["run", *both])
+        assert asked == ["yes to continue, no to stop, or say what to change"]
 
 
 def test_a_correction_reaches_only_the_folder_the_rules_refused(

@@ -832,6 +832,13 @@ def test_a_file_from_europe_need_not_be_utf_8(tmp_path: Path) -> None:
     assert list(frame["price"]) == [1.25, 0.998]
 
 
+def test_one_broken_sign_does_not_change_the_other_words(tmp_path: Path) -> None:
+    path = tmp_path / "names.csv"
+    rows = "".join(f"caf\xe9 {n},{n % 2}\n" for n in range(20))
+    path.write_bytes(f"what,y\n{rows}".encode().replace(b"19,1", b"\xff,1"))
+    assert list(read_table(path)["what"]) == [*(f"caf\xe9 {n}" for n in range(19)), "caf\xe9 \ufffd"]
+
+
 def test_a_decimal_point_and_a_decimal_comma_can_stand_in_one_file(tmp_path: Path) -> None:
     path = tmp_path / "both.csv"
     path.write_text("a;b;note;y\n1.5;2,5;1,5 or 2;1\n2.25;1,234;none;0\n", encoding="utf-8")
@@ -860,6 +867,14 @@ def test_a_file_with_more_than_one_column_or_no_such_sign_is_read_as_before(
     one.write_text("note\nhello; you\n1;5\n", encoding="utf-8")
     assert read_table(two).to_dict("list") == {"a;b": ["1,5;2"], "y": [1]}
     assert read_table(one).to_dict("list") == {"note": ["hello; you", "1;5"]}
+
+
+def test_a_header_is_split_by_the_sign_that_gives_the_most_columns(tmp_path: Path) -> None:
+    tabs, quoted = tmp_path / "tabs.tsv", tmp_path / "quoted.csv"
+    tabs.write_text("image\tlabel\twhere, when\n1.png\tcat\tRome, 2020\n", encoding="utf-8")
+    quoted.write_text('"one; two; or three",y\n1,0\n', encoding="utf-8")
+    assert list(read_table(tabs)) == ["image", "label", "where, when"]
+    assert list(read_table(quoted)) == ["one; two; or three", "y"]
 
 
 def test_a_run_on_semicolons_is_the_run_on_commas(tmp_path: Path) -> None:

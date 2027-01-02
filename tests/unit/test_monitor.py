@@ -14,7 +14,7 @@ import pytest
 from PIL import Image, ImageOps
 
 from iterate.adapters.data import monitor, workspace
-from iterate.adapters.data.linking import apply, inventory, plan
+from iterate.adapters.data.linking import LinkedFrames, apply, inventory, plan
 from iterate.adapters.data.monitor import Monitor, drop_twins
 from tests.unit.image_fixtures import CLASSES, class_tree, png
 
@@ -347,6 +347,68 @@ def test_a_table_column_beside_class_folders_is_a_second_source(tmp_path: Path) 
     report, _ = _report(root)
     assert _by_check(report)["sources"].severity == "warn"
     assert "disagrees with the labels on 3 of 24 images" in _by_check(report)["sources"].summary
+
+
+def test_a_table_that_names_the_images_and_has_no_label_of_the_folders_is_named(
+    tmp_path: Path,
+) -> None:
+    """The folders can be parts, hotel chains or patients, and the label a column of the table."""
+    root = class_tree(tmp_path / "pets", per_class=8)
+    names = [f"{c}_{i}.png" for c in CLASSES for i in range(8)]
+    columns = {
+        "file": names,
+        **{one: range(24) for one in ("chain", "day", "hotel", "room", "site")},
+    }
+    pd.DataFrame(columns).to_csv(root / "meta.csv", index=False)
+    report, _ = _report(root)
+    sources = _by_check(report)["sources"]
+    # Not a warning: a script on a folder of one's own goes on.
+    assert (sources.severity, report.needs_a_look) == ("note", False)
+    assert sources.summary == (
+        "meta.csv names these images too, with 'chain', 'day', 'hotel', 'room' and 1 more, which are "
+        "not used: the labels here are the folder names"
+    )
+    assert "pass --labels, --key and --target" in sources.way_out
+    # Of two such tables the first one.
+    pd.DataFrame(columns).to_csv(root / "other.csv", index=False)
+    assert _by_check(_report(root)[0])["sources"].summary.startswith("meta.csv names")
+    (root / "other.csv").unlink()
+    pd.DataFrame({"file": names}).to_csv(root / "meta.csv", index=False)
+    report, _ = _report(root)
+    assert _by_check(report)["sources"].severity == "pass"
+
+
+def test_with_two_folders_a_table_beside_the_images_needs_another_way(tmp_path: Path) -> None:
+    """--labels names one table, and each of the two folders has images of its own."""
+    both = _user_split(tmp_path)
+    names = [f"{c}_{i}.png" for c in CLASSES for i in range(6)]
+    table = pd.DataFrame({"file": names, "hotel": range(18), "room": range(18)})
+    table.to_csv(both / "train" / "meta.csv", index=False)
+    inventories = [inventory(both / side) for side in ("train", "test")]
+    plans = [plan(inv) for inv in inventories]
+    train, held = (apply(p, inv).train for p, inv in zip(plans, inventories, strict=True))
+    sides = workspace.Sides(LinkedFrames(train, held))
+    sources = _by_check(Monitor().check(plans, inventories, sides))["sources"]
+    assert sources.summary.startswith("meta.csv names these images too, with 'hotel', 'room'")
+    assert sources.way_out == (
+        "for another label put both folders into one, as train/ and test/, and name one table for "
+        "both with --labels"
+    )
+    sources = _by_check(_report(both)[0])["sources"]
+    assert sources.way_out == (
+        "for another label pass --labels with one table for both sides, --key and --target"
+    )
+
+
+def test_a_list_of_the_classes_does_not_name_the_images_by_its_numbers(tmp_path: Path) -> None:
+    root = tmp_path / "pets"
+    for n in range(30):
+        png(root / CLASSES[(n + 1) % 3] / f"{n}.png", n)
+    kinds = pd.DataFrame(
+        {"id": [0, 1, 2], "name": CLASSES, "latin": ["felis", "canis", "dromaius"]}
+    )
+    kinds.to_csv(root / "classes.csv", index=False)
+    assert _by_check(_report(root)[0])["sources"].summary == "no second label source"
 
 
 def test_batch_folders_beside_a_table_are_no_second_source(tmp_path: Path) -> None:

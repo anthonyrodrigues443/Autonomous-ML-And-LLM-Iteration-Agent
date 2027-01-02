@@ -106,7 +106,7 @@ What happens in a run:
 - **You get the winner as a notebook that runs again**, or as `prompts.yaml` on a prompt run.
 - **The agents run on a free local model or a paid API.** The tweet and EuroSAT runs above used gemma4:12b on my Mac, and the plant runs used Claude.
 
-14,953 unit tests across 184 files; 66 of them need torch, a few need a Mac, and CI runs the rest on every pull request and every push to main.
+15,382 unit tests across 186 files; 66 of them need torch, a few need a Mac, and CI runs the rest on every pull request and every push to main.
 
 | v0.7 today | On the roadmap |
 |---|---|
@@ -239,7 +239,7 @@ telco-customer-churn, version 1: 0.2 MB to download, 1.0 MB on disk, kept in ~/.
 using WA_Fn-UseC_-Telco-Customer-Churn.csv, the only CSV in it: 7,043 rows, 21 columns
 ```
 
-From there the run goes on as with a file of your own. It reads Kaggle's list of files first, so a wrong name, a full disk or a dataset without a table stops it before the download. The line that begins with `using` says which table it took, what it left out and why:
+From there the run goes on as with a file of your own. It asks Kaggle for the names of the files first, so a wrong name, a full disk or a dataset without a table or photos stops it before the download. What a .zip in it holds is seen after the download. Of a dataset with more than 2,000 files the run sees the first 2,000 names. If they are no table and too few photos, it says so, downloads everything and looks again. The line that begins with `using` says which table it took, what it left out and why:
 
 | what is in the dataset | what the run takes |
 |---|---|
@@ -247,6 +247,7 @@ From there the run goes on as with a file of your own. It reads Kaggle's list of
 | a train and a test file with the same columns | both: it learns from the first and scores on the second. A test file that repeats rows of the train file (more than 1 in 10 of its first 1,000) is left out, for a score on them says nothing |
 | a train file, and a test file that lacks a column | the train file, split here as usual. The column that the test file lacks is the one it proposes to predict |
 | several tables | the only one that has your `--target` column, else the one you pick from a list with their rows and columns. A script stops and prints the command for each |
+| photos | the photos and their labels, [see below](#photos-behind-a-link). To run on a table beside them instead, name it in the address |
 
 It joins no tables yet, and asks where the answers seem to lie in a file of their own. To name the table yourself, open it on Kaggle and copy the address: it then ends in `?select=` and the name of the file. The whole dataset is downloaded all the same. Put such an address in quotes, because zsh, the shell of a Mac, reads a `?` in its own way. A `.txt` file is taken only where the address names it.
 
@@ -281,7 +282,36 @@ kaggle      Kaggle's score for this competition is called Categorization Accurac
 
 A run makes no submission file. It says where the files lie, `test.csv` among them. Kaggle does not number the versions of a competition's data, so the run cannot tell you when it has changed. To download it again, delete its folder in `~/.cache/iterate/kaggle/competitions`.
 
-Not yet: photos, Excel and JSON. Such a link stops with a line that says what to do instead.
+#### Photos behind a link
+
+```bash
+iterate run https://www.kaggle.com/datasets/muratkokludataset/pistachio-image-dataset
+```
+
+```
+pistachio-image-dataset, version 1: 27.9 MB to download, 35.9 MB on disk, kept in ~/.cache/iterate/kaggle
+left out of pistachio-image-dataset: 2 .arff, 2 .xls, 2 .xlsx. iterate reads .csv, .tsv and photos
+2,148 photos
+```
+
+and a few lines further down, above the question:
+
+```
+labels: the folder names (2 classes)
+classes: Kirmizi_Pistachio (1,232), Siirt_Pistachio (916)
+```
+
+The run finds the labels itself, in the names of the folders or in a table beside the photos, so a photo run needs no sentence. What it does not use is named with the reason: test photos without labels, a second copy of the photos, a form for answers, and masks that lie beside their photos, as `1_mask.png` beside `1.png`. A long list ends with how many more there are.
+
+If there is a train folder and a test folder, and the names of their folders or one table label both, the run learns from the first and scores on the second. Of several test folders it uses one. If each side has a table of its own, it takes the one of the train photos and holds back a part of them.
+
+Look at the classes before you say yes. Folders with parts of a dataset, or with the photos of one patient each, look like classes too, so the run asks each time, and a script needs `--yes`. If the labels are wrong, tell the run where the right ones are: `--labels` takes the path of a table, `--key` its column with the names of the photos, and `--target` the column to learn. With these three it asks only if a check finds something worth a look. A label that stands only in the name of the photo is not read.
+
+A refusal says where the dataset lies on your disk. Make a folder for each class there, or add a CSV with the name and the label of each photo, and type the same command again. If the refusal names a table that has nothing to do with the labels, delete that table there.
+
+The first run needs free room for about four times the photos and 1 GB: for the download, the photos in the cache and two copies of its own. To free the room in the cache, delete the two folders of the dataset, for example `~/.cache/iterate/kaggle/datasets/muratkokludataset/v1/pistachio-image-dataset` and the one of the same name in `v1/photos.1`. What a run trained on stays in `~/.cache/iterate/images`. To run on a table that lies beside photos, put `?select=` and its name behind the address.
+
+Not yet: Excel and JSON. Such a link stops with a line that says what to do instead.
 
 ### What it predicts and what it leaves out
 
