@@ -52,7 +52,7 @@ EVERY = 15.0
 # Each file that comes gets a time on the full hour, in nanoseconds. One that was changed or put
 # there since has another.
 HOUR = 3_600 * 10**9
-# Kaggle gives no more names at a time, and a list longer than all these pages is not read.
+# Kaggle gives no more names at a time, and behind all these pages a list is not read on.
 PAGE, PAGES = 200, 10
 
 _ADDRESS = re.compile(
@@ -72,6 +72,8 @@ _PAGES = {
 # What comes after the name of a person on the tabs of a profile.
 _TABS = {"code", "competitions", "datasets", "discussion", "followers", "models", "notebooks"}
 _STORAGE = "Google's storage, where Kaggle keeps its data,"
+# The folder beside a dataset where its photos lie as a run reads them. No dataset can have a dot.
+PHOTOS = re.compile(r"photos\.\d+")
 # Where a user makes a key.
 KEYS = f"{SITE}/settings/api"
 
@@ -123,10 +125,11 @@ class Link:
 
 @dataclass(frozen=True)
 class Found:
-    """What is behind a link. ``files`` are the names and the bytes, by Kaggle's list or, where
-    the data is ``here``, from the disk. ``newer`` is a version that came out since. ``score``:
-    how Kaggle judges a competition, in its words. ``key``: what opened it, None for what is open
-    to everybody. ``download`` and ``md5`` are of the archive, and only ``fetch`` asks for it."""
+    """What is behind a link. ``files`` are the names and the bytes, by Kaggle's list, of which
+    ``cut`` says that it goes on, or from the disk where the data is ``here``. ``newer`` is a
+    version that came out since. ``score``: how Kaggle judges a competition, in its words. ``key``:
+    what opened it, None for what is open to everybody. ``copies``: how often the run copies what is
+    unpacked. ``download`` and ``md5`` are of the archive, and only ``fetch`` asks for it."""
 
     link: Link
     version: int
@@ -137,6 +140,8 @@ class Found:
     newer: int | None = None
     score: str = ""
     key: Key | None = None
+    cut: bool = False
+    copies: int = 0
     download: int = 0
     md5: str = ""
 
@@ -208,10 +213,10 @@ def look(
     with _asking() as client:
         # The name first: nobody makes a key for one that is not there.
         score = _score(client, link, say) if link.kind == "competitions" else ""
-        files, key = _opened(client, link, ask, say)
+        (files, cut), key = _opened(client, link, ask, say)
         version = link.version or _newest(client, link, key)
     size, home = sum(size for _, size in files), _home(root, link, version)
-    return Found(link, version, files, size, home, False, score=score, key=key)
+    return Found(link, version, files, size, home, False, score=score, key=key, cut=cut)
 
 
 def fetch(found: Found, *, say: Callable[[str], None]) -> Path:
@@ -264,12 +269,21 @@ def source_of(*files: Path) -> str:
     with contextlib.suppress(ValueError, IndexError, OSError):
         paths = [file.resolve() for file in files]
         kind, owner, version, slug, *path = paths[0].relative_to(_root().resolve()).parts
+        if PHOTOS.fullmatch(slug):  # laid out anew, so its own paths are not Kaggle's
+            slug, path = path[0], []
         if all(one.is_dir() or not one.stat().st_mtime_ns % HOUR for one in paths):
             file = "/".join(path) if len(files) == 1 else ""
             if kind == "competitions":
                 return Link("competitions", slug, file).address
             return Link("datasets", f"{owner}/{slug}", file, int(version[1:])).address
     return ""
+
+
+def unpacked_in(folder: Path) -> Path:
+    """The folder of the dataset itself, also for the one beside it where its photos lie as a run
+    reads them. That one is made anew when the dataset changes, so nobody should work there."""
+    laid = PHOTOS.fullmatch(folder.parent.name) and folder.is_relative_to(_root().resolve())
+    return folder.parents[1] / folder.name if laid else folder
 
 
 def _root() -> Path:
@@ -368,8 +382,8 @@ def _opened(
     link: Link,
     ask: Callable[[str], str] | None,
     say: Callable[[str], None],
-) -> tuple[tuple[tuple[str, int], ...], Key | None]:
-    """The list of files, and the key that opens it. A dataset is asked for without one first."""
+) -> tuple[tuple[tuple[tuple[str, int], ...], bool], Key | None]:
+    """What ``_files`` gives, and the key that opens it. A dataset is asked for without one first."""
     public, found = link.kind == "datasets", keys_here()
     for key in [*([None] if public else []), *found]:
         with contextlib.suppress(_ClosedError):
@@ -520,8 +534,8 @@ def _read(answer: httpx.Response, pick: Callable[[Any], Any]) -> Any:
 
 def _files(
     client: httpx.Client, link: Link, key: Key | None = None
-) -> tuple[tuple[str, int], ...]:
-    """The name and the bytes of every file."""
+) -> tuple[tuple[tuple[str, int], ...], bool]:
+    """The name and the bytes of every file, and whether the list goes on behind the last page."""
     found: list[tuple[str, int]] = []
     more: dict[str, int | str] = {"pageSize": PAGE}
     if link.version:
@@ -533,19 +547,13 @@ def _files(
         found += files
         if not more["pageToken"]:
             break
-    else:
-        raise KaggleError(
-            f"{link.slug} holds more than {PAGE * PAGES:,} files, and iterate takes only tables "
-            f"from a link yet. Download it from {link.page} and pass the table you need, or the "
-            "folder where it is photos"
-        )
     if not found:
         query = (
             ", it can only be queried on Kaggle. Query it there, save the rows you need as a CSV "
             "and pass that file"
         )
         raise KaggleError(f"{link.slug} holds no files{query if link.kind == 'datasets' else ''}")
-    return tuple(found)
+    return tuple(found), bool(more["pageToken"])
 
 
 def _names(page: Any) -> tuple[list[tuple[str, int]], str]:
@@ -632,10 +640,11 @@ def _download(found: Found, part: BufferedRandom, say: Callable[[str], None]) ->
     slug, root = found.link.slug, short(found.home.parents[3])
     have, size = part.seek(0, os.SEEK_END), _size(found.download)
     missing, free = max(found.download - have, 0), shutil.disk_usage(found.home.parent).free
-    if missing + found.unpacked + ROOM > free:
+    itself = found.copies * found.unpacked + ROOM
+    if missing + found.unpacked + itself > free:
         raise KaggleError(
             f"{slug} does not fit on the disk: it needs {_size(missing)} for the download, "
-            f"{_size(found.unpacked)} unpacked and {_size(ROOM)} for the run itself, and "
+            f"{_size(found.unpacked)} unpacked and {_size(itself)} for the run itself, and "
             f"{_size(free)} is free in {root}"
         )
     amount = f"{_size(missing)} of {size} still" if have else size
@@ -684,15 +693,15 @@ def _append(
 # ─── the archive ──────────────────────────────────────────────────────────
 
 
-def _half(home: Path) -> Path:
-    """The folder that this run unpacks in, and no other one on any machine."""
+def half(home: Path) -> Path:
+    """The folder that this run makes something in, and no other one on any machine."""
     return home.with_name(f".{home.name}.{platform.node()}.{os.getpid()}")
 
 
 def _clear(home: Path) -> None:
-    """Delete what runs of this machine left that were killed while they unpacked this or another
-    version. What another machine has there can be in use."""
-    mine = _half(home)
+    """Delete what runs of this machine left that were killed while they made something of this or
+    another version. What another machine has there can be in use."""
+    mine = half(home)
     for one in home.parents[1].glob(f"v*/{mine.stem}.*"):
         if one.name == mine.name or not _is_running(one.suffix[1:]):
             shutil.rmtree(one, ignore_errors=True)
@@ -711,7 +720,7 @@ def _is_running(process: str) -> bool:
 def _put_in_place(found: Found, archive: BufferedRandom, say: Callable[[str], None]) -> None:
     """Unpack beside the place, then rename, so the folder is there whole or not at all. An archive
     that is no good is thrown away."""
-    link, home, new = found.link, found.home, _half(found.home)
+    link, home, new = found.link, found.home, half(found.home)
     # Not by mkdtemp: it shuts out every other user, and a cache can be for more than one.
     new.mkdir()
     try:
@@ -830,14 +839,17 @@ def short(path: Path) -> str:
 
 __all__ = [
     "KEYS",
+    "PHOTOS",
     "Found",
     "KaggleError",
     "Key",
     "Link",
     "fetch",
+    "half",
     "keys_here",
     "link_of",
     "look",
     "short",
     "source_of",
+    "unpacked_in",
 ]

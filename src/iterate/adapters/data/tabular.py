@@ -250,7 +250,9 @@ def read_table(path: str | Path, *, at_once: bool = False) -> pd.DataFrame:
     else. That is not an edge case: any European export with a euro sign or an
     accented product name is latin-1, and the user's first contact with the tool
     would be a decoding traceback on a file that opens fine in every spreadsheet.
-    Try UTF-8 first, then latin-1, which is byte-complete and cannot itself fail.
+    Try UTF-8 first, then latin-1, which is byte-complete and cannot itself fail. Where nearly
+    all signs are UTF-8, the broken ones are replaced instead: read as latin-1 every other word
+    with an accent would be another word.
 
     ``at_once``: pandas reads a long file in pieces, and the 1005 of a piece of numbers is another
     value than the 1005 of a piece with a word in it. Read at once, a column has one type.
@@ -268,8 +270,16 @@ def read_table(path: str | Path, *, at_once: bool = False) -> pd.DataFrame:
     try:
         return _read_split(opened, **how)
     except UnicodeDecodeError:
+        if _nearly_utf_8(_from_a_pipe(path) if piped else path.read_bytes()):
+            return _read_split(opened, encoding_errors="replace", **how)
         _say_latin(path)
         return _read_split(opened, encoding="latin-1", **how)
+
+
+def _nearly_utf_8(raw: bytes) -> bool:
+    text = raw.decode("utf-8", "replace")
+    signs = len(text) - len(text.encode("ascii", "ignore"))
+    return text.count("\ufffd") <= 0.1 * signs
 
 
 # Commas that can stand between thousands.
@@ -277,10 +287,11 @@ _THOUSANDS = r"[-+]?[1-9]\d{0,2}(?:,\d{3})+"
 
 
 def _read_split(opened: Callable[[], Path | io.BytesIO], **how: Any) -> pd.DataFrame:
-    # The header alone, since commas in a text can make the rows under it unreadable.
-    first, *more = map(str, pd.read_csv(opened(), nrows=0, **how).columns)
-    sign = max(";\t", key=first.count)
-    if more or sign not in first:
+    # The header alone, since commas in a text can make the rows under it unreadable. It is split
+    # by the sign that gives the most columns, and by commas where two give as many.
+    wide = {sign: len(pd.read_csv(opened(), nrows=0, sep=sign, **how).columns) for sign in ",;\t"}
+    sign = max(wide, key=lambda one: wide[one])
+    if sign == ",":
         return pd.read_csv(opened(), **how)
     frame = pd.read_csv(opened(), sep=sign, **how)
     texts = {

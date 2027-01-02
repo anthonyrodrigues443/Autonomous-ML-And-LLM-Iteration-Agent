@@ -391,14 +391,15 @@ def test_an_archive_never_counts_as_less_than_it_weighs(site: Kaggle, root: Path
 
 
 def test_a_list_is_read_to_its_last_page_but_for_a_very_long_one(site: Kaggle, root: Path) -> None:
-    site.names = [(f"{i}.csv", 10) for i in range(2_000)]
+    site.names = [(f"{i}.csv", 10) for i in range(1_999)]
     assert look(CHURN, root=root).files == tuple(site.names)
-    site.names.append(("one more.csv", 10))
-    assert refused(root) == (
-        "churn holds more than 2,000 files, and iterate takes only tables from a link yet. "
-        "Download it from https://www.kaggle.com/datasets/ann/churn and pass the table you need, "
-        "or the folder where it is photos"
-    )
+    site.names.append(("last.csv", 10))
+    assert (len(look(CHURN, root=root).files), look(CHURN, root=root).cut) == (2_000, False)
+    site.names += [(f"{i}.csv", 10) for i in range(1_999, 9_000)]
+    site.asked.clear()
+    found = look(CHURN, root=root)
+    assert (found.files, found.cut) == (tuple(site.names[:2_000]), True)
+    assert len([one for one in site.asked if "/list/" in one.url.path]) == 10
 
 
 def test_a_dataset_without_files_is_refused(site: Kaggle, root: Path) -> None:
@@ -1173,3 +1174,18 @@ def test_the_signed_address_is_in_no_log_no_line_and_no_file(
     assert "X-Goog" not in "".join([*shown, *said, caplog.text])
     httpx.get(f"{kaggle.API}/datasets/view/ann/churn")
     assert "HTTP Request: GET" in caplog.text
+
+
+def test_the_folder_to_work_in_is_the_one_of_the_dataset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    version = tmp_path / "cache/iterate/kaggle/datasets/ann/v1"
+    assert kaggle.unpacked_in(version / "photos.1/churn") == version / "churn"
+    assert kaggle.unpacked_in(version / "churn") == version / "churn"
+    # A folder of one's own can have such a name above it.
+    assert kaggle.unpacked_in(tmp_path / "photos.1/pets") == tmp_path / "photos.1/pets"
+    # Where a photo lies in the other one is not its path on Kaggle.
+    (version / "photos.1/churn/cat").mkdir(parents=True)
+    address = f"{kaggle.SITE}/datasets/ann/churn/versions/1"
+    assert source_of(version / "photos.1/churn/cat") == address

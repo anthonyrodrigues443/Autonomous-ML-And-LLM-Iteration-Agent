@@ -218,6 +218,17 @@ def test_notes_previous_and_refusal_reach_the_prompt(tmp_path: Path) -> None:
     assert llm.seen[1][0].role == "system"
 
 
+def test_the_model_sees_the_name_of_the_folder_and_not_where_it_lies(tmp_path: Path) -> None:
+    """The path holds the name of the user, and of a dataset where it comes from."""
+    root = _ambiguous(tmp_path / "someone" / "pets")
+    llm = _FakeLLM([_pick()])
+    Linker(llm).propose(inventory(root), refusal=f"{root}: 24 images and 1 table(s)")
+    said = "\n".join(message.content or "" for message in llm.seen[0])
+    assert "folder: pets\n" in said
+    assert "Why the rules stopped: pets: 24 images and 1 table(s)" in said
+    assert "someone" not in said
+
+
 def test_the_listing_numbers_tables_and_shows_measured_shares(tmp_path: Path) -> None:
     inv = inventory(_ambiguous(tmp_path))
     shown = listing(inv)

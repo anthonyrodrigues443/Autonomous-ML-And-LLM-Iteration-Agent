@@ -189,9 +189,10 @@ def _check_class_floor(frame: pd.DataFrame, test_size: float) -> None:
     counts = frame["label"].value_counts()
     thin = sorted(str(c) for c, n in counts.items() if n < 2)
     if thin:
+        more = f" and {len(thin) - 12:,} more" if len(thin) > 12 else ""
         raise LinkError(
-            f"classes with a single image cannot be split: {thin}; drop them, add images, or "
-            "pass --train and --holdout"
+            f"classes with a single image cannot be split: {thin[:12]}{more}; drop them, add "
+            "images, or pass --train and --holdout"
         )
     n_holdout = math.ceil(test_size * len(frame))
     if min(n_holdout, len(frame) - n_holdout) < len(counts):

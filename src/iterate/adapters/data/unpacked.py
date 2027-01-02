@@ -27,6 +27,8 @@ from iterate.adapters.data.linking import (
     SKIP_DIRS,
     TABLE_SUFFIXES,
     TRAIN_NAMES,
+    side_of,
+    words_of,
 )
 from iterate.adapters.data.tabular import ExcelFileError, read_table
 
@@ -57,16 +59,10 @@ _HELPS = (
     ),
     (".txt", "If a {} file holds the table, name it in the link, as in {select}"),
 )
-# A new word starts here in fraudTrain and in KDDTest.
-_APART = re.compile(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 
 
 class NoTable(ValueError):  # noqa: N818
     """There is no table for a run; the message says what is there and what helps."""
-
-
-class Photos(NoTable):
-    """The files are photos."""
 
 
 class Several(ValueError):  # noqa: N818
@@ -118,7 +114,8 @@ class Picked:
     own split. ``told``: the line for the screen. ``missing``: the columns that a test file lacks,
     the likeliest one to predict first. ``because``: why it is that one, "" for a guess.
     ``judged``: how Kaggle judges the competition it comes from, in its words, and what that
-    score is called here."""
+    score is called here. ``labels``: the table with the labels of photos that the user named, where
+    it lies in the dataset."""
 
     data: Path | None
     train: Path | None
@@ -127,16 +124,43 @@ class Picked:
     missing: tuple[str, ...] = ()
     because: str = ""
     judged: tuple[str, str] = ("", "")
+    labels: Path | None = None
+
+
+def are_photos(names: Iterable[str], *, file: str = "") -> bool:
+    """Whether a link leads to photos, by the names of the files. ``file``: what it names. A table
+    beside them is one that is wanted; a form, a photo or a folder was open when it was copied. In
+    the folder that it names twenty are enough too, if they are more than the tables there."""
+    table = file[:-4] if _ending(file) == ".zip" else file  # so a competition has its tables
+    if _ending(table) in (*TABLE_SUFFIXES, ".txt") and not is_form(table):
+        return False
+    kept = kept_names(names)
+    for some in (kept, _named(kept, file) if file else []):
+        photos = sum(_ending(name) in IMAGE_SUFFIXES for name in some)
+        if photos >= FEWEST_PHOTOS and photos > len(_tables(some)):
+            return True
+    return False
+
+
+def to_pick(names: Iterable[str], home: Path | None = None) -> str:
+    """A table among these files that a link can name, "" where there is none. Where the files lie in
+    ``home`` already it is one that can be read and has two columns."""
+
+    def is_one(name: str) -> bool:
+        try:
+            return home is None or len(_read(home, name).columns) > 1
+        except ValueError:
+            return False
+
+    return next(filter(is_one, sorted(_tables(kept_names(names)), key=_is_test)), "")
 
 
 def expect_a_table(names: Iterable[str], *, file: str = "") -> None:
-    """Raise what ``choose`` would where the names of the files say so already: no table, photos,
-    or no such ``file``. What a .zip among them holds is not known before it is opened."""
-    kept = _kept(names)
+    """Raise what ``choose`` would where the names of the files say so already: no table, or no
+    such ``file``. What a .zip among them holds is not known before it is opened."""
+    kept = kept_names(names)
     try:
         _candidates(kept, file)
-    except Photos:
-        raise
     except NoTable:
         if not any(_ending(name) == ".zip" for name in kept):
             raise
@@ -156,13 +180,13 @@ def choose(
     Where a train file cannot be used, nothing is taken unasked.
 
     Raises Several where there is nobody to ask, and NoTable where there is nothing to take."""
-    names = _kept(one.relative_to(home).as_posix() for one in home.rglob("*") if one.is_file())
-    forms = {name: _header(home / name) for name in names if _is_form(name)}
-    some = _once(home, _candidates(names, file))
+    names = kept_names(one.relative_to(home).as_posix() for one in home.rglob("*") if one.is_file())
+    forms = {name: _header(home / name) for name in names if is_form(name)}
+    some = once(home, _candidates(names, file))
     tables, out = _readable(home, some)
     if not tables:
         where = repr(file) if file else "it"
-        others = _there([name for name in _once(home, _tables(names)) if name not in some])
+        others = _there([name for name in once(home, _tables(names)) if name not in some])
         raise NoTable(f"there is no table in {where} for a run: {_listed(out)}{others}")
     if file and len(tables) == 1:
         table, how = tables[0], "as your link says"
@@ -210,7 +234,7 @@ def _by_their_names(
         return None
     why = {one.name: _why_not(one, train, missing) for one in tests}
     own = [one for one in tests if not why[one.name]]
-    holdout = min(own, key=lambda one: HOLDOUT_NAMES.index(_side(one.name)), default=None)
+    holdout = min(own, key=lambda one: HOLDOUT_NAMES.index(side_of(one.name)), default=None)
     left = [f"{x.name} {why[x.name] or 'is one more test file'}" for x in tests if x is not holdout]
     left = [*out, *left, *made_up]
     if holdout is None:
@@ -280,7 +304,7 @@ def _missing(
             continue
         gone = _lacks(test, table)
         shared = len({*test.columns} & {*table.columns})
-        others = {*_words(test.name)} ^ {*_words(table.name)}
+        others = {*words_of(test.name)} ^ {*words_of(table.name)}
         alike = others <= {*TRAIN_NAMES, *HOLDOUT_NAMES}
         # Half of its columns will do for test.csv beside train.csv. Another name needs them all.
         if gone and shared * (2 if alike else 1) >= len(test.columns):
@@ -307,7 +331,7 @@ def _left_out(out: Sequence[str]) -> str:
 # ─── By the names of the files ─────────────────────────────────────────────
 
 
-def _kept(names: Iterable[str]) -> list[str]:
+def kept_names(names: Iterable[str]) -> list[str]:
     """The names without what a Mac, Windows or a notebook leaves in a folder, top folder first."""
     litter = {*SKIP_DIRS, "_DS_Store", "Thumbs.db", "desktop.ini"}
     kept = [n for n in names if not any(p[:1] == "." or p in litter for p in n.split("/"))]
@@ -318,13 +342,6 @@ def _candidates(names: Sequence[str], file: str) -> list[str]:
     """The tables a run may take: all of them, or those that ``file`` names."""
     some = _named(names, file) if file else names
     tables = _tables(some)
-    photos = sum(_ending(name) in IMAGE_SUFFIXES for name in some)
-    if photos >= FEWEST_PHOTOS and photos > len(tables):
-        way = f", or name a table of it in the link, as in {_select(tables)}" if tables else ""
-        raise Photos(
-            f"it holds {photos:,} photos, and iterate takes no photos from a link yet. Download "
-            f"it, unpack it and pass the folder with --data{way}"
-        )
     if file and len(some) == 1 and _ending(some[0]) == ".txt":
         return [*some]
     if tables:
@@ -332,7 +349,7 @@ def _candidates(names: Sequence[str], file: str) -> list[str]:
     if file and (others := _there(_tables(names))):
         # Not that it is not there: an archive can be unpacked without its other kinds of files.
         why = "is no CSV"
-        if some and _is_form(some[0]):
+        if some and is_form(some[0]):
             why = "is a sample submission, and its answers are made up"
         elif not some and _ending(file) in (*TABLE_SUFFIXES, ".txt"):
             why = "is not in it"
@@ -347,7 +364,9 @@ def _candidates(names: Sequence[str], file: str) -> list[str]:
         if one in kinds
     )
     way = next(ways, "Download it, turn the table you need into a CSV and pass that")
-    what = "CSV to learn from" if any(map(_is_form, names)) else "CSV"
+    if kinds <= IMAGE_SUFFIXES:
+        way = f"A link needs {FEWEST_PHOTOS} photos. Download it and pass its folder with --data"
+    what = "CSV to learn from" if any(map(is_form, names)) else "CSV"
     raise NoTable(f"there is no {what} in it, only {_held(names)}. {way}")
 
 
@@ -370,10 +389,10 @@ def _named(names: Sequence[str], file: str) -> list[str]:
 
 
 def _tables(names: Iterable[str]) -> list[str]:
-    return [name for name in names if _ending(name) in TABLE_SUFFIXES and not _is_form(name)]
+    return [name for name in names if _ending(name) in TABLE_SUFFIXES and not is_form(name)]
 
 
-def _is_form(name: str) -> bool:
+def is_form(name: str) -> bool:
     """Whether a table is a form for answers, as sample_submission.csv is. Many submissions, as in
     submissions.csv, are data, and so is a subset."""
     stem = PurePosixPath(name).stem.lower()
@@ -382,23 +401,11 @@ def _is_form(name: str) -> bool:
 
 
 def _is_train(name: str) -> bool:
-    return _side(name) in TRAIN_NAMES
+    return side_of(name) in TRAIN_NAMES
 
 
 def _is_test(name: str) -> bool:
-    return _side(name) in HOLDOUT_NAMES
-
-
-def _side(name: str) -> str:
-    """The word in a file's name that says train or test, "" for none of them and for both."""
-    said = [word for word in _words(name) if word in (*TRAIN_NAMES, *HOLDOUT_NAMES)]
-    return said[0] if len({word in TRAIN_NAMES for word in said}) == 1 else ""
-
-
-def _words(name: str) -> list[str]:
-    """The words of a file's own name: testdata, test_data and TestSet all start with test."""
-    words = re.findall(r"[^\W\d_]+", _APART.sub(" ", PurePosixPath(name).stem).lower())
-    return [re.sub(r"(?<=.)(?:data|set)$", "", word) for word in words]
+    return side_of(name) in HOLDOUT_NAMES
 
 
 def _ending(name: str) -> str:
@@ -433,7 +440,7 @@ def _shown(text: str) -> str:
 # ─── By what is in them ────────────────────────────────────────────────────
 
 
-def _once(home: Path, names: Sequence[str]) -> list[str]:
+def once(home: Path, names: Sequence[str]) -> list[str]:
     """The names without a second one for the same file: an archive can hold it in two folders."""
     own = [PurePosixPath(name).name.casefold() for name in names]
     many = Counter(own)
@@ -489,4 +496,15 @@ def _header(form: Path) -> list[str]:
         return next(csv.reader([lines.readline(100_000)]), [])
 
 
-__all__ = ["NoTable", "Photos", "Picked", "Several", "Table", "choose", "expect_a_table"]
+__all__ = [
+    "NoTable",
+    "Picked",
+    "Several",
+    "Table",
+    "are_photos",
+    "choose",
+    "expect_a_table",
+    "is_form",
+    "kept_names",
+    "once",
+]

@@ -501,6 +501,7 @@ def _sources(
         for p, label in zip(part["image"], part["label"], strict=True)
     }
     best: tuple[str, int, int, list[str]] | None = None  # name, compared, disagree, examples
+    unused = ""
     for plan_, inv in zip(plans, inventories, strict=True):
         candidates: list[tuple[str, dict[str, str]]] = []
         if plan_.shape != "class_folders":
@@ -519,6 +520,13 @@ def _sources(
                 if rate < linking.PAUSE:
                     continue
                 read = linking.table_rows(inv, t, key, method)
+                others = [repr(str(one)) for one in read.frame.columns if str(one) != key]
+                # A list of the classes can name a few by chance, where the images are numbers.
+                images = sum(one is not None for one in read.claimed)
+                if others and images >= RIVAL_SHARE * len(inv.images):
+                    more = f" and {len(others) - 4} more" if len(others) > 4 else ""
+                    its = f"{t.name} names these images too, with {', '.join(others[:4])}{more}"
+                    unused = unused or its
                 for column in read.frame.columns:
                     if str(column) == key or not pd.api.types.is_string_dtype(read.frame[column]):
                         continue
@@ -543,6 +551,20 @@ def _sources(
             if best is None or len(disagree) < best[2]:
                 best = (name, len(compared), len(disagree), disagree)
     if best is None:
+        if unused:
+            both = " with one table for both sides" * (plans[0].split == "folders")
+            way = f"for another label pass --labels{both}, --key and --target"
+            if len(plans) > 1:
+                way = (
+                    "for another label put both folders into one, as train/ and test/, and name one "
+                    "table for both with --labels"
+                )
+            return Finding(
+                check="sources",
+                severity="note",
+                summary=f"{unused}, which are not used: the labels here are the folder names",
+                way_out=way,
+            )
         return Finding(check="sources", severity="pass", summary="no second label source")
     name, n_compared, n_disagree, listed = best
     agrees, disagrees = (

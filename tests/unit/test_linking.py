@@ -6,6 +6,7 @@ import os
 import shlex
 import subprocess
 import sys
+from itertools import product
 from pathlib import Path
 
 import pandas as pd
@@ -731,6 +732,621 @@ def test_render_names_both_sides_when_the_frames_carry_them(tmp_path: Path) -> N
         "split: none given, 14 images split here 80/20, 9 train / 3 holdout "
         "(2 left out as byte copies of a training image)"
     ) in render(p, inv, both, dropped=2)
+
+
+def test_render_names_the_classes_with_their_counts_the_biggest_first(tmp_path: Path) -> None:
+    for n in range(14):
+        for m in range(n + 1):
+            put = tmp_path / f"kind {n:02}" / f"{m}.png"
+            put.parent.mkdir(exist_ok=True)
+            put.write_bytes(b"x")
+    inv = inventory(tmp_path)
+    p = plan(inv)
+    shown = render(p, inv, apply(p, inv)).splitlines()
+    biggest = ", ".join(f"kind {n:02} ({n + 1})" for n in range(13, 1, -1))
+    assert shown[2] == f"classes: {biggest} and 2 more"
+    numbers = p.model_copy(update={"task": "regression"})
+    assert not any(
+        line.startswith("classes:") for line in render(numbers, inv, apply(p, inv)).splitlines()
+    )
+
+
+@pytest.mark.parametrize(
+    ("cell", "labelled"),
+    [
+        *(("Img/cat_{}.png", 4), ("data/Img/cat_{}.png", 4), ("Img/CAT_{}.PNG", 4)),
+        *(("test/cat_{}.png", 0), ("../cat_{}.png", 0)),
+    ],
+)
+def test_a_path_from_further_up_names_the_image_but_for_one_of_the_test_side(
+    tmp_path: Path, cell: str, labelled: int
+) -> None:
+    """A table of a dataset can name a folder that its images came without."""
+    for n in range(4):
+        (tmp_path / f"cat_{n}.png").write_bytes(b"x")
+    inv = inventory(tmp_path)
+    rows = pd.Series([cell.format(n) for n in range(4)])
+    found = linking._claimed(rows, linking._index(inv.images, inv.root, tmp_path)["path"], "path")
+    assert sum(one is not None for one in found) == labelled
+
+
+@pytest.mark.parametrize("side", ["test", "Test", "test_images", "Test_Set", "my_val"])
+def test_a_cell_about_a_test_photo_that_is_gone_finds_no_other(tmp_path: Path, side: str) -> None:
+    for n in range(40):
+        _png(tmp_path / f"{n}.png")
+    cells = [*(f"train_images/{n}.png" for n in range(38)), f"{side}/39.png"]
+    frame = pd.DataFrame({"path": cells, "label": ["a", "b"] * 19 + ["wrong"]})
+    frame.to_csv(tmp_path / "labels.csv", index=False)
+    inv = inventory(tmp_path)
+    assert {*apply(plan(inv), inv).train["label"]} == {"a", "b"}
+
+
+def test_the_photos_are_looked_through_once_for_all_tables_of_a_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A dataset can have a table for each photo, and a refusal does not name a thousand."""
+    for n in range(7):
+        _png(tmp_path / f"{n}.png")
+        pd.DataFrame({"name": ["x", "y"], "class": ["a", "b"]}).to_csv(
+            tmp_path / f"{n}.csv", index=False
+        )
+    made: list[Path] = []
+    index = linking._index
+    monkeypatch.setattr(
+        linking,
+        "_index",
+        lambda images, root, folder: made.append(folder) or index(images, root, folder),
+    )
+    inv = inventory(tmp_path)
+    with pytest.raises(LinkError, match=r": 0\.csv, 1\.csv, 2\.csv, 3\.csv and 3 more looks like"):
+        plan(inv)
+    assert made == [tmp_path.resolve()]
+    (tmp_path / "more").mkdir()
+    assert inv.index(tmp_path / "more") != inv.index(tmp_path)
+
+
+def test_an_empty_folder_among_them_says_that_folders_are_no_classes(tmp_path: Path) -> None:
+    class_tree(tmp_path, per_class=3)
+    assert plan(inventory(tmp_path)).shape == "class_folders"
+    (tmp_path / "notes").mkdir()
+    with pytest.raises(LinkError, match="no rule links them"):
+        plan(inventory(tmp_path))
+
+
+def test_of_many_tables_that_fit_alike_four_are_named(tmp_path: Path) -> None:
+    for n in range(4):
+        _png(tmp_path / f"{n}.png")
+    for n, name in enumerate("abcdef"):
+        rows = pd.DataFrame({"name": range(4), "label": ["xy"[k > n % 3] for k in range(4)]})
+        rows.to_csv(tmp_path / f"{name}.csv", index=False)
+    named = r"a\.csv and b\.csv and c\.csv and d\.csv and 2 more link the images equally well"
+    with pytest.raises(LinkError, match=named):
+        plan(inventory(tmp_path))
+
+
+def test_three_tables_that_fit_alike_are_not_called_both(tmp_path: Path) -> None:
+    for n in range(4):
+        _png(tmp_path / f"{n}.png")
+    for name, labels in (("a", "xyxy"), ("b", "xyxy"), ("c", "xxyy")):
+        pd.DataFrame({"name": range(4), "label": list(labels)}).to_csv(
+            tmp_path / f"{name}.csv", index=False
+        )
+    with pytest.raises(
+        LinkError, match=r"a\.csv and b\.csv and c\.csv link the images equally well"
+    ):
+        plan(inventory(tmp_path))
+
+
+def test_of_two_tables_that_say_the_same_the_first_is_taken(tmp_path: Path) -> None:
+    """As where somebody saved the table a second time out of Excel, with semicolons."""
+    for n in range(4):
+        _png(tmp_path / f"{n}.png")
+    rows = pd.DataFrame({"name": [f"{n}.png" for n in range(4)], "label": [1, 0, 1, 0]})
+    rows.to_csv(tmp_path / "labels.csv", index=False)
+    rows.to_csv(tmp_path / "labels_excel.csv", index=False, sep=";")
+    assert Path(plan(inventory(tmp_path)).labels_file or "").name == "labels.csv"
+
+
+def test_the_table_that_finds_more_images_counts(tmp_path: Path) -> None:
+    for n in range(20):
+        _png(tmp_path / f"{n}.png")
+    names = [f"{n}.png" for n in range(20)]
+    some = pd.DataFrame(
+        {"name": [*names, "gone.png"], "label": ["ab"[n % 3 > 0] for n in range(21)]}
+    )
+    some.to_csv(tmp_path / "a.csv", index=False)
+    pd.DataFrame({"name": names, "label": list("ab") * 10}).to_csv(tmp_path / "b.csv", index=False)
+    assert Path(plan(inventory(tmp_path)).labels_file or "").name == "b.csv"
+
+
+def test_a_column_called_like_a_class_goes_before_a_list_of_something_else(tmp_path: Path) -> None:
+    for n in range(20):
+        _png(tmp_path / f"{n}.png")
+    names = [f"{n}.png" for n in range(20)]
+    pd.DataFrame({"name": names, "ward": list("nnss") * 5}).to_csv(tmp_path / "a.csv", index=False)
+    # Also where a photo of it did not come.
+    for its in (names, [*names[:19], "20.png"]):
+        pets = pd.DataFrame({"name": its, "Label": list("abab") * 5})
+        pets.to_csv(tmp_path / "pets.csv", index=False)
+        assert plan(inventory(tmp_path)).target_column == "Label"
+
+
+@pytest.mark.parametrize("gone", [False, True])
+@pytest.mark.parametrize("target", ["score", "one-hot"])
+def test_a_table_of_something_else_does_not_go_before_a_score_or_a_one_hot_label(
+    tmp_path: Path, target: str, gone: bool
+) -> None:
+    for n in range(20):
+        _png(tmp_path / f"{n}.png")
+    names = [f"{n}.png" for n in range(20)]
+    cats = [n % 2 for n in range(20)]
+    columns = {"score": cats} if target == "score" else {"cat": cats, "dog": [1 - n for n in cats]}
+    pd.DataFrame({"image": names, **columns}).to_csv(tmp_path / "labels.csv", index=False)
+    web = ["web", "phone", "web", "web"] * 5
+    its = ["x.png", *names[1:]] if gone else names
+    pd.DataFrame({"image": its, "category": web}).to_csv(tmp_path / "info.csv", index=False)
+    if gone:
+        assert Path(plan(inventory(tmp_path)).labels_file or "").name == "labels.csv"
+    else:
+        with pytest.raises(LinkError, match="both link the images equally well"):
+            plan(inventory(tmp_path))
+
+
+def test_an_excel_file_beside_class_folders_does_not_stop_them(tmp_path: Path) -> None:
+    class_tree(tmp_path, per_class=4)
+    (tmp_path / "notes.csv").write_bytes(b"PK\x03\x04" + b"0" * 60)
+    assert plan(inventory(tmp_path)).shape == "class_folders"
+    with pytest.raises(LinkError, match="is an Excel file"):
+        plan(inventory(tmp_path), labels=tmp_path / "notes.csv")
+
+
+def test_a_table_that_may_not_be_opened_is_told_in_one_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def closed(path: Path) -> pd.DataFrame:
+        raise PermissionError(13, "Permission denied", str(path))
+
+    monkeypatch.setattr(linking.tabular, "read_table", closed)
+    with pytest.raises(LinkError, match=r"^notes\.csv cannot be read: Permission denied$"):
+        linking.read_table(tmp_path / "notes.csv")
+
+
+def test_a_folder_of_another_computer_is_looked_for_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On a Mac each look at a path under /home takes long."""
+    for n in range(8):
+        _png(tmp_path / "images" / f"{n}.png")
+    table = tmp_path / "labels.csv"
+    cells = [f"/home/ana/pets/images/{n}.png" for n in range(8)]
+    pd.DataFrame({"path": cells, "label": list("ab") * 4}).to_csv(table, index=False)
+    inv, looked = inventory(tmp_path), list[str]()
+    for name in ("isdir", "exists"):
+        real = getattr(linking.os.path, name)
+        monkeypatch.setattr(
+            linking.os.path, name, lambda one, real=real: looked.append(str(one)) or real(one)
+        )
+    assert len([one for one in linking.table_rows(inv, table, "path", "path").claimed if one]) == 8
+    assert [one for one in looked if one.startswith("/home")] == ["/home/ana/pets/images"]
+
+
+@pytest.mark.parametrize("cell", ["Training_Set/{}", "old/train_images/{}", "training/photos/{}"])
+def test_a_cell_finds_its_side_by_any_name_for_it(tmp_path: Path, cell: str) -> None:
+    for side in ("train", "test", "."):
+        for n in range(20):
+            _png(tmp_path / side / f"{n}.png")
+    cells = [cell.format(f"{n}.png") for n in range(20)] + [f"Test_Set/{n}.png" for n in range(20)]
+    frame = pd.DataFrame({"path": cells, "label": ["a", "b"] * 10 + ["c", "d"] * 10})
+    frame.to_csv(tmp_path / "labels.csv", index=False)
+    inv = inventory(tmp_path)
+    frames = apply(plan(inv), inv)
+    assert frames.holdout is not None
+    assert ({*frames.train["label"]}, {*frames.holdout["label"]}) == ({"a", "b"}, {"c", "d"})
+
+
+@pytest.mark.parametrize("sides", [("train", "test", "val"), ("train", "val", "valid")])
+def test_a_photo_of_one_folder_is_not_looked_for_in_another(
+    tmp_path: Path, sides: tuple[str, ...]
+) -> None:
+    """All have the same file names, and the table has a folder between that did not come."""
+    for side in sides:
+        for n in range(6):
+            _png(tmp_path / side / f"{n}.png")
+    table, cells = (
+        tmp_path / "labels.csv",
+        [f"{side}/images/{n}.png" for side in sides for n in range(6)],
+    )
+    gone = "dev/images/5.png"
+    pd.DataFrame({"path": [*cells, gone], "label": ["a", "b"] * 9 + ["a"]}).to_csv(
+        table, index=False
+    )
+    found = linking.table_rows(inventory(tmp_path), table, "path", "path").claimed
+    came = [None if one is None else one.relative_to(tmp_path).as_posix() for one in found]
+    assert came == [*(cell.replace("images/", "") for cell in cells), None]
+
+
+def test_an_image_that_a_row_names_by_its_whole_path_stays_with_that_row(tmp_path: Path) -> None:
+    """Else the row of an image that is gone would take it away, by the same file name."""
+    for side, many in (("train", 60), ("test", 20)):
+        for n in range(many):
+            _png(tmp_path / side / f"{n}.png")
+    rows = [("train_extra", n) for n in range(6)]
+    rows += [(side, n) for side, many in (("train", 60), ("test", 20)) for n in range(many)]
+    cells = [f"{side}/{n}.png" for side, n in rows]
+    table = pd.DataFrame({"path": cells, "label": ["a", "b"] * 43})
+    table.to_csv(tmp_path / "labels.csv", index=False)
+    inv = inventory(tmp_path)
+    frames = apply(plan(inv), inv)
+    assert (len(frames.train), len(frames.holdout)) == (60, 20)
+
+
+@pytest.mark.parametrize(
+    "above",
+    [
+        "/kaggle/input/pets",
+        "/kaggle/input/pets-test",  # the name of a dataset says nothing about a side
+        "../input/pets",
+        "../../input/pets-test",
+        "/content/drive/MyDrive/pets",
+        "https://example.com/pets",
+    ],
+)
+def test_a_path_of_another_computer_names_the_image(tmp_path: Path, above: str) -> None:
+    for n in range(8):
+        _png(tmp_path / "images" / f"{n}.png")
+    table = pd.DataFrame(
+        {"path": [f"{above}/images/{n}.png" for n in range(8)], "label": ["a", "b"] * 4}
+    )
+    table.to_csv(tmp_path / "labels.csv", index=False)
+    inv = inventory(tmp_path)
+    found = plan(inv)
+    assert (found.key_column, found.coverage) == ("path", 1.0)
+
+
+def test_a_shortened_path_that_two_images_have_names_none_of_them() -> None:
+    """On a disk that tells Cat from cat."""
+    two = [Path("Cat/1.png"), Path("cat/1.png")]
+    assert linking._from_further_up("old/CAT/1.png", {"cat/1.png": two[:1]}) == two[0]
+    assert linking._from_further_up("old/CAT/1.png", {"cat/1.png": two}) is None
+
+
+def test_an_image_of_this_computer_in_another_folder_is_no_image_of_this_one(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    here = tmp_path_factory.mktemp("home")  # the name of a test would say test
+    for folder in ("pets", "old/pets"):
+        _png(here / folder / "images" / "1.png")
+    _png(here / "pets" / "images" / "2.png")  # it was moved out of the other folder
+    table = here / "pets" / "labels.csv"
+    other = f"{here}/old/pets/images"
+    cells = [f"{other}/1.png", "/home/ana/pets/images/1.png", f"{other}/2.png"]
+    for cell, many in zip(cells, (0, 1, 1), strict=True):
+        pd.DataFrame({"path": [cell], "label": ["a"]}).to_csv(table, index=False)
+        found = linking.table_rows(inventory(here / "pets"), table, "path", "path").claimed
+        assert sum(one is not None for one in found) == many
+
+
+def test_a_test_image_that_is_gone_is_not_looked_for_among_the_others(tmp_path: Path) -> None:
+    """Whatever the folder between is called."""
+    for n in range(4):
+        _png(tmp_path / "train" / f"{n}.png")
+    table = tmp_path / "labels.csv"
+    cells = ["test/training samples/1.png", "data/test/1.png", "train/samples/1.png"]
+    pd.DataFrame({"path": cells, "label": ["a", "b", "a"]}).to_csv(table, index=False)
+    found = linking.table_rows(inventory(tmp_path), table, "path", "path").claimed
+    assert [one is not None for one in found] == [False, False, True]
+
+
+@pytest.mark.parametrize(
+    ("between", "ending", "how"),
+    [
+        (";", "csv", "utf-8"),
+        ("\t", "csv", "utf-8"),
+        ("\t", "tsv", "utf-8"),
+        (",", "csv", "latin-1"),
+    ],
+)
+def test_a_label_table_is_read_as_a_run_on_a_table_reads_it(
+    tmp_path: Path, between: str, ending: str, how: str
+) -> None:
+    for n in range(4):
+        _png(tmp_path / f"{n}.png")
+    rows = [("file", "label"), *((f"{n}.png", ("café", "thé")[n % 2]) for n in range(4))]
+    text = "\n".join(between.join(row) for row in rows)
+    (tmp_path / f"labels.{ending}").write_bytes(text.encode(how))
+    inv = inventory(tmp_path)
+    assert {*apply(plan(inv), inv).train["label"]} == {"café", "thé"}
+
+
+@pytest.mark.parametrize(
+    ("held", "why"),
+    [
+        (
+            "a,b\n1,2\n1,2,3\n",
+            "cannot be read as a table: line 3 has 3 cells, and there are 2 columns",
+        ),
+        ("", "is empty"),
+    ],
+)
+def test_a_table_that_cannot_be_read_is_named(tmp_path: Path, held: str, why: str) -> None:
+    for n in range(4):
+        _png(tmp_path / f"{n}.png")
+    (tmp_path / "notes.csv").write_text(held)
+    with pytest.raises(LinkError, match=f"^notes\\.csv {why}$"):
+        plan(inventory(tmp_path))
+
+
+def test_a_table_without_a_column_called_like_a_label_asks_for_the_column(tmp_path: Path) -> None:
+    for n in range(4):
+        _png(tmp_path / f"{n}.png")
+    table = tmp_path / "attr.csv"
+    pd.DataFrame({"id": range(4), "smiling": [0, 1, 0, 1], "hat": [1, 1, 1, 2]}).to_csv(
+        table, index=False
+    )
+    said = (
+        r"no column is called like a label\. Name the one that holds it with --target; columns are"
+    )
+    with pytest.raises(LinkError, match=rf"^attr\.csv: {said} \['id', 'smiling', 'hat'\]$"):
+        plan(inventory(tmp_path), labels=table)
+    assert plan(inventory(tmp_path), labels=table, target="smiling").coverage == 1.0
+    # With the target named it is the other column that is wrong.
+    with pytest.raises(LinkError, match="no column resolves at least 90% of its rows"):
+        plan(inventory(tmp_path), labels=table, key="hat", target="smiling")
+
+
+@pytest.mark.parametrize(
+    "columns",
+    [
+        {"healthy": [1, 0, 1, 0], "rust": [0, 1, 0, 1]},  # a column for each class
+        {"smiling": [0, 1, 0, 1]},
+    ],
+)
+def test_a_table_whose_label_is_seen_is_told_what_is_wrong_with_its_names(
+    tmp_path: Path, columns: dict[str, list[int]]
+) -> None:
+    for n in range(4):
+        _png(tmp_path / f"{n}.png")
+    table = tmp_path / "attr.csv"
+    pd.DataFrame({"id": [f"gone{n}" for n in range(4)], **columns}).to_csv(table, index=False)
+    with pytest.raises(LinkError, match="no column resolves at least 90% of its rows"):
+        plan(inventory(tmp_path), labels=table)
+
+
+def test_a_split_that_the_table_does_not_reach_is_refused_with_its_name(tmp_path: Path) -> None:
+    for side in ("train", "test"):
+        for n in range(4):
+            _png(tmp_path / side / f"{side}{n}.png")
+    table = pd.DataFrame({"file": [f"train{n}.png" for n in range(4)], "label": ["a", "b"] * 2})
+    table.to_csv(tmp_path / "sizes.csv", index=False)
+    inv = inventory(tmp_path)
+    with pytest.raises(LinkError, match=r"nothing in sizes\.csv reaches 'test'$"):
+        apply(plan(inv), inv)
+
+
+def test_the_split_of_a_dataset_is_not_called_yours(tmp_path: Path) -> None:
+    class_tree(tmp_path / "train", per_class=4)
+    class_tree(tmp_path / "test", per_class=2, seed=50)
+    inv = inventory(tmp_path)
+    frames = apply(plan(inv), inv)
+    assert "split: yours, from the folders, 12 train / 6 holdout" in render(plan(inv), inv, frames)
+    its = render(plan(inv), inv, frames, own=False)
+    assert "split: its own, from the folders, 12 train / 6 holdout" in its
+
+
+def test_a_text_that_is_another_one_in_each_row_is_no_label(tmp_path: Path) -> None:
+    for n in range(4):
+        _png(tmp_path / f"{n}.png")
+    table = tmp_path / "sums.csv"
+    pd.DataFrame({"file": range(4), "md5": ["a1", "b2", "c3", "d4"]}).to_csv(table, index=False)
+    with pytest.raises(LinkError, match="no rule links them"):
+        plan(inventory(tmp_path))
+    # Of two rows nobody can say so.
+    pd.DataFrame({"file": range(2), "pet": ["cat", "dog"]}).to_csv(table, index=False)
+    assert plan(inventory(tmp_path)).target_column == "pet"
+    # A number can be one all the same: it is learned as a number.
+    pd.DataFrame({"file": range(4), "weight": [1.5, 2.5, 3.5, 4.5]}).to_csv(table, index=False)
+    assert plan(inventory(tmp_path)).task == "regression"
+
+
+def test_images_with_another_ending_than_the_table_says_are_found(tmp_path: Path) -> None:
+    for n in range(8):
+        _png(tmp_path / f"a{n}.png")
+    table = tmp_path / "labels.csv"
+    rows = pd.DataFrame({"image": [f"A{n}.JPG" for n in range(8)], "label": list("ab") * 4})
+    rows.to_csv(table, index=False)
+    found = plan(inventory(tmp_path))
+    assert (found.key_column, found.key_to_file, found.coverage) == ("image", "stem", 1.0)
+    # Where two images are called so nobody knows which one is meant.
+    for n in range(8):
+        (tmp_path / f"a{n}.bmp").write_bytes(b"x")
+    with pytest.raises(LinkError, match="looks like the label table"):
+        plan(inventory(tmp_path))
+
+
+def test_the_numbers_of_the_rows_name_no_image_where_another_column_does(tmp_path: Path) -> None:
+    """pandas writes them without a name, and the images are called by numbers too."""
+    for n in range(8):
+        _png(tmp_path / f"{n}.png")
+    table = tmp_path / "labels.csv"
+    names = [f"{n}.png" for n in range(7, -1, -1)]
+    # They come in any order where the rows do.
+    for column, order in product(("image", "shot"), (range(8), [5, 2, 7, 0, 1, 6, 3, 4])):
+        pd.DataFrame({column: names, "label": list("ab") * 4}).set_axis(order).to_csv(table)
+        found = plan(inventory(tmp_path))
+        assert (found.key_column, found.coverage) == (column, 1.0)
+        # Also where no rule can join the other one: here two rows name each image.
+        twice = pd.DataFrame({column: [f"{n // 2}.png" for n in range(8)], "label": list("ab") * 4})
+        twice.set_axis(order).to_csv(table)
+        with pytest.raises(LinkError, match="'Unnamed: 0' finds them by chance; pass --key to say"):
+            plan(inventory(tmp_path))
+    # A column called name or id can hold something else, and then the numbers are all there is.
+    pd.DataFrame({"name": ["3", *["Ana"] * 7], "label": list("ab") * 4}).to_csv(table)
+    assert plan(inventory(tmp_path)).key_column == "Unnamed: 0"
+    pd.DataFrame({"id": [0, 1] * 4}).to_csv(table)
+    assert plan(inventory(tmp_path), labels=table, target="id").key_column == "Unnamed: 0"
+    # And the column without a name can be the one with the images, beside one that counts.
+    rows = pd.DataFrame({"id": range(8), "label": list("aabbabab")})
+    for shuffled in (names[3:] + names[:3], [5, 2, 7, 0, 1, 6, 3, 4]):
+        rows.set_axis(shuffled).to_csv(table)
+        with pytest.raises(LinkError, match="both name the images but point at different files"):
+            plan(inventory(tmp_path))
+
+
+@pytest.mark.parametrize(
+    ("column", "cells", "key"),
+    [
+        # Numbers without the zeros of the names, and in another order than the rows.
+        ("image", [5, 2, 7, 0, 1, 6, 3, 4], "image"),
+        ("File Path", [5, 2, 7, 0, 1, 6, 3, 4], "File Path"),
+        ("id", [5, 2, 7, 0, 1, 6, 3, 4], "id"),
+        # Two rows for each image, and files of which three in four did not come.
+        ("id", [0, 0, 1, 1, 2, 2, 3, 3], ""),
+        ("shot", ["005.png", "002.png", *(f"x{n}.png" for n in range(6))], ""),
+        ("image_id", [0, 1, *range(20, 26)], ""),
+        # Nothing here names an image.
+        ("shot", [f"x{n}.png" for n in range(8)], "Unnamed: 0"),
+    ],
+)
+def test_which_column_names_the_images_beside_the_numbers_of_the_rows(
+    tmp_path: Path, column: str, cells: list[int | str], key: str
+) -> None:
+    for n in range(8):
+        _png(tmp_path / f"00{n}.png")
+    table = tmp_path / "labels.csv"
+    pd.DataFrame({column: cells, "label": list("ab") * 4}).to_csv(table)
+    # No other table takes its place where nobody can tell.
+    pd.DataFrame({"image": [f"00{n}.png" for n in range(8)], "width": range(8)}).to_csv(
+        tmp_path / "sizes.csv", index=False
+    )
+    if key:
+        found = plan(inventory(tmp_path))
+        assert (found.key_column, found.target_column) == (key, "label")
+    else:
+        with pytest.raises(LinkError, match="finds them by chance"):
+            plan(inventory(tmp_path))
+    # The user can know better.
+    assert plan(inventory(tmp_path), labels=table, key="Unnamed: 0").coverage == 1.0
+
+
+def test_the_numbers_of_the_rows_can_be_the_names_of_the_images(tmp_path: Path) -> None:
+    """They say the same as the column with the names, where two rows are on no image."""
+    for n in range(20):
+        _png(tmp_path / f"{n}.png")
+    names = [f"{n}.png" if n < 18 else f"x{n}.png" for n in range(20)]
+    table = pd.DataFrame({"image": names, "label": ["a", "b"] * 10})
+    table.iloc[[*range(18), 18, 19, 18]].reset_index(drop=True).to_csv(tmp_path / "labels.csv")
+    found = plan(inventory(tmp_path))
+    assert (found.key_column, found.coverage) == ("Unnamed: 0", 20 / 21)
+
+
+@pytest.mark.parametrize("column", ["lesion", "id"])
+def test_a_column_that_counts_something_else_names_no_image(tmp_path: Path, column: str) -> None:
+    """Two rows for some images, and a number for each lesion."""
+    for n in range(20):
+        _png(tmp_path / f"{n}.png")
+    rows = {
+        "image": [f"{n // 2}.png" for n in range(18)],
+        column: range(1, 19),
+        "label": ["a", "b"] * 9,
+    }
+    pd.DataFrame(rows).to_csv(tmp_path / "labels.csv")
+    with pytest.raises(LinkError, match="finds them by chance"):
+        plan(inventory(tmp_path))
+    # Alone beside the numbers of the rows it is believed only where it is called like a name.
+    del rows["image"]
+    pd.DataFrame(rows).to_csv(tmp_path / "labels.csv")
+    if column == "id":
+        assert plan(inventory(tmp_path)).key_column == "id"
+    else:
+        with pytest.raises(LinkError, match="both name the images but point at different files"):
+            plan(inventory(tmp_path))
+
+
+def test_images_beside_a_folder_that_rows_name_keep_their_rows(tmp_path: Path) -> None:
+    """No path of another computer can name the folder at the top."""
+    names = [*(f"a{n}.png" for n in range(6)), *(f"night/b{n}.png" for n in range(4))]
+    for name in names:
+        _png(tmp_path / name)
+    table = tmp_path / "labels.csv"
+    cells = [f"C:/Users/ann/pics/{name}" for name in names]
+    pd.DataFrame({"path": cells, "label": list("ab") * 5}).to_csv(table, index=False)
+    assert plan(inventory(tmp_path)).coverage == 1.0
+
+
+@pytest.mark.parametrize(
+    ("folder", "named"),
+    [("images", "images"), ("TrainingSet", "train"), ("Images", "my/images/first")],
+)
+def test_a_row_of_another_folder_names_no_image_of_its_number(
+    tmp_path: Path, folder: str, named: str
+) -> None:
+    """Some rows name the folder that the images lie in, so the others are about other images."""
+    for n in range(8):
+        _png(tmp_path / folder / f"{n}.png")
+    table = tmp_path / folder / "labels.csv"
+    cells = [f"{named if n < 5 else 'old'}/{n}.png" for n in range(8)]
+    pd.DataFrame({"path": cells, "label": list("ab") * 4}).to_csv(table, index=False)
+    found = linking.table_rows(inventory(tmp_path), table, "path", "path").claimed
+    assert [one is not None for one in found] == [True] * 5 + [False] * 3
+    # Also where the table lies beside that folder, or in it.
+    cells = [f"{'images' if n < 5 else 'old'}/{n}.png" for n in range(8)]
+    for at in ("", "images"):
+        assert linking.found_by_path(cells, [f"images/{n}.png" for n in range(8)], at) == 5
+
+
+def test_a_folder_of_one_side_can_have_another_name_in_the_table(tmp_path: Path) -> None:
+    for side in ("train", "ValidationSet"):
+        for n in range(4):
+            _png(tmp_path / side / f"{side}{n}.png")
+    table = tmp_path / "labels.csv"
+    cells = [f"old/{'TrainingSet' if n < 4 else 'ValidationSet'}/" for n in range(8)]
+    names = [f"{side}{n}.png" for side in ("train", "ValidationSet") for n in range(4)]
+    rows = {"path": [a + b for a, b in zip(cells, names, strict=True)], "label": list("ab") * 4}
+    pd.DataFrame(rows).to_csv(table, index=False)
+    found = linking.table_rows(inventory(tmp_path), table, "path", "path").claimed
+    assert all(one is not None for one in found)
+
+
+def test_a_path_that_two_rows_shorten_to_one_image_counts_for_neither() -> None:
+    assert linking.found_by_path(["north/1.png", "x/2.png"], ["1.png", "2.png"]) == 2
+    assert linking.found_by_path(["north/1.png", "south/1.png"], ["1.png", "2.png"]) == 0
+
+
+def test_beside_an_x_a_y_is_a_place_and_no_label(tmp_path: Path) -> None:
+    for n in range(4):
+        _png(tmp_path / f"{n}.png")
+    table = tmp_path / "boxes.csv"
+    pd.DataFrame({"file": range(4), "x": [70] * 4, "y": [80] * 4, "w": [90] * 4}).to_csv(
+        table, index=False
+    )
+    with pytest.raises(LinkError, match="no rule links them"):
+        plan(inventory(tmp_path))
+    # Where x names the photos, y is the label.
+    pd.DataFrame({"x": range(4), "y": list("abab"), "w": [9] * 4}).to_csv(table, index=False)
+    assert plan(inventory(tmp_path)).target_column == "y"
+
+
+@pytest.mark.parametrize(
+    ("name", "words"),
+    [
+        ("in/KDDTest.csv", ["kdd", "test"]),
+        ("traindata.tsv", ["train"]),
+        ("test_data", ["test", "data"]),
+        ("1. Train", ["train"]),
+    ],
+)
+def test_the_words_of_a_name_come_without_its_ending(name: str, words: list[str]) -> None:
+    assert linking.words_of(name) == words
+
+
+def test_the_side_of_a_split_is_never_taken_for_the_label(tmp_path: Path) -> None:
+    for n in range(8):
+        (tmp_path / f"{n}.png").write_bytes(b"x")
+    rows = "".join(f"{n}.png,{n % 3}\n" for n in range(8))
+    for column in ("partition", "Partition"):
+        (tmp_path / "parts.csv").write_text(f"image,{column}\n{rows}")
+        with pytest.raises(LinkError, match="no rule links them"):
+            plan(inventory(tmp_path))
 
 
 # ─── only the folder given ────────────────────────────────────────────────

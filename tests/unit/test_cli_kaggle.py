@@ -335,7 +335,7 @@ def test_the_help_says_that_a_link_works() -> None:
     shown = CliRunner(env={"COLUMNS": "300"}).invoke(app, ["run", "--help"]).output
     assert "[WHAT TO PREDICT, FILE OR LINK]" in shown
     assert "PATH|LINK" in shown
-    assert "The link to a dataset or a competition with tables on Kaggle works too" in " ".join(
+    assert "The link to a dataset or a competition on Kaggle, with tables or photos," in " ".join(
         "".join(sign for sign in shown if sign not in "│╭╰─╮╯").split()
     )
 
@@ -838,14 +838,6 @@ def test_a_corrected_run_downloads_and_asks_for_the_table_once(desk: _Desk, site
 # ─── before a download ───────────────────────────────────────────────────────
 
 
-def test_photos_stop_a_run_before_the_download(desk: _Desk, site: Kaggle) -> None:
-    site.names = [(f"cats/{n}.jpg", 900) for n in range(40)]
-    for typed in (None, ["yes"]):
-        ran = desk("which cat is it", LINK, typed=typed)
-        assert _nothing_came(ran, site)
-        assert "churn: it holds 40 photos, and iterate takes no photos from a link" in _error(ran)
-
-
 @pytest.mark.parametrize(
     ("names", "select", "said"),
     [
@@ -872,7 +864,6 @@ def test_what_is_wrong_only_after_it_came_is_told_too(desk: _Desk, site: Kaggle)
 @pytest.mark.parametrize(
     ("flags", "said"),
     [
-        (("--labels", "churn.csv"), "--labels and --key describe a folder of images"),
         (("--compute", "e2b"), "--compute e2b needs an E2B API key"),
         (("--baseline", "0.8", "--spec"), "--baseline requires --source"),
         (("--metric", "f2"), "unknown metric 'f2'"),
