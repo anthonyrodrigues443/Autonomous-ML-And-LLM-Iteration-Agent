@@ -634,7 +634,7 @@ def test_the_lines_typed_too_early_are_gone_and_named(
     ours, theirs = pty.openpty()
     with os.fdopen(ours, "wb", 0) as keys, os.fdopen(theirs) as stdin:
         monkeypatch.setattr(sys, "stdin", stdin)
-        keys.write(b"group 1 must not get worse\n\n\x1b[A yes\nhalf a li")
+        keys.write(b"group 1 must not get worse\n\n\x1b[A yes\nexport KAGGLE_API_TOKEN=KGAT_right0\nhalf a li")
         assert select.select([stdin], [], [], 5)[0]
         cli_module._forget_typed_ahead()
         assert not select.select([stdin], [], [], 0)[0]
@@ -643,6 +643,7 @@ def test_the_lines_typed_too_early_are_gone_and_named(
     assert capsys.readouterr().out.splitlines() == [
         "Typed too early, so it does not count: group 1 must not get worse",
         "Typed too early, so it does not count: [A yes",
+        "Typed too early, so it does not count",
     ]
 
 

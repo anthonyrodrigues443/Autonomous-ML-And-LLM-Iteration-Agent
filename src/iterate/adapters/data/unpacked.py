@@ -116,7 +116,9 @@ class Table:
 class Picked:
     """What a run gets: ``data`` alone, or ``train`` and ``holdout`` where the dataset brings its
     own split. ``told``: the line for the screen. ``missing``: the columns that a test file lacks,
-    the likeliest one to predict first. ``because``: why it is that one, "" for a guess."""
+    the likeliest one to predict first. ``because``: why it is that one, "" for a guess.
+    ``judged``: how Kaggle judges the competition it comes from, in its words, and what that
+    score is called here."""
 
     data: Path | None
     train: Path | None
@@ -124,6 +126,7 @@ class Picked:
     told: str
     missing: tuple[str, ...] = ()
     because: str = ""
+    judged: tuple[str, str] = ("", "")
 
 
 def expect_a_table(names: Iterable[str], *, file: str = "") -> None:

@@ -2147,6 +2147,7 @@ _OR_TYPE = "   or: "
 SEAMS = (
     *(" Wrong? Type: ", _OR_TYPE, " To add one, type: ", " To stop that, type: "),
     *(" You can ask for a number, such as: ", " Will you ask about "),
+    *(" To judge the tries by it, type: ", " For that, type: "),
 )
 _USE = re.compile(r"(?:i|we)\s+use\s+(?:it|this)\s+(?:to|for)\b(?P<use>.*)", re.I)
 _MEANS = re.compile(r"\s+(?:means|stands\s+for)\b\s*|\s*=+\s*", re.I)

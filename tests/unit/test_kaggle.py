@@ -158,6 +158,7 @@ def site(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Kaggle:
     monkeypatch.setattr(kaggle, "_client", client)
     monkeypatch.setattr(shutil, "disk_usage", lambda path: usage(path)._replace(free=made.free))
     monkeypatch.setenv("HOME", str(tmp_path / "home"))  # so no path in a line is a short one
+    monkeypatch.setattr(kaggle, "keys_here", list)  # whoever runs the tests can have one
     return made
 
 
@@ -280,7 +281,7 @@ def test_an_address_can_pick_a_file_and_a_version(tail: str, file: str, version:
         ),
         (
             Link("competitions", "titanic", "a\n'b'.csv"),
-            "competitions/titanic?select=a%0A%27b%27.csv",
+            "competitions/titanic/data?select=a%0A%27b%27.csv",
         ),
     ],
 )
@@ -337,8 +338,8 @@ def test_another_page_of_kaggle_is_called_what_it_is(path: str, kind: str) -> No
     with pytest.raises(KaggleError) as why:
         link_of(f"https://www.kaggle.com/{path}")
     assert str(why.value) == (
-        f"this link leads to {kind} on Kaggle, not to a dataset. Open the dataset and copy its "
-        "address"
+        f"this link leads to {kind} on Kaggle, not to a dataset or a competition. Open that one "
+        "and copy its address"
     )
 
 
@@ -373,8 +374,7 @@ def test_the_names_and_the_sizes_are_known_before_anything_is_downloaded(
     found = look(CHURN, root=root)
     assert (found.version, found.here, found.newer) == (1, False, None)
     assert (found.files, found.unpacked) == ((("churn.csv", len(CSV)),), len(CSV))
-    assert found.download == len(site.versions[1])
-    assert [one.method for one in site.asked] == ["GET", "GET", "GET", "HEAD"]
+    assert [one.method for one in site.asked] == ["GET", "GET"]
     assert not root.exists()
 
 
@@ -386,7 +386,8 @@ def test_the_data_goes_to_the_cache_of_the_user_where_no_other_folder_is_named(
 
 def test_an_archive_never_counts_as_less_than_it_weighs(site: Kaggle, root: Path) -> None:
     site.names = [("churn.csv", 5), ("more.csv", None)]
-    assert look(CHURN, root=root).unpacked == len(site.versions[1])
+    site.free = 2 * len(site.versions[1]) + 10**9 - 1
+    assert "churn does not fit on the disk" in refused(root)
 
 
 def test_a_list_is_read_to_its_last_page_but_for_a_very_long_one(site: Kaggle, root: Path) -> None:
@@ -408,22 +409,13 @@ def test_a_dataset_without_files_is_refused(site: Kaggle, root: Path) -> None:
     )
 
 
-def test_a_competition_is_told_to_need_a_key_and_nobody_is_asked(site: Kaggle, root: Path) -> None:
-    assert refused(root, Link("competitions", "titanic")) == (
-        "titanic is a competition, and Kaggle gives its files only with a key. iterate does not "
-        "take a competition from a link yet. Download the data on Kaggle, unpack it and pass the "
-        "table to learn from, such as train.csv, or the folder where it is photos"
-    )
-    assert not site.asked
-
-
 def test_a_wrong_name_and_a_private_dataset_are_one_answer_and_the_line_says_so(
     site: Kaggle, root: Path
 ) -> None:
     line = (
         "Kaggle does not open https://www.kaggle.com/datasets/ann/none. The link is wrong or the "
-        "dataset is private, Kaggle does not say which. If it is yours, download it there and "
-        "pass the file"
+        "dataset is private, Kaggle does not say which. If it is yours, make a key on "
+        "https://www.kaggle.com/settings/api and set it as KAGGLE_API_TOKEN"
     )
     assert refused(root, Link("datasets", "ann/none")) == line
     assert refused(root, Link("datasets", "ann/none", version=2)) == line
@@ -972,6 +964,20 @@ def test_a_zip_in_the_archive_is_unpacked_into_a_folder_with_its_name(
     assert said[1].startswith("left out of churn: 1 .md, 1 .zip. ")
 
 
+def test_a_zip_in_it_that_cannot_be_opened_stops_nothing(site: Kaggle, root: Path) -> None:
+    locked = turned(zipped({"secret.csv": CSV}), 1)
+    site.holds({"churn.csv": CSV, "none.zip": b"", "other.zip": b"Rar!", "locked.zip": locked})
+    home, said = brought(root)
+    assert held(home) == {"churn.csv": CSV}
+    assert said[1].startswith("left out of churn: 2 .zip, 1 with a password. ")
+
+
+def test_a_zip_in_it_can_hold_names_in_an_old_encoding(site: Kaggle, root: Path) -> None:
+    """Python reads other signs then, and it is the same photo."""
+    site.holds({"photos.zip": zipped({"XY/1.jpg": b"1"}).replace(b"XY", b"\xce\xf7")})
+    assert [*held(brought(root)[0]).values()] == [b"1"]
+
+
 def test_a_file_that_python_would_unpack_in_memory_is_left_out(site: Kaggle, root: Path) -> None:
     site.holds({"churn.csv": CSV, "rare.zip": zipped({"a.csv": CSV}, zipfile.ZIP_LZMA)})
     home, said = brought(root)
@@ -1007,7 +1013,6 @@ def test_what_holds_more_than_the_disk_is_not_unpacked_but_kept(
     ("archive", "why"),
     [
         (b"<html>not today</html>", "File is not a zip file"),
-        (zipped({"churn.csv": CSV, "more.zip": b"not one"}), "File is not a zip file"),
         (
             zipped({"a\x1b[2J.csv": CSV}, zipfile.ZIP_STORED).replace(b"12,yes", b"13,yes", 1),
             "Bad CRC-32 for file 'a\\x1b[2J.csv'",
@@ -1017,11 +1022,11 @@ def test_what_holds_more_than_the_disk_is_not_unpacked_but_kept(
             (whole := zipped({"churn.csv": CSV}))[:39] + b"\0" + whole[40:],
             "Error -3 while decompressing data",
         ),
-        (turned(zipped({"churn.csv": CSV}), 1), "is encrypted, password required"),
+        (turned(zipped({"churn.csv": CSV}), 1), "no photos, only 1 with a password"),
         (zipped({"é.csv": CSV}).replace("é".encode(), b"\xff\xfe"), "can't decode byte 0xff"),
-        (zipped({"more.zip": zipped({"a.md": b"x"})}), "it holds no table and no photos"),
+        (zipped({"more.zip": zipped({"a.md": b"x"})}), "no table and no photos, only 1 .md"),
     ],
-    ids=["a page", "a broken zip", "a wrong sum", "garbled", "a password", "a name", "no table"],
+    ids=["a page", "a wrong sum", "garbled", "a password", "a name", "no table"],
 )
 def test_an_archive_that_is_no_good_is_thrown_away_and_the_line_says_why(
     site: Kaggle, root: Path, archive: bytes, why: str

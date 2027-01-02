@@ -368,7 +368,7 @@ def test_every_providers_own_key_is_kept_from_the_kernel() -> None:
         *["ANTHROPIC_AUTH_TOKEN", "GITHUB_TOKEN", "API_TOKEN_GITHUB", "AWS_BEARER_TOKEN_BEDROCK"],
         *["AWS_SECRET_ACCESS_KEY", "AZURE_CLIENT_SECRET", "GITHUB_PAT", "MYSQL_PWD", "PASSWD"],
         *["DISCORD_WEBHOOK_URL", "GOOGLE_APPLICATION_CREDENTIALS", "ITERATE_BACKEND_URL"],
-        *["KAGGLE_KEY", "STRIPE_KEY_LIVE"],
+        *["KAGGLE_KEY", "KAGGLE_API_TOKEN", "STRIPE_KEY_LIVE"],
         # Every one the Anthropic SDK reads by itself sends a cell's calls elsewhere, or
         # with other headers, than the host's client, which reads none of them.
         *["ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS", "ANTHROPIC_PROFILE"],

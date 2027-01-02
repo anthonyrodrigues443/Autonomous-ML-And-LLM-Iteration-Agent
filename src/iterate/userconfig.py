@@ -43,6 +43,7 @@ PERSISTED_KEYS = frozenset(
         "compute",
         "install",
         "gcp_pricing_api_key",
+        "kaggle_api_token",
         "cloud",
         "region",
     }
@@ -50,6 +51,9 @@ PERSISTED_KEYS = frozenset(
 # The key `iterate prices refresh` reads Google's price catalog with. Setup asks for it
 # apart from the rest, so a save that leaves it out keeps the one saved.
 GCP_PRICING_KEY = "gcp_pricing_api_key"
+# The key that Kaggle's competitions open with. A run asks for it, and setup keeps it.
+KAGGLE_KEY = "kaggle_api_token"
+_FOR_KAGGLE = "# Kaggle: the key its competitions are downloaded with"
 # The harness. Kept at the top level, where every version before v0.7 reads them; a
 # [harness] table written by hand is read too, and wins.
 HARNESS_KEYS = ("backend", "model", "base_url", "api_key")
@@ -202,12 +206,13 @@ def save_user_config(
     """Write the recognized, non-empty values to the config file, readable by its
     owner only. ``allowed`` as None saves no list, so each run names its own provider.
     Either one left out keeps what the file holds, and so do values that leave out the
-    GCP pricing key, unless ``keep_gcp`` is False."""
+    Kaggle key or, unless ``keep_gcp`` is False, the GCP pricing key."""
     listed = load_prompt_settings().allowed if isinstance(allowed, _Keep) else allowed
     entries = load_saved_providers() if isinstance(providers, _Keep) else providers
     kept = {k: v for k, v in values.items() if k in PERSISTED_KEYS and v not in (None, "")}
-    if GCP_PRICING_KEY not in kept and keep_gcp and (saved := _saved_gcp_key()):
-        kept[GCP_PRICING_KEY] = saved
+    for name in (KAGGLE_KEY, *([GCP_PRICING_KEY] if keep_gcp else [])):
+        if name not in kept and (saved := _saved_key(name)):
+            kept[name] = saved
     # Every plain key comes before the first table, or it would belong to that table.
     lines = ["# the harness: the model that runs the loop"]
     lines += [_toml_line(k, kept[k]) for k in HARNESS_KEYS if k in kept]
@@ -215,7 +220,7 @@ def save_user_config(
     lines += [
         _toml_line(k, kept[k])
         for k in sorted(kept)
-        if k not in HARNESS_KEYS and k not in CLOUD_KEYS and k != GCP_PRICING_KEY
+        if k not in (*HARNESS_KEYS, *CLOUD_KEYS, GCP_PRICING_KEY, KAGGLE_KEY)
     ]
     if "cloud" in kept:
         lines += ["", "# your cloud: a model you host is priced on its machines only"]
@@ -223,6 +228,9 @@ def save_user_config(
     if GCP_PRICING_KEY in kept:
         lines += ["", "# live GCP machine prices: the key Google's price catalog is read with"]
         lines += [_toml_line(GCP_PRICING_KEY, kept[GCP_PRICING_KEY])]
+    if KAGGLE_KEY in kept:
+        lines += ["", _FOR_KAGGLE]
+        lines += [_toml_line(KAGGLE_KEY, kept[KAGGLE_KEY])]
     if listed is not None:
         names = ", ".join(_quoted(n) for n in _names(listed))
         lines += [
@@ -245,10 +253,23 @@ def save_user_config(
     return path
 
 
-def _saved_gcp_key() -> str | None:
-    """The GCP pricing key the file holds, or None, also when the file is not TOML."""
+def save_kaggle_key(token: str) -> None:
+    """Put the key into the file and leave all the rest as it is, the user's own comments too."""
+    path, line = config_path(), _toml_line(KAGGLE_KEY, token)
+    text = path.read_text(encoding="utf-8") if path.exists() else ""
+    text, there = re.subn(rf"(?m)^{KAGGLE_KEY}\s*=.*$", lambda _: line, text, count=1)
+    if not there:
+        # Above the first table, or it would belong to that table.
+        text = f"{_FOR_KAGGLE}\n{line}\n\n{text}"
+    if tomllib.loads(text).get(KAGGLE_KEY) != token:
+        raise ConfigError(f"{path}: {KAGGLE_KEY} stands under a table")
+    _write_owner_only(path, text)
+
+
+def _saved_key(name: str) -> str | None:
+    """The key the file holds under this name, or None, also when the file is not TOML."""
     try:
-        saved = _read().get(GCP_PRICING_KEY)
+        saved = _read().get(name)
     except ConfigError:
         return None
     return str(saved) if saved and not isinstance(saved, dict) else None
@@ -341,6 +362,7 @@ __all__ = [
     "CLOUD_KEYS",
     "GCP_PRICING_KEY",
     "HARNESS_KEYS",
+    "KAGGLE_KEY",
     "KEEP",
     "PERSISTED_KEYS",
     "ConfigError",
@@ -354,5 +376,6 @@ __all__ = [
     "load_prompt_settings",
     "load_saved_providers",
     "load_user_config",
+    "save_kaggle_key",
     "save_user_config",
 ]
