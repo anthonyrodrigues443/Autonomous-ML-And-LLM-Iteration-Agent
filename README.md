@@ -82,6 +82,8 @@ iterate run --data examples/churn_tabular/data.clean.csv --target Churn
 # from v0.8 on you can also say it in your own words: the run works out the column to predict and the
 # columns to leave out, such as an id, shows both and waits for your yes
 iterate run "which customers are about to leave us" examples/churn_tabular/data.csv
+# or give it the address of a public Kaggle dataset in the place of a file, no account needed
+iterate run "which customers will leave" https://www.kaggle.com/datasets/blastchar/telco-customer-churn
 
 # the same loop on an LLM prompt: a labelled eval set plus one line saying what the job is
 # (python examples/toxicity_jigsaw/prepare.py builds that eval set first, no account needed)
@@ -104,7 +106,7 @@ What happens in a run:
 - **You get the winner as a notebook that runs again**, or as `prompts.yaml` on a prompt run.
 - **The agents run on a free local model or a paid API.** The tweet and EuroSAT runs above used gemma4:12b on my Mac, and the plant runs used Claude.
 
-14,439 unit tests across 179 files; 66 of them need torch, a few need a Mac, and CI runs the rest on every pull request and every push to main.
+14,859 unit tests across 183 files; 66 of them need torch, a few need a Mac, and CI runs the rest on every pull request and every push to main.
 
 | v0.7 today | On the roadmap |
 |---|---|
@@ -157,7 +159,7 @@ After v1.0 no new agent features are planned. The work turns to the product: a r
 
 ## What it does
 
-You give it a prepared CSV and the target column; a metric is optional (leave it out and the run picks one from your data and says why: [how every try is judged](#how-every-try-is-judged)). `--data` takes a CSV or a folder that is already on this machine, not a link: a Kaggle or Hugging Face link is refused, so download the data first and pass the file. The agent does the rest: builds its own baseline, then runs one briefed experiment per iteration, cell by cell, against a sealed holdout it gets without the answers. The split is yours if you want it to be: pass `--train` and `--holdout` instead of `--data` and the holdout is sealed exactly as you gave it, its rows shuffled once so their order cannot carry a label. Since v0.6 the data can be images too: a folder laid out however it came, a CSV of image paths, or your own `--train` and `--holdout` pair goes through the same loop, from a plain CNN baseline to fine-tuned pretrained backbones and the agent's own torch code ([What v0.6 adds](#what-v06-adds-images-same-loop)).
+You give it a prepared CSV and the target column; a metric is optional (leave it out and the run picks one from your data and says why: [how every try is judged](#how-every-try-is-judged)). `--data` takes a CSV or a folder on this machine or, since v0.8, [the address of a public Kaggle dataset](#a-kaggle-link-in-the-place-of-a-file). Any other link is refused, so download that data first and pass the file. The agent does the rest: builds its own baseline, then runs one briefed experiment per iteration, cell by cell, against a sealed holdout it gets without the answers. The split is yours if you want it to be: pass `--train` and `--holdout` instead of `--data` and the holdout is sealed exactly as you gave it, its rows shuffled once so their order cannot carry a label. Since v0.6 the data can be images too: a folder laid out however it came, a CSV of image paths, or your own `--train` and `--holdout` pair goes through the same loop, from a plain CNN baseline to fine-tuned pretrained backbones and the agent's own torch code ([What v0.6 adds](#what-v06-adds-images-same-loop)).
 
 What a live run looks like, in a few of the lines a run on the churn example printed on 2026-12-27, on the v0.8 code (three iterations, 36 minutes, a local gemma4:12b on an Apple M5). The tries' roc_auc, average_precision, log_loss and brier were added a day later, by playing the same cells again. The screen it starts with, before that yes, is under [How every try is judged](#how-every-try-is-judged).
 
@@ -223,6 +225,35 @@ serving: about $6.13 a month at 1,000 requests an hour on aws t4g.micro, prices:
 
 The two tables are the whole run: the winner finds 47 more of the 374 customers who leave and gets 78 more of the loyal ones wrong, 70 of them on a monthly contract, which the f1 alone would not say. The agent took a missed leaver for the worse mistake and said so before the start, so this try wins. The last line under the tables says what to type if it should not.
 
+### A Kaggle link in the place of a file
+
+Since v0.8 the address of a public Kaggle dataset can stand where your file does. It needs no account and no key:
+
+```bash
+iterate run "which customers will leave" https://www.kaggle.com/datasets/blastchar/telco-customer-churn
+iterate run --data https://www.kaggle.com/datasets/blastchar/telco-customer-churn --target Churn
+```
+
+```
+telco-customer-churn, version 1: 0.2 MB to download, 1.0 MB on disk, kept in ~/.cache/iterate/kaggle
+using WA_Fn-UseC_-Telco-Customer-Churn.csv, the only CSV in it: 7,043 rows, 21 columns
+```
+
+From there the run goes on as with a file of your own. It reads Kaggle's list of files first, so a wrong name, a full disk or a dataset without a table stops it before the download. The line that begins with `using` says which table it took, what it left out and why:
+
+| what is in the dataset | what the run takes |
+|---|---|
+| one table | that one |
+| a train and a test file with the same columns | both: it learns from the first and scores on the second. A test file that repeats rows of the train file (more than 1 in 10 of its first 1,000) is left out, for a score on them says nothing |
+| a train file, and a test file that lacks a column | the train file, split here as usual. The column that the test file lacks is the one it proposes to predict |
+| several tables | the only one that has your `--target` column, else the one you pick from a list with their rows and columns. A script stops and prints the command for each |
+
+It joins no tables yet, and asks where the answers seem to lie in a file of their own. To name the table yourself, open it on Kaggle and copy the address: it then ends in `?select=` and the name of the file. The whole dataset is downloaded all the same. Put such an address in quotes, because zsh, the shell of a Mac, reads a `?` in its own way. A `.txt` file is taken only where the address names it.
+
+The data stays in `~/.cache/iterate/kaggle` until you delete it. A stopped download goes on where it stopped. The next run downloads nothing and keeps the version it had, so its scores can be compared, and a line says when Kaggle has a newer one. The agents are not told where the data came from. `best.ipynb`, the notebooks of the tries and the run's memory in `.iterate/memory.db` name the link with its version.
+
+Not yet: competitions, photos, private datasets, Excel and JSON. Such a link stops with a line that says what to do instead.
+
 ### What it predicts and what it leaves out
 
 Since v0.8 `--target` is optional. Say what you want to know, or nothing at all, and name your file:
@@ -233,14 +264,14 @@ iterate run "which customers are about to leave us" churn.csv
 iterate run churn.csv
 ```
 
-The run picks the column to predict. It is sure of one that your line asks for by its whole name (`predict churn`), of one with the name of an answer (`target`, `label`, `class`, `y`, `outcome`) where your line names no other, and of the only one that could be it. Anywhere else the Eval Builder picks, from your line and from the names and the kinds of the columns, never a value in them. It can be wrong, so you are asked at once, before anything slow:
+The run picks the column to predict. It is sure of one that your line asks for by its whole name (`predict churn`), of one with the name of an answer (`target`, `label`, `class`, `y`, `outcome`) where your line names no other, and of the only one that could be it. Where the test file of a Kaggle dataset lacks a column, it proposes that one. Anywhere else the Eval Builder picks, from your line and from the names and the kinds of the columns, never a value in them. It can be wrong, so you are asked at once, before anything slow:
 
 ```
 I would predict Churn: it directly identifies which customers are planning to leave.
 Enter for yes, no to stop, or type another column:
 ```
 
-A line about the other columns, such as `leave out gender`, is no yes to that: the run takes it over and asks again. Your first line only helps to pick the column to predict. It leaves no column out and splits by none, for `predict churn for customers without a partner` is about people and no wish about the column `Partner`. A column it says to keep is not proposed to be left out for giving the answer away. Where it says to leave one out, as `predict churn, ignore gender` does, the question before the first try says that nothing was done with that, and what to type: `leave out gender`.
+A line about the other columns, such as `leave out gender`, is no yes to that: the run takes it over and asks again. Your first line only helps to pick the column to predict. It leaves no column out and splits by none, for `predict churn for customers without a partner` is about people and no wish about the column `Partner`. A column it says to keep is not proposed to be left out. Where it says to leave one out, as `predict churn, ignore gender` does, the question before the first try says that nothing was done with that, and what to type: `leave out gender`.
 
 The question before the first try then has both on top, on tables, prompt runs and lists of photos. A folder of photos has no columns, so it has neither.
 
@@ -251,7 +282,7 @@ columns     19 of the other 20 are used. Left out: customerID, because every row
             Wrong? Type: keep customerID
 ```
 
-It proposes to leave out ids, columns with one value on every row, empty ones and names of files, and in a list of photos what stands beside the photos: keep one of those, and the run learns from the table and looks at no photo. A column that is left out reaches nobody: not the baseline, any agent, a paper search, the notebook or a paid model.
+It proposes to leave out ids, columns with one value on every row, empty ones and names of files, on a Kaggle dataset what its test file does not have, and in a list of photos what stands beside the photos: keep one of those, and the run learns from the table and looks at no photo. A column that is left out reaches nobody: not the baseline, any agent, a paper search, the notebook or a paid model.
 
 **Columns that give the answer away** are looked for once the rows are split, on the training rows alone and before any eval is written: the answer in other words or on another scale, a column with a few values that each go with one label, one that is filled nearly only for one label, and columns that together leave the first model right about everything. On such a column a run scores high and is worth nothing. The raw hate speech file in `examples/` holds the votes that its label was made from. With them the first model scores 1.0000, without them 0.29:
 
@@ -669,10 +700,12 @@ pip install iterate-ai
 # blank keeps the rest
 iterate setup
 
-# 3. Prepare a tabular CSV on this machine (your standard ML data cleaning, a link is refused) and run
+# 3. Prepare a tabular CSV on this machine (your standard ML data cleaning) and run
 iterate run --data train.clean.csv --target churn --metric f1 --model gemma4:12b
 # from v0.8 on --target can be left out: the run asks you whether it picked the right column
 iterate run "which customers will leave" train.clean.csv --model gemma4:12b
+# and the address of a public Kaggle dataset can stand where the file does
+iterate run "which customers will leave" https://www.kaggle.com/datasets/blastchar/telco-customer-churn --model gemma4:12b
 # what the calls of the harness cost that run, by role and by experiment
 iterate cost
 
@@ -742,7 +775,7 @@ Run All on an image `best.ipynb` trains the recipe again and writes its own netw
 
 You can ask for one mid-run. Type `try conv(32) pool conv(64) pool linear(256)` or `use a head of linear(512) dropout(0.5)` into a running image session and the harness reads the stack itself, tells you what it understood, and opens that lever for the next experiment. An ask buys one experiment; after that the run's own evidence decides again. A "no" word anywhere in the ask ("never build from scratch") opens nothing, because a ban is not a request, and prose that merely says the word ("try a custom CNN") opens nothing either: only `name(number)` counts.
 
-**Safety.** A run reads only the data you name (`--data`, or `--train` and `--holdout`, plus a `--labels` or `--prompt-file` file, and with `--spec` a `--source` file), and `--source` is read as text, never run. An image path or a link that leads outside what you named is refused before any file opens. A refusal names the link a path leaves through, and for a folder or a CSV of relative paths it prints a quoted copy command to paste; a CSV row that leaves by `..` or an absolute path is told to move the images under the CSV's folder or drop the rows, and a link that leads nowhere or goes round in a loop is told to remove the link. On a Mac every local cell runs in the macOS sandbox: it opens its own folder, the files the run hands it, its Python and model weights under `~/.cache/iterate/weights`, and nothing else of yours. Your other terminals, your clipboard and your settings are closed to it too, and it cannot start an app. The network stays open so weights and packages can download. Linux and WSL2 have no sandbox yet: the run says its cells are not confined, and `--compute e2b` runs a table run's cells isolated. No API key is passed into a cell's environment except the one a prompt run's model needs and HF_TOKEN: a variable is left out when its name holds KEY, TOKEN, SECRET, PASSWORD, PWD, PAT, CREDENTIALS or WEBHOOK as a whole word. A cell that prints the key it was handed shows `[key hidden]` in its output and in the files the run reads back, which stops an accident, not a cell that sets out to hide it. Where cells are not confined, a cell can still read saved keys such as `~/.config/iterate/config.toml` or a project `.env`. A cell never installs anything. On a local run, with your consent (`--install`), the harness installs a missing import one of four ways, picked by a dry run: install it, restart the kernel with it, save it for the next run, or refuse and say why; torch and torchvision never change mid-run, and every install carries a constraints file. On e2b the harness installs into its disposable sandbox. The holdout labels are never handed to the kernel.
+**Safety.** A run reads only the data you name (`--data`, or `--train` and `--holdout`, plus a `--labels` or `--prompt-file` file, and with `--spec` a `--source` file), and `--source` is read as text, never run. With a Kaggle link that data is a copy in `~/.cache/iterate/kaggle`, and the run asks nobody but Kaggle and its storage host for it. An image path, or a symlink in your folder, that leads outside what you named is refused before any file opens. A refusal names the link a path leaves through, and for a folder or a CSV of relative paths it prints a quoted copy command to paste; a CSV row that leaves by `..` or an absolute path is told to move the images under the CSV's folder or drop the rows, and a link that leads nowhere or goes round in a loop is told to remove the link. On a Mac every local cell runs in the macOS sandbox: it opens its own folder, the files the run hands it, its Python and model weights under `~/.cache/iterate/weights`, and nothing else of yours. Your other terminals, your clipboard and your settings are closed to it too, and it cannot start an app. The network stays open so weights and packages can download. Linux and WSL2 have no sandbox yet: the run says its cells are not confined, and `--compute e2b` runs a table run's cells isolated. No API key is passed into a cell's environment except the one a prompt run's model needs and HF_TOKEN: a variable is left out when its name holds KEY, TOKEN, SECRET, PASSWORD, PWD, PAT, CREDENTIALS or WEBHOOK as a whole word. A cell that prints the key it was handed shows `[key hidden]` in its output and in the files the run reads back, which stops an accident, not a cell that sets out to hide it. Where cells are not confined, a cell can still read saved keys such as `~/.config/iterate/config.toml` or a project `.env`. A cell never installs anything. On a local run, with your consent (`--install`), the harness installs a missing import one of four ways, picked by a dry run: install it, restart the kernel with it, save it for the next run, or refuse and say why; torch and torchvision never change mid-run, and every install carries a constraints file. On e2b the harness installs into its disposable sandbox. The holdout labels are never handed to the kernel.
 
 > **Note on the one-line form.** The `iterate "improve our churn baseline"` experience,
 > where the agent discovers the data, baseline, and metric itself, is the **v1.0 vision**,
@@ -766,7 +799,7 @@ All three meet one contract, `BenchmarkTarget`. Same iteration loop, different e
 
 ## Pluggable data + tools via MCP (v0.9)
 
-`iterate` will use **Model Context Protocol (MCP)** servers as its discovery layer, filesystem and Postgres first, so adding a data source is config, not code. Notion and GitHub servers are on the backlog. The discovery workflow (agent introspects your tables, past experiments, and notebooks, then pauses for your gap-fill) lands at v0.9. Today the data interface is a prepared CSV or a folder of images already on this machine: the loop had to be proven before the input surface grows.
+`iterate` will use **Model Context Protocol (MCP)** servers as its discovery layer, filesystem and Postgres first, so adding a data source is config, not code. Notion and GitHub servers are on the backlog. The discovery workflow (agent introspects your tables, past experiments, and notebooks, then pauses for your gap-fill) lands at v0.9. Today the data interface is a prepared CSV or a folder of images on this machine and, since v0.8, a link to a public Kaggle dataset: the loop had to be proven before the input surface grows.
 
 ---
 

@@ -381,7 +381,7 @@ def test_the_pinned_gpt_4x_golden_text_holds_with_its_page_read(
 
     text = _plain(result.output).replace(str(tmp_path), "<tmp>")
     # A newer typer puts dots behind it.
-    text = text.replace("FILE]...", "FILE]")
+    text = text.replace("LINK]...", "LINK]")
     text = re.sub(r"\d{8}-\d{6}", "<stamp>", text)
     text = re.sub(r"by code in \d+ s", "by code in <n> s", text)
     now = f"exit {result.exit_code}\n{text}"

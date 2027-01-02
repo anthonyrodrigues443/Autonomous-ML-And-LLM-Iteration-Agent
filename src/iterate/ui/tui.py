@@ -40,10 +40,12 @@ from rich.syntax import ANSISyntaxTheme, Syntax
 from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.binding import Binding
+from textual.strip import Strip
 from textual.widgets import Input, OptionList, RichLog, Static
 from textual.widgets.option_list import Option
 
 from iterate.core.scoring import equals
+from iterate.utils.shell import harmless
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -137,6 +139,14 @@ class _WidgetLogHandler(logging.Handler):
             self._app.post_line(Text(message, style="dim"))
 
 
+class _Log(RichLog):
+    """The log pane, with no sign in it that the terminal obeys."""
+
+    def render_line(self, y: int) -> Strip:
+        line = super().render_line(y)
+        return Strip([part._replace(text=harmless(part.text)) for part in line], line.cell_length)
+
+
 class IterateTUI(App[Any]):
     """Scrollable log + pinned input; the supervised run executes on a worker."""
 
@@ -160,7 +170,7 @@ class IterateTUI(App[Any]):
         super().__init__()
         self._run_fn = run_fn
         self._controller = controller
-        self._title_line = title
+        self._title_line = harmless(title)
         self.result: Any = None
         self.error: BaseException | None = None
         self.quit_requested = False
@@ -176,7 +186,7 @@ class IterateTUI(App[Any]):
         # markup/highlight off: log lines contain bracketed text like
         # "coder[iter-01]" that rich markup would misparse.
         # It lays a line out for 78 letters at least, and a narrow screen would cut it.
-        yield RichLog(
+        yield _Log(
             id="log", min_width=1, wrap=True, markup=False, highlight=False, auto_scroll=True
         )
         yield OptionList(id="palette")

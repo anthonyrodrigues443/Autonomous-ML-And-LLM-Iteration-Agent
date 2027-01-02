@@ -53,6 +53,8 @@ class RunRecord:
     # The column whose rows were held back whole, "" for a split by single rows. None for single
     # rows that nobody was asked about.
     split_by: str | None = None
+    # The link that brought the data, with its version, "" for files of the user's own.
+    link: str = ""
 
     def to_json(self) -> str:
         return json.dumps(asdict(self))
@@ -82,6 +84,7 @@ class RunRecord:
             *(record.dropped or ()),
             *itertools.chain(*(record.away or ())),
             "" if record.split_by is None else record.split_by,
+            record.link,
         )
         counts = (record.rows, record.holdout_rows)
         if all(isinstance(t, str) for t in texts) and all(type(n) is int for n in counts):

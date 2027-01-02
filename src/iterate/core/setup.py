@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import functools
 import math
-import shlex
 import warnings
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
@@ -31,6 +30,7 @@ from iterate.core.scoring import (
     split_name,
     task_for_metric,
 )
+from iterate.utils.shell import for_a_shell
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -202,9 +202,8 @@ def _sides_differ(dataset: TabularDataset) -> str:
 def to_type(metric: str) -> str:
     """The flag that picks this score, as a shell reads it back: between double quotes it
     changes a "$5" and stops at a quote."""
-    return (
-        f"--metric {shlex.quote(metric)}" if set(metric) & set('"$`\\!') else f'--metric "{metric}"'
-    )
+    plain = metric.isprintable() and not set(metric) & set('"$`\\!')
+    return f'--metric "{metric}"' if plain else f"--metric {for_a_shell(metric)}"
 
 
 def check_average(average: str | None, dataset: TabularDataset) -> None:

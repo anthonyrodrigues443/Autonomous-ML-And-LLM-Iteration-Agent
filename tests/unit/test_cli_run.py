@@ -1313,26 +1313,40 @@ def test_a_run_that_is_refused_leaves_no_run_folder_behind(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The `.gitignore` marker mkdirs the folder, so it has to sit below the last
-    refusal: the e2b key check is the one that can fire after the data is loaded."""
+    refusal: a serving budget is held against the data, once that is loaded."""
     from iterate.config import get_settings
 
     data = tmp_path / "d.csv"
     _write_tiny_csv(data)
     dot = tmp_path / "dot"
-    monkeypatch.delenv("E2B_API_KEY", raising=False)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("ITERATE_RUNS_DIR", str(dot / "runs"))
     get_settings.cache_clear()
+    run = ["run", "--data", str(data), "--target", "churn", "--metric", "f1", "--plain"]
     try:
-        result = runner.invoke(
-            app,
-            ["run", "--data", str(data), "--target", "churn", "--compute", "e2b", "--plain"],
-        )
+        result = runner.invoke(app, [*run, "--serving-budget", "0.01"])
     finally:
         get_settings.cache_clear()
     assert result.exit_code != 0
-    assert "E2B API key" in result.output
+    assert "--serving-budget" in _plain(result.output)
     assert not dot.exists()
+
+
+def test_the_e2b_key_is_asked_for_before_the_data_is_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from iterate.config import get_settings
+
+    monkeypatch.delenv("E2B_API_KEY", raising=False)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "d.csv").write_bytes(b"PK\x03\x04 is no CSV")
+    get_settings.cache_clear()
+    try:
+        result = runner.invoke(app, ["run", "d.csv", "--compute", "e2b", "--plain"])
+    finally:
+        get_settings.cache_clear()
+    assert result.exit_code == 2
+    assert "--compute e2b needs an E2B API key" in _plain(result.output)
 
 
 def test_research_is_on_by_default_and_can_be_turned_off(

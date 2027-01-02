@@ -7,7 +7,6 @@ so nothing here goes by what one column tells about another. Nothing here change
 from __future__ import annotations
 
 import re
-import shlex
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from difflib import get_close_matches
@@ -20,6 +19,7 @@ from pandas.api.types import is_bool_dtype, is_datetime64_any_dtype, is_numeric_
 
 from iterate.adapters.data.tabular import LABELS_AS
 from iterate.core.groups import on_one_line
+from iterate.utils.shell import for_a_shell
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Sequence
@@ -124,7 +124,7 @@ class Choice:
     others: tuple[str, ...] = ()
     drop: tuple[str, ...] = ()
     sure: bool = False
-    by: str = "rules"  # rules | line | model | command | run | you
+    by: str = "rules"  # rules | line | file | model | command | run | you
     # What was said of whole numbers: numbers, classes or nothing.
     labels_as: str | None = None
     # The column whose rows are held back whole, "" for a split by single rows.
@@ -159,7 +159,9 @@ class Choice:
 
     def another(self, cannot: Callable[[str], str] | None = None) -> str:
         """The likeliest other column to predict, "" for none. ``cannot``: why one cannot be."""
-        each = (n for n in self.others if n not in self.unseen and not self.of(n).refused)
+        # What is out because a test file does not have it can well be the answer.
+        out = {n for n in self.unseen if n in self.out or self.of(n).why != _NOT_IN_TEST}
+        each = (n for n in self.others if n not in out and not self.of(n).refused)
         return next((n for n in islice(each, TRIED) if cannot is None or not cannot(n)), "")
 
 
@@ -563,11 +565,17 @@ def _held_by(said: Collection[str], names: Iterable[str]) -> list[str]:
     return [name for many, name in fits if many == most]
 
 
-def choose(columns: Sequence[Column], line: str = "") -> Choice:
+def choose(
+    columns: Sequence[Column], line: str = "", *, missing: Sequence[str] = (), because: str = ""
+) -> Choice:
     """The column to predict and the ones to leave out, by the user's ``line`` and the names and
     kinds of the columns. It is sure only of a column the line asks for by its whole name, and
-    where the line names no other one and takes no goal back, of one with the name of an answer
-    and of the only one that could be it."""
+    where the line names no other one and takes no goal back, of one with the name of an answer and
+    of the only one that could be it. Of one that a test file points at it is sure where there is
+    no line, or one that names it.
+
+    ``missing``: the columns that a test file beside these rows does not have, the likeliest one
+    first. ``because``: why it is that one, "" for a guess."""
     line = _apart_from_a_split(line, [column.name for column in columns])[0]
     could = [column.name for column in columns if not column.aside]
     # Where the answers are texts, no other column may be left.
@@ -589,10 +597,14 @@ def choose(columns: Sequence[Column], line: str = "") -> Choice:
         asked += [name for name in _held_by(words[:until], free) if name not in asked]
     # What it says of leaving out and keeping names no answer.
     in_line = _held_by(_words(_OUT_OR_IN.sub("", _on_a_line(line))), free)
+    # Of several that the test file does not have, one that the line names goes first, then, in a
+    # guess, one that is called like an answer.
+    lacks = [name for name in missing if name in free and name not in ignored]
+    lacks.sort(key=lambda x: (x not in (*asked, *in_line), not because and x not in known))
     # The last column first, and the code of a thing after the thing.
     last = free[::-1]
     last.sort(key=lambda name: (name in ignored, _words(name)[-1:] in (["id"], ["ids"])))
-    ranked = list(dict.fromkeys([*whole, *known, *asked, *likely, *in_line, *last]))
+    ranked = list(dict.fromkeys([*whole, *lacks, *known, *asked, *likely, *in_line, *last]))
 
     def made(target: str, why: str, *, sure: bool = False, by: str = "rules") -> Choice:
         others = tuple(name for name in ranked if name != target)
@@ -604,6 +616,16 @@ def choose(columns: Sequence[Column], line: str = "") -> Choice:
         return made(whole[0], "it is one of those that your line asks for")
     if not ranked:
         return made("", "no column could be the answer")
+    if lacks:
+        why, named = because if lacks[0] == missing[0] else "", {*asked, *in_line}
+        other = back or named - {*lacks} or (goals and not named)
+        return made(
+            lacks[0],
+            why or "it is one of several that the test file does not have",
+            # Words that name no column can still mean another one.
+            sure=bool(why and not other and (named or not line.strip())),
+            by="rules" if other else "file",
+        )
     if len(could) == 1:
         return made(could[0], "no other column could be the answer", sure=not back)
     if len(known) == 1:
@@ -633,7 +655,8 @@ def proposed(columns: Sequence[Column], target: str = "") -> tuple[str, ...]:
 
 def settled(choice: Choice, target: str, why: str, by: str) -> Choice:
     """The same columns with this one to predict, as a model, a flag or the user named it."""
-    before = (choice.target,) if choice.target and not choice.of(choice.target).why else ()
+    could = choice.target and choice.of(choice.target).why in ("", _NOT_IN_TEST)
+    before = (choice.target,) if could else ()
     others = tuple(name for name in (*before, *choice.others) if name != target)
     away = choice.away if target == choice.target else None
     out = dict.fromkeys((*_dropped_for(choice, target), *proposed(choice.columns, target)))
@@ -658,6 +681,15 @@ def beside_photos(columns: Sequence[Column], photos: str) -> tuple[Column, ...]:
     """The columns of a list of photos: what stands beside them can go, for a photo run sees
     nothing else."""
     return tuple(c if c.name == photos else replace(c, why=_BESIDE_PHOTOS) for c in columns)
+
+
+_NOT_IN_TEST = "it is missing in the test file, so a score with it can be too good"
+
+
+def beside_a_test_file(columns: Sequence[Column], missing: Collection[str]) -> tuple[Column, ...]:
+    """The columns of a table that comes with a test file: what is not in there is not known when a
+    model is asked, so it can go, but for the one to predict."""
+    return tuple(replace(c, why=c.why or _NOT_IN_TEST) if c.name in missing else c for c in columns)
 
 
 # ─── The two lines of the screen ───────────────────────────────────────────
@@ -750,7 +782,7 @@ def still_in(choice: Choice, names: Sequence[str], *, asks: bool) -> str:
         return f"{said}, and no other column is left to learn from."
     way = f"type: leave out {', '.join(map(on_one_line, names))}"
     if not asks:
-        way = f"add: {' '.join(f'--drop {shlex.quote(name)}' for name in names)}"
+        way = f"add: {' '.join(f'--drop {for_a_shell(name)}' for name in names)}"
     return f"{said}. To leave {them} out, {way}"
 
 
@@ -1059,7 +1091,7 @@ def beside(line: str, choice: Choice) -> tuple[list[str], str, bool]:
     line, names = _on_a_line(line), choice.names
     wishes = [part[0] for part in _OUT_OR_IN.finditer(line)]
     out = [wish for wish in wishes if not re.match(r"keep|bring|put|only|us(?:e|ing)", wish, re.I)]
-    aside = {choice.target, *choice.unseen}
+    aside = {choice.target, *choice.unseen, *to_keep(line, names)}
     others = [name for name in mentioned(" ".join(out), names) if name not in aside]
     its, how, said = choice.of(choice.target), "", _READ_AS.search(line)
     if its.number and choice.labels_as is None and said:

@@ -186,6 +186,8 @@ def test_a_flag_an_image_run_cannot_take_is_refused_before_anything_is_written(
     says: str,
 ) -> None:
     asked = _watch_torch(monkeypatch)
+    # Without one the key is asked for before the file is read.
+    monkeypatch.setenv("E2B_API_KEY", "a-key-of-a-test")
     memory = tmp_path / "dot" / "memory.db"
     memory.parent.mkdir(parents=True)
     memory.write_text("x")
